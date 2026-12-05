@@ -1,5 +1,5 @@
 """Build final5000 quality/latency figures from immutable plans and real scores."""
-import argparse,csv,hashlib,json,math
+import argparse,csv,hashlib,json,math,subprocess,sys
 from pathlib import Path
 from blackwell_quant.evaluation import paired_score_difference
 from batching_evidence import identity
@@ -94,9 +94,21 @@ def main():
    figures+=plot_campaign(points,a.output/plan['model']/metric,metric)
   records+=model_records;plans.append({'path':str(plan_path),'sha256':sha(plan_path),'model':plan['model']})
  a.output.mkdir(parents=True,exist_ok=True)
+ example_policy=ROOT/'results/final_visual_examples_policy.json'
+ examples=[]
+ for plan_info in plans:
+  plan=json.loads(Path(plan_info['path']).read_text())
+  output=a.output/plan['model']/'fixed_first6.png'
+  subprocess.run([sys.executable,str(ROOT/'scripts/render_comparison.py'),'--runs',
+   *[stage['output'] for stage in plan['runs']],'--manifest',str(manifest),
+   '--indices','0','1','2','3','4','5','--selection-policy',str(example_policy),
+   '--output',str(output)],cwd=ROOT,check=True)
+  examples.append({'model':plan['model'],'image':str(output),'provenance':str(output.with_suffix('.json'))})
  report={'scope':'frozen official5000; no test-score configuration selection','plans':plans,'records':records,
          'intervals':'Paired percentile bootstrap95% intervals; individual comparisons, no multiple-comparison adjustment',
-         'timing':'Separate quiet-host single-image benchmark; batch throughput is never substituted','figures':figures}
+         'timing':'Separate quiet-host single-image benchmark; batch throughput is never substituted','figures':figures,
+         'qualitative_examples':examples,'example_selection_policy':{'path':str(example_policy),'sha256':sha(example_policy)},
+         'summary_figures':[str(a.output/f'quality_latency_summary.{suffix}') for suffix in ['png','pdf']]}
  (a.output/'report.json').write_text(json.dumps(report,indent=2,ensure_ascii=False,allow_nan=False))
  fields=['model','label','quality_count','image_reward','clip_score','fid','lpips','psnr','latency_median_seconds','peak_allocated_gib','speedup_vs_bf16']
  with (a.output/'table.csv').open('w') as stream:
@@ -124,7 +136,13 @@ def main():
   for control,metrics in r['paired_by_baseline'].items():
    if r['label']==control:continue
    d=metrics['image_reward'];lines.append(f"| {r['model']} / {r['label']} | {control} | {d['mean_difference']:+.5f} | [{d['ci95'][0]:+.5f}, {d['ci95'][1]:+.5f}] |")
+ lines+=['','Qualitative examples use the first six canonical test prompts, fixed before final scoring. They illustrate individual outcomes and do not determine the aggregate ranking.']
+ for item in examples:
+  lines.append(f"- [{item['model']} fixed examples]({Path(item['image']).relative_to(a.output)})")
+ lines+=['','[Combined quality–latency figure](quality_latency_summary.png) · [PDF](quality_latency_summary.pdf). Horizontal ranges show observed min–max over ten single-image timing calls, not confidence intervals.']
  (a.output/'report.md').write_text('\n'.join(lines)+'\n')
+ subprocess.run([sys.executable,str(ROOT/'scripts/plot_final_summary.py'),
+  '--report',str(a.output/'report.json'),'--output',str(a.output)],cwd=ROOT,check=True)
  print(json.dumps({'report':str(a.output/'report.md'),'models':len(plans),'real_runs':len(records)}),flush=True)
 
 if __name__=='__main__':main()
