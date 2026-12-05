@@ -253,3 +253,9 @@ Measured complete-layer overhead on RTX 5090, BF16 input, input/output width 307
 | 1 × 1024 | 0.0730 | 1.7678 | 24.20× |
 
 This implementation is a deployable numerical prototype for testing I6's quality hypothesis. Its current overhead is a negative performance result; native FP4 GEMM alone does not make the overall method fast. Fused coordinated rounding/packing would be required before any acceleration claim. All samples and separately measured CUDA-event spans are retained in the JSON report.
+
+## Installed-runtime provenance check (2026-12-06)
+
+The read-only check recorded at `2026-12-06T06:11:18+08:00` in [native_installation_provenance.json](../results/native_installation_provenance.json) completed with `status: ok`. The runtime package is the installed wheel **Nunchaku `1.0.2+torch2.7`**. Its saved wheel SHA256 is `998e8d4e2057b904896ff218c5a2696d6bc8e15d19137a4ee8163c544d20ef10`; all **72 Python/extension files (71 `.py` files and one `.so`)** were individually matched to the installed files under `.venv/lib/python3.11/site-packages/nunchaku/`. The evidence retains each member's path, byte count and SHA256, including the native `_C.cpython-311-x86_64-linux-gnu.so` extension.
+
+The 12 recorded key package versions match `configs/python_freeze.txt` (`versions_match_saved_lock: true`; saved-lock SHA256 `da6bf521085380b497b69f93206930c04e77d07ec48cb083f2ba1813bd3a7de8`). Both vendor checkouts were clean: DeepCompressor at `69f3473f5e1c1504bae35cc50c7858ef900a9b17`, and Nunchaku at `302e0e97024ebd68688fe890e5df83731edf7b54`. The latter is the newer source checkout used for inspection; it is **not the running Nunchaku version**, and must not precede the installed wheel on `PYTHONPATH`. This check changed no packages and started no GPU work; it establishes installation provenance, not image quality or performance.
