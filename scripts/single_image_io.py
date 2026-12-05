@@ -12,7 +12,9 @@ def atomic_save_png(image, destination: Path) -> None:
     """A failed save/publish never exposes a partial final PNG."""
     temporary = destination.with_suffix(destination.suffix + ".tmp")
     try:
-        image.save(temporary, format="PNG")
+        # Lossless level1 reduces CPU encoding time; measured inference excludes
+        # PNG writing. Existing valid images are preserved unchanged on resume.
+        image.save(temporary, format="PNG", compress_level=1)
         temporary.replace(destination)
     finally:
         temporary.unlink(missing_ok=True)
