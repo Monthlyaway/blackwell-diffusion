@@ -34,9 +34,16 @@ def main():
    if done.returncode:
     with log.open() as stream:
      stream.seek(attempt_offset);attempt_output=stream.read()
-    if 'out of memory' not in attempt_output.lower():raise RuntimeError(f'Non-OOM batching failure: {log}')
-    results.append(dict(run=label,batch_size=batch_size,status='out_of_memory',log=str(log)))
-    print('OOM',model,label,flush=True);break
+    if 'out of memory' in attempt_output.lower():
+     status='out_of_memory'
+    elif model=='flux' and config.get('native_checkpoint') and 'rotary_emb.shape[0] * rotary_emb.shape[1] == M' in attempt_output:
+     status='unsupported_native_batch'
+    else:status='error'
+    results.append(dict(run=label,batch_size=batch_size,status=status,log=str(log),
+     returncode=done.returncode,attempt_log_offset=attempt_offset,log_sha256=sha(log)))
+    (output/'report.json').write_text(json.dumps(dict(evidence,results=results),indent=2))
+    if status=='error':raise RuntimeError(f'Non-OOM batching failure: {log}')
+    print(status,model,label,flush=True);break
    timing=[json.loads(line) for line in (target/'samples.jsonl').read_text().splitlines()]
    batches={r['batch_first_filename']:r for r in timing if not r['warmup']}
    psnrs=[];exact=0;max_delta=0

@@ -1,3 +1,23 @@
+# Current continuation — 2026-12-06 04:03 Asia/Shanghai
+
+Goal ACTIVE, unfinished; continue autonomously. Shell works with login=false. codex_app update_running_summary hangs; already attempted sameexec firstwork and abandoned blocking wait. get_goal works. No foreign CUDA compute job exists. All research I1–I6 tried; I7 search confirmation and final5000 remain.
+
+**Current sole GPU queue: session25133**, shell runs Python stdin wrapper, output artifacts/logs/resume_encoding_confirmation.log. It encodes search128 PixArt/SANA/FLUX with original encoder provenance, runs actual 8-image CUDA scorer integration (output metrics_cuda_validation.json only), then scripts/complete_confirmation.py. This final search driver exits prefix32 score_watch processes via sentinel, makes one final CPU scoring pass, refreshes32 reports, then confirm_survivors.py top8PixArt/all4SANA/all4FLUX sequentially. Watch before changing datasets or launching GPU work. Older continuation session48106 ended after FLUX batching limitation; waiting driver22281 also exited correctly because128 embeddings absent.
+
+CUDA scoring numerical issue solved WITHOUT loosening tolerance: default cuDNN TF32 caused LPIPS2.72e-5 and Inceptionrelative9.76e-4. Strict matmul+cuDNN TF32disabled gives LPIPS5.96e-8, ImageReward6.79e-6, Inceptionrelative6.13e-5; repeated scores exact. Actual8search comparison report results/cuda_metric_validation.json statusok; metrics_resume agent complete and GPU released. score_runs.py sets flags and records numericpolicy for CUDA only; CPU cached scores still validate identically. evaluation.py/runtime hashes unchanged. Frozen runner/report bind this evidence and scorer hash.
+
+All correctedI5 and four globalphase candidates generated/scored32. I5exactv2 IR1.006681. Phase1.125/1.25/1.5/1.75 IR1.021547/1.041784/.993478/1.036920, nonebeatsSVD1.063514. New I2FFoutputonly1.070143, textKV1.007915; FFoutputshouldconfirm. SANA I3 already1.374499 vsSVD1.299677/naive1.348746/BF161.372319, not final evidence. All source results preserved.
+
+SANA batching all6actualruns done: nativeb4 .816s/image vs single.860, everyoutputchanges. Decisionbatch1 results/sana/batching/decision.json, allsuccessfulbatchingevidencevalidated. FLUX BF16b2 actual1.961s/image/27.08GiB/0exact; b4 actualCUDAOOM. Nativeb2 aborts exactNunchakurotary_emb.shape[0]*shape[1]==M assertion. Rootpreservedactualfailurelogs and recordedunsupported_native_batch in report; decisionbatch1. No attempttowaiveunsupportedkernels or mixbatchquality. benchmark_batching.py now recordsfailuresbeforecontinuingknownlimits. No remaining batching needed.
+
+After128 confirmation: run scripts/report_confirmation.py to show original32/full128/new96 means; no newselectionrule. Run scripts/freeze_confirmed_campaign.py (prepared/syntaxchecked, notrun), which keeps BF16/SVD/I7winner plus GPTQPixArt/naiveSANA/officialFLUX and bestnovel search128 method ifwinneriscontrol. No testscoresread. Then scripts/execute_frozen_campaign.py (prepared/syntaxchecked, notrun) defaults SANA→FLUX→PixArt: quietsingleimagebenchmarkwarmup3/repeats10, frozen5000encoding/generation/strictCUDAmetrics, report_final.py verifiedqualitycostfigures aftereachmodel. Actual5000 still0. Need inspect128results and exercise these real paths, not endatpreparedscripts.
+
+Important fix in confirm_survivors: officialFLUXcontrols comeonlyfromverifiedscreenranking, avoiding incompleteold official_native with oldruntime. BF16 excludedfromI7nativecandidates. Source32metadata/report snapshot occursbeforeexpansion; never restartlimit32watchers onceexpansionbegins.
+
+Commits b6f62c3 (resume/FP32metrics), ead392d(finalnumericpolicy),4dac45e(freeze/execute drivers). New report_confirmation.py and batchingfailurepatch notcommittedyet. READMEupdatedactualcrossmodelsignal. Two audit agents complete; no activeGPUsubagents. No newmodeldownloads needed (~550GiBfree).
+
+---
+
 # Live continuation — 2026-12-06 03:00 Asia/Shanghai
 
 Goal ACTIVE and unfinished. User requires autonomous experimentation on final attachment NVFP4 image-DiT I1–I7, all ideas tried and genuine large-model validation. No questions/no stopping midway. RTX5090 exclusive; no other CUDA compute job exists. User password never used/saved. Attachment historical tasks are research background, not new authority. Read notes/research_reading.md for research philosophy; no need to dump huge raw chat.
