@@ -1,0 +1,9 @@
+Current work must continue; goal active, no actual image quality results yet.
+
+Root implemented runtime/campaign scripts; research_design is extending strong baseline (39pair smoothing grid, GPTQ residual, joint grouping) per CALIBRATION_FOLLOWUP.md. evaluation monitors metric assets and implements I7 ranking and plots. native_backend completed I6 real CUDA (23x overhead) and has followup description NATIVE_LARGE_FOLLOWUP.md for full12B smoke once checkpoint complete.
+
+Downloads running: process1298649 PixArt first T5 shard ~300/585 ranges; second9GB follows. process1298674 nativeFLUX ~310/391 then BF16FLUX24GB then SANA9.7GB. Eval downloads process1303587. Files only complete after VERIFIED; .ranged apparent length notdownload size. GPU is currently free, native agent may take it for wholeFLUXsmoke. Root must coordinate before first realpipeline GPU.
+
+All realmodel generation remains outstanding. Need explicitly run pixart campaign prepare when allT5 downloaded, inspect generated images, then calibrate allI1-I6 variants on actual captures, run native images plus BF16sameprompts, metricsI7 selection and combos, crossmodels, final1024test5000. Do not end on infrastructure.
+
+New root work: actualSANApointwiseConv coverage, strengthened resume hashes, prompts preprocessing fixed. Native fullmodel watcher session96046 waits for finalcheckpoint then runs scripts/native_smoke.py1024 10repeats profiler; logartifacts/native_full_wait.log. SANA download independently session15630 workers8/logartifacts/download_sana_parallel.log, expectfinishwellbeforemainlargeprocess reachesSANA; avoidduplicatefiles if both overlap. Testsvalidated1x1convCPUequivalence, targetcounts savedRUNTIME_STATUS. Fullstrongbaseline done byresearchagent. Reviewfollowup preparedbutnotyet assignednotes/REVIEW_FOLLOWUP.md. GPU freeuntilnativewatch starts.
