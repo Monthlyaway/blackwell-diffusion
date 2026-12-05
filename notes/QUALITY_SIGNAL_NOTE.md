@@ -7,3 +7,5 @@ Across original per-layer calibration manifests, I3 heldout-MSE ratio medians ar
 Root inspected fixed first6 SANA comparisons at results/reports/sana_search1024/i3_comparison.png. Semantic scenes stable across configurations; I3 palm-leaf sample has conspicuously brighter background/composition. No visible broad collapse and no basis to conclude all I3 images superior. Selection indices were fixed independently of reward.
 
 Next finite decision: finish predeclared phase/I5 followups, confirm promising candidates on original128, freeze, evaluate official5000. Do not chase more MSE refinements without a new image-quality signal.
+
+04:17 continuation: fixed first6 newly added prompts (manifest indices32–37) rendered for BF16, GPTQ, I2FFout and I3 at results/reports/pixart_confirmation_new96_first6.png with source hashes. Root viewed actual grid: architecture/yogurt/motorcycle/street/flower/portrait semantics retained; composition and fine details change, no broad collapse. This is a fixed-example sanity check, not a claim that one candidate wins, and no selection rule changed. Full128 scores still pending at this observation.
