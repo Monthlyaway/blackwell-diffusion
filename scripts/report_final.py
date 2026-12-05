@@ -27,12 +27,21 @@ def main():
   if (plan['count']!=5000 or plan['test_scores_used_for_selection'] or
       sha(manifest)!=plan['test_manifest_sha256'] or sha(plan['selection'])!=plan['selection_sha256']):
    raise ValueError('Frozen selection or manifest changed')
+  if plan['score_device']=='cuda':
+   evidence=plan['cuda_metric_validation']
+   if sha(evidence['path'])!=evidence['sha256'] or sha(ROOT/'scripts/score_runs.py')!=evidence['score_runner_sha256']:
+    raise ValueError('Frozen CUDA scoring evidence changed')
   original_baseline=Path(selection['baseline_run']).resolve();baseline=None;model_records=[];scores={}
   for stage in plan['runs']:
    run=Path(stage['output']);config=json.loads((run/'config.json').read_text());metrics=json.loads((run/'metrics.json').read_text())
    if identity(config)!=identity(stage['config']) or config.get('generation_batch_size',1)!=plan.get('batch_size',1):
     raise ValueError('Final inference differs from frozen plan')
    request=metrics['scoring_request']
+   if request['device']!=plan['score_device'] or request['metrics']!=plan['metrics']:
+    raise ValueError('Scoring device or requested metrics differ from frozen plan')
+   if plan['score_device']=='cuda' and request.get('numeric_policy')!={'float32':'IEEE FP32; TF32 disabled',
+     'cuda_matmul_allow_tf32':False,'cudnn_allow_tf32':False}:
+    raise ValueError('CUDA scoring did not use validated IEEE FP32 policy')
    if request['rows']!=rows or request['evaluation_source_sha256']!=sha(ROOT/'src/blackwell_quant/evaluation.py'):
     raise ValueError('Final scoring protocol differs')
    if {Path(s['run']).resolve() for s in request['sources']}!={run.resolve(),Path(plan['runs'][0]['output']).resolve()}:
