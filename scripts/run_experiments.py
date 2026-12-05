@@ -9,6 +9,7 @@ import subprocess
 import time
 
 import torch
+from atomic_metadata import atomic_write_text
 from blackwell_quant.evaluation import load_manifest
 from blackwell_quant.runtime import (ROOT, encode_manifest, load_pipeline, generate_one,
                                      ActivationCapture, replace_layers, embedding_provenance)
@@ -28,7 +29,22 @@ def state_fingerprint(directory):
     directory = Path(directory).resolve()
     cache = ROOT / "artifacts/fingerprints" / (hashlib.sha256(str(directory).encode()).hexdigest()+".json")
     cache.parent.mkdir(parents=True, exist_ok=True)
-    previous = json.loads(cache.read_text()) if cache.exists() else {}
+    try:
+        previous = json.loads(cache.read_text()) if cache.exists() else {}
+        if not isinstance(previous, dict) or any(
+            not isinstance(item, dict)
+            or not isinstance(item.get('bytes'), int)
+            or not isinstance(item.get('mtime_ns'), int)
+            or not isinstance(item.get('sha256'), str)
+            or len(item['sha256']) != 64
+            or any(c not in '0123456789abcdef' for c in item['sha256'])
+            for item in previous.values()
+        ):
+            previous = {}
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        # This is only a hash acceleration cache. Scientific run provenance
+        # remains strict below; a damaged cache is rebuilt from actual weights.
+        previous = {}
     current = {}
     for path in sorted(directory.glob("*.pt")):
         stat = path.stat()
@@ -38,7 +54,7 @@ def state_fingerprint(directory):
         current[path.name] = item
     if not current:
         raise ValueError(f"No calibrated layer artifacts in {directory}")
-    cache.write_text(json.dumps(current, indent=2))
+    atomic_write_text(cache, json.dumps(current, indent=2))
     return hashlib.sha256(json.dumps({name:v["sha256"] for name,v in current.items()},sort_keys=True).encode()).hexdigest()
 
 
@@ -120,8 +136,11 @@ def main():
     registry.update({row["filename"]: row for row in rows})
     config["sample_count"] = len(registry)
     config["requested_sample_count"] = len(rows)
-    (output / "config.json").write_text(json.dumps(config, indent=2))
-    (output / "manifest.json").write_text(json.dumps(list(registry.values()), indent=2, ensure_ascii=False))
+    # Publish the manifest first: a fresh run interrupted before config
+    # publication has no images and can safely retry. Existing provenance is
+    # validated above before either file is changed.
+    atomic_write_text(output / "manifest.json", json.dumps(list(registry.values()), indent=2, ensure_ascii=False))
+    atomic_write_text(output / "config.json", json.dumps(config, indent=2))
     pipe = load_pipeline(a.model, native_checkpoint=a.native_checkpoint)
     if a.state_dir:
         if a.native_checkpoint:
@@ -129,7 +148,7 @@ def main():
             changed = install_flux_groups(pipe.transformer,a.state_dir,a.activation_groups)
         else:
             changed = replace_layers(pipe.transformer, a.state_dir, a.backend)
-        (output / "layer_metadata.json").write_text(json.dumps(changed, indent=2))
+        atomic_write_text(output / "layer_metadata.json", json.dumps(changed, indent=2))
     capture = None
     if a.action == "capture":
         capture = ActivationCapture(pipe.transformer, Path(a.activation_dir) if a.activation_dir else ROOT / "artifacts/calibration" / a.model / "activations",

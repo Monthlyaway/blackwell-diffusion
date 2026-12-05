@@ -8,6 +8,7 @@ explicit PixArt encoder override when applicable.
 import argparse, hashlib, importlib.metadata, json, os, subprocess
 from pathlib import Path
 import torch
+from atomic_metadata import atomic_write_text
 from campaign import run, ROOT
 from run_experiments import state_fingerprint, sha256_file
 
@@ -105,7 +106,7 @@ def main():
   'latency_note':'Generation timings include recorded pipeline scope; dedicated quiet-host benchmark remains a separate measurement.'}
  a.output.mkdir(parents=True,exist_ok=True);plan_path=a.output/'frozen_plan.json'
  if plan_path.exists() and json.loads(plan_path.read_text())!=plan:raise ValueError('Existing frozen plan differs')
- plan_path.write_text(json.dumps(plan,indent=2,ensure_ascii=False))
+ atomic_write_text(plan_path,json.dumps(plan,indent=2,ensure_ascii=False))
  print(json.dumps({'plan':str(plan_path),'runs':[x['output'] for x in stages],'execute':a.execute},indent=2),flush=True)
  if not a.execute:return
  log=ROOT/'artifacts/logs';args=['scripts/run_experiments.py','encode','--model',model,'--manifest',str(manifest)]
