@@ -42,17 +42,25 @@ def main():
  output=a.selection_output if a.selection_output else ROOT/f'results/{model}/selection';output.mkdir(parents=True,exist_ok=True)
  screening=output/'screen32.json';confirmation=output/'confirm128.json'
  if not screening.exists():
-  candidates=[];completed=[]
+  candidates=[];completed=[];excluded=[]
   for folder in sorted(directory.iterdir()):
    if not folder.is_dir() or not (folder/'nvidia-smi.txt').exists():continue
    config=json.loads((folder/'config.json').read_text())
    if config.get('valid_for_quality_comparison') is False:continue
+   # Early diagnostic outputs can have a GPU snapshot but fewer than the
+   # required screening images (e.g. the obsolete eight-image FLUX kernel
+   # probe). Preserve them without treating them as completed candidates.
+   if config.get('sample_count',0)<32:
+    excluded.append({'run':str(folder),'sample_count':config.get('sample_count'),
+                     'reason':'Incomplete diagnostic subset, below required32 screening images'})
+    continue
    data=verified(folder,canonical)
    if data['metrics']['image_reward']['count']!=32:raise ValueError('Expected complete32 initial score: '+str(folder))
    completed.append(folder)
    if config['execution_kind']=='native':candidates.append(folder)
   result=rank_candidates(candidates,baseline,manifest,'metrics.json','screen',a.top_k,None,20261205,10000)
   result['candidate_eligibility']='Native quantized configurations; BF16 is a quality/cost control, not an I7 quantization choice'
+  result['screening_exclusions']=excluded
   snapshot=output/'screen32_metadata';snapshot.mkdir()
   for folder in completed:
    target=snapshot/folder.name;target.mkdir()
