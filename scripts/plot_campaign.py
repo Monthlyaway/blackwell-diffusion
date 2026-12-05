@@ -14,7 +14,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 
-def collect(run: Path, quality: str, metrics_filename: str) -> dict:
+def collect(run: Path, quality: str, metrics_filename: str, latency_benchmark: Path | None = None) -> dict:
     config = json.loads((run / "config.json").read_text())
     metrics = json.loads((run / metrics_filename).read_text())
     metric = metrics["metrics"][quality]
@@ -32,9 +32,37 @@ def collect(run: Path, quality: str, metrics_filename: str) -> dict:
     latencies = [float(row["seconds"]) for row in measured]
     if any(not math.isfinite(value) or value <= 0 for value in latencies):
         raise ValueError(f"{run}: invalid timing")
+    batch_size = config.get("generation_batch_size", 1)
+    throughput = None
+    if batch_size > 1:
+        batches = {row["batch_first_filename"]: row for row in measured}
+        throughput = statistics.median(float(row["amortized_seconds"]) for row in batches.values())
+        if latency_benchmark is None:
+            raise ValueError("Batch generation requires a separate single-image latency benchmark for this plot")
+    timing_scope = config.get("timing_scope", "pipeline call with CUDA synchronization; warmup/capture excluded")
+    peak_memory = max(row["peak_allocated_bytes"] for row in rows) / 1024**3
+    if latency_benchmark is not None:
+        from batching_evidence import identity, sha
+        benchmark = json.loads(Path(latency_benchmark).read_text())
+        matches = [item for item in benchmark["runs"] if identity(item["source_config"]) == identity(config)]
+        if len(matches) != 1:
+            raise ValueError("Require one single-image benchmark matching this model/state/runtime")
+        match = matches[0]
+        if (match["source_config"].get("generation_batch_size", 1) != 1
+                or sha(Path(match["source_run"])/"config.json") != match["source_config_sha256"]):
+            raise ValueError("Single-image benchmark source changed")
+        latencies = [sample["seconds"] for sample in match["samples"]]
+        if len(latencies) < 3 or any(not math.isfinite(v) or v <= 0 for v in latencies):
+            raise ValueError("Invalid dedicated timing measurements")
+        timing_scope = benchmark["timing_scope"]
+        peak_memory = match["peak_allocated_gib"]
     ids = metrics.get("manifest", {}).get("evaluated_ids")
     if ids is None:
         ids = [sample["id"] for sample in metric.get("per_sample", [])]
+    if not ids:
+        ids = [row["id"] for row in metrics.get("scoring_request", {}).get("rows", [])]
+    if len(ids) != metric["count"] or len(ids) != len(set(ids)):
+        raise ValueError("Quality sample IDs/count mismatch")
     if not ids:
         raise ValueError(f"{run}: missing evaluated sample IDs; cannot establish fair comparison")
     execution_kind = config.get("execution_kind")
@@ -49,8 +77,9 @@ def collect(run: Path, quality: str, metrics_filename: str) -> dict:
             "latency_median_seconds": statistics.median(latencies), "latency_mean_seconds": statistics.mean(latencies),
             "latency_min_seconds": min(latencies), "latency_max_seconds": max(latencies),
             "timed_samples": len(latencies),
-            "peak_allocated_gib": max(row["peak_allocated_bytes"] for row in rows) / 1024**3,
-            "timing_scope": config.get("timing_scope", "pipeline call with CUDA synchronization; warmup/capture excluded")}
+            "peak_allocated_gib": peak_memory, "timing_scope": timing_scope,
+            "generation_batch_size": batch_size, "generation_median_amortized_seconds": throughput,
+            "latency_benchmark": str(latency_benchmark) if latency_benchmark is not None else None}
 
 
 def plot_campaign(records: list[dict], output: Path, quality: str) -> list[str]:
@@ -115,8 +144,9 @@ def main() -> None:
     parser.add_argument("--quality", choices=["fid", "image_reward", "clip_score"], default="image_reward")
     parser.add_argument("--metrics-filename", default="metrics.json")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--latency-benchmark", type=Path)
     args = parser.parse_args()
-    records = [collect(run, args.quality, args.metrics_filename) for run in args.runs]
+    records = [collect(run, args.quality, args.metrics_filename, args.latency_benchmark) for run in args.runs]
     paths = plot_campaign(records, args.output, args.quality)
     (args.output / "plot_data.json").write_text(json.dumps(records, indent=2, ensure_ascii=False) + "\n")
     with (args.output / "plot_data.csv").open("w") as handle:

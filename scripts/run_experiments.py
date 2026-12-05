@@ -51,6 +51,7 @@ def main():
     p.add_argument("--offset", type=int, default=0)
     p.add_argument("--resolution", type=int, default=512)
     p.add_argument("--steps", type=int)
+    p.add_argument("--batch-size", type=int, default=1)
     p.add_argument("--tokens", type=int, default=2048)
     p.add_argument("--spatial-tokens", type=int, default=8192)
     p.add_argument("--activation-dir", help="Explicit capture destination, e.g. independent heldout_activations")
@@ -62,6 +63,8 @@ def main():
     p.add_argument("--output")
     a = p.parse_args()
     torch.set_num_threads(8)
+    if a.batch_size < 1 or (a.batch_size != 1 and a.action != "generate"):
+        p.error("Positive --batch-size >1 applies only to generation")
     if a.native_checkpoint and (a.model != "flux" or a.backend != "native" or a.action != "generate"):
         p.error("--native-checkpoint requires FLUX native generation")
     if a.native_checkpoint and a.state_dir and not a.activation_groups:
@@ -93,9 +96,15 @@ def main():
                   diffusers=importlib.metadata.version("diffusers"),
                   timing_scope="cached embedding disk load and CUDA transfer + denoising + VAE + PIL; excludes text encoding, model loading, PNG save")
     config_path = output / "config.json"
+    if a.batch_size > 1:
+        config["generation_batch_size"] = a.batch_size
+        config["runtime_sha256"]["batching.py"] = sha256_file(ROOT/"src/blackwell_quant/batching.py")
+        config["timing_scope"] = "Whole batch: cached embedding load/transfer + denoising + VAE + PIL; excludes encoding/loading/PNG save; seconds is batch latency, amortized_seconds is per-image throughput time"
     registry = {}
     if config_path.exists():
         previous = json.loads(config_path.read_text())
+        if previous.get("generation_batch_size", 1) != a.batch_size:
+            raise ValueError("Batch size changed; choose a new output directory")
         immutable = ("model","resolution","denoising_steps","execution_kind","state_fingerprint","runtime_sha256","torch","diffusers","native_checkpoint_sha256","execution_system","encoder_provenance")
         if any(previous.get(key) != config.get(key) for key in immutable):
             raise ValueError("Existing output uses a different model, quantizer, or generation protocol; choose a new output directory")
@@ -128,6 +137,34 @@ def main():
     timing = []
     generated_count = 0
     torch.cuda.reset_peak_memory_stats()
+    if a.batch_size > 1:
+        from blackwell_quant.batching import generate_batch
+        generated_batches = 0
+        for first in range(0, len(rows), a.batch_size):
+            batch = rows[first:first+a.batch_size]
+            destinations = [image_dir/(row["filename"]+".png") for row in batch]
+            if all(path.exists() for path in destinations):
+                print("SKIP batch", first, flush=True)
+                continue
+            torch.cuda.synchronize()
+            started = time.perf_counter()
+            images = generate_batch(pipe, a.model, batch, a.resolution, steps)
+            torch.cuda.synchronize()
+            seconds = time.perf_counter()-started
+            for row, image, destination in zip(batch, images, destinations):
+                image.save(destination)
+                result = {"filename":row["filename"], "seed":row["seed"], "seconds":seconds,
+                    "amortized_seconds":seconds/len(batch), "batch_count":len(batch),
+                    "batch_first_filename":batch[0]["filename"],
+                    "peak_allocated_bytes":torch.cuda.max_memory_allocated(),
+                    "peak_reserved_bytes":torch.cuda.max_memory_reserved(),
+                    "warmup":generated_batches==0, "includes_capture_hooks":False}
+                with (output/"samples.jsonl").open("a") as stream:
+                    stream.write(json.dumps(result)+"\n")
+            generated_batches += 1
+            print("GENERATED batch",a.model,first+len(batch),"/",len(rows),f"{seconds:.3f}s",flush=True)
+        (output/"nvidia-smi.txt").write_text(subprocess.run(["nvidia-smi"],capture_output=True,text=True).stdout)
+        return
     for i, row in enumerate(rows):
         destination = image_dir / (row["filename"]+".png")
         if destination.exists() and capture is None:

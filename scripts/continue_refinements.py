@@ -13,6 +13,12 @@ def active(script):
 
 last=ROOT/'results/sana/search1024/i3_output_mse/nvidia-smi.txt'
 while not last.exists() or active('scripts/continue_crossmodels.py'):time.sleep(10)
+run(['scripts/validate_cuda_metrics.py'],ROOT/'artifacts/logs/cuda_metric_validation.log')
+run(['scripts/run_experiments.py','generate','--model','pixart','--manifest','artifacts/data/search.json',
+ '--limit',32,'--resolution',1024,'--state-dir','artifacts/calibration/pixart/i5_joint_exact_v2',
+ '--output','results/pixart/search1024/i5_joint_exact_v2'],ROOT/'artifacts/logs/pixart_search_i5_joint_exact_v2.log')
+for model in ('sana','flux'):
+ run(['scripts/benchmark_batching.py','--model',model],ROOT/f'artifacts/logs/{model}_batching.log')
 for model in ('pixart','sana','flux'):
  args=['scripts/run_experiments.py','encode','--model',model,'--manifest','artifacts/data/search.json']
  provenance=json.loads((ROOT/f'artifacts/embeddings/{model}/provenance.json').read_text())

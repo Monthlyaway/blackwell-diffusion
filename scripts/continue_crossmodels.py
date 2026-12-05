@@ -22,12 +22,13 @@ run(['scripts/run_experiments.py','generate','--model','pixart','--manifest','ar
  '--limit',32,'--resolution',1024,'--backend','native','--state-dir','artifacts/calibration/pixart/i2_mixed_selected',
  '--output','results/pixart/search1024/i2_mixed_selected'],ROOT/'artifacts/logs/pixart_search_i2_mixed_selected.log')
 # Validate the newest concrete hypotheses before lengthy model transfer.
-for method in ('i2_discrete_probe_v1','i4_token_text_kv','i5_joint_output','i3_mixed_selected','i3_reference_mixed_selected','i2_discrete_mixed'):
+for method in ('i2_discrete_probe_v1','i4_token_text_kv','i5_joint_output','i3_mixed_selected','i3_reference_mixed_selected','i2_discrete_mixed','i7_mixed_best'):
  state=ROOT/f'artifacts/calibration/pixart/{method}'
  while len(list(state.glob('*.pt')))!=280:time.sleep(10)
  run(['scripts/run_experiments.py','generate','--model','pixart','--manifest','artifacts/data/search.json',
   '--limit',32,'--resolution',1024,'--backend','native','--state-dir',str(state),
   '--output',f'results/pixart/search1024/{method}'],ROOT/f'artifacts/logs/pixart_search_{method}.log')
+run(['scripts/benchmark_batching.py','--model','pixart'],ROOT/'artifacts/logs/pixart_batching.log')
 for label in ('activations','heldout_activations'):
  run(['scripts/prepare_flux_groups.py','--source',f'artifacts/calibration/flux/{label}',
       '--output',f'artifacts/calibration/flux_fused/{label}'],ROOT/f'artifacts/logs/flux_prepare_groups_{label}.log')

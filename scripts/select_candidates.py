@@ -65,13 +65,15 @@ def scores_by_id(metric: dict, lookup: dict[str, str], name: str) -> dict[str, f
 def read_candidate(run: Path, metrics_filename: str, lookup: dict[str, str], expected_rows: dict[str, dict]) -> dict:
     run = run.resolve()
     path = run / metrics_filename
-    data = json.loads(path.read_text())
+    from report_search import verified
+    data = verified(run, expected_rows, metrics_filename)
     reward = scores_by_id(data["metrics"]["image_reward"], lookup, "image_reward")
     clip = scores_by_id(data["metrics"]["clip_score"], lookup, "clip_score")
     if set(reward) != set(clip):
         raise ValueError(f"ImageReward and CLIP samples differ in {run}")
     config_path = run / "config.json"
     config = json.loads(config_path.read_text())
+    config["generation_batch_size"] = config.get("generation_batch_size", 1)
     if config.get("valid_for_quality_comparison") is False:
         raise ValueError(f"Invalid generation baseline cannot enter selection: {run}")
     if config.get("benchmark_scope") == "test5000":
@@ -107,7 +109,7 @@ def rank_candidates(runs: list[Path], baseline: Path, manifest: Path, metrics_fi
     if any(sorted(item["image_reward"]) != ids for item in candidates):
         raise ValueError("All candidates must use exactly the same search prompt/seed IDs")
     # Config changes are legitimate; the image sampling protocol must remain identical.
-    protocol_keys = ("model", "resolution", "denoising_steps", "encoder_provenance", "torch", "diffusers", "runtime_sha256")
+    protocol_keys = ("model", "resolution", "denoising_steps", "encoder_provenance", "torch", "diffusers", "runtime_sha256", "generation_batch_size")
     for item in candidates:
         if any(item["config"].get(key) != reference["config"].get(key) for key in protocol_keys):
             raise ValueError("Candidate model/resolution/denoising steps differ from baseline")
@@ -127,10 +129,12 @@ def rank_candidates(runs: list[Path], baseline: Path, manifest: Path, metrics_fi
         for item in candidates:
             if item["run"] not in screened:
                 raise ValueError("Confirmation baseline must also be present during screening")
-            previous = screened[item["run"]]["config"]
+            previous = dict(screened[item["run"]]["config"])
+            previous["generation_batch_size"] = previous.get("generation_batch_size", 1)
             if any(item["config"].get(key) != previous.get(key)
                    for key in (*protocol_keys, "state_dir", "state_fingerprint", "backend", "execution_kind",
-                               "runtime_sha256", "torch", "diffusers")):
+                               "runtime_sha256", "torch", "diffusers", "native_checkpoint_sha256",
+                               "execution_system", "activation_groups", "generation_batch_size")):
                 raise ValueError("Generation or quantization configuration changed between screening and confirmation")
     ranked = sorted(candidates, key=lambda item: (-item["mean_image_reward"], -item["mean_clip_score"], item["run"]))
     ranking = []

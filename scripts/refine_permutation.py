@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import json
 from pathlib import Path
 import time
@@ -50,6 +51,11 @@ def refine(state, record, heldout, device, trials=64, search_tokens=256, search_
     raw = source.reshape(-1, source.shape[-1])[state["calibration_indices"]].to(device).float()
     x = raw[:, permutation] / smooth
     residual = weight - up @ down
+    bias = record.get("bias")
+    bias = None if bias is None else bias.to(device).float()
+    parent_metrics = _metrics(x, nvfp4(x, outer="unit", round_scale_first=False),
+                              weight, state["residual"].to(device), down, up, bias)
+    parent_x, parent_weight = x, weight
     _synchronize(device)
     started = time.perf_counter()
     result = joint_output_permutation(residual, x, trials=trials, search_tokens=search_tokens,
@@ -74,6 +80,22 @@ def refine(state, record, heldout, device, trials=64, search_tokens=256, search_
                   global_scale=result.global_scale.cpu(), metrics=metrics,
                   permutation_search=dict(result.diagnostics, seconds=seconds),
                   parent_method=state["method"])
+    proposed_mse = metrics["calibration"]["mse"]
+    identity_order = torch.equal(order, torch.arange(len(order), device=order.device))
+    fallback = identity_order or proposed_mse >= parent_metrics["mse"]
+    output["permutation_search"].update(parent_full_calibration_mse=parent_metrics["mse"],
+        proposal_had_identity_order=identity_order,
+        proposed_full_calibration_mse=proposed_mse, exact_parent_fallback=fallback,
+        reverted_by_full_calibration=fallback)
+    if fallback:
+        for key in ("permutation", "smooth", "down", "up", "residual", "scales", "global_scale"):
+            output[key] = state[key].clone()
+        parent_test = external.reshape(-1, external.shape[-1])[state["heldout_indices"]].to(device).float()
+        parent_test = parent_test[:, state["permutation"].to(device)] / state["smooth"].to(device)
+        output["metrics"] = {"calibration": parent_metrics,
+            "heldout": _metrics(parent_test, nvfp4(parent_test, outer="unit", round_scale_first=False),
+                parent_weight, state["residual"].to(device), state["down"].to(device), up, bias),
+            "equivalent_transform_max_abs_error": float((parent_x @ parent_weight.T - raw @ record["weight"].to(device).float().T).abs().max())}
     output["config"].update(method="i5_joint_output", permutation_mode="joint_output")
     output["requested_config"] = dict(output["requested_config"], method="i5_joint_output",
                                       permutation_mode="joint_output", permutation_trials=trials,
@@ -129,6 +151,7 @@ def main():
         heldout = torch.load(paths[1], map_location="cpu", weights_only=True) if len(paths) > 1 else None
         output = refine(state, record, heldout, device, a.trials, a.search_tokens, a.search_outputs, a.seed)
         output["parent_artifact"] = str(file.resolve())
+        output["parent_artifact_sha256"] = hashlib.sha256(file.read_bytes()).hexdigest()
         temporary = destination.with_suffix(".pt.tmp")
         torch.save(compact_state(output), temporary)
         temporary.replace(destination)

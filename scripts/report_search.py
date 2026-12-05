@@ -20,8 +20,8 @@ def sha(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def verified(run, canonical):
-    data = json.loads((run/'metrics.json').read_text())
+def verified(run, canonical, metrics_filename="metrics.json"):
+    data = json.loads((run/metrics_filename).read_text())
     request = data.get('scoring_request')
     if not request:
         raise ValueError('missing scoring request provenance')
