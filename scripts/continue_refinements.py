@@ -22,6 +22,14 @@ run(['scripts/validate_cuda_metrics.py'],ROOT/'artifacts/logs/cuda_metric_valida
 run(['scripts/run_experiments.py','generate','--model','pixart','--manifest','artifacts/data/search.json',
  '--limit',32,'--resolution',1024,'--state-dir','artifacts/calibration/pixart/i5_joint_exact_v2',
  '--output','results/pixart/search1024/i5_joint_exact_v2'],ROOT/'artifacts/logs/pixart_search_i5_joint_exact_v2.log')
+run(['scripts/refine_global_phase.py','--baseline','artifacts/calibration/pixart/svd_iter_r32',
+ '--activations','artifacts/calibration/pixart/activations','--heldout-activations','artifacts/calibration/pixart/heldout_activations',
+ '--output-root','artifacts/calibration/pixart','--device','cuda'],ROOT/'artifacts/logs/pixart_global_phase_calibration.log')
+for phase in ('1p125','1p25','1p5','1p75'):
+ method='i3_global_phase_'+phase
+ run(['scripts/run_experiments.py','generate','--model','pixart','--manifest','artifacts/data/search.json',
+ '--limit',32,'--resolution',1024,'--state-dir',f'artifacts/calibration/pixart/{method}',
+ '--output',f'results/pixart/search1024/{method}'],ROOT/f'artifacts/logs/pixart_search_{method}.log')
 for model in ('sana','flux'):
  run(['scripts/benchmark_batching.py','--model',model],ROOT/f'artifacts/logs/{model}_batching.log')
 for model in ('pixart','sana','flux'):
