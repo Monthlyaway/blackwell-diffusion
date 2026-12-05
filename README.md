@@ -2,7 +2,11 @@
 
 在 RTX 5090 上测试附件末尾的七个方向：误差感知低秩、量化误差回归补偿、E4M3 block scale 搜索、激活 outer scale、通道分组、二维平衡舍入、ImageReward 配置搜索。研究依据和证据边界见 `notes/research_reading.md` 与 `notes/RESEARCH_PLAN.md`。
 
-**研究进行中，已进入真实图像实验。** 模型为 PixArt-Σ、SANA-1.6B、FLUX.1-schnell 12B；所有下列数字来自本机 1024 分辨率、32 个相同搜索提示词/种子的实测，不是最终独立测试结果。实时逐样本证据见 [PixArt 报告](results/reports/pixart_search1024/report.md) 和 [FLUX 报告](results/reports/flux_search1024/report.md)。
+**研究进行中，PixArt 已完成 search128 确认，SANA/FLUX 正在继续确认。最终5000图评测尚未完成。** PixArt 按既定 ImageReward 规则选择 `i7_combined_ff`：128图得分0.96393，SVD为0.94814，配对差异+0.01579、未校正95%区间[−0.02893,+0.06528]，尚未建立质量优势。详见[128图确认](results/pixart/selection/confirmation_report.md)。
+
+全层离散I2的128图ImageReward为0.94969；新增96图对BF16的LPIPS由SVD的0.30624降至0.28770，显示参考保真度信号，但偏好分数差异不确定。因此在测试图生成前，将其额外纳入PixArt最终评测，与BF16、SVD、GPTQ、I7赢家一起独立检验FID和保真度；不改变I7选择规则。依据见[配对证据](results/pixart/selection/i2_fidelity128.json)和[预先声明](results/pixart/selection/additional_i2_control_policy.json)。
+
+模型为 PixArt-Σ、SANA-1.6B、FLUX.1-schnell 12B；**下表和后续探索段落均为初始32个相同搜索提示词/种子、1024分辨率的实测**，不是最终独立测试结果。证据见[PixArt冻结32图报告](results/pixart/selection/screen32_report/report.md)和[FLUX报告](results/reports/flux_search1024/report.md)。
 
 | 实验 | ImageReward | 中位耗时（秒） | 峰值分配显存（GiB） |
 | --- | ---: | ---: | ---: |
@@ -13,7 +17,7 @@
 | FLUX 12B BF16 | 1.0661 | 1.878 | 24.70 |
 | FLUX 官方原生 NVFP4 V2 | 1.0905 | 0.754 | 9.16 |
 
-搜索集上 SVD/官方 NVFP4 与 BF16 的 ImageReward 差异置信区间都包含零，不能据此宣称质量更好。I1 三种全网加权分解暂未超过 SVD；I2 默认回归严重退化（ImageReward −0.8917），混合校准与验证回退将其恢复到 1.0621，固定合法 FP4 码的离散优化得到 1.0573。后者多数层的验证 MSE 降低，但图像质量未明确改善。仅替换 FF 输出层得到 1.0701，差异区间仍跨零，将进入扩大样本确认。I4 最佳分组版本为 1.0573，约 3.36 秒；I5 时序/相关性分组为 1.0290/1.0356，约 1.85 秒；修正后的联合分组为 1.0067。I6 二维舍入为 1.0336，约 34.1 秒，没有质量或成本优势。
+搜索集上 SVD/官方 NVFP4 与 BF16 的 ImageReward 差异置信区间都包含零，不能据此宣称质量更好。I1 三种全网加权分解暂未超过 SVD；I2 默认回归严重退化（ImageReward −0.8917），混合校准与验证回退将其恢复到 1.0621，固定合法 FP4 码的离散优化得到 1.0573。后者多数层的验证 MSE 降低，但图像质量未明确改善。仅替换 FF 输出层在32图上得到1.0701，128图上为0.94396，未超过同样128图的SVD。I4 最佳分组版本为 1.0573，约 3.36 秒；I5 时序/相关性分组为 1.0290/1.0356，约 1.85 秒；修正后的联合分组为 1.0067。I6 二维舍入为 1.0336，约 34.1 秒，没有质量或成本优势。
 
 FLUX 12B 的全部304个融合组已校准并通过原生数值检查。自定义 SVD、I1、I3 的 ImageReward 分别为1.0704、1.0735、1.0714，差异区间均跨零。官方 FLUX checkpoint 使用 per-output-channel scale，自定义方法使用全局 weight scale，算法收益需对比自定义 SVD 控制组。SANA 的 BF16、无低秩原生量化、SVD32、I1、I3 分别为1.3723、1.3487、1.2997、1.2739、1.3745；I3 是当前值得确认的信号，相对无低秩版本的差异区间仍跨零。详见 [SANA 报告](results/reports/sana_search1024/report.md)。这些均是探索32结果，未使用最终5000测试分数。
 

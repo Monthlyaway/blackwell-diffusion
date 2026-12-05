@@ -63,7 +63,7 @@ def main():
    record['latency_benchmark_sha256']=sha(benchmark)
    model_records.append(record)
    scores[run.name]={name:{r['id']:float(r['value']) for r in metrics['metrics'][name]['per_sample']}
-                    for name in ['image_reward','clip_score']}
+                    for name in ['image_reward','clip_score','lpips','psnr']}
    if Path(stage['source_run']).resolve()==original_baseline:baseline=run.name
   if baseline is None:raise ValueError('Frozen quantized baseline missing')
   bf16=next(r for r in model_records if r['execution_kind']=='bf16')
@@ -72,10 +72,20 @@ def main():
   comparison_baselines=list(dict.fromkeys([baseline,strong_control,bf16['label']]))
   for record in model_records:
    record['paired_baseline']=baseline
-   record['paired_by_baseline']={control:{name:paired_score_difference(
-                        [scores[record['label']][name][i] for i in ids],
-                        [scores[control][name][i] for i in ids]) for name in ['image_reward','clip_score']}
-                        for control in comparison_baselines}
+   record['paired_by_baseline']={}
+   for control in comparison_baselines:
+    comparisons={}
+    for name in ['image_reward','clip_score','lpips','psnr']:
+     candidate=[scores[record['label']][name][i] for i in ids]
+     reference=[scores[control][name][i] for i in ids]
+     # BF16 self-PSNR is legitimately infinite, so no finite-difference CI
+     # exists for those pairs. Native/native fidelity comparisons remain.
+     if not all(math.isfinite(value) for value in candidate+reference):continue
+     difference=paired_score_difference(candidate,reference)
+     difference['preferred_direction']='lower' if name=='lpips' else 'higher'
+     if name=='lpips':difference['paired_win_rate']=sum(x<y for x,y in zip(candidate,reference))/len(ids)
+     comparisons[name]=difference
+    record['paired_by_baseline'][control]=comparisons
    record['paired']=record['paired_by_baseline'][baseline]
    record['speedup_vs_bf16']=bf16['latency_median_seconds']/record['latency_median_seconds']
    record['memory_ratio_vs_bf16']=record['peak_allocated_gib']/bf16['peak_allocated_gib']
@@ -91,7 +101,7 @@ def main():
  fields=['model','label','quality_count','image_reward','clip_score','fid','lpips','psnr','latency_median_seconds','peak_allocated_gib','speedup_vs_bf16']
  with (a.output/'table.csv').open('w') as stream:
   writer=csv.DictWriter(stream,fieldnames=fields);writer.writeheader();writer.writerows({k:r[k] for k in fields} for r in records)
- comparison_fields=['model','method','baseline','metric','count','mean_difference','ci95_lower','ci95_upper','paired_win_rate']
+ comparison_fields=['model','method','baseline','metric','preferred_direction','count','mean_difference','ci95_lower','ci95_upper','paired_win_rate']
  with (a.output/'paired_comparisons.csv').open('w') as stream:
   writer=csv.DictWriter(stream,fieldnames=comparison_fields);writer.writeheader()
   for record in records:
@@ -99,6 +109,7 @@ def main():
     if record['label']==control:continue
     for name,difference in metrics.items():
      writer.writerow({'model':record['model'],'method':record['label'],'baseline':control,'metric':name,
+      'preferred_direction':difference['preferred_direction'],
       'count':difference['count'],'mean_difference':difference['mean_difference'],
       'ci95_lower':difference['ci95'][0],'ci95_upper':difference['ci95'][1],
       'paired_win_rate':difference['paired_win_rate']})
@@ -107,7 +118,7 @@ def main():
         '| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |']
  for r in records:
   lines.append(f"| {r['model']} | {r['label']} | {r['image_reward']:.5f} | {r['clip_score']:.4f} | {r['fid']:.4f} | {r['latency_median_seconds']:.4f} | {r['peak_allocated_gib']:.3f} | {r['speedup_vs_bf16']:.3f}× |")
- lines+=['','Paired comparisons include SVD, the model-specific strong control, and BF16. Intervals are unadjusted individual comparisons; statistical claims must identify the baseline.',
+ lines+=['','Paired comparisons include SVD, the model-specific strong control, and BF16. Intervals are unadjusted individual comparisons; statistical claims must identify the baseline. The CSV also includes CLIP, LPIPS and finite PSNR differences; BF16 self-PSNR is infinite and is excluded from difference intervals.',
          '', '| Model / method | Baseline | Paired ImageReward difference | Unadjusted95% interval |','| --- | --- | ---: | --- |']
  for r in records:
   for control,metrics in r['paired_by_baseline'].items():
