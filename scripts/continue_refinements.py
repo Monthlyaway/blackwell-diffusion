@@ -13,6 +13,7 @@ def active(script):
 
 last=ROOT/'results/sana/search1024/i3_output_mse/nvidia-smi.txt'
 while not last.exists() or active('scripts/continue_crossmodels.py'):time.sleep(10)
+run(['scripts/diagnose_native_objective.py'],ROOT/'artifacts/logs/native_objective_diagnostic.log')
 for method in ('i2_discrete_text_kv','i2_discrete_ff_out'):
  run(['scripts/run_experiments.py','generate','--model','pixart','--manifest','artifacts/data/search.json',
  '--limit',32,'--resolution',1024,'--state-dir',f'artifacts/calibration/pixart/{method}',

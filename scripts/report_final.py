@@ -1,0 +1,90 @@
+"""Build final5000 quality/latency figures from immutable plans and real scores."""
+import argparse,csv,hashlib,json,math
+from pathlib import Path
+from blackwell_quant.evaluation import paired_score_difference
+from batching_evidence import identity
+from campaign import ROOT
+from plot_campaign import collect,plot_campaign
+
+
+def main():
+ p=argparse.ArgumentParser(description=__doc__)
+ p.add_argument('--plans',type=Path,nargs='+',required=True)
+ p.add_argument('--benchmarks',type=Path,nargs='+',required=True)
+ p.add_argument('--output',type=Path,default=ROOT/'results/reports/final5000')
+ a=p.parse_args()
+ if len(a.plans)!=len(a.benchmarks):raise ValueError('One dedicated benchmark per frozen model plan')
+ cache={}
+ def sha(path):
+  path=Path(path).resolve()
+  if path not in cache:cache[path]=hashlib.sha256(path.read_bytes()).hexdigest()
+  return cache[path]
+ manifest=ROOT/'artifacts/data/test5000.json';rows=json.loads(manifest.read_text());ids=[r['id'] for r in rows]
+ if len(ids)!=5000 or len(set(ids))!=5000:raise ValueError('Require full unique official5000')
+ records=[];figures=[];plans=[]
+ for plan_path,benchmark in zip(a.plans,a.benchmarks):
+  plan=json.loads(plan_path.read_text());selection=json.loads(Path(plan['selection']).read_text())
+  if (plan['count']!=5000 or plan['test_scores_used_for_selection'] or
+      sha(manifest)!=plan['test_manifest_sha256'] or sha(plan['selection'])!=plan['selection_sha256']):
+   raise ValueError('Frozen selection or manifest changed')
+  original_baseline=Path(selection['baseline_run']).resolve();baseline=None;model_records=[];scores={}
+  for stage in plan['runs']:
+   run=Path(stage['output']);config=json.loads((run/'config.json').read_text());metrics=json.loads((run/'metrics.json').read_text())
+   if identity(config)!=identity(stage['config']) or config.get('generation_batch_size',1)!=plan.get('batch_size',1):
+    raise ValueError('Final inference differs from frozen plan')
+   request=metrics['scoring_request']
+   if request['rows']!=rows or request['evaluation_source_sha256']!=sha(ROOT/'src/blackwell_quant/evaluation.py'):
+    raise ValueError('Final scoring protocol differs')
+   if {Path(s['run']).resolve() for s in request['sources']}!={run.resolve(),Path(plan['runs'][0]['output']).resolve()}:
+    raise ValueError('Scoring sources do not identify this run and paired BF16')
+   for source in request['sources']:
+    directory=Path(source['run'])
+    if sha(directory/'config.json')!=source['config_sha256']:raise ValueError('Stale scoring config')
+    if set(source['images'])!={r['filename'] for r in rows}:raise ValueError('Incomplete scored image fingerprints')
+    for filename,digest in source['images'].items():
+     if sha(directory/'images'/(filename+'.png'))!=digest:raise ValueError('Scored image changed')
+   for name in plan['metrics']:
+    metric=metrics['metrics'][name]
+    if metric['status']!='ok' or metric['count']!=5000:raise ValueError('Incomplete final metric '+name)
+    if name!='fid' and ({x['id'] for x in metric['per_sample']}!=set(ids) or len(metric['per_sample'])!=5000):
+     raise ValueError('Final per-image IDs mismatch')
+   record=collect(run,'image_reward','metrics.json',benchmark)
+   record.update({name:metrics['metrics'][name]['mean'] for name in plan['metrics']})
+   record['metrics_sha256']=sha(run/'metrics.json');record['frozen_plan_sha256']=sha(plan_path)
+   record['latency_benchmark_sha256']=sha(benchmark)
+   model_records.append(record)
+   scores[run.name]={name:{r['id']:float(r['value']) for r in metrics['metrics'][name]['per_sample']}
+                    for name in ['image_reward','clip_score']}
+   if Path(stage['source_run']).resolve()==original_baseline:baseline=run.name
+  if baseline is None:raise ValueError('Frozen quantized baseline missing')
+  bf16=next(r for r in model_records if r['execution_kind']=='bf16')
+  for record in model_records:
+   record['paired_baseline']=baseline
+   record['paired']={name:paired_score_difference([scores[record['label']][name][i] for i in ids],
+                        [scores[baseline][name][i] for i in ids]) for name in ['image_reward','clip_score']}
+   record['speedup_vs_bf16']=bf16['latency_median_seconds']/record['latency_median_seconds']
+   record['memory_ratio_vs_bf16']=record['peak_allocated_gib']/bf16['peak_allocated_gib']
+  for metric in ['image_reward','clip_score','fid']:
+   points=[dict(r,quality=r[metric],quality_metric=metric) for r in model_records]
+   figures+=plot_campaign(points,a.output/plan['model']/metric,metric)
+  records+=model_records;plans.append({'path':str(plan_path),'sha256':sha(plan_path),'model':plan['model']})
+ a.output.mkdir(parents=True,exist_ok=True)
+ report={'scope':'frozen official5000; no test-score configuration selection','plans':plans,'records':records,
+         'intervals':'Paired percentile bootstrap95% intervals; individual comparisons, no multiple-comparison adjustment',
+         'timing':'Separate quiet-host single-image benchmark; batch throughput is never substituted','figures':figures}
+ (a.output/'report.json').write_text(json.dumps(report,indent=2,ensure_ascii=False,allow_nan=False))
+ fields=['model','label','quality_count','image_reward','clip_score','fid','lpips','psnr','latency_median_seconds','peak_allocated_gib','speedup_vs_bf16']
+ with (a.output/'table.csv').open('w') as stream:
+  writer=csv.DictWriter(stream,fieldnames=fields);writer.writeheader();writer.writerows({k:r[k] for k in fields} for r in records)
+ lines=['# Frozen MJHQ5000 results','','All configurations were selected without these test scores. Latency is measured separately with one image per call.','',
+        '| Model | Method | ImageReward | CLIP | FID ↓ | Single-image seconds | VRAM GiB | Speedup vs BF16 |',
+        '| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |']
+ for r in records:
+  lines.append(f"| {r['model']} | {r['label']} | {r['image_reward']:.5f} | {r['clip_score']:.4f} | {r['fid']:.4f} | {r['latency_median_seconds']:.4f} | {r['peak_allocated_gib']:.3f} | {r['speedup_vs_bf16']:.3f}× |")
+ lines+=['','| Model / method | Quantized baseline | Paired ImageReward difference | Unadjusted95% interval |','| --- | --- | ---: | --- |']
+ for r in records:
+  d=r['paired']['image_reward'];lines.append(f"| {r['model']} / {r['label']} | {r['paired_baseline']} | {d['mean_difference']:+.5f} | [{d['ci95'][0]:+.5f}, {d['ci95'][1]:+.5f}] |")
+ (a.output/'report.md').write_text('\n'.join(lines)+'\n')
+ print(json.dumps({'report':str(a.output/'report.md'),'models':len(plans),'real_runs':len(records)}),flush=True)
+
+if __name__=='__main__':main()
