@@ -24,6 +24,11 @@ def main():
     p.add_argument('--output-name', default='metrics.json')
     a=p.parse_args()
     torch.set_num_threads(a.threads)
+    # Match the CPU search scorer and the measured CUDA validation protocol.
+    # cuDNN enables TF32 convolutions by default even when matmul TF32 is off.
+    if a.device=='cuda':
+        torch.backends.cuda.matmul.allow_tf32=False
+        torch.backends.cudnn.allow_tf32=False
     rows=load_manifest(a.manifest)[a.offset:]
     if a.limit is not None: rows=rows[:a.limit]
     if not rows: raise ValueError('Empty scoring subset')
@@ -50,6 +55,10 @@ def main():
                     raise ValueError(f'BF16 reference protocol mismatch: {key}')
         request={'rows':rows,'metrics':a.metrics,'device':a.device,'sources':fingerprints,
                  'evaluation_source_sha256':sha(Path(__file__).resolve().parents[1]/'src/blackwell_quant/evaluation.py')}
+        if a.device=='cuda':
+            request['numeric_policy']={'float32':'IEEE FP32; TF32 disabled',
+                'cuda_matmul_allow_tf32':torch.backends.cuda.matmul.allow_tf32,
+                'cudnn_allow_tf32':torch.backends.cudnn.allow_tf32}
         destination=run/a.output_name
         if destination.exists():
             old=json.loads(destination.read_text())

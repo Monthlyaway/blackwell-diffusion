@@ -36,17 +36,19 @@ def main():
  output=a.selection_output if a.selection_output else ROOT/f'results/{model}/selection';output.mkdir(parents=True,exist_ok=True)
  screening=output/'screen32.json';confirmation=output/'confirm128.json'
  if not screening.exists():
-  candidates=[]
+  candidates=[];completed=[]
   for folder in sorted(directory.iterdir()):
    if not folder.is_dir() or not (folder/'nvidia-smi.txt').exists():continue
    config=json.loads((folder/'config.json').read_text())
    if config.get('valid_for_quality_comparison') is False:continue
    data=verified(folder,canonical)
    if data['metrics']['image_reward']['count']!=32:raise ValueError('Expected complete32 initial score: '+str(folder))
-   candidates.append(folder)
+   completed.append(folder)
+   if config['execution_kind']=='native':candidates.append(folder)
   result=rank_candidates(candidates,baseline,manifest,'metrics.json','screen',a.top_k,None,20261205,10000)
+  result['candidate_eligibility']='Native quantized configurations; BF16 is a quality/cost control, not an I7 quantization choice'
   snapshot=output/'screen32_metadata';snapshot.mkdir()
-  for folder in candidates:
+  for folder in completed:
    target=snapshot/folder.name;target.mkdir()
    for filename in ['config.json','manifest.json','samples.jsonl','metrics.json','nvidia-smi.txt']:
     shutil.copy2(folder/filename,target/filename)
@@ -58,9 +60,10 @@ def main():
  controls=[directory/'bf16']
  if model=='pixart':controls.append(directory/'svd_iter_r32+gptq')
  if model=='flux':
-  controls += [f for f in directory.iterdir() if f.is_dir() and (f/'config.json').exists()
-               and json.loads((f/'config.json').read_text()).get('native_checkpoint')
-               and not json.loads((f/'config.json').read_text()).get('state_dir')]
+  # Only screened, verified controls can enter confirmation. Incomplete older
+  # checkpoints in this directory may have a different generation runtime.
+  controls += [Path(item['run']) for item in result['ranking']
+               if item['config'].get('native_checkpoint') and not item['config'].get('state_dir')]
  expanded=list(dict.fromkeys(controls+survivors))
  for folder in expanded:
   config=json.loads((folder/'config.json').read_text())

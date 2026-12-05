@@ -1,5 +1,5 @@
 """Serial GPU continuation after cross-model initial exploration, not final test."""
-import json,time
+import argparse,hashlib,json,time
 from pathlib import Path
 from campaign import run,ROOT
 
@@ -11,14 +11,27 @@ def active(script):
   if len(args)>1 and args[1].decode(errors='ignore')==script:return True
  return False
 
+parser=argparse.ArgumentParser(description=__doc__)
+parser.add_argument('--resume-after-cuda-validation',action='store_true')
+args=parser.parse_args()
 last=ROOT/'results/sana/search1024/i3_output_mse/nvidia-smi.txt'
 while not last.exists() or active('scripts/continue_crossmodels.py'):time.sleep(10)
-run(['scripts/diagnose_native_objective.py'],ROOT/'artifacts/logs/native_objective_diagnostic.log')
-for method in ('i2_discrete_text_kv','i2_discrete_ff_out'):
- run(['scripts/run_experiments.py','generate','--model','pixart','--manifest','artifacts/data/search.json',
- '--limit',32,'--resolution',1024,'--state-dir',f'artifacts/calibration/pixart/{method}',
- '--output',f'results/pixart/search1024/{method}'],ROOT/f'artifacts/logs/pixart_search_{method}.log')
-run(['scripts/validate_cuda_metrics.py'],ROOT/'artifacts/logs/cuda_metric_validation.log')
+if args.resume_after_cuda_validation:
+ validation=json.loads((ROOT/'results/cuda_metric_validation.json').read_text())
+ if validation.get('status')!='ok':raise ValueError('Require completed CUDA metric validation')
+ for key,path in [('script_sha256','scripts/validate_cuda_metrics.py'),('evaluation_source_sha256','src/blackwell_quant/evaluation.py')]:
+  if validation['provenance'][key]!=hashlib.sha256((ROOT/path).read_bytes()).hexdigest():raise ValueError('CUDA validation source changed')
+ from report_search import verified
+ canonical={r['id']:r for r in json.loads((ROOT/'artifacts/data/search.json').read_text())}
+ for method in ('i2_discrete_text_kv','i2_discrete_ff_out'):
+  verified(ROOT/f'results/pixart/search1024/{method}',canonical)
+else:
+ run(['scripts/diagnose_native_objective.py'],ROOT/'artifacts/logs/native_objective_diagnostic.log')
+ for method in ('i2_discrete_text_kv','i2_discrete_ff_out'):
+  run(['scripts/run_experiments.py','generate','--model','pixart','--manifest','artifacts/data/search.json',
+  '--limit',32,'--resolution',1024,'--state-dir',f'artifacts/calibration/pixart/{method}',
+  '--output',f'results/pixart/search1024/{method}'],ROOT/f'artifacts/logs/pixart_search_{method}.log')
+ run(['scripts/validate_cuda_metrics.py'],ROOT/'artifacts/logs/cuda_metric_validation.log')
 run(['scripts/run_experiments.py','generate','--model','pixart','--manifest','artifacts/data/search.json',
  '--limit',32,'--resolution',1024,'--state-dir','artifacts/calibration/pixart/i5_joint_exact_v2',
  '--output','results/pixart/search1024/i5_joint_exact_v2'],ROOT/'artifacts/logs/pixart_search_i5_joint_exact_v2.log')

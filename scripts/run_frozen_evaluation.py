@@ -24,6 +24,19 @@ def main():
  p.add_argument('--batch-size',type=int,default=1)
  p.add_argument('--batching-report',type=Path)
  a=p.parse_args()
+ cuda_validation=None
+ if a.score_device=='cuda':
+  validation_path=ROOT/'results/cuda_metric_validation.json'
+  validation=json.loads(validation_path.read_text())
+  if validation.get('status')!='ok' or validation.get('test_set_scored') is not False:
+   raise ValueError('Require successful search-only CUDA metric validation')
+  for key,path in [('script_sha256','scripts/validate_cuda_metrics.py'),('evaluation_source_sha256','src/blackwell_quant/evaluation.py')]:
+   if validation['provenance'][key]!=sha256_file(ROOT/path):raise ValueError('CUDA validation source changed')
+  settings=validation['validated_backend_settings']
+  if settings['cuda_matmul_allow_tf32'] or settings['cudnn_allow_tf32']:raise ValueError('Require validated IEEE FP32 metric execution')
+  cuda_validation={'path':str(validation_path),'sha256':sha256_file(validation_path),
+   'numeric_policy':'IEEE FP32; matmul and cuDNN TF32 disabled',
+   'score_runner_sha256':sha256_file(ROOT/'scripts/score_runs.py')}
  if a.batch_size<1:raise ValueError('Batch size must be positive')
  selected=json.loads(a.selection.read_text())
  if (selected['stage'] not in ('confirm','independent_confirm') or selected['held_out_test_used_for_selection']
@@ -88,7 +101,7 @@ def main():
  plan={'selection':str(a.selection.resolve()),'selection_sha256':sha256_file(a.selection),
   'test_manifest_sha256':sha256_file(manifest),'model':model,'count':5000,'runs':stages,
   'test_scores_used_for_selection':False,'metrics':['clip_score','image_reward','lpips','psnr','fid'],
-  'batch_size':a.batch_size,'batching_evidence':batching_evidence,'score_device':a.score_device,
+  'batch_size':a.batch_size,'batching_evidence':batching_evidence,'score_device':a.score_device,'cuda_metric_validation':cuda_validation,
   'latency_note':'Generation timings include recorded pipeline scope; dedicated quiet-host benchmark remains a separate measurement.'}
  a.output.mkdir(parents=True,exist_ok=True);plan_path=a.output/'frozen_plan.json'
  if plan_path.exists() and json.loads(plan_path.read_text())!=plan:raise ValueError('Existing frozen plan differs')
