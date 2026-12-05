@@ -24,9 +24,15 @@ def main():
  p=argparse.ArgumentParser(description=__doc__)
  p.add_argument('--model',choices=['pixart','sana','flux'],required=True)
  p.add_argument('--top-k',type=int,default=4)
+ p.add_argument('--score-device',choices=['cpu','cuda'],default='cuda')
  p.add_argument('--source-root',type=Path,help='Optional already scored32 directory with a different batching protocol')
  p.add_argument('--selection-output',type=Path)
  a=p.parse_args();model=a.model
+ if a.score_device=='cuda':
+  from batching_evidence import sha
+  validation=json.loads((ROOT/'results/cuda_metric_validation.json').read_text())
+  if validation.get('status')!='ok' or validation['provenance']['evaluation_source_sha256']!=sha(ROOT/'src/blackwell_quant/evaluation.py'):
+   raise ValueError('CUDA confirmation requires current successful CPU/CUDA metric validation')
  if any(active(s) for s in ['continue_crossmodels.py','continue_refinements.py','score_watch.py']):
   raise RuntimeError('Wait for initial GPU queues and score watchers to exit')
  directory=a.source_root.resolve() if a.source_root else ROOT/f'results/{model}/search1024';manifest=ROOT/'artifacts/data/search.json'
@@ -74,11 +80,14 @@ def main():
    if config.get(key):command+=['--'+key.replace('_','-'),config[key]]
   run(command,ROOT/f'artifacts/logs/{model}_confirm128_{folder.name}.log')
  command=[sys.executable,'scripts/score_runs.py','--runs',*map(str,expanded),'--manifest',str(manifest),
-          '--reference',str(directory/'bf16'),'--device','cpu','--threads','4']
+          '--reference',str(directory/'bf16'),'--device',a.score_device,'--threads','4']
+ score_env=dict(os.environ,OMP_NUM_THREADS='4',MKL_NUM_THREADS='4')
+ if a.score_device=='cpu':score_env['CUDA_VISIBLE_DEVICES']=''
  with (ROOT/f'artifacts/logs/{model}_confirm128_score.log').open('a') as stream:
   subprocess.run(command,cwd=ROOT,check=True,stdout=stream,stderr=subprocess.STDOUT,
-   env=dict(os.environ,CUDA_VISIBLE_DEVICES='',OMP_NUM_THREADS='4',MKL_NUM_THREADS='4'))
+   env=score_env)
  confirmed=rank_candidates(survivors,baseline,manifest,'metrics.json','confirm',a.top_k,screening,20261205,10000)
+ confirmed['confirmation_scoring_device']=a.score_device
  confirmation.write_text(json.dumps(confirmed,indent=2))
  (output/'expanded_controls.json').write_text(json.dumps([str(f) for f in controls],indent=2))
  print(json.dumps({'model':model,'confirmed':str(confirmation),'chosen':confirmed['chosen_run'],
