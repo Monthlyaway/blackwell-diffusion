@@ -2,7 +2,20 @@
 
 在 RTX 5090 上测试附件末尾的七个方向：误差感知低秩、量化误差回归补偿、E4M3 block scale 搜索、激活 outer scale、通道分组、二维平衡舍入、ImageReward 配置搜索。研究依据和证据边界见 `notes/research_reading.md` 与 `notes/RESEARCH_PLAN.md`。
 
-**研究进行中。当前原生内核测试和评分器检查不等于生成质量结论。** 真实模型与指标结果必须以对应生成目录的配置、样本清单、逐样本结果为依据。模型：PixArt-Σ、SANA-1.6B、FLUX.1-schnell 12B。
+**研究进行中，已进入真实图像实验。** 模型为 PixArt-Σ、SANA-1.6B、FLUX.1-schnell 12B；所有下列数字来自本机 1024 分辨率、32 个相同搜索提示词/种子的实测，不是最终独立测试结果。实时逐样本证据见 [PixArt 报告](results/reports/pixart_search1024/report.md) 和 [FLUX 报告](results/reports/flux_search1024/report.md)。
+
+| 实验 | ImageReward | 中位耗时（秒） | 峰值分配显存（GiB） |
+| --- | ---: | ---: | ---: |
+| PixArt BF16 | 1.0286 | 1.998 | 3.72 |
+| PixArt 原生 SVD rank32 | 1.0635 | 1.484 | 2.98 |
+| PixArt SVD + GPTQ | 1.0381 | 1.481 | 2.98 |
+| PixArt I3 输出误差 scale 搜索 | 1.0660 | 约 1.49 | 约 2.98 |
+| FLUX 12B BF16 | 1.0661 | 1.878 | 24.70 |
+| FLUX 官方原生 NVFP4 V2 | 1.0905 | 0.754 | 9.16 |
+
+搜索集上 SVD/官方 NVFP4 与 BF16 的 ImageReward 差异置信区间都包含零，不能据此宣称质量更好。I1 三种全网加权分解暂未超过 SVD；I2 默认回归出现严重退化（ImageReward −0.8917），独立激活诊断定位到过拟合，正在测试混合校准来源、强正则和模块选择。I4–I6、组合候选和三个模型的进一步实验持续运行。官方 FLUX checkpoint 使用 per-output-channel scale，自定义方法使用全局 weight scale，算法收益需对比自定义 SVD 控制组。
+
+真实质量与成本必须以对应生成目录的配置、样本清单、逐样本结果为依据；原生内核或数值一致性检查本身不能替代最终生成质量。
 
 ## 运行
 
@@ -18,12 +31,12 @@ export PYTHONPATH=src:vendor/deepcompressor
 .venv/bin/python scripts/research_queue.py ranks
 ```
 
-首轮以独立的 8 个校准 prompt、8 个层验证 prompt 和 32 个搜索 prompt 在 512 分辨率探索。所有候选用相同文本 embedding、种子、步数、分辨率和原生执行后端。后续扩展搜索集、组合候选，冻结选择后推进至 1024 和官方 MJHQ 5000 协议。
+首轮以独立的 8 个校准 prompt、8 个层验证 prompt 和 32 个搜索 prompt 在 1024 分辨率探索（该1024 checkpoint直接512采样出现结构性伪影，见 `notes/PIXART_RESOLUTION_DIAGNOSIS.md`）。所有候选用相同文本 embedding、种子、步数、分辨率和原生执行后端。后续扩展搜索集、组合候选，冻结选择后推进至官方 MJHQ 5000 协议。
 
 ```bash
 .venv/bin/python scripts/score_runs.py --manifest artifacts/data/search.json \
-  --limit 32 --reference results/pixart/search512/bf16 \
-  --runs results/pixart/search512/svd_iter_r32 results/pixart/search512/i1_error
+  --limit 32 --reference results/pixart/search1024/bf16 \
+  --runs results/pixart/search1024/svd_iter_r32 results/pixart/search1024/i1_error
 ```
 
 `select_candidates.py` 在 search 集上实施 I7；禁止把最终 test5000 放入选择。`plot_campaign.py` 从真实计时和评分绘图，Q/DQ 与原生路径分开。PSNR/LPIPS 对比相同种子的 BF16 生成结果；FID 使用真实 MJHQ 图像。计时包含缓存 embedding 加载/传输、去噪、VAE 和 PIL，不包含文本编码、模型加载和 PNG 写盘。
@@ -38,3 +51,6 @@ export PYTHONPATH=src:vendor/deepcompressor
 - `notes/evaluation.md`：数据拆分、真实指标、选择和绘图协议。
 
 默认校准采用真实硬件的激活编码约定。高于2048输入维的加权协方差默认使用256块近似，随机 SVD、迭代与所有候选得分均记录。rank8 在当前内核中填充为实际 rank16；I4/I5/I6 的在线变换计入延迟。当前 I6 原生实现开销较大，只能视作待验证的质量候选。
+
+
+校准性能优化保持数值目标不变：独立 weight block 并行，output-scale 搜索仍保留顺序坐标更新的跨组残差；真实空间 tile/原始 raster group 保持完整；同层共享与激活无关的 provisional SVD，有限大小激活只上传一次。CPU 与真实层 CUDA 对照的权重、scale、低秩因子和指标逐值一致，证据见 `results/context_selection_cuda.json` 与 `results/smoothing_provisional_reuse_real_cuda.json`。这些离线提速不能计入在线推理加速。

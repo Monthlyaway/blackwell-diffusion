@@ -14,5 +14,5 @@ with ThreadPoolExecutor(max_workers=4) as pool:
   info=HfApi().model_info(repo,revision=revision,files_metadata=True)
   for f in info.siblings:
    if f.rfilename in files:
-    pending.append(pool.submit(fetch_file,repo,revision,f.rfilename,f.size,f.lfs.sha256,Path('artifacts/models')/name,8))
+    pending.append(pool.submit(fetch_file,repo,revision,f.rfilename,f.size,f.lfs.sha256,Path('artifacts/models')/name,16))
  for task in as_completed(pending):task.result()

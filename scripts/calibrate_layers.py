@@ -39,7 +39,7 @@ DEFAULT_METHODS = (
     "svd_iter_r16", "svd_iter_r8",
     "i1_activation", "i1_error", "i1_combined", "i2_ridge",
     "i3_four_over_six", "i3_weight_mse", "i3_output_mse",
-    "i4_token", "i4_group4", "i4_group", "i4_group64", "i5_magnitude", "i5_temporal",
+    "i4_tensor", "i4_token", "i4_group4", "i4_group", "i4_group64", "i5_magnitude", "i5_temporal",
     "i5_correlation", "i6_spatial",
 )
 
@@ -86,9 +86,11 @@ def method_config(name: str, defaults: dict | None = None) -> dict:
             config["scale_search"] = component[3:]
         elif component == "i4_token":
             config.update(activation_outer="token", token_group=1)
+        elif component == "i4_tensor":
+            config.update(activation_outer="tensor", activation_outer_image_only=True, activation_tensor_batch_size=1)
         elif component in {"i4_group", "i4_group1", "i4_group4", "i4_group16", "i4_group64"}:
             group = 16 if component == "i4_group" else int(component.removeprefix("i4_group"))
-            config.update(activation_outer="group", token_group=group)
+            config.update(activation_outer="group", token_group=group, activation_outer_image_only=True)
         elif component in {"full39", "compact7", "fixed"}:
             config["smoothing_search"] = component
         elif component.startswith("i5_") and component[3:] in {"magnitude", "temporal", "correlation"}:
@@ -224,12 +226,81 @@ def _activation(source: torch.Tensor, indices: torch.Tensor, smooth: torch.Tenso
                 permutation: torch.Tensor | None, config: dict, device: torch.device,
                 apply_spatial: bool) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize full true context before selecting fixed calibration tokens."""
+    row_local = (not apply_spatial and (config["activation_outer"] == "unit"
+                 or (config["activation_outer"] == "token" and config["token_group"] == 1)))
+    if row_local:
+        # These quantizers have no cross-token statistics. Selecting first is
+        # exactly equivalent and avoids quantizing unused complete frames.
+        selected = source.reshape(-1, source.shape[-1])[indices.to(source.device)]
+        transformed = selected.to(device=device, dtype=torch.float32) / smooth
+        if permutation is not None:
+            transformed = transformed[..., permutation]
+        return transformed, nvfp4(transformed, outer=config["activation_outer"], token_group=config["token_group"],
+                                   round_scale_first=config["activation_round_scale_first"])
+    if apply_spatial and config["activation_outer"] == "unit":
+        # With unit outer scale, each genuine spatial tile is independent.
+        # Gather whole ORIGINAL tiles containing requested tokens. A 2x2 tile
+        # remains a real image neighborhood, not a reshaped random token list.
+        side, tile = math.isqrt(source.shape[1]), config["spatial_tile"]
+        per_frame = side * side
+        frame, local = indices // per_frame, indices % per_frame
+        row, column = local // side, local % side
+        tiles_per_side = side // tile
+        tile_ids = frame * tiles_per_side ** 2 + (row // tile) * tiles_per_side + column // tile
+        unique, inverse = torch.unique(tile_ids, sorted=True, return_inverse=True)
+        tile_frame, tile_local = unique // (tiles_per_side ** 2), unique % (tiles_per_side ** 2)
+        top_left = tile_frame * per_frame + (tile_local // tiles_per_side) * tile * side + (tile_local % tiles_per_side) * tile
+        offsets = (torch.arange(tile)[:, None] * side + torch.arange(tile)[None]).flatten()
+        gather = top_left[:, None] + offsets[None]
+        transformed = source.reshape(-1, source.shape[-1])[gather.to(source.device)].to(device=device, dtype=torch.float32) / smooth
+        if permutation is not None:
+            transformed = transformed[..., permutation]
+        quantized = _native_spatial_rounding(transformed, config)
+        position = (row % tile) * tile + column % tile
+        return transformed[inverse.to(device), position.to(device)], quantized[inverse.to(device), position.to(device)]
+    if not apply_spatial and config["activation_outer"] == "group" and source.ndim == 3 and source.shape[1] % config["token_group"] == 0:
+        # Complete raster groups retain their original batch boundaries.
+        group = config["token_group"]
+        unique, inverse = torch.unique(indices // group, sorted=True, return_inverse=True)
+        gather = unique[:, None] * group + torch.arange(group)[None]
+        transformed = source.reshape(-1, source.shape[-1])[gather.to(source.device)].to(device=device, dtype=torch.float32) / smooth
+        if permutation is not None:
+            transformed = transformed[..., permutation]
+        quantized = nvfp4(transformed, outer="group", token_group=group,
+                         round_scale_first=config["activation_round_scale_first"])
+        position = (indices % group).to(device)
+        return transformed[inverse.to(device), position], quantized[inverse.to(device), position]
     transformed = source.to(device=device, dtype=torch.float32) / smooth
     if permutation is not None:
         transformed = transformed[..., permutation]
-    quantized = (_native_spatial_rounding(transformed, config) if apply_spatial else nvfp4(
-        transformed, outer=config["activation_outer"], token_group=config["token_group"],
-        round_scale_first=config["activation_round_scale_first"]))
+    if not apply_spatial and config["activation_outer"] == "tensor" and transformed.ndim == 3:
+        # The full original call determines g; only requested rows need codes.
+        batch = config.get("activation_tensor_batch_size", 1)
+        if transformed.shape[0] % batch == 0 and transformed.shape[-1] % 16 == 0:
+            call_tokens = batch * transformed.shape[1]
+            complete = transformed.reshape(-1, call_tokens, transformed.shape[-1])
+            raw_max = complete.abs().amax(dim=(1, 2)) * (1. / 6.)
+            outer = (raw_max / 448.).clamp_min(1e-30)
+            select = indices.to(device)
+            rows = transformed.reshape(-1, transformed.shape[-1])[select]
+            g = outer[select // call_tokens][:, None, None]
+            blocks = rows.reshape(rows.shape[0], -1, 16)
+            raw = blocks.abs().amax(-1, keepdim=True) * (1. / 6.)
+            scale = ((raw / g).clamp(0, 448).to(torch.float8_e4m3fn).float() * g).clamp_min(1e-30)
+            encoding = scale if config["activation_round_scale_first"] else raw.clamp_max(448. * g).clamp_min(1e-30)
+            return rows, (round_e2m1(blocks / encoding) * scale).reshape_as(rows)
+    def quantize(value):
+        return (_native_spatial_rounding(value, config) if apply_spatial else nvfp4(
+            value, outer=config["activation_outer"], token_group=config["token_group"],
+            round_scale_first=config["activation_round_scale_first"]))
+    if config["activation_outer"] == "tensor":
+        if transformed.ndim != 3:
+            raise ValueError("Tensor outer scaling requires complete real forward-call context")
+        # Concatenated capture frames contain several independent calls. The
+        # runtime tensor scale spans one call, including its actual CFG batch.
+        quantized = torch.cat([quantize(chunk) for chunk in transformed.split(config.get("activation_tensor_batch_size", 1))])
+    else:
+        quantized = quantize(transformed)
     select = indices.to(device)
     return (transformed.reshape(-1, transformed.shape[-1])[select],
             quantized.reshape(-1, transformed.shape[-1])[select])
@@ -304,6 +375,7 @@ def _select_smoothing(W: torch.Tensor, Xraw: torch.Tensor, record: dict, data: C
     amax, wmax = Xraw.abs().amax(0).clamp_min(1e-8), W.abs().amax(0).clamp_min(1e-8)
     pairs = smoothing_pairs(search, config["smoothing_alpha"], config["smoothing_beta"])
     candidates = []
+    reused_provisional = 0
     best_error = float("inf")
     best_smooth = None
     selected = None
@@ -320,12 +392,34 @@ def _select_smoothing(W: torch.Tensor, Xraw: torch.Tensor, record: dict, data: C
         if permutation is not None:
             smoothed_weight = smoothed_weight[:, permutation]
         x, xq = _activation(data.train_source, data.train_indices, smooth, permutation, config, device, spatial)
-        # All variants use the same ordinary low-rank-enabled smoothing rule.
-        down, up = weighted_lowrank(smoothed_weight, x, xq, rank, mode="weight",
-                                    oversample=config["svd_oversample"], niter=config["svd_niter"], seed=config["seed"])
-        residual = smoothed_weight - up @ down
-        quantized = nvfp4(residual, outer=config["weight_outer"],
-                          round_scale_first=config["weight_round_scale_first"])
+        # The provisional WEIGHT-only branch and its weight quantization do
+        # not depend on the activation outer scale or spatial rounding. Reuse
+        # them across the same layer's I4/I6 candidates; each activation and
+        # complete output objective is still evaluated independently.
+        provisional_key = (alpha, beta, rank, config["smoothing_floor"], config["smoothing_ceiling"],
+                           config["svd_oversample"], config["svd_niter"], config["seed"],
+                           config["weight_outer"], config["weight_round_scale_first"])
+        shared = cache.setdefault("smoothing_provisional", {}) if cache is not None and permutation is None else {}
+        entry = shared.get(provisional_key)
+        if entry is None:
+            down, up = weighted_lowrank(smoothed_weight, x, xq, rank, mode="weight",
+                                        oversample=config["svd_oversample"], niter=config["svd_niter"], seed=config["seed"])
+            quantized = nvfp4(smoothed_weight - up @ down, outer=config["weight_outer"],
+                              round_scale_first=config["weight_round_scale_first"])
+            if cache is not None and permutation is None:
+                # Bound cached matrices to 1 GiB per layer; low-rank factors
+                # are small and are retained even above that weight budget.
+                used = cache.get("smoothing_provisional_weight_bytes", 0)
+                size = quantized.numel() * quantized.element_size()
+                saved_weight = quantized if used + size <= 1024 ** 3 else None
+                cache["smoothing_provisional_weight_bytes"] = used + (size if saved_weight is not None else 0)
+                shared[provisional_key] = (down, up, saved_weight)
+        else:
+            down, up, quantized = entry
+            reused_provisional += 1
+            if quantized is None:
+                quantized = nvfp4(smoothed_weight - up @ down, outer=config["weight_outer"],
+                                  round_scale_first=config["weight_round_scale_first"])
         error = _metrics(x, xq, smoothed_weight, quantized, down, up, None)["mse"]
         candidates.append({"alpha": alpha, "beta": beta, "calibration_mse": error})
         if error < best_error:
@@ -344,6 +438,8 @@ def _select_smoothing(W: torch.Tensor, Xraw: torch.Tensor, record: dict, data: C
         "candidate_svd_randomized_approximation": bool(rank and rank + config["svd_oversample"] < min(W.shape)),
         "vendor_algorithm_grid": search == "full39", "exact_official_pipeline_reproduction": False,
         "seconds": time.perf_counter() - started, "cache_hit": False,
+        "shared_provisional_candidates_reused": reused_provisional,
+        "seconds_exclude_previously_computed_provisional_branches": reused_provisional > 0,
     }
     if cache is not None:
         entries[key] = (best_smooth, copy.deepcopy(info))
@@ -356,6 +452,22 @@ def calibrate_layer(record: dict, data: CalibrationData, config: dict, device: t
     """Return exportable state and measured layer reconstruction diagnostics."""
     config = copy.deepcopy(config)
     requested_config = copy.deepcopy(config)
+    if config["spatial_rounding"] and config["activation_outer"] in {"token", "group"}:
+        raise ValueError("I4 token/group plus I6 needs a spatial objective in original units in the native kernel; do not silently combine")
+    config["activation_outer_requested"] = config["activation_outer"]
+    if config["activation_outer"] in {"tensor", "group"}:
+        if not data.spatial:
+            if not config.get("activation_outer_image_only", False):
+                raise ValueError("Shared activation scales require true token context; sampled rows cannot define groups")
+            config["activation_outer"] = "unit"
+        else:
+            shapes = record.get("token_info", {}).get("shapes", [])
+            batch_sizes = {shape[0] for shape in shapes if len(shape) == 3}
+            if len(batch_sizes) > 1:
+                raise ValueError("Variable captured batch sizes require separate outer-scale call records")
+            if batch_sizes:
+                config["activation_tensor_batch_size"] = next(iter(batch_sizes))
+        config["activation_outer_scope"] = "image_stream_only; text/mixed streams retain baseline unit outer"
     _synchronize(device)
     started = time.perf_counter()
     original_W = record["weight"].to(device=device, dtype=torch.float32)
@@ -529,43 +641,8 @@ def _search_fitted_output_scales(fitted, target, X, Xq, passes=1):
     intentionally uses one W for representation and reference. All scale
     candidates are legal E4M3; complete cross-block output residual is updated.
     """
-    from blackwell_quant.calibration import ScaleSearchResult, _fp8_scales, _scaled_fp4
-    initial = search_block_scales(fitted, method="max")
-    result, scales, global_scale = initial.weight, initial.scales, initial.global_scale
-    ideal = fitted.reshape(fitted.shape[0], -1, 16).abs().amax(-1) / (6 * global_scale)
-
-    def error():
-        total = fitted.new_zeros(())
-        for begin in range(0, fitted.shape[0], 128):
-            E = Xq @ result[begin:begin + 128].T - X @ target[begin:begin + 128].T
-            total += E.square().sum()
-        return float(total / (X.shape[0] * fitted.shape[0]))
-
-    history = [error()]
-    for _ in range(passes):
-        for begin in range(0, fitted.shape[0], 128):
-            out = slice(begin, begin + 128)
-            E = Xq @ result[out].T - X @ target[out].T
-            for group in range(fitted.shape[1] // 16):
-                sl = slice(group * 16, (group + 1) * 16)
-                old, best = result[out, sl].clone(), result[out, sl].clone()
-                xb = Xq[:, sl]
-                H, cross = xb.T @ xb, (xb.T @ E).T
-                best_score = fitted.new_zeros(old.shape[0])
-                best_scale = scales[out, group].clone()
-                for multiplier in (2 / 3, 0.8, 1., 1.25, 1.5):
-                    scale = _fp8_scales(ideal[out, group] * multiplier)
-                    candidate = _scaled_fp4(fitted[out, sl], scale, global_scale)
-                    delta = candidate - old
-                    score = 2 * (delta * cross).sum(-1) + ((delta @ H) * delta).sum(-1)
-                    improve = score < best_score
-                    best_score = torch.where(improve, score, best_score)
-                    best = torch.where(improve[:, None], candidate, best)
-                    best_scale = torch.where(improve, scale, best_scale)
-                result[out, sl], scales[out, group] = best, best_scale
-                E += xb @ (best - old).T
-        history.append(error())
-    return ScaleSearchResult(result, scales, global_scale, history, "output_mse_original_residual_target")
+    return search_block_scales(fitted, X, Xq, method="output_mse",
+                               target_weight=target, passes=passes)
 
 
 def self_test() -> None:
@@ -589,7 +666,7 @@ def self_test() -> None:
             torch.save(state, destination)
             loaded = _load(destination)
             assert loaded["residual"].shape == weight.shape
-            assert loaded["config"]["activation_outer"] == ("token" if method == "i4_token" else
+            assert loaded["config"]["activation_outer"] == ("tensor" if method == "i4_tensor" else "token" if method == "i4_token" else
                     "group" if method.startswith("i4_group") else "unit")
             assert loaded["config"]["activation_round_scale_first"] is False
             assert math.isfinite(loaded["metrics"]["heldout"]["mse"])
@@ -750,6 +827,17 @@ def main() -> None:
                 raise ValueError("Different spatial tiles require a separate heldout record to avoid split leakage")
             data = prepare_data(record, heldout, args.max_tokens, args.heldout_tokens, args.seed,
                                 next(iter(tiles), 2))
+            if device.type == "cuda":
+                # These bounded real activation captures fit on the device.
+                # Reusing them avoids copying the same complete contexts over
+                # PCIe for every smoothing-grid candidate and online variant.
+                shared_source = data.test_source is data.train_source
+                source_bytes = data.train_source.numel() * data.train_source.element_size()
+                if not shared_source:
+                    source_bytes += data.test_source.numel() * data.test_source.element_size()
+                if source_bytes <= 4 * 1024 ** 3:
+                    data.train_source = data.train_source.to(device)
+                    data.test_source = data.train_source if shared_source else data.test_source.to(device)
             source_paths = [path]
             if heldout_path:
                 source_paths.append(heldout_path)

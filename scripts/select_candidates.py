@@ -72,6 +72,8 @@ def read_candidate(run: Path, metrics_filename: str, lookup: dict[str, str], exp
         raise ValueError(f"ImageReward and CLIP samples differ in {run}")
     config_path = run / "config.json"
     config = json.loads(config_path.read_text())
+    if config.get("valid_for_quality_comparison") is False:
+        raise ValueError(f"Invalid generation baseline cannot enter selection: {run}")
     if config.get("benchmark_scope") == "test5000":
         raise ValueError(f"Held-out run cannot be selected: {run}")
     if any(config.get(key) is None for key in ("model", "resolution", "denoising_steps")):

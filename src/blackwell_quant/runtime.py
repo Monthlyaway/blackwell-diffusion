@@ -196,9 +196,9 @@ def generate_one(pipe, model, row, resolution, steps=None):
     if model == "flux":
         kwargs.update(guidance_scale=0., max_sequence_length=256)
     elif model == "pixart":
-        kwargs.update(guidance_scale=4.5, use_resolution_binning=False)
+        kwargs.update(guidance_scale=4.5, use_resolution_binning=False, negative_prompt=None)
     else:
-        kwargs.update(guidance_scale=4.5, use_resolution_binning=False)
+        kwargs.update(guidance_scale=4.5, use_resolution_binning=False, negative_prompt=None)
     with torch.inference_mode():
         return pipe(**kwargs).images[0]
 

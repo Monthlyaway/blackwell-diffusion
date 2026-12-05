@@ -10,13 +10,14 @@ METHODS = {
     'baseline': ['naive_unsmoothed', 'naive', 'svd_iter_r32', 'naive_gptq', 'svd_iter_r32+gptq'],
     'weighted': ['i1_activation', 'i1_error', 'i1_combined', 'i2_ridge'],
     'scales': ['i3_four_over_six', 'i3_weight_mse', 'i3_output_mse'],
-    'online': ['i4_token', 'i4_group4', 'i4_group', 'i4_group64', 'i5_magnitude', 'i5_temporal', 'i5_correlation', 'i6_spatial'],
+    'online': ['i4_tensor', 'i4_token', 'i4_group4', 'i4_group', 'i4_group64', 'i5_magnitude', 'i5_temporal', 'i5_correlation', 'i6_spatial'],
     'ranks': ['svd_iter_r16', 'svd_iter_r8'],
 }
 p=argparse.ArgumentParser()
 p.add_argument('stage',choices=list(METHODS))
 p.add_argument('--model', choices=['pixart','sana','flux'], default='pixart')
 p.add_argument('--count',type=int,default=32)
+p.add_argument('--resolution',type=int,default=1024)
 p.add_argument('--calibration-only', action='store_true')
 a=p.parse_args()
 methods=METHODS[a.stage]
@@ -27,6 +28,6 @@ run(['scripts/calibrate_layers.py','--activations',f'artifacts/calibration/{a.mo
 if not a.calibration_only:
     for method in methods:
         run(['scripts/run_experiments.py','generate','--model',a.model,'--manifest','artifacts/data/search.json',
-             '--limit',a.count,'--resolution','512','--backend','native',
+             '--limit',a.count,'--resolution',a.resolution,'--backend','native',
              '--state-dir',f'artifacts/calibration/{a.model}/{method}',
-             '--output',f'results/{a.model}/search512/{method}'],log/f'{a.model}_search_{method}.log')
+             '--output',f'results/{a.model}/search{a.resolution}/{method}'],log/f'{a.model}_search_{method}.log')

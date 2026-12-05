@@ -309,9 +309,10 @@ def search_block_scales(
     *,
     method: str = "output_mse",
     global_scale: Tensor | float | None = None,
+    target_weight: Tensor | None = None,
     scale_multipliers: tuple[float, ...] = (2 / 3, 0.8, 1.0, 1.25, 1.5),
     passes: int = 1,
-    output_chunk: int = 128,
+    output_chunk: int = 2048,
     quantize_blocks: Callable[[Tensor, Tensor, Tensor], Tensor] | None = None,
 ) -> ScaleSearchResult:
     """Search real E4M3 block scales for W[out,in], using groups of 16 on in.
@@ -328,7 +329,10 @@ def search_block_scales(
     For each group, E is the CURRENT complete output residual, and candidate
     delta contributes 2< E, Xq_group delta^T > + ||Xq_group delta^T||^2.
     Therefore cross-group correlations are retained exactly; only the search
-    grid and finite number of passes approximate the optimum. Output channels
+    grid and finite number of passes approximate the optimum. An optional
+    target_weight separates the original reconstruction target from the fitted
+    weights being encoded (I2+I3); it does not change representation candidates.
+    Output channels
     are independent for this layer loss and processed in chunks. This is a
     layer-output objective, not a full-network or final-image loss.
 
@@ -340,6 +344,13 @@ def search_block_scales(
     calibration function. Inputs must have in divisible by 16.
     """
     W, X, Xq = _inputs(W, X, Xq)
+    target = W
+    if target_weight is not None:
+        if target_weight.shape != W.shape or target_weight.device != W.device or not torch.isfinite(target_weight).all():
+            raise ValueError("target_weight must be finite, same shape/device as W")
+        target = target_weight.float()
+        if method != "output_mse":
+            raise ValueError("An explicit target_weight is supported only for output_mse")
     if W.shape[1] % 16:
         raise ValueError("Input features must be a multiple of 16")
     if method not in {"max", "four_over_six", "weight_mse", "output_mse"}:
@@ -376,7 +387,7 @@ def search_block_scales(
         total = W.new_zeros(())
         for begin in range(0, W.shape[0], output_chunk):
             end = begin + output_chunk
-            E = Xq @ qweight[begin:end].T - X @ W[begin:end].T
+            E = Xq @ qweight[begin:end].T - X @ target[begin:end].T
             total += E.square().sum()
         return float(total / (X.shape[0] * W.shape[0]))
 
@@ -384,44 +395,59 @@ def search_block_scales(
     if method == "max":
         return ScaleSearchResult(qweight, scales, global_t, history, method)
 
-    for _ in range(passes if method == "output_mse" else 1):
+    if method != "output_mse":
+        # Weight-MSE blocks are independent. Vectorize across input groups as
+        # well as output rows, retaining the same strict tie-breaking order.
+        flat_reference = blocks.reshape(-1, 16)
+        flat_weight = qweight.reshape(-1, 16)
+        flat_scale, flat_ideal = scales.flatten(), ideal_scales.flatten()
+        for first in range(0, len(flat_reference), 32768):
+            section = slice(first, first + 32768)
+            reference = flat_reference[section]
+            best = flat_weight[section]
+            best_scale = flat_scale[section]
+            best_score = (best - reference).square().sum(-1)
+            for multiplier in multipliers:
+                candidate_scale = _fp8_scales(flat_ideal[section] * multiplier)
+                candidate = encode(reference, candidate_scale, global_t)
+                score = (candidate - reference).square().sum(-1)
+                improve = score < best_score
+                best_score = torch.where(improve, score, best_score)
+                best = torch.where(improve[:, None], candidate, best)
+                best_scale = torch.where(improve, candidate_scale, best_scale)
+            flat_weight[section] = best
+            flat_scale[section] = best_scale
+        history.append(total_error())
+        return ScaleSearchResult(qweight, scales, global_t, history, method)
+
+    # Outputs and scale candidates are independent at a fixed coordinate.
+    # Keep input groups sequential so E still contains the full cross-group
+    # residual; this is the same objective and coordinate update as before.
+    multiplier_tensor = W.new_tensor(multipliers)[:, None]
+    for _ in range(passes):
         for out_start in range(0, W.shape[0], output_chunk):
             out_slice = slice(out_start, min(out_start + output_chunk, W.shape[0]))
             qchunk = qweight[out_slice]
-            E = None
-            if method == "output_mse":
-                assert X is not None and Xq is not None
-                E = Xq @ qchunk.T - X @ W[out_slice].T
+            E = Xq @ qchunk.T - X @ target[out_slice].T
             for group in range(blocks.shape[1]):
                 in_slice = slice(16 * group, 16 * (group + 1))
                 reference = W[out_slice, in_slice]
                 old = qchunk[:, in_slice].clone()
-                best = old.clone()
-                best_scales = scales[out_slice, group].clone()
-                if method == "output_mse":
-                    assert Xq is not None and E is not None
-                    xb = Xq[:, in_slice]
-                    cross = (xb.T @ E).T
-                    Hbb = xb.T @ xb
-                    best_score = old.new_zeros(old.shape[0])
-                else:
-                    best_score = (old - reference).square().sum(-1)
-                for multiplier in multipliers:
-                    candidate_scales = _fp8_scales(ideal_scales[out_slice, group] * multiplier)
-                    candidate = encode(reference, candidate_scales, global_t)
-                    if method == "output_mse":
-                        delta = candidate - old
-                        score = 2 * (delta * cross).sum(-1) + ((delta @ Hbb) * delta).sum(-1)
-                    else:
-                        score = (candidate - reference).square().sum(-1)
-                    improve = score < best_score
-                    best_score = torch.where(improve, score, best_score)
-                    best = torch.where(improve[:, None], candidate, best)
-                    best_scales = torch.where(improve, candidate_scales, best_scales)
-                qchunk[:, in_slice] = best
-                scales[out_slice, group] = best_scales
-                if E is not None:
-                    E.add_(xb @ (best - old).T)
+                xb = Xq[:, in_slice]
+                cross, Hbb = (xb.T @ E).T, xb.T @ xb
+                candidate_scales = _fp8_scales(ideal_scales[out_slice, group][None] * multiplier_tensor)
+                expanded = reference[None].expand(len(multipliers), -1, -1)
+                candidates = encode(expanded.reshape(-1, 16), candidate_scales.flatten(), global_t).reshape_as(expanded)
+                delta = candidates - old[None]
+                quadratic = (delta.reshape(-1, 16) @ Hbb).reshape_as(delta)
+                scores = 2 * (delta * cross[None]).sum(-1) + (quadratic * delta).sum(-1)
+                best_score, chosen = scores.min(0)
+                rows = torch.arange(old.shape[0], device=W.device)
+                improve = best_score < 0
+                best = torch.where(improve[:, None], candidates[chosen, rows], old)
+                best_scales = torch.where(improve, candidate_scales[chosen, rows], scales[out_slice, group])
+                qchunk[:, in_slice], scales[out_slice, group] = best, best_scales
+                E.add_(xb @ (best - old).T)
         history.append(total_error())
     return ScaleSearchResult(qweight, scales, global_t, history, method)
 

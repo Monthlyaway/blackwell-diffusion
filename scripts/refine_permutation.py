@@ -92,6 +92,7 @@ def main():
     p.add_argument("--heldout-activations", type=Path)
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--device", default="cuda")
+    p.add_argument("--threads", type=int, default=4)
     p.add_argument("--trials", type=int, default=64)
     p.add_argument("--search-tokens", type=int, default=256)
     p.add_argument("--search-outputs", type=int, default=256)
@@ -102,7 +103,7 @@ def main():
     if a.states.resolve() == a.output.resolve():
         raise ValueError("Output must differ from the original calibration directory")
     device = torch.device(a.device)
-    torch.set_num_threads(8)
+    torch.set_num_threads(a.threads)
     files = sorted(a.states.glob("*.pt"))
     if a.limit_layers:
         files = files[:a.limit_layers]
@@ -126,8 +127,6 @@ def main():
                 raise ValueError(f"Source differs from the baseline's recorded calibration input: {path}")
         record = torch.load(paths[0], map_location="cpu", weights_only=True)
         heldout = torch.load(paths[1], map_location="cpu", weights_only=True) if len(paths) > 1 else None
-        if device.type == "cpu" and record["weight"].numel() > 4_000_000:
-            raise RuntimeError("Real large-layer refinement requires --device cuda")
         output = refine(state, record, heldout, device, a.trials, a.search_tokens, a.search_outputs, a.seed)
         output["parent_artifact"] = str(file.resolve())
         temporary = destination.with_suffix(".pt.tmp")
