@@ -67,10 +67,16 @@ def main():
    if Path(stage['source_run']).resolve()==original_baseline:baseline=run.name
   if baseline is None:raise ValueError('Frozen quantized baseline missing')
   bf16=next(r for r in model_records if r['execution_kind']=='bf16')
+  strong_control={'pixart':'svd_iter_r32+gptq','sana':'naive','flux':'official_native_v2'}[plan['model']]
+  if strong_control not in scores:raise ValueError('Frozen strong control missing: '+strong_control)
+  comparison_baselines=list(dict.fromkeys([baseline,strong_control,bf16['label']]))
   for record in model_records:
    record['paired_baseline']=baseline
-   record['paired']={name:paired_score_difference([scores[record['label']][name][i] for i in ids],
-                        [scores[baseline][name][i] for i in ids]) for name in ['image_reward','clip_score']}
+   record['paired_by_baseline']={control:{name:paired_score_difference(
+                        [scores[record['label']][name][i] for i in ids],
+                        [scores[control][name][i] for i in ids]) for name in ['image_reward','clip_score']}
+                        for control in comparison_baselines}
+   record['paired']=record['paired_by_baseline'][baseline]
    record['speedup_vs_bf16']=bf16['latency_median_seconds']/record['latency_median_seconds']
    record['memory_ratio_vs_bf16']=record['peak_allocated_gib']/bf16['peak_allocated_gib']
   for metric in ['image_reward','clip_score','fid']:
@@ -85,14 +91,28 @@ def main():
  fields=['model','label','quality_count','image_reward','clip_score','fid','lpips','psnr','latency_median_seconds','peak_allocated_gib','speedup_vs_bf16']
  with (a.output/'table.csv').open('w') as stream:
   writer=csv.DictWriter(stream,fieldnames=fields);writer.writeheader();writer.writerows({k:r[k] for k in fields} for r in records)
+ comparison_fields=['model','method','baseline','metric','count','mean_difference','ci95_lower','ci95_upper','paired_win_rate']
+ with (a.output/'paired_comparisons.csv').open('w') as stream:
+  writer=csv.DictWriter(stream,fieldnames=comparison_fields);writer.writeheader()
+  for record in records:
+   for control,metrics in record['paired_by_baseline'].items():
+    if record['label']==control:continue
+    for name,difference in metrics.items():
+     writer.writerow({'model':record['model'],'method':record['label'],'baseline':control,'metric':name,
+      'count':difference['count'],'mean_difference':difference['mean_difference'],
+      'ci95_lower':difference['ci95'][0],'ci95_upper':difference['ci95'][1],
+      'paired_win_rate':difference['paired_win_rate']})
  lines=['# Frozen MJHQ5000 results','','All configurations were selected without these test scores. Latency is measured separately with one image per call.','',
         '| Model | Method | ImageReward | CLIP | FID ↓ | Single-image seconds | VRAM GiB | Speedup vs BF16 |',
         '| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |']
  for r in records:
   lines.append(f"| {r['model']} | {r['label']} | {r['image_reward']:.5f} | {r['clip_score']:.4f} | {r['fid']:.4f} | {r['latency_median_seconds']:.4f} | {r['peak_allocated_gib']:.3f} | {r['speedup_vs_bf16']:.3f}× |")
- lines+=['','| Model / method | Quantized baseline | Paired ImageReward difference | Unadjusted95% interval |','| --- | --- | ---: | --- |']
+ lines+=['','Paired comparisons include SVD, the model-specific strong control, and BF16. Intervals are unadjusted individual comparisons; statistical claims must identify the baseline.',
+         '', '| Model / method | Baseline | Paired ImageReward difference | Unadjusted95% interval |','| --- | --- | ---: | --- |']
  for r in records:
-  d=r['paired']['image_reward'];lines.append(f"| {r['model']} / {r['label']} | {r['paired_baseline']} | {d['mean_difference']:+.5f} | [{d['ci95'][0]:+.5f}, {d['ci95'][1]:+.5f}] |")
+  for control,metrics in r['paired_by_baseline'].items():
+   if r['label']==control:continue
+   d=metrics['image_reward'];lines.append(f"| {r['model']} / {r['label']} | {control} | {d['mean_difference']:+.5f} | [{d['ci95'][0]:+.5f}, {d['ci95'][1]:+.5f}] |")
  (a.output/'report.md').write_text('\n'.join(lines)+'\n')
  print(json.dumps({'report':str(a.output/'report.md'),'models':len(plans),'real_runs':len(records)}),flush=True)
 

@@ -178,9 +178,11 @@ def main():
             print("GENERATED batch",a.model,first+len(batch),"/",len(rows),f"{seconds:.3f}s",flush=True)
         (output/"nvidia-smi.txt").write_text(subprocess.run(["nvidia-smi"],capture_output=True,text=True).stdout)
         return
+    from single_image_io import SingleImageTimings, atomic_save_png
+    single_timings = SingleImageTimings(output / "samples.jsonl")
     for i, row in enumerate(rows):
         destination = image_dir / (row["filename"]+".png")
-        if destination.exists() and capture is None:
+        if capture is None and single_timings.complete(row, destination):
             print("SKIP", row["filename"], flush=True)
             continue
         torch.cuda.synchronize()
@@ -188,13 +190,12 @@ def main():
         image = generate_one(pipe, a.model, row, a.resolution, steps)
         torch.cuda.synchronize()
         seconds = time.perf_counter()-started
-        image.save(destination)
+        atomic_save_png(image, destination)
         result = {"filename": row["filename"], "seed": row["seed"], "seconds": seconds,
                   "peak_allocated_bytes": torch.cuda.max_memory_allocated(),
                   "peak_reserved_bytes": torch.cuda.max_memory_reserved(), "warmup": generated_count == 0,
                   "includes_capture_hooks": capture is not None}
-        with (output/"samples.jsonl").open("a") as f:
-            f.write(json.dumps(result)+"\n")
+        single_timings.record(result)
         timing.append(result)
         generated_count += 1
         print("GENERATED", a.model, i+1, "/", len(rows), row["filename"], f"{seconds:.3f}s", flush=True)
