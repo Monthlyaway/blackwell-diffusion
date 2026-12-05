@@ -29,6 +29,12 @@ def main():
             raise ValueError('Confirmation contains no evaluated new method: ' + model)
         # Ranking comes solely from search128; no test score is inspected here.
         controls.append(novel[0])
+        from report_search import verified
+        canonical = {r['id']: r for r in json.loads((ROOT / 'artifacts/data/search.json').read_text())}
+        for source in [base / 'bf16', *controls]:
+            evidence = verified(source, canonical)
+            if evidence['metrics']['image_reward']['count'] != 128:
+                raise ValueError('Final control lacks complete128 quality evidence: ' + str(source))
         output = ROOT / f'results/{model}/test5000'
         run(['scripts/run_frozen_evaluation.py', '--selection', selection, '--bf16-run', base / 'bf16',
              '--controls', *controls, '--output', output, '--score-device', 'cuda', '--batch-size', 1],

@@ -1,3 +1,13 @@
+# 04:12 live addendum (newest)
+
+- Search128 PixArt generation currently running under sole GPU queue session25133 (stdin wrapper → complete_confirmation.py → confirm_survivors.py). BF16128 and GPTQ128 done; first survivor I2FFout expanding. Initialscreen32 native survivors: I2FFout, I3output, SVD32, I2mixedselected, I7combinedFF, I2discreteprobe, I2discretemixed, I4group4. ParentPixArt was loaded before new CUDA-default patch so will still score CPU; subsequent SANA/FLUX confirmation subprocesses use validated CUDA bydefault. Do not restart watchers orinitial32 report generation afterexpansion.
+- **New autonomous continuation waiting: scripts/after_confirmation.py session91645**, PID1546351. It waits searchconfirmationprocesses exit, requires completed128 all3models, reports first32/full128/new96, freezesall3plans, then execute_frozen_campaign.py (SANA→FLUX→PixArt). Do NOT launch duplicateGPU final jobs. Rootmustmonitorerrors/inspectresults andkeepgoalactiveuntil real5000andinterpretationcomplete.
+- Score runner integrated CUDA8 test actually ran (notjust standalonevalidator): results/cuda_scorer_integration.json alloriginalthresholdspass, numericpolicycorrect. No evaluation/runtimefilehashchanged.
+- New scriptsfreeze_confirmed_campaign.py/execute_frozen_campaign.py/report_confirmation.py/after_confirmation.pyprepared; lasttwofreezecontrolguard/afterdrivereditscurrentlyuncommitted. Sourcecontrolsverifiedfull128beforefreeze. Frozen finalpolicy includesbestnovelmethod ifI7choosescontrol. Actualtest5000still0allmodelsatthiswrite.
+- Lastcommit0b299a4(CUDAdefaultsubsequentconfirm), previousf0e53ff(batchlimitations+report). GPUsearchbatch1protocolmaintained.
+
+---
+
 # Current continuation — 2026-12-06 04:03 Asia/Shanghai
 
 Goal ACTIVE, unfinished; continue autonomously. Shell works with login=false. codex_app update_running_summary hangs; already attempted sameexec firstwork and abandoned blocking wait. get_goal works. No foreign CUDA compute job exists. All research I1–I6 tried; I7 search confirmation and final5000 remain.
