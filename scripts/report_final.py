@@ -102,8 +102,8 @@ def main():
       'count':difference['count'],'mean_difference':difference['mean_difference'],
       'ci95_lower':difference['ci95'][0],'ci95_upper':difference['ci95'][1],
       'paired_win_rate':difference['paired_win_rate']})
- lines=['# Frozen MJHQ5000 results','','All configurations were selected without these test scores. Latency is measured separately with one image per call.','',
-        '| Model | Method | ImageReward | CLIP | FID ↓ | Single-image seconds | VRAM GiB | Speedup vs BF16 |',
+ lines=['# Frozen MJHQ5000 results','','All configurations were selected without these test scores. Latency is measured separately with one image per call. Memory is Torch peak allocated; raw before/after nvidia-smi snapshots and Torch reserved peaks are retained in the benchmark evidence.','',
+        '| Model | Method | ImageReward | CLIP | FID ↓ | Single-image seconds | Torch peak allocated GiB | Speedup vs BF16 |',
         '| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |']
  for r in records:
   lines.append(f"| {r['model']} | {r['label']} | {r['image_reward']:.5f} | {r['clip_score']:.4f} | {r['fid']:.4f} | {r['latency_median_seconds']:.4f} | {r['peak_allocated_gib']:.3f} | {r['speedup_vs_bf16']:.3f}× |")
