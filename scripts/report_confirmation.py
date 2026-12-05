@@ -48,14 +48,40 @@ def main():
                             'new96_paired_vs_svd': paired_score_difference([scores[run][i] for i in new_ids],
                                                                          [baseline[i] for i in new_ids]),
                             'chosen_by_full128': run == selection['chosen_run']})
+        # BF16 and mandatory controls can sit outside the screened survivor
+        # ranking. Show them on the same prompts without changing selection.
+        from report_search import verified
+        canonical = {r['id']: r for r in json.loads(Path(selection['search_manifest']).read_text())}
+        controls = []
+        for run_string in json.loads((folder / 'expanded_controls.json').read_text()):
+            run = Path(run_string)
+            data = verified(run, canonical)
+            reward = data['metrics']['image_reward']
+            values = {x['id']: x['value'] for x in reward['per_sample']}
+            if reward['count'] != 128 or set(values) != set(selection['evaluated_ids']):
+                raise ValueError('Control lacks matched full128 scores')
+            original_metrics = json.loads((folder / 'screen32_metadata' / run.name / 'metrics.json').read_text())
+            controls.append({'method': run.name,
+                             'mean_screen32': original_metrics['metrics']['image_reward']['mean'],
+                             'mean_confirm128': reward['mean'],
+                             'mean_new96': sum(values[i] for i in new_ids) / 96,
+                             'new96_paired_vs_svd': paired_score_difference([values[i] for i in new_ids],
+                                                                          [baseline[i] for i in new_ids]),
+                             'metrics_sha256': sha(run / 'metrics.json')})
         report = {'model': model, 'selection_sha256': sha(folder / 'confirm128.json'),
                   'selection_rule_unchanged': True, 'test_used': False, 'new_ids': new_ids, 'records': records,
+                  'controls': controls,
                   'interpretation': 'Descriptive confirmation subset; configuration chosen on full128; independent5000 remains required.'}
         (folder / 'confirmation_report.json').write_text(json.dumps(report, indent=2))
         lines = ['# Search128 confirmation', '',
                  '| Method | Screen32 IR | Full128 IR | New96 IR | New96 difference vs SVD |',
                  '| --- | ---: | ---: | ---: | ---: |']
         for r in records:
+            lines.append(f"| {r['method']} | {r['mean_screen32']:.5f} | {r['mean_confirm128']:.5f} | {r['mean_new96']:.5f} | {r['new96_paired_vs_svd']['mean_difference']:+.5f} |")
+        lines += ['', 'Matched controls (selection rule unchanged):', '',
+                  '| Control | Screen32 IR | Full128 IR | New96 IR | New96 difference vs SVD |',
+                  '| --- | ---: | ---: | ---: | ---: |']
+        for r in controls:
             lines.append(f"| {r['method']} | {r['mean_screen32']:.5f} | {r['mean_confirm128']:.5f} | {r['mean_new96']:.5f} | {r['new96_paired_vs_svd']['mean_difference']:+.5f} |")
         lines += ['', report['interpretation'], '', 'Frozen choice: ' + Path(selection['chosen_run']).name]
         (folder / 'confirmation_report.md').write_text('\n'.join(lines) + '\n')
