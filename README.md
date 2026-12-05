@@ -13,7 +13,7 @@
 | FLUX 12B BF16 | 1.0661 | 1.878 | 24.70 |
 | FLUX 官方原生 NVFP4 V2 | 1.0905 | 0.754 | 9.16 |
 
-搜索集上 SVD/官方 NVFP4 与 BF16 的 ImageReward 差异置信区间都包含零，不能据此宣称质量更好。I1 三种全网加权分解暂未超过 SVD；I2 默认回归出现严重退化（ImageReward −0.8917），独立激活诊断定位到过拟合，正在测试混合校准来源、强正则和模块选择。I4–I6、组合候选和三个模型的进一步实验持续运行。官方 FLUX checkpoint 使用 per-output-channel scale，自定义方法使用全局 weight scale，算法收益需对比自定义 SVD 控制组。
+搜索集上 SVD/官方 NVFP4 与 BF16 的 ImageReward 差异置信区间都包含零，不能据此宣称质量更好。I1 三种全网加权分解暂未超过 SVD；I2 默认回归严重退化（ImageReward −0.8917），混合校准与验证回退将其恢复到 1.0621，固定合法 FP4 码的离散优化得到 1.0573。后者多数层的验证 MSE 降低，但图像质量未明确改善。I4 最佳分组版本为 1.0573，约 3.36 秒；I5 时序/相关性分组为 1.0290/1.0356，约 1.85 秒；I6 二维舍入为 1.0336，约 34.1 秒，没有质量或成本优势。当前继续测试 I2 的模块替换，并对 FLUX 12B 与 SANA 做自定义量化迁移。官方 FLUX checkpoint 使用 per-output-channel scale，自定义方法使用全局 weight scale，算法收益需对比自定义 SVD 控制组。
 
 真实质量与成本必须以对应生成目录的配置、样本清单、逐样本结果为依据；原生内核或数值一致性检查本身不能替代最终生成质量。
 
@@ -54,3 +54,5 @@ export PYTHONPATH=src:vendor/deepcompressor
 
 
 校准性能优化保持数值目标不变：独立 weight block 并行，output-scale 搜索仍保留顺序坐标更新的跨组残差；真实空间 tile/原始 raster group 保持完整；同层共享与激活无关的 provisional SVD，有限大小激活只上传一次。CPU 与真实层 CUDA 对照的权重、scale、低秩因子和指标逐值一致，证据见 `results/context_selection_cuda.json` 与 `results/smoothing_provisional_reuse_real_cuda.json`。这些离线提速不能计入在线推理加速。
+
+实际批处理探索已经完成 PixArt BF16/原生 SVD 的 batch 2、4、8：BF16 所有32张图逐像素一致，但每张约1.96秒，收益很小；原生每张约1.40–1.42秒，所有图像发生变化。batch2 的 ImageReward 为1.0472，差异尚未建立统计结论。PixArt 确认和最终评测保留 batch1，详见 `results/pixart/batching/decision.json`。批处理吞吐与独立单图延迟明确区分。

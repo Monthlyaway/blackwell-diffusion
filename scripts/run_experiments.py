@@ -140,10 +140,19 @@ def main():
     if a.batch_size > 1:
         from blackwell_quant.batching import generate_batch
         generated_batches = 0
+        timing_path = output / "samples.jsonl"
+        saved_timings = [json.loads(line) for line in timing_path.read_text().splitlines() if line.strip()] if timing_path.exists() else []
+        timing_registry = {entry["filename"]: entry for entry in saved_timings}
+        if len(timing_registry) != len(saved_timings):
+            raise ValueError("Duplicate existing batch timing records")
         for first in range(0, len(rows), a.batch_size):
             batch = rows[first:first+a.batch_size]
             destinations = [image_dir/(row["filename"]+".png") for row in batch]
-            if all(path.exists() for path in destinations):
+            recorded = all(row["filename"] in timing_registry and
+                timing_registry[row["filename"]].get("seed") == row["seed"] and
+                timing_registry[row["filename"]].get("batch_first_filename") == batch[0]["filename"] and
+                timing_registry[row["filename"]].get("batch_count") == len(batch) for row in batch)
+            if all(path.exists() for path in destinations) and recorded:
                 print("SKIP batch", first, flush=True)
                 continue
             torch.cuda.synchronize()
@@ -159,8 +168,12 @@ def main():
                     "peak_allocated_bytes":torch.cuda.max_memory_allocated(),
                     "peak_reserved_bytes":torch.cuda.max_memory_reserved(),
                     "warmup":generated_batches==0, "includes_capture_hooks":False}
-                with (output/"samples.jsonl").open("a") as stream:
-                    stream.write(json.dumps(result)+"\n")
+                timing_registry[row["filename"]] = result
+            # A partial image batch is regenerated as a unit on resume. Replacing
+            # its timing entries atomically avoids duplicates after interruption.
+            temporary_timing = timing_path.with_suffix(".jsonl.tmp")
+            temporary_timing.write_text("".join(json.dumps(entry)+"\n" for entry in timing_registry.values()))
+            temporary_timing.replace(timing_path)
             generated_batches += 1
             print("GENERATED batch",a.model,first+len(batch),"/",len(rows),f"{seconds:.3f}s",flush=True)
         (output/"nvidia-smi.txt").write_text(subprocess.run(["nvidia-smi"],capture_output=True,text=True).stdout)

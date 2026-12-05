@@ -13,6 +13,10 @@ def active(script):
 
 last=ROOT/'results/sana/search1024/i3_output_mse/nvidia-smi.txt'
 while not last.exists() or active('scripts/continue_crossmodels.py'):time.sleep(10)
+for method in ('i2_discrete_text_kv','i2_discrete_ff_out'):
+ run(['scripts/run_experiments.py','generate','--model','pixart','--manifest','artifacts/data/search.json',
+ '--limit',32,'--resolution',1024,'--state-dir',f'artifacts/calibration/pixart/{method}',
+ '--output',f'results/pixart/search1024/{method}'],ROOT/f'artifacts/logs/pixart_search_{method}.log')
 run(['scripts/validate_cuda_metrics.py'],ROOT/'artifacts/logs/cuda_metric_validation.log')
 run(['scripts/run_experiments.py','generate','--model','pixart','--manifest','artifacts/data/search.json',
  '--limit',32,'--resolution',1024,'--state-dir','artifacts/calibration/pixart/i5_joint_exact_v2',

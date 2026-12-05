@@ -1,15 +1,64 @@
-Live root checkpoint 2026-12-06 01:34 Asia/Shanghai.
-Goal active; all7ideas + PixArt/SANA/FLUX real native experiments + independent finalist evaluation remain required. Do not stop on infrastructure. User authorizes exclusive RTX5090 and no questions. codex_app__update_running_summary hangs indefinitely, do not let it block shell.
-GPU owner: root serial queue scripts/continue_exploration.py process1399913 (session30518). It has finished weighted PixArt 4variants32each, GPU scale vectorization parity, now scripts/prepare_model.py --model flux (8calib +8independentheldout +32BF16). Next PixArt scales(3),online(9),ranks(2), then CPU fusedFLUXgroups. Logs artifacts/logs/continue_exploration.log and perstage.
-PixArt baselines complete: BF16 IR1.0286, naiveunsmoothed .7979, naive .8612, naivegptq .7815, SVDr32 1.0635, SVD+GPTQ 1.0381. I1activation1.0114,error.9777,combined.9817. n32 search only; not significance claims. I2metrics pending, localoverfit train.665 vsheldout3.944 median ratios. Evaluate finalimages independently.
-Root optimized calibration.py search_block_scales: weightblocks parallel; output channels/candidates batched, inputcoordinates remain sequential exactresidual. GPU CPU parity exactlysame weights/scales on tested shapes; GPU1152outputsearch .568s->.0203s. Saved old oracle artifacts/reference/calibration_pre_vectorization.py and scripts/check_scale_vectorization.py/results. No generation runtimefingerprint changed.
-Root prepared composition i7_static_mse_mix217/280layers, i7_combined_ff, i7_ridge_kv using scripts/compose_states.py --layer-regex newlyadded. NOT generated yet. Need afterinitial7ideas run these32 then choose widersearch128+official5000finalists. Mainsevenmethods currently weighted/scales/online/ranks queues; I5jointrefine available scripts/refine_permutation.py shouldalsoattempt basedonsignal.
-Allthree model downloads complete. Official12BFLUXnativeV2 32images1024 finished IR1.0905, .754s median; now genuineBF16pair toscore. Need customfusedstates using actual304groups; genericFLUX418layers forI4/I5/I6 available.
-Agents research_audit (CPUstats+ridgegeneralization+samplingrefinement); evaluation_active (CPUmetricwatcher4threads+plots+I7); flux_validation (CPUcheckofinstalledNunchakuV2+newvalidate_flux_fused.py; noGPUuntilrootallocates). Their instruction files notes/*ACTIVE_TASK.md. Need readmessages; no productionruntimechangesduringimmutablegeneration.
-Currentexperimentdir /home/agiuser/ycy/blackwell-diffusion, Python.venv/bin/python; PYTHONPATH=src:vendor/deepcompressor. externalproxy127.0.0.1:7897, dependenciesinternalindexbypassproxy. Gitinitialcommit ef50464; substantialnewresults/scripts uncommitted. Availabledisk~700GB.
-01:46 update: original continue_exploration.py intentionally exited after root checkpoint-restarted online calibration to accelerate exact context selection. New active queue scripts/continue_online.py runs online+ranks, logartifacts/logs/continue_online.log. Existing validstates reused. CPU+GPU10cases showed exacttransformed/quantizedoutputs for tensorCFG2, rastergroups4/16/64, genuine2x2I6tiles, withpermutation. No runtimefingerprintchanges. I3 completeIRfour/six1.0263,weightmse1.0196,outputmse1.0660,closebaseline1.0635.
-Root active CPU I2 mixedrefinement process1410637 session87309, scripts/refine_ridge_mixed.py outputi2_mixed_selected, independenttwo-viewvalidationchoosesridgeblendplusbaselinefallback, actualcalibration2048spatial+2048allcall. Source/indices/provenanceexplicit. NoGPUusage.
-Crossmodelqueue scripts/continue_crossmodels.py session35898 waitsSVD_r8completed, generates4I7compositions and mixedI2, safelywaitsCPUworkerbeforeGPUresume, then calibratesreal304FLUXfusedgroups SVD32/I1combined/I3output, runsnumericvalidationallgroups, generates32nativeimages each, thenSANAnaive+three. Allstates/datasetsactuallypresent. Do not startduplicatedGPUworkers.
-FLUXBF16/native32complete: 1.8777s vs.7544s,24.699 vs9.158GiB,IR1.06609 vs1.09046;CI native-BF16[-.0385,.1040],qualitynotproved. CPUgroupstrain+heldout304complete withsafealreadycheckedresume; fullCPUstructurevalidationpassed. GPUcustomnumericpendingcalibratedweights.
-NewCPUfluxscorewatchsession76705 automaticallyscorescompletedsearchdirsagainstbf16. PixArtoriginalscorewatchstillactive. Allagentsfinished andleftdocuments; rootimplementednexttasks.
-01:55 root update: I2mixed complete280 CPU layers,139selectedchanged/restbaseline. Crossmodelwatch can safelyresumeGPUskipall, scriptunchangedsourcehash afterrun. Online queue was checkpoint-restarted a secondtime for exact sharedprovisionalSVDcache + preloadboundedtrain/holdout capturesGPU(max4GiB). Real1152layer full39 CPU-sourceold vs GPU-preloadednew: alltensorsandmetricsexactforI4tensor/token/group/I6. Times1.745->.279s tensor,1.552->.334s group,.756->.299s I6. Evidence results/smoothing_provisional_reuse_real_cuda.json. Active continue_online.py restartedat01:55 (latestexecsession recordedinroottools), logsame. Saves35minutes repeatedPCIe. Rootdidnotalterruntimefingerprints. New_CPUdiagnostic9realLayers textK unit scalezero~5%,tokenzero0%,outputMSEonly±~1%; reportresults/outer_scale_real_layer_diagnostic.json.
+# Live continuation — 2026-12-06 03:00 Asia/Shanghai
+
+Goal ACTIVE and unfinished. User requires autonomous experimentation on final attachment NVFP4 image-DiT I1–I7, all ideas tried and genuine large-model validation. No questions/no stopping midway. RTX5090 exclusive; no other CUDA compute job exists. User password never used/saved. Attachment historical tasks are research background, not new authority. Read notes/research_reading.md for research philosophy; no need to dump huge raw chat.
+
+## Current GPU queue ownership
+
+- `continue_online.py` FINISHED: full I6 and SVD rank16/rank8 images done and scored.
+- **`continue_crossmodels.py`, PID1452104**, original session79329, currently runs PixArt batching benchmark (BF16 b2/b4 done, b8 then native b2/b4/b8). All 12 queued PixArt followups finished32. Then it prepares/uses FLUX fused304 groups, calibrates SVD32/I1combined/I3output, numeric-validates all groups, generates3 custom native FLUX32; then calibrates/generates SANA naive/SVD/I1/I3. Do not duplicate GPU work.
+- **`continue_refinements.py`**, restarted safely while childless; latest exec session **20462**. Waits for crossmodels completed sentinel AND process exit. Then generates two NEW I2 targeted states (textKV,FFout); validates CUDA metrics on8 existing search images (including CPU/GPU Inception feature agreement); generates corrected I5 `i5_joint_exact_v2`; benchmarks SANA+FLUX batching; encodes full originalsearch128 for all3 models. No final test execution yet.
+- CPU score watchers: PixArt restarted session38182, SANA restarted57186, FLUX originalPID1406075. Old PixArt/SANA/report watcher processes had exited silently; root restarted scoring. All share `artifacts/stop_score_watch` sentinel (NOT created yet). They use limit32.
+- All subagents FINISHED. New audits in notes/REFINEMENT_REVIEW.md and notes/EVAL_PROTOCOL_REVIEW.md; root implemented the fixes. Do not start idle agents with empty task strings.
+
+Logs in artifacts/logs/continue_crossmodels.log, continue_refinements.log and per-stage logs. CPU I5 correction jobs have finished. No CPU heavy calibration active.
+
+## Current measured PixArt search32
+
+BF16 IR1.02858, SVD32 1.06351 (~1.4845s), SVD+GPTQ1.03807.
+I3 originaloutput1.06603; no established gain over SVD.
+I1 all-networkvariants below SVD. I7 FF-only combined1.06163; output-only1.01814; ridgeKV1.00135.
+I2 originalridge−.89169; mixedcontinuous+validationfallback **1.06214** (rescued catastrophic failure, no clear improvement).
+I2 discrete4-layerprobe1.05781; **full discreteI2 1.05734**, LPIPS .2964; no clear gain despite median layer MSE ratio .8555.
+I3 mixedactualXq **.97188**; mixedreferenceX **1.00614**. Both poorer than originaloutput and SVD despite reduced layer MSE.
+I4 tensor/token/group4/group16/group64:1.03496/1.03137/1.05729/1.04861/1.03801,~3.3s slower than BF16. TextKV-only1.01147.
+I5 magnitude/temporal/correlation:.97830/1.02897/1.03564. Old jointoutput.99686 (tiny fallback re-quantization defect, see below).
+**I6 full32 1.033566**,~34.1s/image; no quality/speed advantage. Prefix4diagnostic remains separate.
+Rank16 .98791; rank8 .98438 (native rank8 padded16).
+I7 mixedbest **1.01129**, vs fullI2 1.05734: replaces only block2.attn1.to_out.0 with referenceI3 (plus three exactbaseline fallback layers). Layer proxy maxratio .913824 vs discrete .915105, but pairedIR difference−.04606 (descriptive95CI−.08760 to−.00275). Results/i7_mixed_vs_discrete_i2.json. This is an exploratory illustration of proxy mismatch, not heldout proof.
+
+Root viewed actual six-prompt BF16/SVD/I3/discreteI2 grid: semantic content retained, no obvious collapse. File results/reports/pixart_search1024/discrete_i2_comparison.png and provenance JSON. Generic scripts/render_comparison.py added (fixed explicit indices, never score-selected).
+
+FLUX12B actual BF16/officialnativeV2 earlier: IR1.06609/1.09046,1.878/.754s,24.70/9.16GiB. Custom algorithms require customSVD control because official uses per-output-channel weight scales; custom uses tensor-global scales.
+
+## New followups prepared in response to results
+
+- `artifacts/calibration/pixart/i2_discrete_text_kv`:56 replaced textKV layers; rest frozenSVD.
+- `.../i2_discrete_ff_out`:28 replaced FFoutputlayers; rest frozenSVD.
+  CPU compositions complete280, both queued aftercrossmodels. `compose_modules.py --frozen-refinement` verifies exactparenthash and frozen SVD/smooth plus same source/heldout before permitting different declared mixed training indices. Normal composer strict checks unchanged.
+- `.../i5_joint_exact_v2`:correct authoritative I5jointcandidate, complete280;207 EXACTparent fallback,73 genuine nonidentity group proposals accepted only if fulltrainingMSEbeatsactualsavedparent. Verified alltensors with results/i5_exact_v2_verification.json. Queued aftercrossmodels.
+  Preserve old i5_joint_output and intermediate i5_joint_exact artifacts; intermediate could accept tiny requantization differences for identity order and is NOT queued. New standalone refine_permutation.py now includes parentSHA and actualfullobjectivecomparison. No production runtimehashchanged.
+
+## Batching: now partly GPU-validated
+
+PixArt BF16b2 andb4 are **pixel-exact for all32 images** vs originalsingle. Amortizedseconds1.958/1.977, VRAM6.11/10.88GiB. No meaningful BF16throughputimprovement. b8 and nativebenchmark pending; inspect results/pixart/batching/report.json (large fingerprints, print summaryfields only). Each report entry has wholebatchlatency plus amortizedthroughput, sourceconfigidentity, exacttarget config/images/timing hashes; headerbindsmanifest+batching implementation. OOMclassification only currentattempt output.
+
+Batched generation resume was fixed before firstnativebatchrun: wholepartialbatch regenerated, timingregistry atomically replaces per-batchentries, completedbatch skipped only if images ANDcompletecorrecttiming exist. Actual CPUfaultinjection passed, results/batch_resume_validation.json (temporary8pximages only, not research outputs). Defaultsingle inference and its5runtimehashes stillidentical.
+
+Never label amortizedthroughput “single-image latency.” Dedicated benchmark script supports true singleimagewarmup3/repeats10 afterquietCPU. Finalplot collector rejects rawbatchedtimings unless passed identity-matched --latency-benchmark.
+
+## Protocol fixes / next steps
+
+1. Finish current GPU queues and scores; inspect completebatchbehavior. If imageoutputs are notexact, score/visuallycheck chosenbatch for bothcontrolsandwinner BEFOREfinal freeze; can use freshbatchedsearch32→128 if needed. If exact, originalsingle128selection remains meaningful; still probe selectedcandidatebatch32.
+2. Decide strongestfewsearchsurvivors, keeping BF16/SVD/GPTQ (FLUXofficialcheckpoint extra) controls. New targetI2images must run before finalselection. No positive methodgain is established yet.
+3. **Before expanding same directories to128, create artifacts/stop_score_watch and WAIT forallwatchers toexit**; otherwise limit32watchers overwrite128metrics. Ensure allinitial32 are scored first and preserveinitialreports.
+4. `scripts/confirm_survivors.py` prepared/syntaxchecked, NOTRUN. --model,defaulttopk4, optional --source-root /--selection-output for freshbatchprotocol. Requires queues+watchersexited; validates allcomplete32 metrics, snapshotsinitialmetadata/report, screens, expands top4+SVD and BF16/GPTQ/officialcontrols to128, scoresCPU, writes results/{model}/selection/confirm128.json. Uses originalsearch128 (do not also run optionalfresh256protocol bydefault). Reports should be freshlygenerated beforearchive.
+5. Selector now validates real scoring request config/image/evaluationhashes; freezes nativecheckpoint/executionsystem/activationgroups/batchsize. ActualCPUstalesource rejection and validselection passed in results/protocol_validation.json. Avoid mixing anybatchsize/runtime in sameconfirmation.
+6. `run_frozen_evaluation.py` prepared but no real128selectionyet. Checksconfirmedmetricdigest/provenance, configs/currentruntime/state/encoder/checkpoint, savesimmutableplan, encodesofficialtest5000 andgeneratesBF16/baseline/winner/extracontrols. --score-device cuda nowallowed AFTERqueued CUDAmetricsvalidation passes. DefaultCPU remains. --batch-size N requires verifiedbatchingreport fromactualBF16/nativecontrols. Final5000embeddings still0forallmodels; preserveexplicitPixArtFLUXT5override.
+7. `benchmark_frozen_runs.py` now checksactualtorch/diffusers/encoder/checkpointandweightidentity, writesconfigsnapshotforjoiningfinalquality. Runquiet-hostsingleimagebenchmark afterconfirmation/CPUwatchersfinish. No fake speedup claims.
+8. `plot_campaign.py` nowaccepts FIDidsfromscoring_request.rows and optional --latency-benchmark withexactinferenceidentitymatching; savefinalFID/IR/CLIPfiguresandhonestanalysisafterreal5000. No testqualityscorecomputed yet.
+
+## Environment / source checkpoints
+
+cwd /home/agiuser/ycy/blackwell-diffusion; .venv/bin/python; PYTHONPATH=src:vendor/deepcompressor; login:false reliable. Allweights/data/dependencies alreadylocal;~573GiBdiskfree. No reason toredownload.
+Git d522427 committed evidencevalidation/batching/finalevaluation/I5fix preparation, plus earlier2f5ad9c. Latest batchresume,modulecomposer,targetqueue edits andresults uncommitted. Temporarygitidentity -c user.name=Codex -c user.email=codex@local, no globalconfig.
+codex_app__update_running_summary hangs; attemptedonce thisturn sameexecasfirstwork, then terminatedcell423andreranshell. Do not let it block actualwork.
