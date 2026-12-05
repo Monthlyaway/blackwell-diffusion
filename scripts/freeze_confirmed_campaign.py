@@ -3,6 +3,9 @@
 Each model keeps BF16, its SVD control, and its I7 winner. Additional controls
 are GPTQ (PixArt), rank-zero quantization (SANA), and official weights (FLUX).
 The highest-ranked new method is also included if the winner is a control.
+PixArt additionally retains full discrete I2: search128 showed improved paired
+BF16 fidelity without established preference gain, motivating an independent
+FID/fidelity check. This does not change the ImageReward-based I7 choice.
 """
 import argparse
 import json
@@ -29,6 +32,8 @@ def main():
             raise ValueError('Confirmation contains no evaluated new method: ' + model)
         # Ranking comes solely from search128; no test score is inspected here.
         controls.append(novel[0])
+        if model == 'pixart':
+            controls.append(base / 'i2_discrete_mixed')
         from report_search import verified
         canonical = {r['id']: r for r in json.loads((ROOT / 'artifacts/data/search.json').read_text())}
         for source in [base / 'bf16', *controls]:
