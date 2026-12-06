@@ -41,3 +41,5 @@
 数据准备已做静态可用性核查：[下一轮数据边界](NEXT_ROUND_DATA_READINESS.md)。保守排除全部记录/预留manifest后，本地固定MJHQ仍有24,545条词面去重且有压缩包成员的prompt可供后续设计；尚未做语义近重复验证或创建新split。这解决数据来源可用性，不提前启动阶段1，也不把同来源新prompt等同于第二数据集。
 
 另有[既有校准覆盖审计](CALIBRATION_COVERAGE_FOLLOWUP.md)：三个代表层中，PixArt/SANA图像Q的SVD训练来源仅四个prompt/step组合，PixArt I2 mixed则加入全部调用并增加行数；文本K的mixed还存在大量重复位置。这进一步要求下一轮把覆盖/token预算和目标分开控制；不据此断言覆盖导致当前质量结果，当前冻结测试不变。
+
+[独立复核](COVERAGE_PROVENANCE_REVIEW.md)确认覆盖数字，并补充执行要求：复用相同实际smoothing/低秩/scale等张量产物，不能只固定超参；匹配带重复权重的训练行和选择/回退预算。目标消融用同一优化器、可行集合、初值和实际正则强度，只切换X/Xq目标；GPTQ与I2的差别另作算法比较。已有两个选择视图不作为独立复验，新的捕获须显式保留逐调用标签。

@@ -5,6 +5,7 @@ row provenance only when the saved runtime hash and constant input shape agree.
 Branch slots are indices, not asserted conditional/unconditional semantics.
 """
 from collections import Counter
+from fractions import Fraction
 import hashlib
 import json
 import math
@@ -52,7 +53,14 @@ def inspect(model, layer, include_i2):
     per_call = min(max(1, math.ceil(meta["tokens"] / calls)), batch * tokens)
     assert source["x"].shape == (calls * per_call, width)
     # This mirrors the saved runtime's row index construction, not its tensors.
-    row_positions = torch.linspace(0, batch * tokens - 1, per_call).long().tolist()
+    row_positions = torch.linspace(0, batch * tokens - 1, per_call,
+                                   dtype=torch.float32).long().tolist()
+    assert per_call > 1
+    rational_positions = [Fraction((batch * tokens - 1) * k, per_call - 1)
+                          for k in range(per_call)]
+    assert row_positions == [int(p) for p in rational_positions]
+    interior_margins = [min(p - math.floor(p), math.ceil(p) - p)
+                        for p in rational_positions[1:-1]]
     spatial = baseline["split"]["spatial"]
     selected_calls = []
     if spatial:
@@ -92,6 +100,14 @@ def inspect(model, layer, include_i2):
                                  "input_shape": list(shapes[0]), "calls": calls, "steps": steps,
                                  "prompt_ids": [r["id"] for r in meta["prompts"]],
                                  "per_call_sampled_rows": per_call,
+                                 "linspace_reconstruction": {
+                                     "cpu_dtype": "float32",
+                                     "capture_default_dtype_recorded": False,
+                                     "capture_dtype_assumption": "ordinary float32 default; not authenticated by capture metadata",
+                                     "integer_positions_match_exact_rationals": True,
+                                     "minimum_interior_distance_to_integer": str(min(interior_margins)),
+                                     "backend_boundary_review": "results/calibration_coverage_independent_review.json",
+                                     "scope": "Current three shapes only; no universal CPU/CUDA equivalence claim"},
                                  "spatial_selected_global_calls": selected_calls,
                                  "spatial_selected_prompt_step": [[i // steps, i % steps] for i in selected_calls]},
               "svd": state_evidence(baseline_path, baseline)}
@@ -111,7 +127,8 @@ def main():
               "records": records,
               "assumptions": ["Prompt-major generation order, exactly saved steps transformer calls per prompt",
                               "Recorded runtime hash matches current inspected capture source",
-                              "Single constant saved input shape; branch slots are positional indices"],
+                              "Single constant saved input shape; branch slots are positional indices",
+                              "Capture linspace assumed ordinary float32 default; original default dtype was not recorded"],
               "limitations": ["No whole-network coverage claim", "No claim that this coverage caused quality differences",
                               "Distinct token sites are correlated, not independent experimental units",
                               "Large activation payload values/content hashes not read or validated",
