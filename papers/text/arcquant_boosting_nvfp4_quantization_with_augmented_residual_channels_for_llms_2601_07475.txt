@@ -1,0 +1,819 @@
+         ARCQuant: Boosting NVFP4 Quantization with Augmented Residual
+                                Channels for LLMs
+
+
+           Haoqian Meng1, Yilun Luo1, Yafei Zhao1, Wenyuan Liu1, Peng Zhang1*, Xindian Ma1
+                        1School of Computer Science and Technology, Tianjin University
+
+
+
+
+
+                          Abstract                     has established itself as a standard optimization
+                                                                   strategy (Xiao et al., 2024; Frantar et al., 2023).
+               The emergence of fine-grained numerical for-
+                                                        While 8-bit quantization and weight-only compres-
+                mats like NVFP4 presents new opportunities
+                                                                sion are widely adopted to reduce memory foot-                    for efficient Large Language Model (LLM) in-
+                   ference. However, it is difficult to adapt exist-        prints (Dettmers et al., 2022; Lin et al., 2024), max-2026
+                  ing Post-Training Quantization (PTQ) strate-       imizing inference throughput requires quantizing
+                   gies to these formats:  rotation-based meth-       both weights and activations to 4 bits (W4A4).Jul           ods compromise fine-grained block isolation;      However,  it remains a formidable challenge to
+4           smoothing techniques struggle with significant       maintain model fidelity under such aggressive com-
+                    4-bit quantization errors; and mixed-precision                                                                   pression. Recently, hardware advancements such
+                 approaches often conflict with hardware con-
+                                                                as the NVIDIA Blackwell architecture have intro-
+                     straints on unified-precision computation. To
+                                                          duced native support for fine-grained Microscaling                  address these challenges, we propose ARC-
+                 Quant, a framework that boosts NVFP4 per-       formats, notably MXFP4 and NVFP4, as shown[cs.LG]          formance via Augmented Residual Channels.        in Figure 1 (Nvidia, 2024; Darvish Rouhani et al.,
+                   Distinct from methods that compromise block       2023; NVIDIA Corporation, 2024).
+                    isolation or hardware uniformity, ARCQuant         Microscaling formats like NVFP4 represent a
+                  maintains a strictly unified NVFP4 format by                                                                       significant advancement in efficient deep learning,
+                augmenting the activation matrix with quan-
+                                                              demonstrating effectiveness in low-precision train-
+                    tized residual channels. This design integrates
+                                                              ing and high-throughput inference (Chmiel et al.,                   the error compensation process directly into
+                   the matrix reduction dimension, enabling the       2025; NVIDIA Corporation, 2024). Their primary
+                 use of standard, highly optimized GEMM       advantage over coarse-grained quantization lies in
+                  kernels with minimal overhead.   Theoreti-       fine-grained block-wise isolation, which prevents
+                   cal analysis confirms that the worst-case er-       high-magnitude outliers from inflating scaling fac-
+                   ror bound of our dual-stage NVFP4 quantiza-        tors across entire tensors. However, it is insufficient
+                   tion is comparable to that of standard 8-bit                                                                    to simply adopt this format for aggressive W4A4
+                 formats such as MXFP8.  Extensive experi-
+                                                                     constraints. Existing PTQ strategies often fail to
+                ments on LLaMA and Qwen models demon-
+                                                                   exploit this structure, necessitating specialized al-arXiv:2601.07475v2              strate that ARCQuant achieves state-of-the-art
+                  accuracy, comparable to full-precision base-       gorithms that optimize quantization error while
+                    lines in perplexity and downstream tasks. Fur-       respecting NVFP4’s unique block-wise properties.
+                  thermore, deployment on RTX 5090 and RTX        Most W4A4 strategies designed for integer for-
+            PRO 6000 GPUs confirms practical benefits,      mats are ill-suited for the specific constraints of
+                  achieving up to 3× speedup over FP16. Our                                                                  fine-grained NVFP4. Global transformations of-
+                code  is available at https://github.com/
+                                                                 ten prove counterproductive for block-wise scal-
+                actypedef/ARCQuant.
+                                                               ing by redistributing outlier magnitudes across di-
+          1  Introduction                               mensions. This propagation inflates local dynamic
+                                                                 ranges, thereby compromising the isolation capa-
+          The deployment  of Large Language Models                                                                            bility inherent to the format. Furthermore, mixed-
+          (LLMs) faces severe constraints in memory band-                                                                 precision strategies such as Atom encounter sig-
+            width and computational latency. To address these                                                                       nificant hardware barriers. The NVFP4 standard
+             bottlenecks, Post-Training Quantization (PTQ)                                                                  requires a block size of 16, creating a structural
+                        * Corresponding author: pzhang@tju.edu.cn            incompatibility with the coarser granularities of
+
+ Figure 1: ARCQuant closes the NVFP4 accuracy gap while preserving high throughput on Blackwell platforms.
+
+
+higher-precision formats.  This discrepancy pre-        cess into standard, unified-precision GEMM
+cludes the use of optimized Tensor Core instruc-          calls, ensuring portability and efficiency. On
+tions, which require unified data paths for high-     RTX 5090 and PRO 6000, we achieve signifi-
+throughput execution.                                   cant improvements in prefill speed and mem-
+  To overcome these algorithmic and hardware bar-        ory efficiency compared to FP16.
+riers, we propose ARCQuant (Augmented Residual
+Channels Quantization). Unlike mixed-precision   2  Related Work
+approaches that violate hardware uniformity, ARC-
+                                                    Post-Training Quantization (PTQ) is pivotal for ef-Quant maintains a strictly unified NVFP4 data path.
+                                                             ficient LLMs. Early work identified activation out-Our method identifies dominant outlier channels
+                                                             liers as the primary low-bit bottleneck (Dettmersand augments the input tensor with their quantized
+                                                           et  al., 2022).  While  initial methods focusedresiduals. This facilitates a dual-stage quantization
+                                          on weight-only quantization (Lin et al., 2024),mechanism: the primary stage captures the high-
+                                                  higher compression demands have shifted focusmagnitude structure, while the augmented stage
+                                                        to activation quantization and fine-grained formatsrecovers the fine-grained residual information. Cru-
+                                                         like NVFP4. We categorize existing strategiescially, this design maps the entire compensation
+                                                      into mixed-precision, transformation-based, andprocess into the extended reduction dimension of
+                                                compensation-based methods.a single matrix multiplication. Consequently, AR-
+CQuant leverages standard and highly optimized
+                                              Mixed-precision Methods.  These approaches
+GEMM kernels to achieve W4A8-level accuracy,
+                                                    mitigate quantization error by retaining sensitive
+while adhering to W4A4 hardware constraints.
+                                                 information in higher precision. Early methods
+  Our contributions are summarized as follows:                                                         like Atom (Zhao et al., 2024) and QUIK (Ashk-
+                                              boos et al., 2023) adopt a selection-based strategy,    • We propose ARCQuant, the first PTQ frame-
+                                               keeping the majority of weights and activations    work optimized for NVFP4 that utilizes aug-
+                                                       in INT4 while preserving a subset of outlier chan-    mented residual channels to bypass mixed-
+                                                     nels in INT8 or FP16. Beyond simple channel     precision hardware constraints.  Extensive
+                                                          selection, decomposition-based approaches such as     experiments on LLaMA and Qwen families
+                                        ResQ (Saxena et al., 2025) and SVDQuant (Li et al.,     demonstrate that ARCQuant consistently out-
+                                               2024) extract outliers into a separate high-precision    performs existing NVFP4 adaptation strate-
+                                               low-rank branch, leaving the residual bulk in 4-     gies,  delivering W4A8-level performance
+                                                                 bit. Recent works have extended mixed-precision     across various model families.
+                                                      to emerging hardware formats. MicroMix (Liu
+    • We provide a rigorous analysis demonstrating    et al., 2025) explores mixing MXFP4 and MXFP8
+     that the worst-case error bound of our dual-   on the NVIDIA Blackwell architecture. Similarly,
+     stage mechanism is comparable to that of stan-  FGMP (Hooper et al., 2025) proposes a strategy
+     dard single-stage MXFP8. This theoretically   combining NVFP4 with FP8; while currently lack-
+     validates our capability to bridge the precision    ing native hardware support, it outlines a viable
+    gap between W4A4 and W4A8.                 direction for future architectural designs.
+
+    • We implement high-performance kernels that   Transformation-based Methods.  These strate-
+   map the complex residual accumulation pro-   gies reshape distributions to suppress outliers.
+
+Figure 2: Activation magnitudes (blue) and quantization errors (red) on Llama 3.1-8B o_proj. ARCQuant isolates
+outlier to effectively suppress errors via residual compensation, whereas Hadamard spreads outlier magnitudes.
+
+
+SmoothQuant (Xiao et al., 2024) migrates quan-
+tization difficulty to weights, proving effective
+for INT8.   For 4-bit scenarios, methods like
+QUIP (Tseng et al., 2024), QuaRot (Ashkboos
+et al., 2024), and FlatQuant (Sun et al., 2025)
+employ randomized rotations or learnable affine
+transformations to flatten activation distributions.
+However, the effectiveness of such global trans-
+formations on fine-grained formats is contested.
+Recent studies like BRQ (Shao et al., 2025) indi-
+cate that these operations may disrupt local block
+                                                      Figure 3: o_proj in Llama 3.1-8B, ARCQuant consis-
+statistics—a critical limitation for NVFP4 that we                                                              tently suppressed MSE on NVFP4 across all layers.
+further analyze in Section 3.
+
+Compensation-based Methods.   Strategies such    scaling factor sX are calculated as:
+as GPTQ (Frantar et al., 2023) and APTQ (Guan
+                                         Xet al., 2024) minimize reconstruction error by utiliz-                                       QX = round            ,
+ing Hessian-based optimization to adjust quantized                         sX                                                                                                        (1)
+weights. While highly effective for static param-                    max(|X|)
+                                                  sX =                 .
+eter compression, these methods do not address                           qmax
+the dynamic, runtime compensation of activation
+                                         The  dequantized  approximation  is  given by
+quantization errors that ARCQuant targets.
+                                   Q(X) = sX · QX. Our objective is to minimize
+                                                     the reconstruction error ∥Y −Q(X)Q(W)⊤∥F .3  Methodology
+                                                 Block-scaled Quantization.  NVIDIA Blackwell
+3.1  Preliminary and Motivation
+                                                      architecture introduces hardware acceleration for
+Problem Definition.  We consider the linear layer    block-scaled formats. Unlike per-tensor methods,
+computation Y = XW ⊤. Following the notation    quantization is performed on small groups. Specif-
+in QServe (Lin et al., 2025), we denote the config-    ically, MXFP4 (g = 32) comprises 32 E2M1 ele-
+uration with x-bit weights and y-bit activations as   ments sharing one E8M0 scaling factor, whereas
+WxAy. ARCQuant specifically targets the W4A4   NVFP4 (g = 16) uses 16 E2M1 elements with a
+setting. Let g denote the quantization group size    shared E4M3 scale (details in Appendix A). Due
+and qmax be the maximum representable value. For    to the limited dynamic range of E4M3, NVFP4
+each group, the low-bit representation QX and the    requires a secondary per-tensor scaling factor. This
+
+   Figure 4: ARCQuant fuses main and residual computations by mapping them into the extended dimension.
+
+
+fine-grained approach isolates outliers within spe-   Motivation.  These limitations present a critical
+cific blocks, preventing maximum values in outlier   dilemma: Global rotations propagate outlier magni-
+channels from inflating the scaling factors of adja-    tudes, while mixed-precision formats violate hard-
+cent low-magnitude elements. ARCQuant is specif-   ware uniformity. This raises the question: How can
+ically designed to leverage this isolation property to   we mitigate outlier errors in fine-grained NVFP4
+mitigate quantization errors arising from activation    without these drawbacks? To this end, we propose
+outlier channels.                             ARCQuant. Instead of transforming input values or
+                                              mixing data formats, ARCQuant augments the lin-
+Limitations  of Global  Rotations.  Rotation                                                      ear layer with residual channels of identical W4A4
+strategies typically aim to suppress outliers by                                                      precision. This design allows targeted error com-
+flattening the magnitude distribution across chan-                                                    pensation via the standard NVFP4 GEMM kernels,
+nels.  While this reduces the global row-wise                                                       effectively achieving high-fidelity reconstruction
+maximum, we observe it is detrimental for fine-                                                while strictly adhering to hardware constraints.
+grained NVFP4. As shown in Figures 2 and 3, the
+Hadamard transform involves a linear combination
+that propagates the high magnitude of outlier chan-   3.2  Augmented Residual Channels Strategy
+nels into all dimensions. While the global peak
+                                              Adaptive Outlier Identification.  We aim to max-decreases, this operation significantly increases the
+                                                  imize reconstruction accuracy with minimal cost bylocal dynamic range of previously low-magnitude
+                                                       identifying channels that strictly require compensa-blocks. This effect negates the isolation benefit of
+                                                           tion. Utilizing calibration data, we pre-determinefine-grained scaling. In contrast, ARCQuant iso-
+                                                  both the channel reordering indices and the numberlates outlier channels via reordering, performing
+                                                   of outlier channels S. We first reorder channelstargeted compensation while preserving the origi-
+                                              based on their absolute maximums, adopting thenal numerical values of the remaining elements.
+                                                     sorting strategy from Atom (Zhao et al., 2024).
+Hardware  Constraints on  Mixed-Precision.  We then determine the layer-wise maximum M,
+Conventional mixed-precision strategies like Atom   which defines the dynamic range of a per-tensor
+protect sensitive channels using higher precision   FP8 (E5M2) reference. We set the selection thresh-
+formats such as INT8 or FP16. However, this ap-   old τ = 2−3M. This reflects the 3-bit difference
+proach is inefficient for Blackwell NVFP4 accel-    in exponent width between the reference E5M2 (5
+eration. While NVFP4 operates with a group size    bits) and the target E2M1 (2 bits). Values below
+of g = 16, standard higher-precision formats like    this threshold (|x| ≤τ) fall into the lower range
+MXFP6 and MXFP8 are designed for g = 32. Cru-   of the FP8 format. In this range, the precision of
+cially, current Tensor Core instructions do not sup-  NVFP4 is comparable to the baseline, making ad-
+port efficient Matrix Multiply-Accumulate (MMA)    ditional compensation unnecessary. Therefore, we
+operations on operands with heterogeneous group    focus solely on the top-S reordered channels ex-
+sizes. Mixing granularities precludes the use of   ceeding this boundary, where the precision gap is
+these hardware-accelerated pipelines, necessitating    significant due to the limited dynamic range. De-
+complex kernel logic for memory alignment and    tailed statistics on the layer-wise assignment of S
+significantly degrading inference throughput.       on different models are shown in Figure 7.
+
+                                                    reordering to minimize latency, and output data in
+                                                    the exact Interleaved Channel Layout (detailed in
+                                            Appendix D) for the subsequent GEMM.
+                                            The output of this fused kernel is an augmented
+                                                    tensor strictly adhering to the NVFP4 format. As
+                                                  matrix multiplication dominates the computational
+                                                        load, this allows us to leverage standard, optimized
+                                 CUTLASS GEMM kernels without modification,
+                                                   as shown in Figures 4 and 5. This design ensures
+                                                 hardware-native efficiency and simplifies deploy-
+                                               ment. Mechanically, the GEMM operates on the
+Figure 5: ARCQuant on a Transformers block in LLM.    extended reduction dimension (Kin+S). Due to the
+                                                         linearity of the accumulation, it seamlessly sums
+                                                    the primary computation (first Kin channels) andOnline Activation Quantization.  We process X
+                                                     the residual corrections (final S channels) directlyvia: (1) Reordering and Primary Quantization. X
+                                                        into the high-precision output accumulator.is reordered, followed by block-wise quantization
+QX = round(X/sX). (2) Residual Compensation.                                                    3.4  Error Bound Analysis
+We isolate outliers Xo, compute residuals Ro =
+                                           Our analysis confirms that, for compensated outlierXo −sXo · QXo, and quantize them into QRo. (3)
+                                                   channels, the dual-stage mechanism matches theAugmentation. We concatenate along dimension
+                                                   worst-case error bounds of standard MXFP8.K as QXaug = [QX  | QRo] with combined scales
+sXaug = [sX | sRo].                                 Preliminaries.  Let M be the dynamic range. The
+                                                  worst-case quantization error is bounded by |e| ≤Offline  Weight  Quantization.  Weights  are
+                                                 sϵ = αMϵ, where α = s/M ≥1 is the scalealigned offline via: (1) Reordering. W is reordered
+                                                alignment overhead and ϵ is the precision limit.to match X and quantized into QW . (2) Augmenta-
+                                                        Specifically, we consider NVFP4 (E2M1, ϵ4 =tion. Instead of computing residuals, we duplicate
+                                                2−2, scale E4M3) and MXFP8 (E4M3, ϵ8 = 2−4,the quantized outlier weights QWo. We construct
+                                                     scale E8M0). Since ϵ24 = ϵ8, a dual-stage NVFP4QWaug = [QW  | QWo], ensuring the GEMM effec-
+                                           mechanism theoretically bridges the precision gap,tively computes the correction term RoQ(Wo)⊤.
+                                              matching the resolution of standard MXFP8.
+Unified GEMM Execution.  The original matrix
+                                               Derivation of Error Bounds.  For MXFP8, themultiplication (N, Kin, M) is transformed into an
+                                  E8M0 scale (powers of 2) implies an alignmentaugmented operation (N, Kin + S, M). The math-
+                                                        factor αmx ∈[1, 2). The worst-case bound is:ematical equivalence is derived as follows:
+
+    Y ≈Q(X)Q(W)⊤+ Q(Ro)Q(Wo)⊤               Bmx = αmxMϵ8 < 2Mϵ8.         (3)
+                                                 (2)
+    = sXaug · QXaug(sWaug · QWaug)⊤.             For ARCQuant, we use a two-stage process on
+                                                          outliers:  (1) quantize x with scale s1 = α1M.By constructing QXaug and QWaug in the same pre-
+                                         The residual is bounded by ∥r∥∞≤α1Mϵ4. (2)cision, the compensation is seamlessly integrated
+                                                   then quantize the residual with scale s2 = α2∥r∥∞.into a single GEMM call.
+                                                      Substituting ϵ24 = ϵ8, the bound becomes:
+3.3  ARCQuant Kernel Design
+                                                                              |earc| ≤s2ϵ4 ≤(α2α1Mϵ4)ϵ4
+While compensation-based weight quantization in-                                                    (4)
+                                    = (α1α2)Mϵ8 = Barc.curs one-time offline costs, ARCQuant requires dy-
+namic, online residual calculation. Achieving this
+efficiently poses significant challenges for CUDA   Comparison. We assess theoretical parity by
+kernel design. To address this, we implement a   comparing  alignment  factors:  MXFP8  uses
+Fused Quantization Kernel that integrates Channel   exponent-only E8M0 scales (sup αmx =  2),
+Reordering, RMSNorm, Primary Quantization, and   whereas NVFP4 employs mantissa-coded E4M3
+Residual Quantization into a single operation. We    scales (2−3  step  size)  yielding sup α1α2 =
+utilize coalesced memory access patterns during   1.1252 ≈1.266. Since 1.266 < 2, ARCQuant
+
+Table 1: Zero-shot, few-shot accuracy and perplexity. Bold indicates the best performance among the compared
+W4A4 methods.
+
+                              Zero-shot Accuracy (↑)           PPL (↓)  MMLU (↑)
+  Method       Arc-C   Hella  Lamba  PIQA  Wino  Average  WikiText2     5-shot
+
+                                Llama 3.1-8B
+
+   FP16           53.41   78.91   75.28   81.34   73.88    72.56       6.24        65.15
+  W4A8 + RTN   50.51   77.62   73.16   79.82   71.82    70.59       7.07        61.08
+
+   FlatQuant       51.54   76.56   73.32   79.16   71.98    70.51       6.95        61.33
+   MicroMix      48.38   76.04   72.15   79.27   70.56    69.28       7.35        60.17
+  Atom          47.53   74.22   69.45   78.02   69.46    67.74       7.52        59.27
+  ARCQuant     52.22   77.22   72.79   79.16   73.09    70.90       6.87        62.61
+
+                                   Qwen2.5-7B
+
+   FP16           51.28   78.98   71.63   79.71   73.24    70.97       6.85        74.16
+  W4A8 + RTN   51.19   77.30   67.22   79.71   70.32    69.15       7.44        71.88
+
+   FlatQuant       50.00   76.59   68.81   79.43   71.03    69.17       7.88        71.95
+   MicroMix      51.28   76.45   69.30   79.49   68.82    69.07       7.69        70.99
+  Atom          48.38   74.63   68.62   77.64   68.59    67.57       8.96        68.17
+  ARCQuant     51.79   77.88   70.68   79.05   71.98    70.28       7.28        72.84
+
+                                  Qwen2.5-32B
+
+   FP16           55.89   84.17   76.17   82.43   75.45    74.82       5.02        83.26
+  W4A8 + RTN   57.94   83.10   74.79   82.43   76.72    75.00       5.41        82.57
+
+   FlatQuant       56.23   82.79   75.41   81.50   74.19    74.02       5.74        81.52
+   MicroMix      56.57   82.92   73.04   82.10   73.56    73.64       5.69        81.75
+  Atom          54.78   82.38   75.92   81.45   73.48    73.60       5.83        79.54
+  ARCQuant     56.57   83.36   76.05   82.64   75.37    74.80       5.38        82.61
+
+
+achieves a worst-case error bound competitive with   GSM8K, CMATH (Chen et al., 2021; Austin et al.,
+MXFP8, confirming that the dual-stage mechanism   2021; Cobbe et al., 2021; Wei et al., 2023). (See
+effectively restores high-fidelity representation for   Appendix B for details).
+sensitive channels within strict W4A4 constraints.
+
+                                                   Baselines.  To ensure a comprehensive and fair
+4  Experiments                                                      evaluation, we benchmark ARCQuant against the
+                                        FP16 baseline and a diverse set of state-of-the-art
+4.1  Experimental Setup
+                                                   quantization methods using their official config-
+Models and Datasets. We evaluate ARCQuant    urations. Most baselines in our comparison op-
+on a diverse set of models, including Llama 3.1-    erate in W4A4.  In particular, we establish per-
+8B (Grattafiori et  al., 2024) and the Qwen2.5   formance lower bounds using Round-To-Nearest
+family (7B, 32B, Coder-7B-Instruct, Math-7B-   (RTN) applied across NVFP4, MXFP4, and INT4
+Instruct) (Qwen et al., 2025). The metrics include:    formats. We also include a higher-precision W4A8
+(1) PPL on WikiText2 (Merity et al., 2016); (2) Rea-   reference implemented with MXFP4 weights and
+soning: 5-shot MMLU (Hendrycks et al., 2021) and  MXFP8 activations. Beyond these fixed-precision
+avg. 0-shot on ARC-C, HellaSwag, PIQA, Wino-    baselines, we further evaluate MicroMix (Liu et al.,
+grande, Lambada (Clark et al., 2018; Zellers et al.,   2025) as a mixed-precision microscaling method,
+2019; Lourie et al., 2021; Sakaguchi et al., 2019;   which adopts MXFP4 weights and channel-wise
+Paperno et al., 2016), using lm-eval (Gao et al.,  MXFP4/MXFP8 activations. For advanced PTQ
+2024); and (3) Domain Tasks: HumanEval, MBPP,   frameworks, we evaluate FlatQuant (Sun et al.,
+
+Table 2: Zero-shot, few-shot accuracy and perplexity. Bold indicates the best performance among the NVFP4
+methods.
+
+                                Zero-shot Accuracy (↑)           PPL (↓)  MMLU (↑)
+ Method          Arc-C   Hella  Lamba  PIQA  Wino  Average  WikiText2     5-shot
+
+                                Llama 3.1-8B
+
+ NVFP4 + RTN     50.26   77.56   73.84   78.67   71.90    70.45       6.95        61.64
+ NVFP4 + Smooth   50.34   77.51   73.32   79.22   71.59    70.40       6.92        61.76
+ NVFP4 + QuaRot   51.37   77.40   72.64   79.00   70.48    70.18       6.99        61.73
+ ARCQuant        52.22   77.22   72.79   79.16   73.09    70.90       6.87        62.61
+
+                                   Qwen2.5-7B
+
+ NVFP4 + RTN     51.19   77.55   70.37   78.73   69.30    69.43       7.29        72.06
+ NVFP4 + Smooth   51.62   77.56   70.70   79.05   69.85    69.76       7.29        72.33
+ NVFP4 + QuaRot   50.00   77.52   70.56   79.22   70.01    69.46       7.30        72.33
+ ARCQuant        51.79   77.88   70.68   79.05   71.98    70.28       7.28        72.84
+
+
+Table 3: Code generation performance on Qwen2.5-   ing Atom and FlatQuant. Notably, on Llama 3.1-
+Coder-7B-Instruct. We report pass@1 accuracy on Hu-                                    8B and Qwen2.5-7B, ARCQuant surpasses the
+manEval, HumanEval+ (HE+), Mbpp, and Mbpp+.
+                                 W4A8 RTN baseline in both perplexity and MMLU
+                                                        scores, effectively closing the gap to full precision.
+              Qwen2.5-Coder-7B-Instruct
+                                                For instance, on Qwen2.5-7B, our method reduces
+  Method    HE  HE+ Mbpp  Mbpp+       perplexity by 1.68 points compared to Atom. On
+                                                      the larger Qwen2.5-32B, ARCQuant demonstrates  FP16        84.1  79.9   80.4     67.2
+                                                        near-lossless compression, matching the FP16 base-
+  Atom        80.5  76.2   74.5     63.2          line within a negligible margin.
+  ARCQuant  86.0  79.3   79.9     68.3
+                                              Quantization Strategies on NVFP4.  We evalu-
+                                                      ate four strategies: RTN, SmoothQuant, QuaRot,
+2025) and Atom (Zhao et al., 2024) using their   and ARCQuant. Table 2 shows that conventional
+original configurations, as their complex learning   PTQ methods yield diminishing returns on NVFP4.
+strategies and customized CUDA kernels are struc-   Notably, QuaRot (Hadamard transform) results
+turally incompatible with NVFP4. Additionally,    in performance regression compared to RTN on
+we adapt SmoothQuant (Xiao et al., 2024) and   Llama 3.1-8B, which confirms our motivation (Fig-
+QuaRot (Ashkboos et al., 2024) to the NVFP4 for-   ure 2) that rotation disrupts the isolation benefits
+mat to assess their viability in fine-grained block-   of fine-grained blocking. Similarly, SmoothQuant
+wise quantization. Detailed implementation set-    offers marginal gains due to the limited capacity of
+tings for all baselines are provided in Appendix C.    4-bit weights. In contrast, ARCQuant consistently
+                                                  achieves the best results in all metrics, effectively
+Hardware. We conduct efficiency evaluations    suppressing outlier errors in the activation matrices.
+on NVIDIA RTX 5090 and RTX PRO 6000 GPUs,
+measuring both kernel-level latency and end-to-end    4.3  Efficiency and Speed
+inference throughput. Detailed statistics regarding    Efficiency Analysis. We analyze the computa-
+post-quantization memory footprint and quantiza-    tional overhead of ARCQuant through both kernel-
+tion latency are provided in Appendix B.             level benchmarks and end-to-end latency profil-
+                                                       ing. Figure 8(a) shows that the GEMM latency
+4.2  Main Results                                                      exhibits a strictly linear correlation with the num-
+Accuracy Comparison.  Table 1 reports the per-   ber of augmented channels S. Crucially, the inset
+formance across Llama 3.1 and Qwen2.5 families.   highlights that within the typical operating range
+ARCQuant consistently achieves the best results   (S ≤512), ARCQuant incurs only marginal over-
+among W4A4 methods, significantly outperform-   head over NVFP4 baseline, while maintaining a sig-
+
+     Figure 6: Prefill efficiency for various models with 2048 sequence length on RTX 5090 and PRO 6000.
+
+
+                                                       Table 4: End-to-end generation throughput in vLLM on
+                                              Qwen2.5-7B using an RTX 5090 (batch size 8, genera-
+                                                             tion length 128).
+
+                                                     SeqLen 1024   SeqLen 2048
+
+                                        Method      Total  Decode  Total  Decode
+
+                                          FP16       10756  1195  10203   600
+Figure 7: Outlier channels S across Qwen2.5-7B layers.    FP8        16699  1855  16857   992
+                                    ARCQuant 21077  2342  21237  1249
+
+
+
+                                                provided in Appendix B. Figure 6 confirms sub-
+                                                           stantial gains over FP16: Qwen2.5-7B achieves
+                                          2.0×–2.5× speedup (PRO 6000) and Llama 3.1-
+                                      8B reaches 3.5× (RTX 5090), while memory usage
+                                                 drops by 1.5×–2.8×. Crucially, residual overhead
+                                                                is marginal: compared to uncompensated NVFP4,
+                                                     latency increases by only 3%–9%.
+
+
+Figure 8: Efficiency Benchmarks. (a) Kernel latency vs.   Generation Throughput in vLLM.  Since de-
+channel count S. The inset (S ≤512) confirms ARC-                                                coding throughput is a critical bottleneck in practi-
+Quant is significantly faster than W4A8. (b) Qwen2.5-
+                                                       cal LLM serving, we further integrate ARCQuant
+7B prefill breakdown showing 4.9% total overhead. *in-
+                                                         into the vLLM engine and evaluate end-to-end gen-cludes Reorder, RMSNorm, and Residual Quantize.
+                                                       eration performance on Qwen2.5-7B. As shown in
+                                                 Table 4, we measure both total throughput and de-
+nificant speed advantage over W4A8 and MXFP8    coding throughput on an RTX 5090 with batch size
+alternatives. This efficiency is further validated in   8 and generation length 128. ARCQuant consis-
+the end-to-end breakdown on Qwen2.5-7B (Fig-    tently achieves the best performance across differ-
+ure 8(b)), where ARCQuant results in a modest    ent context lengths. At sequence length 1024, AR-
+4.9% total latency increase. Notably, the specific   CQuant reaches 21077.0 total tokens/s and 2341.9
+cost of our Fused Quantization Kernel remains min-   decode tokens/s, corresponding to a 1.96× decod-
+imal, confirming that our design effectively maps    ing speedup over FP16. At sequence length 2048, it
+the complexity of residual compensation into effi-   achieves 21236.6 total tokens/s and 1249.2 decode
+cient, unified-precision GEMM operations.           tokens/s, yielding a 2.08× decoding speedup over
+                                             FP16. In both settings, ARCQuant also substan-
+End-to-End Inference Performance.  We eval-    tially outperforms the FP8 reference, demonstrat-
+uate prefill latency and memory on NVIDIA RTX    ing that its efficiency advantages extend beyond
+PRO 6000 and RTX 5090. Detailed experimen-    prefill and remain effective in decoding generation
+tal results across varying sequence lengths are    scenarios.
+
+4.4  Ablation Studies                      5  Conclusion
+
+Generalizability.  Although tailored for the fine-   In this paper, we presented ARCQuant, a frame-
+grained NVFP4 format, ARCQuant demonstrates   work designed to bridge the gap between fine-
+robust extensibility to INT4 and MXFP4 formats.   grained NVFP4 quantization and the outlier-heavy
+On Llama 3.1-8B, our method consistently outper-   nature of LLM activations. Unlike rotation-based
+forms RTN baselines across all metrics as detailed    or mixed-precision approaches that compromise
+in Appendix B. Notably, ARCQuant reduces INT4    block isolation or hardware uniformity, ARCQuant
+perplexity by 0.89 and improves zero-shot accuracy    resolves the outlier challenge through an aug-
+by 2.12%. These gains indicate that while the dual-   mented residual channel strategy. Our theoretical
+stage mechanism achieves optimal synergy with    analysis confirms that this dual-stage mechanism
+NVFP4, the underlying residual compensation prin-   achieves a worst-case error bound comparable to
+ciple remains effective in enhancing representation    standard MXFP8. We translated this theoretical
+fidelity across various low-bit formats.              advantage into practical speedups via custom fused
+                                                      kernels, which enable dynamic residual compen-
+                                                     sation with minimal overhead.  Crucially, ARC-
+Calibration Robustness.  We evaluate the sensi-   Quant secures these accuracy gains while maintain-
+tivity of ARCQuant to calibration data distributions    ing strict compatibility with unified-precision hard-
+in two scenarios. First, using standard text-domain   ware. As architectures evolve toward lower preci-
+calibration (WikiText2) for Qwen2.5-Coder-7B-    sions, our principle of "trading minimal compute
+Instruct, we observe robust transfer to coding tasks   dimensions for higher fidelity" offers a scalable,
+(HumanEval, MBPP, and their extended versions),   hardware-friendly pathway for efficient LLM infer-
+where ARCQuant retains over 99% of FP16 accu-   ence. Future work will extend this methodology to
+racy and significantly outperforms Atom (Table 3).   sub-4-bit formats and larger-scale architectures.
+Second, varying the calibration source (WikiText2,
+C4, HumanEval) (Merity et al., 2016; Raffel et al.,   Limitations
+2019; Chen et al., 2021) on Llama 3.1-8B results
+in marginal performance fluctuations (< 0.03 in   While ARCQuant offers a hardware-efficient path-
+PPL and < 0.03% in zero-shot accuracy) (see Ap-  way for NVFP4 inference, we identify the follow-
+pendix B). These results indicate that the outlier    ing limitations to be addressed in future work:
+structures targeted by ARCQuant are stable, render-
+ing the method robust to calibration data selection.   Integration with Advanced Weight Quantiza-
+                                                       tion.  Our current framework focuses primarily
+                                          on resolving the activation outlier challenge, uti-
+Scalability Across Model Sizes and Architec-    lizing a standard Round-to-Nearest (RTN) strategy
+tures.  We further evaluate ARCQuant on larger-    for weights. While effective, ARCQuant is theo-
+scale and structurally different models to verify    retically compatible with advanced compensation-
+its applicability beyond standard dense 7B/8B set-   based weight quantization algorithms (e.g., GPTQ
+tings. On Llama 3.1-70B, ARCQuant consistently    or AWQ). Integrating these methods could further
+improves over the NVFP4+RTN baseline across   enhance model fidelity, particularly for scenarios
+all reported metrics, with gains of 0.65 in average    requiring sub-4-bit weight compression.
+zero-shot accuracy, 0.23 lower WikiText2 perplex-
+ity, and 0.50 higher MMLU, while maintaining a   Hardware Dependency.  ARCQuant is explic-
+competitive margin to the FP16 baseline. We also     itly co-designed with the NVIDIA Blackwell ar-
+validate ARCQuant on the MoE model Mixtral    chitecture to leverage its unified-precision Tensor
+8x7B-Instruct, where it again achieves consistent   Core instructions. While our algorithmic contribu-
+improvements over NVFP4+RTN, remaining close    tions are general, the practical throughput benefits
+to FP16 performance. Detailed results are provided    are contingent on hardware native support for the
+in Appendix B. These results indicate that ARC-  NVFP4 format. On legacy architectures lacking
+Quant remains effective not only when scaling to    block-scaled acceleration, the method serves pri-
+substantially larger dense models, but also when    marily as a simulation of future performance rather
+applied to sparse MoE architectures.                than an immediate deployment solution.
+
+Dependence on Offline Calibration.  The chan-   Karl Cobbe, Vineet Kosaraju, Mohammad Bavarian,
+nel reordering indices and the outlier count S in     Mark Chen, Heewoo Jun, Lukasz Kaiser, Matthias
+                                                             Plappert, Jerry Tworek, Jacob Hilton, ReiichiroARCQuant are determined offline based on calibra-
+                                                   Nakano, Christopher Hesse, and John Schulman.
+tion data. Although our experiments demonstrate      2021. Training verifiers to solve math word prob-
+strong robustness across different calibration sets,      lems. arXiv preprint arXiv:2110.14168.
+this static approach inherently assumes that the
+                                                        Bita Darvish Rouhani, Ritchie Zhao, Ankit More,
+distribution of outlier channels remains relatively     Mathew Hall, Alireza Khodamoradi, Summer Deng,
+consistent during inference. While this trade-off     Dhruv Choudhary, Marius Cornea, Eric Dellinger,
+is necessary to avoid the high latency of runtime       Kristof Denolf, Stosic Dusan, Venmugil Elango,
+                                                      Maximilian Golub, Alexander Heinecke, Phil James-permutation search, it may theoretically limit adapt-
+                                                    Roxby, Dharmesh Jani, Gaurav Kolhe, Martin Lang-
+ability to extreme out-of-distribution inputs com-                                                 hammer, Ada Li, and 14 others. 2023. Microscal-
+pared to fully dynamic (albeit slower) strategies.        ing data formats for deep learning.    Preprint,
+                                                        arXiv:2310.10537.
+Acknowledgments
+                                           Tim Dettmers, Mike Lewis, Younes Belkada, and
+                                               Luke Zettlemoyer. 2022.  Llm.int8(): 8-bit matrixThis work is supported in part by the National
+                                                             multiplication for transformers at scale.  Preprint,
+Natural Science Foundation of China (Grant No.                                                        arXiv:2208.07339.
+62550068 and No. 62276188), and the Emerging
+                                                          Elias Frantar, Saleh Ashkboos, Torsten Hoefler, andFrontiers Cultivation Program of Tianjin University
+                                            Dan Alistarh. 2023. Gptq: Accurate post-training
+Interdisciplinary Center.                                                            quantization for generative pre-trained transformers.
+                                                              Preprint, arXiv:2210.17323.
+
+References                                  Leo Gao, Jonathan Tow, Baber Abbasi, Stella Bider-
+                                                 man, Sid Black, Anthony DiPofi, Charles Foster,
+Saleh Ashkboos, Ilia Markov, Elias Frantar, Tingxuan      Laurence Golding, Jeffrey Hsu, Alain Le Noac’h,
+  Zhong, Xincheng Wang, Jie Ren, Torsten Hoefler,     Haonan Li, Kyle McDonell, Niklas Muennighoff,
+  and Dan Alistarh. 2023. Quik: Towards end-to-end      Chris Ociepa, Jason Phang, Laria Reynolds, Hailey
+   4-bit inference on generative large language models.      Schoelkopf, Aviya Skowron, Lintang Sutawika, and
+   arXiv preprint arXiv:2310.09259.                    5 others. 2024. The language model evaluation har-
+                                                               ness.
+Saleh Ashkboos, Amirkeivan Mohtashami, Maximil-
+   ian L. Croci, Bo Li, Pashmina Cameron, Martin Jaggi,   Aaron Grattafiori, Abhimanyu Dubey, Abhinav Jauhri,
+  Dan Alistarh, Torsten Hoefler, and James Hensman.     Abhinav Pandey, Abhishek Kadian, Ahmad Al-
+   2024. Quarot: Outlier-free 4-bit inference in rotated      Dahle, Aiesha Letman, and et al. Akhil Mathur.
+  LLMs. In The Thirty-eighth Annual Conference on      2024.  The llama 3 herd of models.   Preprint,
+  Neural Information Processing Systems.                 arXiv:2407.21783.
+
+                                                        Ziyi Guan, Hantao Huang, Yupeng Su, Hong Huang,Jacob Austin, Augustus Odena, Maxwell Nye, Maarten
+                                                  Ngai Wong, and Hao Yu. 2024. Aptq: Attention-  Bosma, Henryk Michalewski, David Dohan, Ellen
+                                                     aware post-training mixed-precision quantization for   Jiang, Carrie Cai, Michael Terry, Quoc Le, and
+                                                             large language models. In Proceedings of the 61st   Charles Sutton. 2021. Program synthesis with large
+                                           ACM/IEEE Design Automation Conference, pages   language models. Preprint, arXiv:2108.07732.
+                                                        1–6.
+Mark Chen, Jerry Tworek, Heewoo Jun, Qiming Yuan,                                          Dan Hendrycks, Collin Burns, Steven Basart, Andy
+  Henrique Ponde de Oliveira Pinto, Jared Kaplan,                                                     Zou, Mantas Mazeika, Dawn Song, and Jacob Stein-
+   Harri Edwards, Yuri Burda, Nicholas Joseph, Greg                                                                hardt. 2021. Measuring massive multitask language
+  Brockman, Alex Ray, Raul Puri, Gretchen Krueger,                                                            understanding. Proceedings of the International Con-
+  Michael Petrov, Heidy Khlaaf, Girish Sastry, Pamela                                                            ference on Learning Representations (ICLR).
+  Mishkin, Brooke Chan, Scott Gray, and 39 others.
+  2021. Evaluating large language models trained on   Coleman Hooper, Charbel Sakr, Ben Keller, Rang-
+   code. arXiv preprint arXiv:2107.03374.                  harajan Venkatesan, Kurt Keutzer, Sophia Shao,
+                                                  and Brucek Khailany. 2025. Fgmp: Fine-grained
+Brian Chmiel, Maxim Fishman, Ron Banner, and Daniel      mixed-precision weight and activation quantization
+   Soudry. 2025.  Fp4 all the way: Fully quantized       for hardware-accelerated llm inference.  Preprint,
+   training of llms. arXiv preprint arXiv:2505.19115.       arXiv:2504.14152.
+
+Peter Clark, Isaac Cowhey, Oren Etzioni, Tushar Khot,   Muyang Li, Yujun Lin, Zhekai Zhang, Tianle Cai, Xiuyu
+  Ashish Sabharwal, Carissa Schoenick, and Oyvind       Li, Junxian Guo, Enze Xie, Chenlin Meng, Jun-Yan
+   Tafjord. 2018.  Think you have solved question      Zhu, and Song Han. 2024.  Svdquant: Absorbing
+  answering?  try arc, the ai2 reasoning challenge.       outliers by low-rank components for 4-bit diffusion
+   arXiv:1803.05457v1.                                  models. arXiv preprint arXiv:2411.05007.
+
+Ji Lin, Jiaming Tang, Haotian Tang, Shang Yang, Wei-   Utkarsh Saxena, Sayeh Sharify, Kaushik Roy, and Xin
+  Ming Chen, Wei-Chen Wang, Guangxuan Xiao,     Wang. 2025. Resq: Mixed-precision quantization
+  Xingyu Dang, Chuang Gan, and Song Han. 2024.      of large language models with low-rank residuals.
+  Awq: Activation-aware weight quantization for llm       Preprint, arXiv:2412.14363.
+  compression and acceleration. In MLSys.
+                                                     Yuantian Shao, Peisong Wang, Yuanteng Chen, Chang
+Yujun Lin, Haotian Tang, Shang Yang, Zhekai Zhang,     Xu, Zhihui Wei, and Jian Cheng. 2025. Block rota-
+  Guangxuan Xiao, Chuang Gan, and Song Han.       tion is all you need for mxfp4 quantization. arXiv
+  2025.   Qserve: W4a8kv4 quantization and sys-       preprint arXiv:2511.04214.
+  tem co-design for efficient llm serving.  Preprint,
+                                             Yuxuan Sun, Ruikang Liu, Haoli Bai, Han Bao, Kang  arXiv:2405.04532.
+                                                     Zhao, Yuening Li, Jiaxin Hu, Xianzhi Yu, Lu Hou,
+                                             Chun Yuan, Xin Jiang, Wulong Liu, and Jun Yao.Wenyuan Liu, Haoqian Meng, Yilun Luo, Peng Zhang,
+                                                      2025.  Flatquant: Flatness matters for LLM quan-  and Xindian Ma. 2025.   Micromix:   Efficient
+                                                                   tization. In Forty-second International Conference   mixed-precision quantization with microscaling for-
+                                                on Machine Learning, ICML 2025, Vancouver, BC,  mats for large language models.  arXiv preprint
+                                                  Canada, July 13-19, 2025, Proceedings of Machine  arXiv:2508.02343.
+                                                       Learning Research. PMLR / OpenReview.net.
+
+Nicholas Lourie, Ronan Le Bras, Chandra Bhagavat-                                                      Albert Tseng, Jerry Chee, Qingyao Sun, Volodymyr
+   ula, and Yejin Choi. 2021. Unicorn on rainbow: A                                                       Kuleshov, and Christopher De Sa. 2024. QuIP$\#$:
+   universal commonsense reasoning model on a new                                                Even better LLM quantization with hadamard inco-
+   multitask benchmark. Preprint, arXiv:2103.13009.                                                        herence and lattice codebooks. In Forty-first Interna-
+                                                                tional Conference on Machine Learning.
+Stephen Merity, Caiming Xiong, James Bradbury, and
+  Richard Socher. 2016. Pointer sentinel mixture mod-   Tianwen Wei, Jian Luan, Wei Liu, Shuang Dong, and
+   els. CoRR, abs/1609.07843.                          Bin Wang. 2023. Cmath: Can your language model
+                                                         pass chinese elementary school math test? Preprint,
+Nvidia. 2024. Nvidia blackwell architecture technical      arXiv:2306.16636.
+   brief.
+                                             Guangxuan Xiao, Ji Lin, Mickael Seznec, Hao Wu,
+NVIDIA Corporation. 2024. cuDNN Frontend API       Julien Demouth, and Song Han. 2024. Smoothquant:
+   v1.14.0: Block-Scaling Operation. https://docs.     Accurate and efficient post-training quantization for
+  nvidia.com/deeplearning/cudnn/frontend/          large language models. Preprint, arXiv:2211.10438.
+  v1.14.0/operations/BlockScaling.html.  Ac-
+   cessed: 2025-09-16.                         Rowan Zellers, Ari Holtzman, Yonatan Bisk, Ali
+                                                           Farhadi, and Yejin Choi. 2019. Hellaswag: Can a
+Denis Paperno, Germán Kruszewski, Angeliki Lazari-     machine really finish your sentence? arXiv preprint
+  dou, Ngoc Quan Pham, Raffaella Bernardi, Sandro      arXiv:1905.07830.
+   Pezzelle, Marco Baroni, Gemma Boleda, and Raquel
+                                                     Yilong Zhao, Chien-Yu Lin, Kan Zhu, Zihao Ye, Lequn  Fernandez. 2016. The LAMBADA dataset: Word
+                                                     Chen, Size Zheng, Luis Ceze, Arvind Krishnamurthy,   prediction requiring a broad discourse context. In
+                                                        Tianqi Chen, and Baris Kasikci. 2024. Atom: Low-  Proceedings of the 54th Annual Meeting of the As-
+                                                                        bit quantization for efficient and accurate llm serving.   sociation for Computational Linguistics (Volume 1:
+                                                          In Proceedings of Machine Learning and Systems,  Long Papers), pages 1525–1534, Berlin, Germany.
+                                                  volume 6, pages 196–209.  Association for Computational Linguistics.
+
+Qwen,  :, An Yang, Baosong Yang, Beichen Zhang,
+  Binyuan Hui, Bo Zheng, Bowen Yu, Chengyuan
+   Li, Dayiheng Liu, Fei Huang, Haoran Wei, Huan
+   Lin, Jian Yang, Jianhong Tu, Jianwei Zhang, Jianxin
+  Yang,  Jiaxi Yang,  Jingren Zhou,  and 25  oth-
+   ers. 2025.  Qwen2.5 technical report.   Preprint,
+  arXiv:2412.15115.
+
+Colin Raffel, Noam Shazeer, Adam Roberts, Katherine
+  Lee, Sharan Narang, Michael Matena, Yanqi Zhou,
+  Wei Li, and Peter J. Liu. 2019. Exploring the limits
+   of transfer learning with a unified text-to-text trans-
+   former. CoRR, abs/1910.10683.
+
+Keisuke Sakaguchi, Ronan Le Bras, Chandra Bhagavat-
+   ula, and Yejin Choi. 2019. Winogrande: An adver-
+   sarial winograd schema challenge at scale. Preprint,
+  arXiv:1907.10641.
+
+A  Block-scaled Numerical Formats
+
+Recent hardware advances have introduced block-
+scaled data formats to bridge the gap between high
+compression rates and representational fidelity. Un-
+like traditional per-tensor quantization, these for-
+mats partition tensors into small, fixed-size blocks,
+where elements within each block share a common
+scaling factor. We summarize the key specifications
+of these formats in Table 8.
+
+OCP Microscaling Formats (MXFP).  The
+Open Compute Project (OCP) defines a family of
+Microscaling formats, including MXFP8, MXFP6,
+and MXFP4 (Darvish Rouhani et al., 2023). As    Figure 9: Qwen2.5-Math-7B-Instruct on GSM8K and
+shown in Table 8, these formats uniformly adopt  CMATH
+a block size of g = 32. Crucially, they utilize an
+8-bit scale factor in E8M0 format (exponent only),                                                   of 2048, as the calibration set. Based on the de-
+which acts as a shared exponent for the block. This                                                      rived reordering indices and the layer-specific out-
+design allows the elements (ranging from 4-bit to                                                                 lier counts S, we perform weight quantization. Ta-
+8-bit) to share a dynamic range while maintaining                                                    ble 5 reports the calibration latency, the resulting
+efficient hardware implementation.                                                 quantized model size, and the total quantization
+NVIDIA NVFP4.  Distinct from the OCP stan-   time.
+dard, the NVFP4 format targets finer-grained quan-
+                                              B.2  Results Breakdown
+tization with a block size of g = 16 (NVIDIA
+                                               Calibration Robustness.  To assess the robust-Corporation, 2024). This reduced block size offers
+                                                 ness of ARCQuant to calibration data variations,tighter isolation of outliers. However, unlike the
+exponent-only scales of MX formats, NVFP4 em-  we conducted an ablation study using three distinct
+                                                         datasets: C4 (Raffel et al., 2019), WikiText2 (Mer-ploys an E4M3 scale factor. Due to the limited dy-
+                                                               ity et al., 2016), and HumanEval (Chen et al., 2021).namic range of E4M3 compared to E8M0, NVFP4
+                                         To ensure a fair comparison, all calibration setsnecessitates an additional, global FP32 tensor scale
+                                            were controlled to have an equivalent sample size.to align the block-wise values correctly. This hierar-
+chical scaling structure (Element →Block Scale →    Table 6 details the resulting zero-shot accuracy and
+                                              WikiText2 perplexity.Tensor Scale) is a unique characteristic of NVFP4
+that requires specialized handling in software ker-                                     INT4 and MXFP4 Evaluation.  To provide a
+nels.                                              comprehensive assessment of ARCQuant’s gener-
+                                                             alizability, we report the full zero-shot accuracyB  Experiment Details
+                                           breakdown and perplexity scores on Llama 3.1-
+B.1  Experiment Setup                   8B in Table 7. Detailed comparisons across five
+                                                    standard benchmarks (ARC-Challenge, HellaSwag,
+Table 5: Quantization overhead and efficiency. We   Lambada, PIQA, Winogrande) confirm that ARC-
+report the calibration latency, quantization time and                                            Quant consistently outperforms the RTN baseline
+model memory on RTX PRO 6000 GPU.
+                                                        in both INT4 and MXFP4 formats.
+
+  Models         Calib.  Quant.  Mem.     Math Evaluation. We evaluate mathematical
+                        (s) ↓      (s) ↓   (GB) ↓      reasoning capabilities using Qwen2.5-Math-7B-
+                                                         Instruct on the GSM8K and CMATH benchmarks.
+   Llama 3.1-8B   79.84    9.15     4.75
+                                        As shown in Figure 9, ARCQuant retains over 99%
+   Qwen2.5-7B    89.66    9.38     4.24
+                                                   of the FP16 baseline accuracy, demonstrating ex-   Qwen2.5-32B  176.44   43.89    19.57
+                                                     ceptional robustness in domain-specific tasks.
+
+  We used 128 samples from the WikiText2 (Mer-   End-to-End Inference.  To supplement the effi-
+ity et al., 2016) dataset, each with a sequence length    ciency analysis in Section 4, we provide the de-
+
+Table 6: Zero-shot accuracy and WikiText2 perplexity, with different calibration datasets(C4, HumanEval, Wiki-
+Text2).
+
+                                     Zero-shot Accuracy (↑)           PPL (↓)
+        Calibration Set  Arc-C   Hella  Lamba  PIQA  Wino  Average  WikiText2
+
+                                Llama 3.1-8B
+
+       C4               52.22   76.80   73.30   79.71   72.38    70.88       6.90
+       HumanEval       52.65   77.57   72.75   79.60   71.82    70.88       6.89
+        WikiText2        52.22   77.22   72.79   79.16   73.09    70.90       6.87
+
+
+Table 7: Detailed zero-shot accuracy and perplexity on Llama 3.1-8B under INT4 and MXFP4 formats. Bold
+indicates the best performance within each quantization group.
+
+                                Zero-shot Accuracy (↑)          Avg.   PPL (↓)
+         Method     Arc-C   Hella  Lamba  PIQA  Wino    (↑)    WikiText2
+
+          FP16         53.58   78.90   75.47   81.18   74.03   72.63     6.24
+
+                               INT4 Quantization
+
+        RTN         45.99   73.82   66.14   77.37   65.59   65.78     8.84
+         ARCQuant   47.10   74.73   70.33   78.51   68.82   67.90     7.95
+
+                          MXFP4 Quantization
+
+        RTN         47.44   75.01   69.40   78.67   69.61   68.03     7.86
+         ARCQuant   48.46   75.51   72.13   78.18   70.56   68.97     7.50
+
+
+tailed breakdown of prefill performance. Table 10   we provide the calibration artifacts in the supple-
+reports the latency and peak memory consumption   mentary material. We utilize publicly available
+across varying batch sizes and sequence lengths    datasets and official model checkpoints from Hug-
+(512, 1024, 2048) on NVIDIA RTX PRO 6000 and    ging Face without modification.
+RTX 5090 GPUs.
+                                             Implementation Details.  For calibration, we ran-
+Larger-Scale and MoE Model Evaluation.  To   domly select 128 segments from WikiText2 with
+further assess the scalability of ARCQuant across   a sequence length of 2048. The outlier threshold
+model sizes and architectures, we report the full     is set to τ = 2−3M. To guarantee deterministic
+zero-shot accuracy breakdown, perplexity, and    behavior, we fix the random seed to 0 across all
+MMLU results on Llama 3.1-70B and Mixtral    experiments.
+8x7B-Instruct in Table 9. Detailed comparisons
+                                                  Baselines and Hardware:  Baselines (e.g., Atom,
+confirm that ARCQuant consistently outperforms
+                                                   FlatQuant) are reproduced using their official repos-
+the NVFP4+RTN baseline on both the larger dense
+                                                               itories. All efficiency benchmarks reported in Sec-
+model and the sparse MoE model, demonstrat-
+                                                        tion 4 were conducted on NVIDIA RTX 5090 and
+ing its effectiveness beyond standard 7B/8B dense
+                                 RTX PRO 6000 GPUs.
+LLM settings.
+                           D  Kernel Implementation Details
+C  Reproducibility Statement
+                                                 Interleaved Channel Layout.  While our mathe-
+We are committed to facilitating the reproduction
+                                                  matical formulation in Section 3 denotes the aug-
+of our results.
+                                           mented matrix as a simple concatenation ([QX  |
+Code and Data.  Our source code, compatible    QRo]), implementing this logically contiguous lay-
+with PyTorch 2.9.0 and CUDA 12.8, is available    out directly would incur significant latency due to
+at the GitHub repository: https://github.com/    strided global memory access patterns. To over-
+actypedef/ARCQuant. To facilitate reproduction,   come this, we designed a hardware-friendly Inter-
+
+Table 8: Comparison of parameters for MX-compliant formats and NVFP4. d and w denote the bit-width of
+elements and block scales, respectively. Notably, NVFP4 introduces an additional per-tensor scale in FP32.
+
+   Format  Element  Element Data  Bias   Max     Block    Scale    Scale   Tensor
+  Name     Bits (d)   Type              (b)   Normal   Size (g)   Type   Bits (w)   Scale
+
+                   FP8 (E5M2)     15  ± 57344
+  MXFP8     8                                     32    E8M0     8     N/A
+                   FP8 (E4M3)     7   ± 448
+
+                   FP6 (E3M2)     3   ± 28
+  MXFP6     6                                     32    E8M0     8     N/A
+                   FP6 (E2M3)     1   ± 7.5
+
+  MXFP4     4     FP4 (E2M1)     1    ± 6      32    E8M0     8     N/A
+
+  NVFP4      4     FP4 (E2M1)     1    ± 6      16    E4M3     8      FP32
+
+
+Table 9: Zero-shot, few-shot accuracy and perplexity. Bold indicates the best performance among NVFP4 methods.
+
+                              Zero-shot Accuracy (↑)         PPL (↓)  MMLU (↑)
+     Method        Arc-C   Hella  Lamba  PIQA  Average  WikiText2     5-shot
+
+                                Llama 3.1-70B
+
+     FP16            64.85   84.99   78.79   84.17    78.20       2.81        78.57
+     NVFP4 + RTN   59.30   83.90   75.88   82.64    75.43       3.85        76.11
+     ARCQuant     59.56   84.28   76.98   83.51    76.08       3.62        76.61
+
+                                  Mixtral 8x7B-Instruct
+
+     FP16            65.61   86.00   77.29   84.93    78.46       4.14        70.30
+     NVFP4 + RTN   64.16   85.09   77.55   83.73    77.63       4.41        68.54
+     ARCQuant     65.10   84.94   78.03   84.06    78.03       4.38        68.71
+
+
+leaved Channel Layout for the actual kernel imple-    tion, the utility of our residual compensation mech-
+mentation. Specifically, for the S outlier channels   anism becomes increasingly significant. A key ad-
+requiring compensation, we group them into blocks   vantage of our design is the decoupling of quan-
+of 16 (matching the NVFP4 block size). Instead of    tization logic from computation. Since the error
+separating all main quantizations and residual quan-   compensation is mapped entirely into the input data
+tizations into distant memory regions, we interleave   space (via channel augmentation), ARCQuant is
+them locally: a 16-channel primary block is imme-   compatible with any standard, high-performance
+diately followed by its corresponding 16-channel  GEMM kernel (e.g., cuBLAS or CUTLASS) with-
+residual block in physical memory. This layout    out requiring modifications to the inner loop of
+allows our Fused Quantization Kernel to compute    the matrix multiplication. Adapting ARCQuant to
+both the primary and residual quantization values    other emerging formats simply requires updating
+within on-chip registers and perform continuous,   the Fused Quantization Kernel to support the tar-
+coalesced write-back operations to global memory.   get format’s encoding, preserving the efficiency of
+The weight matrix W is pre-processed offline to    the downstream GEMM. Finally, while ARCQuant
+strictly match this interleaved pattern, ensuring that   has already been integrated into vLLM for end-
+the standard GEMM operation yields the correct    to-end benchmarking, we plan to further develop
+mathematical result without modification.              full serving support for high-throughput engines
+                                                such as vLLM and validate its broader deployment
+Compatibility and Future Work.  As discussed    potential.
+in the Limitations, ARCQuant represents a quanti-
+zation strategy for fine-grained formats rather than
+a hardware-specific workaround. As block-scaled
+formats like NVFP4 and MXFP4 gain wider adop-
+
+Table 10: Detailed prefill performance across various models and hardware configurations. We report the prefill
+latency (ms) and peak memory consumption (GB) for ARCQuant, FP16, and NVFP4. Bsz denotes batch size and
+Len denotes sequence length.
+
+    Setting     Model         ARCQuant          FP16          NVFP4
+    (Bsz / Len)                 Latency  Memory   Latency  Memory   Latency  Memory
+                                (ms)     (GB)      (ms)     (GB)      (ms)     (GB)
+
+                             Hardware: NVIDIA RTX PRO 6000
+
+    32 / 512     Qwen2.5-7B    440.49    12.76    881.37    29.16    431.21    12.53
+    32 / 1024    Qwen2.5-7B    881.72    20.87    1895.40    44.08    857.81    20.64
+    32 / 2048    Qwen2.5-7B    1756.42    37.10    4162.91    73.92    1707.77    36.86
+
+    16 / 512     Qwen2.5-14B   393.66    17.73    885.61    36.22    383.10    17.28
+    16 / 1024    Qwen2.5-14B   793.21    26.05    1830.07    44.79    767.21    25.60
+    16 / 2048    Qwen2.5-14B  1592.07    42.67    4048.28    61.91    1544.15    42.22
+
+    8 / 512     Qwen2.5-32B   445.24    26.39    902.02    65.57    421.01    24.60
+    8 / 1024     Qwen2.5-32B   877.41    32.17    1844.20    70.11    830.58    30.38
+    8 / 2048     Qwen2.5-32B  1761.93    43.74    3908.75    79.18    1668.84    41.95
+
+                               Hardware: NVIDIA RTX 5090
+
+    4 / 512      Llama 3.1-8B    72.72      6.67     253.05    16.70     67.51      6.08
+    4 / 1024     Llama 3.1-8B   134.57     7.87     468.70    18.44    123.60     7.28
+    4 / 2048     Llama 3.1-8B   270.50    10.27    917.05    21.92    246.68     9.68
+
+    4 / 512     Qwen2.5-7B     69.27      5.65     226.83    16.10     66.95      5.44
+    4 / 1024     Qwen2.5-7B    128.17     6.67     414.51    17.97    122.20     6.45
+    4 / 2048     Qwen2.5-7B    251.33     8.70     888.14    21.70    237.60     8.48

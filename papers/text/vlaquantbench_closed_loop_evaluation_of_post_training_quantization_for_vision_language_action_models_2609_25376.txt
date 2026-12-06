@@ -1,0 +1,1792 @@
+            VLAQuantBench: Closed-Loop Evaluation of
+                      Post-Training Quantization for
+                    Vision-Language-Action Models
+
+
+
+
+                                        Jiuyi Xu1  Qing Jin2  Meida Chen3  Song Wang4
+                                         Yang Sui5  Yangming Shi1
+                                     1Colorado School of Mines   2Independent Researcher
+                                3University of Central Florida  4USC Institute for Creative Technologies
+                                                          5Microsoft AI2026
+Sep                                           Abstract
+21                         Post-training quantization reduces the memory requirements of vision-language-
+                             action (VLA) models, but precision selection must account for the interaction
+                          between layer scope, numerical format, and calibration. We introduce VLAQuant-
+                        Bench, a controlled evaluation with 409 runs and 94,574 simulation episodes:
+                             four models on LIBERO, with X-VLA additionally evaluated on three simulation
+                        benchmark families. Under uncalibrated W4A4 round-to-nearest quantization,
+                          expanding a π0.5 action-head subset from 126 to 167 layers raises success from[cs.RO]                   7.0% to 70.5%. Fixed-observation replay confirms a corresponding numerical
+                             recovery. Two-episode calibration removes the severe joint failures in the tested
+                              subsets, whereas the same smoothing-and-clipping recipe lowers π0 success and
+                          does not recover OpenVLA-OFT end-to-end. For OpenVLA-OFT, protecting one
+                           28,672-parameter output projection instead restores near-baseline success: the
+                          remaining 441 eligible linear layers retain W3 on LIBERO-Long or eight-bit ac-
+                               tivations across all four suites. Task-clustered intervals support the large failure
+                         and recovery contrasts. These results establish recipe-dependent interactions and
+                                identify concrete precision assignments, rather than universal layer-sensitivity rules.
+                            Real-kernel and physical-robot measurements complement the accuracy analysis.
+                         Code, configurations, and episode records are publicly available.
+
+
+              1  Introduction
+
+                    Vision-language-action (VLA) models extend pretrained visual and language representations to robotarXiv:2609.25376v1               control [Kim et al., 2025b, Black et al., 2025b, Zheng et al., 2026a]. Their memory requirements
+                   motivate post-training quantization (PTQ), which lowers numerical precision without retraining the
+                        full policy. However, the relevant deployment result is task completion over an execution trajectory.
+                 Each action changes the environment and the observations used to choose subsequent actions. A small
+                   numerical perturbation can therefore have consequences that are not apparent from an individual
+                   forward pass. Therefore, different action sequences can complete the same task.
+
+              PTQ methods improve low-precision representations through weight reconstruction, activation-aware
+                      scaling, and sensitivity-guided precision allocation [Frantar et al., 2023, Lin et al., 2024, Xiao et al.,
+                   2023, Dong et al., 2019]. Recent approaches adapt quantization to VLA policies and evaluate their
+                        final systems in closed loop [Xu et al., 2026, Yan et al., 2026, Zhang et al., 2026, Zheng et al., 2026b].
+                  These advances raise a complementary evaluation question: which effects follow from the numerical
+                   format and the selected layers, and which depend on the quantizer’s calibration or optimization?
+                Comparing systems that change checkpoints, scopes, and algorithms together cannot isolate these
+                       factors.
+
+
+                           Preprint.
+
+          (a) Isolated versus joint                  (b) More quantized layers, recovery
+
+            98.0
+    100                93.5               100                            Spatial
+  (%)                                                                             Object
+     75                                  75
+    success  50                                  50                     +63.5 pp
+  Task  25                                  25
+
+                                      1.5
+      0                                   0
+          Attention   adaRMS       Joint          72        108        126        167
+                                                    Attn     +adaRMS    +down      Full head
+                                                  Nested quantized scopes (layer count)
+
+Figure 1: Uncalibrated RTN W4A4 action-head interventions in π0.5. (a) Spatial success for isolated
+groups and their union; whiskers are 95% Wilson intervals over 200 episodes. (b) Success along
+nested scopes. Filled markers show seed 0; open markers show available seed 1/2 repeats. Dashed
+lines mark the seed-0 baseline (99%). The 126-to-167-layer expansion improves Spatial success by
+63.5 pp, while remaining below baseline. Full subset results are shown in App. K.
+
+
+
+A second question concerns the composition of precision decisions. Measuring each layer group
+separately is an appealing way to screen a large configuration space. Yet an isolated success-rate loss
+does not necessarily equal that group’s marginal effect after other layers have also been quantized. A
+useful benchmark must therefore include both isolated interventions and their unions. Testing isolated
+groups alongside their unions directly measures when those sensitivities predict a joint configuration.
+
+We introduce VLAQuantBench, which uses a shared round-to-nearest (RTN) quantizer to compare
+numerical formats and quantization scopes while retaining each model’s released inference conven-
+tions. OpenVLA-OFT [Kim et al., 2025a], π0 [Black et al., 2025b], π0.5 [Black et al., 2025a], and
+X-VLA [Zheng et al., 2026a] are evaluated on LIBERO [Liu et al., 2023]. X-VLA additionally covers
+SIMPLER [Li et al., 2025], CALVIN [Mees et al., 2022], and VLABench [Zhang et al., 2025]. The
+benchmark comprises 409 evaluation runs and 94,574 simulation episodes, with coverage reported per
+model and benchmark. VLAQuantBench is also supplemented by layer-group ablations, calibration
+controls, alternative LLM quantizers, actual kernel measurements, and a real-robot study.
+
+Our main finding is that quantizing additional layers can improve task success and reduce replay error.
+Format and calibration controls delimit this effect. A complementary intervention makes precision
+selection constructive: protecting OpenVLA-OFT’s output projection recovers failed W3 and A8
+configurations.
+
+Our contributions are:
+
+ • A released evaluation framework. Model adapters, explicit quantization scopes, benchmark
+   evaluators, and episode records support controlled comparisons and extensions to new policies
+   and quantizers.1
+
+ • Non-monotone and non-additive task sensitivity. Nested action-head interventions expose re-
+   covery and joint failures that isolated tests miss. Held-out replay verifies corresponding numerical
+    effects, while format and calibration controls establish their recipe dependence.
+
+ • A targeted remedy for W3 failure. Keeping one OpenVLA-OFT output projection at released
+   precision restores near-baseline W3 success on Long and A8 success across four suites and local
+   activation statistics alone miss the projection’s sensitivity.
+
+ • Controls for practical precision selection. Three-model calibration tests, task-clustered uncer-
+    tainty, kernel measurements, and physical execution expose choices that change the performance
+   of a precision configuration.
+
+
+   1https://github.com/jiuyixu25/VLAQuantBench
+
+
+                                       2
+
+2  Related Work
+
+Generalist robot policies.  RT-1 and RT-2 investigate large-scale language-conditioned robot
+policies and transfer from web representations [Brohan et al., 2023, Zitkovich et al., 2023]. Open X-
+Embodiment and Octo further support transfer across robot datasets and embodiments [O’Neill et al.,
+2024, Ghosh et al., 2024]. OpenVLA, the π family, and X-VLA provide different ways to connect
+pretrained multimodal representations to action generation [Kim et al., 2025b, Black et al., 2025b,a,
+Zheng et al., 2026a]. We evaluate released checkpoints with continuous regression or flow-matching
+action generation. The present experiments do not include an autoregressive action-token policy.
+
+Post-training quantization.  Integer inference relies on explicit choices of scale, zero point, and
+quantization granularity [Jacob et al., 2018, Krishnamoorthi, 2018]. Weight equalization, adaptive
+rounding, block reconstruction, and stochastic activation quantization improve low-bit approxi-
+mation [Nagel et al., 2019, 2020, Li et al., 2021, Wei et al., 2022]. GPTQ uses approximate
+second-order reconstruction for large transformers [Frantar et al., 2023]. AWQ uses activation-aware
+weight scaling [Lin et al., 2024]. SmoothQuant redistributes channel scales between activations
+and weights [Xiao et al., 2023]. LLM.int8() uses mixed-precision treatment of outliers [Dettmers
+et al., 2022], while QLoRA introduces NF4 for normally distributed weights in a fine-tuning frame-
+work [Dettmers et al., 2023]. Our NF4 experiments evaluate the inference representation, not QLoRA
+training. HAWQ uses sensitivity-guided mixed precision [Dong et al., 2019], while CLADO explic-
+itly models cross-layer dependencies through integer quadratic programming [Deng et al., 2025].
+Cross-layer dependence is therefore already a concern in mixed-precision optimization. Our focus is
+the non-monotone closed-loop success of nested RTN interventions in robot policies, where the task
+metric also depends on the execution trajectory.
+
+Efficient VLA models.  TinyVLA and SmolVLA reduce deployment cost through compact poli-
+cies [Wen et al., 2025, Shukor et al., 2025], while BitVLA investigates native low-bit models [Wang
+et al., 2025]. SQAP-VLA combines quantization and pruning [Fang et al., 2025]. VLA-specific PTQ
+includes channel-sensitive quantization in QVLA [Xu et al., 2026], policy-aware low-bit treatment
+in HBVLA [Yan et al., 2026], scale calibration in QuantVLA [Zhang et al., 2026], and temporal
+precision adaptation in DyQ-VLA [Zheng et al., 2026b]. These works already evaluate closed-loop
+task performance. VLAQuantBench complements them by holding an anchor quantizer fixed and
+varying numerical format and layer scope. Matched implementations of those methods remain outside
+the present comparison.
+
+
+3  Benchmark Design
+
+The benchmark separates three questions: whether a quantized policy completes tasks, which selected
+layers account for a change in performance, and whether an implementation saves memory or time.
+Task metrics are primary outcomes, while action deviations and activation statistics are auxiliary
+diagnostics. Figure 3 in App. A summarizes the evaluation axes.
+
+Models and scopes. We partition each policy into a vision encoder (VE), multimodal projector
+(MP) where present, language backbone (LLM), and action head (AH). Explicit module-root lists
+and exclusion patterns define disjoint component scopes. Finer scopes select named layer groups
+or projections. Each result file records the checkpoint, quantization configuration, selected scope,
+and quantized layer and parameter counts. These records allow numerical results to be traced to the
+applied intervention. Count checks are supplemented by inspection of activation-hook coverage: a
+correct weight-layer count alone does not establish that activations were quantized.
+
+Numerical formats. WbAa denotes b-bit linear weights and a-bit linear-input activations. Omitting
+A retains the released activation precision. W2–W4 use asymmetric weight grids with groups of
+128 input features per output channel. W8 uses symmetric per-output-channel grids. Short final
+groups receive their own scale without zero padding. Activations use dynamic symmetric per-token
+absmax quantization. The six main settings are W3, W4, W8, W4A4, W4A8, and W8A8. Targeted
+studies add W2, A5/A6, and alternative weight configurations. The unquantized baseline is a separate
+configuration.
+
+
+                                       3
+
+RTN accuracy experiments round and dequantize weights in place and quantize linear inputs through
+forward pre-hooks. Computation remains floating point. Embeddings, biases, normalization, attention
+matrix products, and the vocabulary head are excluded. X-VLA’s embedding-style action decoder
+is also excluded, while the AH scope covers its quantizable linear layers.  These experiments
+estimate accuracy effects rather than integer-kernel speed or packed-model memory. Actual-kernel
+measurements are reported separately in §5.6.
+
+Coverage and native metrics.  The corpus contains 409 evaluation runs and 94,574 simulation
+episodes under the selection rule of App. B, including ablations and seed replications. Twenty
+additional full-precision trajectories are collected for paired-observation replay and reported separately
+from this closed-loop evaluation count. All four models cover all four evaluated LIBERO suites.
+X-VLA, whose single LIBERO checkpoint serves every suite, additionally covers the three other
+benchmark families. LIBERO uses official initial states and the released clients’ control conventions,
+with 200 episodes per configuration or normally 190 for X-VLA. Cross-model baselines retain their
+own checkpoints and inference settings, so the analysis concerns quantization changes relative to
+each model’s baseline.
+
+SIMPLER visual matching uses 864 episodes per setting. Success is averaged first within each variant,
+then across variants within a task family, and finally across task families. Available variant-aggregation
+runs have unequal coverage and are excluded from direct precision comparisons. CALVIN reports
+completed subtasks per five-task chain over 1,000 chains, reduced to 300 for W4A4. VLABench
+reports pooled episode progress across five tracks, with 50 episodes per task for baseline/W4/W8, 20
+for W3/W4A8/W8A8, and 10 for W4A4; consistently uncompiled scenes are omitted. These metrics
+are not interchangeable, and we do not combine them into a cross-benchmark average.
+
+Uncertainty and reproducibility.  Success-rate differences are expressed in percentage points (pp).
+Reported 95% Wilson intervals summarize binomial episode-sampling uncertainty, and they do not
+include uncertainty from training, checkpoint choice, or task clustering. For selected contrasts, we
+additionally use 5,000 two-stage bootstrap draws, pairing the resampled task identities but resampling
+episodes independently within each cell and task (App. D). This captures task clustering without
+preserving episode-level pairing. Interval overlap is not an equivalence test and small point-estimate
+differences and threshold summaries are descriptive. Selected ablations use additional evaluation
+seeds and their meaning under fixed initial states is detailed in App. B. We retain task identifiers,
+episode indices, seeds, outcomes, timing, and checkpoint metadata. The corresponding analysis
+proves the records source-file hashes and per-cell counts. Protocol checks address simulator version,
+executed action-chunk length, and activation-hook coverage (§6).
+
+Public artifacts and extensions.  The public repository provides evaluation code, model config-
+urations, scope definitions, episode records, and analysis scripts. A new model implements the
+adapter methods for loading, component selection, task reset, and action prediction. A new quantizer
+connects to the quantization dispatch while recording its format and affected modules. Existing
+benchmark evaluators then evaluate the resulting policy against its released-precision baseline. The
+paper’s analyzed subset is specified by its source manifest and repository-wide inventory totals can
+include other runs.
+
+4  Experimental Setup
+
+Policies.  OpenVLA-OFT combines a LLaMA-2-7B backbone with parallel action decoding and a
+four-linear-layer L1-regression head [Kim et al., 2025a]. The π0 and π0.5 policies use PaliGemma
+with flow-matching action experts. π0.5 additionally uses adaptive normalization conditioning [Black
+et al., 2025b,a]. X-VLA uses Florence-2 with a soft-prompted transformer action head [Zheng et al.,
+2026a]. The two π models share a backbone family, but their checkpoints and training differ: their
+comparison is not an intervention that isolates adaptive normalization. The OpenVLA-OFT and
+X-VLA LIBERO grids run on an RTX 4090 and the two π grids run on an RTX 5080 Laptop GPU.
+The π0 results use the LeRobot checkpoint listed in the appendix, not a matched reproduction of every
+OpenPI-reported policy. Checkpoint identifiers and observed episode budgets are listed in App. B.
+
+Experiment groups.  The end-to-end grid quantizes all eligible linear layers at the six main settings.
+Component experiments quantize VE, LLM, or AH alone, extending weights to W2 and activations
+
+
+                                       4
+
+to A5/A6 where available. Action-head ablations compare individual projection groups, unions, and
+complements. The central π0.5 analysis includes a 14-subset table and additional attention/modulation
+combinations. These are controlled interventions within a fixed checkpoint and task suite. The
+six-setting π0.5 comparison is repeated at W4 and W4A8; a separate OpenVLA-OFT-Long W3
+study isolates and protects its output projection. Same-observation replay covers 20 held-out π0.5
+trajectories across all ten Spatial tasks, with matched flow noise and three numerical formats.
+
+Alternative quantizers and calibration.  AWQ, NF4, LLM.int8(), and SmoothQuant are eval-
+uated on OpenVLA-OFT’s LLM with matched-bit RTN references. Implementations retain their
+method-specific calibration and numerical formats; equal nominal bit width does not make their
+representations identical. A separate SmoothQuant-style experiment uses two unquantized robot
+episodes to study smoothing and clipping under different quantized scopes. It is a calibration control,
+not an optimized method benchmark. The LLM SmoothQuant deployment path uses α = 0.85 and
+512 text calibration samples; the scope-control experiment instead uses α = 0.5 or 0.75 and robot
+observations.
+
+Deployment and physical execution.  Real-kernel profiling uses OpenVLA-OFT on one RTX
+4090, batch size one, and 20 LIBERO-Spatial rollouts per method. We report both control-call and
+complete-network-inference timings, with the aggregation defined in §5.6. Separately, OpenVLA-
+OFT and π0.5 are LoRA-finetuned [Hu et al., 2022] using 200 demonstrations each and evaluated
+on Pick and Pick-and-place with a Franka Research 3. The physical study contains BF16 and five
+quantized settings, with 50 rollouts per model–task–precision condition. These policies and tasks
+differ from the simulation checkpoints and suites.
+
+5  Results
+
+
+      Model           Suite       Baseline  W3  W4  W8  W4A4  W4A8  W8A8
+
+                            Spatial        99.0     99.0   97.5   98.5     0.0      99.0     98.5
+                         Object        99.0     100.0   99.0   99.0     0.0     100.0    99.0
+        π0.5
+                       Goal          94.0     95.5   96.5   96.0     0.0      96.5     97.0
+                     Long (10)     95.0     94.5   94.0   96.5     0.0      96.5     93.5
+
+                            Spatial        78.0     71.0   69.0   77.5    61.0     64.5     74.5
+                         Object        87.5     76.0   90.5   86.5    74.0     88.5     88.5
+       π0
+                       Goal          84.5     64.5   79.0   83.0    58.0     79.0     81.0
+                     Long (10)     48.5     40.0   41.0   47.5    31.0     41.0     45.0
+
+                            Spatial       100.0     78.0   96.0   99.5     0.0      21.5     36.0
+                         Object        97.5     74.5   93.5   98.0     0.0      2.5      2.5
+      OpenVLA-OFT
+                       Goal          96.0     71.5   82.0   97.5     0.0      2.0      13.0
+                     Long (10)     92.5      8.0    88.5   93.5     0.0      76.0     64.0
+
+                            Spatial        96.8     96.8   95.8   97.4     0.0      96.3     96.3
+                         Object        97.9     96.8   97.9   97.9     0.0      98.4     97.9
+     X-VLA
+                       Goal          97.4     97.4   96.8   96.3     0.0      97.9     96.3
+                     Long (10)     97.9     94.7   95.8   97.4     0.0      96.8     98.4
+
+Table 1: End-to-end RTN on LIBERO (success %). Each setting uses 200 episodes, except X-VLA
+with 190. All formats use the grids in Section 3. Bold entries are below 50%; this visual threshold is
+not a significance test.
+
+
+5.1  Eight-bit activations can cause severe task losses
+
+Weight-only W8 closely tracks the LIBERO baselines in Table 1, whereas W4 is not uniformly
+lossless. OpenVLA-OFT’s Goal success falls from 96.0% to 82.0%. The W3 result on OpenVLA-
+OFT-Long is particularly poor (8.0%, compared with 88.5% at W4). Thus, conclusions drawn from
+an average across suites can hide substantial losses in individual settings.
+
+Activation  quantization produces  larger  differences.   OpenVLA-OFT’s W4A8 success  is
+21.5/2.5/2.0/76.0% on Spatial/Object/Goal/Long. Both tasks and checkpoints vary across these
+
+
+                                       5
+
+     Benchmark (metric)            Baseline  W3  W4  W8  W4A4  W4A8  W8A8
+
+    SIMPLER-VM (SR %)            67.6     64.6   65.6   67.5     3.9      67.7     67.1
+    CALVIN ABC→D (Avg. Len.)     4.28     4.13   4.20   4.25    0.00     4.20     4.27
+     VLABench (Avg. PS %)           35.0     33.1   32.7   34.8     0.0      34.0     33.6
+
+Table 2: X-VLA beyond LIBERO. SIMPLER-VM averages variants within task families and then
+averages families (864 episodes per setting). CALVIN reports completed subtasks out of five (1,000
+chains, or 300 for W4A4). VLABench reports mean progress in percent with the budgets in App. B.
+Unequal-coverage SIMPLER-VA runs are excluded.
+
+
+comparisons, so they do not isolate a checkpoint effect from task difficulty. Under W4A4, π0 retains
+31–74% success, whereas the other three models reach zero on all four suites. Absolute success and
+the change from each model’s baseline provide complementary comparisons. X-VLA uses the same
+LIBERO checkpoint across all four suites: every weight-only and A8 format stays within 3.2 pp of
+its baseline on each suite, and W4A4 is zero on each (Table 1), showing that W4A4 failure recurs
+across the four evaluated suites with the checkpoint held fixed.
+
+For X-VLA, W4 and W4A8 remain close to their baselines on SIMPLER, CALVIN, and VLABench,
+while W4A4 sharply degrades all three (Table 2). This model-specific extension tests whether the
+pattern persists beyond LIBERO.
+
+
+                       Model            Baseline   VE  LLM  AH
+
+                            π0.5                  99.0   37.0     0.0   70.5
+                        π0                   78.0   76.5    72.0   58.0
+                    OpenVLA-OFT      100.0    0.0     0.0    0.0
+                   X-VLA               96.8   67.9    96.3    0.0
+Table 3: Component-only W4A4 on LIBERO-Spatial (success %). Only the indicated component is
+quantized; baseline denotes the released-precision policy.
+
+
+
+Component sensitivity.  Component-only W4A4 yields different sensitivity orderings (Table 3).
+For π0.5, LLM-only quantization gives zero success while AH-only retains 70.5%. X-VLA reverses
+this ordering: 96.3% with LLM-only and zero with AH-only. OpenVLA-OFT reaches zero under
+each component intervention. Protecting the same component across models therefore misses the
+observed differences. Descriptive precision thresholds are provided in App. J.
+
+
+5.2  Quantizing more layers can improve success
+
+Figure 1 compares nested uncalibrated W4A4 RTN interventions within π0.5’s action head. The 126-
+layer set containing attention, adaRMS, and down projections scores 7.0% on Spatial; its 167-layer
+full-head superset scores 70.5%. Quantizing 41 additional layers raises success by 63.5 pp, although
+it remains 28.5 pp below the unquantized baseline. The added layers comprise gate/up projections
+and five other linear layers. Full-head success repeats at 70.5/70.5/68.5%. On Object, the 126-layer
+set scores 1.0/0.0/2.0% across three seeds and the full head 60.0/63.0/61.0%, giving 59–63 pp of
+recovery (App. K). Thus, success need not decrease as the quantized scope expands.
+
+Isolated losses also underestimate joint failure.  Let S(Q) denote success when layer set Q is
+quantized, and D(Q) = S(∅) −S(Q). For disjoint groups, an additive success-loss approximation
+predicts D(A ∪B) ≈D(A) + D(B). Spatial attention and adaRMS interventions lose 1.0 and 5.5
+pp individually, but their union loses 97.5 pp. Union success remains low across seeds (1.5/4.0/2.5%)
+and on Object (2.0/2.0/2.5%). X-VLA’s two MLP projection groups lose 30.5 and 2.6 pp separately
+and 72.6 pp jointly. Tables 29–31 provide the complete subset and supporting comparisons.
+
+The reversal depends on the quantization recipe.  The same six configurations at W4 and W4A8
+score 97.5–100.0%, all within 1.5 pp of the 99.0% baseline (Table 32). In particular, the union and
+126-layer set no longer collapse. The strong effects are therefore not universal properties of W4
+weights: they depend on activation precision in this checkpoint and scope family. Calibration further
+
+
+                                       6
+
+          (a) Numerical recovery depends on format              (b) Union error versus isolated errors
+                                                 4    scale)
+
+                                                 3                                2.90   (log                                                                                                                                    ‖eB‖2)
+                         +  MAE                           W4    10−1
+                                 W4A8          2                                 W4A4                       (‖eA‖2/   chunk
+                                                                                              ∪B‖2 1
+                                                                      ‖eA           0.80        0.80
+
+    10−2                                          0      Normalized
+         72       108       126       167           W4     W4A8     W4A4
+          Attn   +adaRMS  +down    Full head
+
+Figure 2: Uncalibrated RTN same-observation, same-noise replay on 20 held-out π0.5 trajectories
+(219 predicted chunks).  (a) W4A4 recovery is present in normalized action-chunk error before
+environment feedback; W4/W4A8 do not show the 126-to-167-layer reversal. (b) Points and whiskers
+give the median and interquartile range of the per-chunk error-norm ratio, not confidence intervals. A
+denotes attention and B adaRMS. The dashed value 1 is an upper bound under exact vector addition;
+cancellation can give smaller ratios.
+
+
+changes this behavior: smoothing and clipping from two held-out episodes raises union success from
+1.5% to 97.5% and the 126-layer subset from 7.0% to 99.0% (Table 4). The severe joint failures
+therefore belong to the tested uncalibrated per-token absmax A4 recipe, not to all W4A4 policies.
+
+Numerical interaction before environment feedback.  Success-rate non-additivity alone could
+reflect a task-failure threshold. We therefore replay 20 held-out full-precision trajectories with
+identical observations and flow noise for every configuration, giving 219 predicted chunks. Repeated
+full-precision replay exactly reproduces the recorded actions. Let eQ be the flattened normalized
+action-chunk difference from full precision after the complete ten-step flow solve. At W4A4, the
+median ratio ∥eA∪B∥2/(∥eA∥2 + ∥eB∥2) is 2.90 (interquartile range 2.27–3.50), and the residual
+∥eA∪B −eA −eB∥2/∥eA∪B∥2 is 0.82. These output errors cannot be explained by simple vector
+addition of the isolated perturbations.
+
+Recovery also precedes environment feedback: expanding 126 to 167 layers lowers normalized chunk
+MAE from 0.514 to 0.390, with lower error on 217 of 219 chunks (99.1%) and lower mean error in
+each of the 20 trajectories (Figure 2). At W4/W4A8, the corresponding MAE instead increases from
+0.014/0.015 to 0.023/0.024, with no chunk improving. Their union errors are much closer to vector
+addition (relative residuals 0.17/0.20; cosine similarities 0.99/0.98). Thus, the tested A4 reversal
+appears in both numerical outputs and closed-loop outcomes, rather than only in the thresholded task
+metric.
+
+Five additional layers recover more than the gate/up group.   Splitting the 41 added layers reveals
+where recovery occurs (Table 4). Adding the 36 gate/up projections to the 126-layer subset yields
+26.5% success, while adding only the five remaining conditioning/input/output projections yields
+78.5%. The latter adds 5.3M parameters and reduces executed-action MAE from 0.138 to 0.089 in
+the same-observation replay. Gate/up quantization also improves success, by 19.5 pp, but does not
+produce the larger recovery. The 131-layer result is not established as better than the full head: their
+8-pp difference has a task-clustered interval spanning zero. These interventions identify an effective
+small group without proving a particular compensation mechanism.
+
+Diagnostics narrow the explanations.  For W4A4, signed gripper-command bias is +0.073 for the
+union, −0.057 for 126 layers, and −0.004 for the full head. The down-projection input per-token
+absmax 99th-percentile summaries remain close for 126 and 167 layers (14.30 and 14.18). This
+aggregate statistic does not track the large recovery; it does not exclude layer- or timestep-specific
+outlier effects. Denoising-state deviations generally build during the flow solve, but are not strictly
+monotone. App. L gives the measurement definitions and full diagnostics. The replay establishes
+
+
+                                       7
+
+       AH subset          #L      RTN     Calibrated Exec. MAE  Gripper bias
+
+              full precision           0  99.0 [96,100]           –          –          –
+             attention             72   98.0 [95,99]   98.5 [96,99]       0.012      +0.005
+        adaRMS             36   93.5 [89,96]   97.5 [94,99]       0.037      +0.007
+             attention + adaRMS   108      1.5 [1,4]   97.5 [94,99]       0.125      +0.073
+         + down_proj         126     7.0 [4,11]  99.0 [96,100]       0.138       -0.057
+          126 + gate/up        162   26.5 [21,33]           –       0.129      +0.051
+          126 + five other layers 131   78.5 [72,84]           –       0.089       -0.019
+              full action head       167   70.5 [64,76]   98.5 [96,99]       0.089       -0.004
+Table 4:  π0.5-Spatial W4A4 scope controls (SR %, 200 episodes; Wilson intervals).  New
+isolated/union/126-layer calibrations use task-0 states 20–21; the full-head calibrated cell is reused
+from the original states-0–1 experiment. Smoothing and clipping act on selected AH layers at α = 0.5.
+The two split rows add either 36 gate/up projections or five conditioning/input/output projections to
+the same 126-layer subset. Replay columns describe the uncalibrated configurations only; dashes
+denote unmeasured entries. The 131-layer split differs from the 131-layer “all but adaRMS scope in
+Table eftab:lattice.
+
+
+
+output-level interaction; the causal roles of directional bias, activation ranges, and individual flow
+steps remain to be separated.
+
+
+                        Quantized layers     Params  SR %   ∆
+
+                       OpenVLA-OFT, W4A8, baseline 100.0%
+                         fc1              117.4M    99.0    -1.0
+                                 residual blocks (2)    33.6M    99.5    -0.5
+                         fc2                28.7K    18.0   -82.0
+                                       all four layers       151.0M    20.5   -79.5
+
+                        X-VLA, W4A4, baseline 96.8%
+                         attn.qkv (24)       75.5M    11.6   -85.3
+                         attn.proj (24)      25.2M    96.3    -0.5
+                         mlp.fc1 (24)       100.7M    66.3   -30.5
+                         mlp.fc2 (24)       100.7M    94.2    -2.6
+                                       all 98 layers        304.1M      0.0   -96.8
+
+                               π0.5, W4A4, baseline 99.0%
+                         action_out_proj    32.8K    97.0    -2.0
+Table 5: Layer-group interventions on LIBERO-Spatial. Parameters count selected linear weights; ∆
+is the success change from the corresponding baseline in pp. OFT and π0.5 use 200 episodes; X-VLA
+uses 190, except its MLP fc2 group with 191. Differences are computed from unrounded success
+rates before rounding to one decimal place.
+
+
+
+5.3  Small projections and local proxies hide task sensitivity
+
+On OpenVLA-OFT-Spatial, W4A8 on the final AH projection, fc2, gives 18.0% success (95%
+Wilson interval 13–24%), compared with 20.5% (15–27%) for all four AH layers and 100.0% at
+baseline. This projection has 28,672 parameters, about 0.019% of the head. Quantizing only the first
+projection or only the two residual layers retains 99.0% and 99.5%, respectively. The fc2-only result
+repeats at 17.0%. Quantizing this small output projection alone is sufficient to cause an 82-pp loss,
+comparable to quantizing the entire head.
+
+Protecting one layer recovers end-to-end W3 performance.  On OpenVLA-OFT-Long, end-to-
+end W3 gives 8.0% success against a 92.5% baseline. Quantizing only the final action projection
+gives 12.5% and 10.5% across two evaluation seeds, while quantizing all vision, projector, and
+language layers retains 95.0% (Table 6). Keeping only that projection at released precision among
+the eligible linear layers yields 93.5% [89,96], with the remaining 441 of 442 layers quantized at
+W3. Two further evaluation seeds give 91.5% and 91.0% for this protected-output assignment. The
+recorded counts are VE 209, MP 5, LLM 224, and AH 3; embeddings and other excluded operations
+
+
+                                       8
+
+           Quantized scope                  Grid          #L   Params   SR % [CI]
+
+           none (baseline)                  –               0        –   92.5 [88,95]
+            end-to-end               W3           442    7.44B      8.0 [5,13]
+       LLM only               W3           224    6.48B   92.5 [88,95]
+        VE only                W3           209   728M   95.5 [92,98]
+        VE + MP + LLM (all but the AH)  W3           438    7.29B   95.0 [91,97]
+       AH only                W3             4   151.0M      9.5 [6,14]
+              fc1 only               W3             1   117.4M   94.0 [90,97]
+               residual blocks only        W3             2   33.6M   94.0 [90,97]
+              fc2 only               W3             1    28.7K    12.5 [9,18]
+              fc2 only, evaluation seed 1     W3             1    28.7K    10.5 [7,16]
+       AH only                    W3, group 64     4   151.0M    12.5 [9,18]
+       AH only                    W3, group 32     4   151.0M   17.5 [13,23]
+
+               all but AH fc2 (441/442 layers)   W3           441    7.44B   93.5 [89,96]
+               evaluation seed 1          W3           441    7.44B   91.5 [87,95]
+               evaluation seed 2          W3           441    7.44B   91.0 [86,94]
+Table 6: OFT-Long W3 localization (success %, 200 episodes per cell; 95% Wilson intervals). W3
+uses asymmetric group-128 weights unless specified. The final three rows protect only the action
+head’s output projection among eligible linear layers: 441 layers remain quantized. Other non-
+linear/excluded operations retain released precision. Layer counts are checked against run metadata.
+
+
+
+
+                             W4A8            W8A8
+                   Suite    Baseline  All layers    Protect fc2  All layers     Protect fc2
+
+                   Spatial     100.0       21.5  97.5 [94,99]       36.0  99.0 [96,100]
+                 Object      97.5         2.5  97.0 [94,99]         2.5   97.5 [94,99]
+                Goal        96.0         2.0  98.0 [95,99]       13.0   97.5 [94,99]
+               Long       92.5       76.0  94.0 [90,97]       64.0   93.5 [89,96]
+Table 7: OFT protected-output comparisons (SR %, 200 episodes; Wilson intervals for protected
+cells). Both weights and input activations of the AH output projection remain at released precision;
+441 other eligible linear layers are quantized (VE 209, MP 5, LLM 224, AH 3). Protected scores
+are within 2.5 pp of the respective baselines across the tested formats and suites. The W3 Long
+assignment yields 93.5/91.5/91.0% across three seeds.
+
+
+
+
+retain their usual precision. This is an accuracy result using simulated quantization, not a packed W3
+deployment measurement.
+
+Reducing the action head’s weight-group size from 128 to 64 or 32 gives only 12.5% and 17.5%.
+These tested grid refinements do not recover near-baseline success, whereas protecting the output
+projection does. The result supplies a concrete precision-allocation remedy without ruling out gains
+from other quantizers. The sensitive projection has the same architectural role as in the Spatial W4A8
+experiment, but the checkpoints and tasks differ, so the contrast does not isolate a horizon effect.
+
+The same protection rule also resolves the severe OpenVLA-OFT A8 failures across all four LIBERO
+suites (Table 7). Protected W4A8 scores 97.5/97.0/98.0/94.0% on Spatial/Object/Goal/Long, and
+protected W8A8 scores 99.0/97.5/97.5/93.5%. All are within 2.5 pp of their corresponding baselines.
+This supports protecting that output projection in these tested checkpoints and formats; it does not
+establish a universal rule for other action heads.
+
+For π0.5, quantizing its action-output projection at W4A4 retains 97.0% against a 99.0% baseline.
+To test whether multiple integration steps are necessary for this tolerance, we also reduce the flow-
+matching step count. With one step, the quantized projection gives 98.0% against its matched 98.5%
+baseline; with two steps, 99.0% against 97.0%. The projection therefore remains tolerant even with a
+single flow-matching step.
+
+X-VLA differs again: quantizing its qkv group gives 11.6% while the output-projection group gives
+96.3%. The groups contain 75.5M and 25.2M parameters, respectively. Across models, neither
+parameter count nor architectural role supplies a universal precision rule.
+
+
+                                       9
+
+Nearly identical kurtosis, sharply different outcomes.  OpenVLA-OFT provides a direct coun-
+terexample to ranking these groups by activation kurtosis alone. Its final projection and residual-layer
+group have kurtosis 834.3 and 835.3, but W4A8 success is 18.0% and 99.5%, respectively: an 81.5-pp
+gap under the same checkpoint, suite, and numerical format. This comparison shows how a nearly
+identical local statistic can accompany very different closed-loop sensitivity.
+
+OpenVLA-OFT’s residual blocks add their transformed features to a skip path, whereas its final
+projection directly produces action coordinates. This suggests that error placement, not just the input
+distribution, matters. The architecture does not force the two measured kurtoses to be equal, and the
+skip-path explanation remains a hypothesis. The familiar practice of preserving output layers fits
+OpenVLA-OFT, while π0.5’s tolerant output projection shows why the rule still needs model-specific
+testing. Small-sample rank summaries are retained as diagnostics in App. E.
+
+
+
+                                  Bits   Granularity  Sym.  Asym.
+
+                                        per-channel     0.0     20.0
+                    W3   group-64       97.5     97.0
+                                     group-128      96.0     99.0
+
+                                        per-channel     98.0     97.5
+                    W4   group-64       97.0     97.5
+                                     group-128      98.0     97.5
+Table 8: Weight-grid controls for end-to-end π0.5 on LIBERO-Spatial (success %, 200 episodes).
+Sym./Asym. denote symmetric/asymmetric grids. Asymmetric group-128 entries are the main presets
+from Table 1, reused here rather than newly measured. W4 point estimates span 97–98%.
+
+
+
+
+5.4  Calibration is part of the configuration
+
+On π0.5-Spatial, end-to-end W3 yields 0.0% with symmetric per-channel weights and 20.0% with
+asymmetric per-channel weights. Group-64 grids instead yield 97.5% and 97.0%, respectively.
+Asymmetry alone therefore does not restore near-baseline performance in the per-channel setting.
+W4 gives 97–98% across the tested grids (Table 8). The asymmetric group-128 entries reuse the
+main-grid results, with the same checkpoint, scope, and quantization preset.
+
+
+The recipe does not transfer uniformly across models.  Two-episode SmoothQuant-style smooth-
+ing and 99.9th-percentile clipping have different effects across models and scopes (Table 9). For
+π0.5, VE-only W4A4 improves from 37.0% to 80.0%, and the tested action-head unions recover
+near-baseline success. For π0, the recipe lowers every measured scope: LLM-only drops from
+72.0% to 11.0%, AH-only from 58.0% to 39.5%, and end-to-end from 61.0% to 10.5% at α = 0.5.
+End-to-end results at α = 0.25/0.75 are 9.0/8.0% (Table 17). OpenVLA-OFT recovers partially in
+LLM-only and AH-only scopes (0.0% to 33.0/38.5%), but VE-only remains zero; end-to-end scores
+are 0.0/9.5% at α = 0.5/0.75.
+
+For π0.5, raising end-to-end smoothing strength to α = 0.75 yields 91.5%, whereas α = 0.5 yields
+zero. The original AH/full-policy calibrations used states 0–1, overlapping evaluation; replications
+with three disjoint two-episode sets yield 97.0% AH-only and 88.0–90.5% end-to-end (Table 16).
+New component and subset controls use states 20–21. The table distinguishes reused historical cells
+from new controls and records model-specific calibration coverage. These are controlled recipe
+tests, not optimized method comparisons. Calibration must be validated together with the complete
+precision assignment.
+
+
+Uncertainty in the large contrasts.  Task-clustered bootstrap intervals preserve the large uncali-
+brated failure and recovery effects: Spatial union versus baseline is −97.5 pp with a 95% interval
+of [−100.0, −93.0], and full-head versus 126-layer success is +63.5 pp with [46.0, 80.5] (Table 19).
+Small differences near baseline are less resolved. These intervals resample the ten observed tasks;
+they are not evidence of generalization to arbitrary tasks or equivalence to the baseline.
+
+
+                                       10
+
+                                        π0.5 (99.0)       π0 (78.0)     OFT (100.0)
+               Quantized scope   RTN  calibrated RTN  calibrated RTN  calibrated
+
+          VE only             37.0       80.0  76.5       72.0    0.0         0.0
+          LLM only             0.0       70.5  72.0       11.0    0.0       33.0
+         AH only            70.5       98.5  58.0       39.5    0.0       38.5
+                end-to-end, α=0.5     0.0         0.0  61.0       10.5    0.0         0.0
+                end-to-end, α=0.75    0.0       91.5  61.0         8.0    0.0         9.5
+Table 9: W4A4 smoothing-and-clipping controls on LIBERO-Spatial (SR %, 200 episodes).
+Component-only settings use α = 0.5; the final two rows specify end-to-end strength. New cells use
+task-0 states 20–21. The π0.5 LLM/AH/end-to-end calibrated values reuse the original states-0–1
+cells; its VE result (80.0%) is new. MP is not calibrated for the π models; OFT end-to-end includes
+MP and observes 204/209 VE layers. Coverage and disjoint-set controls are detailed in App. C.
+
+
+
+5.5  Near-ceiling tasks leave action-fidelity differences unresolved
+
+Alternative LLM quantizers on OpenVLA-OFT reach 98.0–99.0% success, close to matched-bit RTN
+(Table 22). On one held-out trajectory, AWQ reduces mean absolute action deviation relative to RTN
+by factors of 1.44 at W4 and 1.15 at W3 (Table 23). This comparison reveals action differences
+that the near-ceiling task scores cannot resolve; it cannot test whether lower action error predicts
+higher success in failure-prone settings. App. G reports deviations per action coordinate. Unlike this
+near-ceiling LLM comparison, the π0.5 replay in §5.2 includes severe-failure configurations and tests
+numerical composition directly.
+
+
+              Method       Memory (GiB)   Control call (ms)   Full inference (ms)
+
+             BF16                    15.0               18.8               139.9
+         AWQ                      6.1               24.1               181.1
+            NF4                        6.3               20.2               152.6
+               LLM.int8()                 9.0               48.3               379.5
+              SmoothQuant               9.0               23.8               181.8
+Table 10: Real-kernel measurements on OpenVLA-OFT (LLM only, RTX 4090, batch size one, 20
+LIBERO episodes). Memory is peak CUDA allocation. Timings are medians of episode means.
+Control calls include cached actions; full inference generates a new action chunk. See App. F for
+timer definitions.
+
+
+
+5.6  Memory reduction does not imply lower latency
+
+Table 10 reports real LLM kernels on an RTX 4090 at batch size one. All tested quantized paths
+reduce peak allocated memory and take longer than BF16 under both control-call and full-inference
+timing. Control calls can serve cached actions; full inference generates a new chunk. Timing
+aggregation, warm-up, synchronization, and memory units are defined in App. F.
+
+Three independent repeat sessions preserve the finding that all quantized paths are slower than BF16.
+Across those repeats, the largest within-method ranges are 0.38 ms for control calls and 3.00 ms for
+full inference (Table 21). AWQ and SmoothQuant have close control-call times and exchange order
+across sessions; a stable ordering between them is not established. OpenVLA-OFT decodes an action
+chunk in a parallel forward pass, rather than through single-token autoregressive decoding. The
+balance between matrix computation, online quantization, and weight dequantization can therefore
+differ from decoding workloads where weight-only kernels save time; kernel-level profiling would be
+needed to attribute the measured overhead.
+
+5.7  Physical-robot precision comparisons
+
+Table 11 reports the physical-robot precision comparisons. W3 substantially reduces success for both
+models and tasks, while W8 and W8A8 remain within 6 pp of the corresponding BF16 baselines.
+With W4 weights, adding A8 reduces success by 18–40 pp across the four model–task settings.
+
+
+
+
+                                       11
+
+                                           SR (%)
+                  Task        Model
+                                      BF16 W3 W4 W8 W4A8 W8A8
+
+                        OpenVLA-OFT  88.0  12.0  54.0  82.0   14.0    86.0
+                     Pick
+                                       π0.5        84.0  10.0  62.0  86.0   22.0    80.0
+
+                        OpenVLA-OFT  74.0   6.0  34.0  74.0   16.0    70.0
+                 Pick-and-Place
+                                       π0.5        80.0  16.0  56.0  76.0   32.0    82.0
+Table 11: Franka Research 3 task success (%), 50 rollouts per condition. Each model is separately
+fine-tuned for the robot study; these are within-robot precision comparisons.
+
+
+6  Evaluation-Stack Checks
+
+Three implementation checks are essential to reproducing the evaluated policy.
+
+
+Simulator version.  Changing MuJoCo versions altered the settling of a stored LIBERO initial state.
+We pin MuJoCo to 3.3.2 for OpenVLA-OFT and the π models and examine per-task baselines; the
+X-VLA environment pins MuJoCo 3.1.6, which predates the change, and the version is recorded with
+its diagnostics. The version and per-task baseline are recorded with the evaluation configuration.
+
+
+Executed action chunks.  Executing 50 actions before re-observing instead of the intended 10
+changed the tested π-family control loop and reduced success. Predicted chunk length and executed
+action count must be distinguished. Other clients retain their own execution conventions; OpenVLA-
+OFT’s simulation adapter, for example, uses an eight-action chunk.
+
+
+Activation coverage.  An activation-quantization run can silently become weight-only for a com-
+ponent if its input hooks are omitted. Missing AH hooks made OpenVLA-OFT appear much more
+tolerant in earlier internal runs. Selected module names, layer counts, and executed hooks must
+therefore be checked together. Together, these checks make the executed quantization and control
+settings traceable.
+
+
+7  Limitations
+
+The four evaluated models and their specific checkpoints do not span VLA architectures, and only
+X-VLA covers benchmarks beyond LIBERO. Some low-precision settings have smaller episode
+budgets. End-to-end RTN targets eligible linear layers and uses simulated quantization. Real-kernel
+profiling covers one backbone and GPU. VLA-specific PTQ methods are not compared under matched
+implementations.
+
+The non-monotone recovery is established for the tested uncalibrated W4A4 RTN scopes. Scope-
+matched calibration removes the severe joint failures. The findings are not universal properties of
+four-bit activations. Matched W4/W4A8 controls do not show the severe interaction or numerical
+recovery. Replay establishes the numerical reversal over 20 full-precision trajectories, but does
+not isolate its internal cause or reproduce the changed state distribution of a quantized closed-loop
+policy. The 219 chunks are nested within trajectories, not independent experimental replicates. Small,
+overlapping diagnostic scope sets support descriptive rank summaries. The separate near-ceiling
+OpenVLA-OFT trajectory cannot establish a general relationship between action error and task
+success. Calibration replications cover three two-episode sets from one task and selected scope–
+strength pairs, rather than a broad calibration search.
+
+The protected OpenVLA-OFT W3 assignment has three evaluation seeds, while the cross-suite
+protected A8 grid has one per cell. Other quantizers on this failing head remain untested. Fixed
+tasks and shared initial states limit the binomial approximation. The task-clustered bootstrap uses
+only ten task clusters and does not preserve episode-level pairing. Seed replication covers selected
+interventions, and rollout-based timing does not hold observations fixed across methods. The robot
+study uses separately fine-tuned policies and 50 rollouts per condition, without matched simulation-
+to-robot controls or physical replication of the nested action-head interventions.
+
+
+                                       12
+
+8  Conclusion
+
+VLAQuantBench shows that quantization behavior depends on the complete precision and calibration
+recipe. Uncalibrated A4 interventions exhibit numerical and task-level interactions, but two-episode
+calibration removes the severe failures in the tested π0.5 action-head subsets. That recipe does not
+transfer uniformly to π0 or OpenVLA-OFT. In OpenVLA-OFT, preserving a single output projection
+instead recovers near-baseline W3 success on Long and A8 success across four suites. These results
+support targeted interventions and joint closed-loop evaluation, with the released configurations and
+records providing a basis for further comparisons. Evaluating the identified precision assignments
+(protecting OpenVLA-OFT’s output projection; action-head calibration for π0.5) on physical robots
+is left to future work and the present robot study reports precision comparisons only.
+
+References
+
+Kevin Black, Noah Brown, James Darpinian, et al. π0.5: a vision-language-action model with open-
+  world generalization. In Proceedings of the Conference on Robot Learning, volume 305 of PMLR,
+  pages 17–40, 2025a. URL https://proceedings.mlr.press/v305/black25a.html.
+
+Kevin Black, Noah Brown, Danny Driess, et al. π0: A Vision-Language-Action flow model for
+  general robot control. In Proceedings of Robotics: Science and Systems, 2025b. doi: 10.15607/
+  RSS.2025.XXI.010. URL https://www.roboticsproceedings.org/rss21/p010.html.
+
+Anthony Brohan, Noah Brown, Justice Carbajal, Yevgen Chebotar, Joseph Dabis, Chelsea Finn,
+  Keerthana Gopalakrishnan, Karol Hausman, Alex Herzog, Jasmine Hsu, et al. RT-1: Robotics
+  transformer for real-world control at scale. In Proceedings of Robotics: Science and Systems, 2023.
+   doi: 10.15607/RSS.2023.XIX.025.
+
+Zihao Deng, Sayeh Sharify, Xin Wang, and Michael Orshansky. Mixed-precision quantization for
+  deep vision models with integer quadratic programming. In Proceedings of the 62nd ACM/IEEE
+  Design Automation Conference, 2025. doi: 10.1109/DAC63849.2025.11132777.
+
+Tim Dettmers, Mike Lewis, Younes Belkada, et al. LLM.int8(): 8-bit matrix multiplication for
+  transformers at scale. Advances in Neural Information Processing Systems, 35:30318–30332,
+  2022.
+
+Tim Dettmers, Artidoro Pagnoni, Ari Holtzman, et al. QLoRA: Efficient finetuning of quantized
+  LLMs. Advances in Neural Information Processing Systems, 36:10088–10115, 2023.
+
+Zhen Dong, Zhewei Yao, Amir Gholami, et al. HAWQ: Hessian aware quantization of neural
+  networks with mixed-precision. In Proceedings of the IEEE/CVF International Conference on
+  Computer Vision, pages 293–302, 2019.
+
+Hengyu Fang, Yijiang Liu, Yuan Du, et al. SQAP-VLA: A synergistic quantization-aware pruning
+  framework for high-performance vision-language-action models. arXiv preprint arXiv:2509.09090,
+  2025.
+
+Elias Frantar, Saleh Ashkboos, Torsten Hoefler, et al. GPTQ: Accurate post-training quantization for
+  generative pre-trained transformers. In International Conference on Learning Representations,
+  2023. URL https://openreview.net/forum?id=tcbBPnfwxS.
+
+Dibya Ghosh, Homer Rich Walke, Karl Pertsch, et al. Octo: An open-source generalist robot policy.
+  In Proceedings of Robotics: Science and Systems, 2024. doi: 10.15607/RSS.2024.XX.090. URL
+  https://www.roboticsproceedings.org/rss20/p090.html.
+
+Edward J. Hu, Yelong Shen, Phillip Wallis, et al.  LoRA: Low-rank adaptation of large lan-
+  guage models. In International Conference on Learning Representations, 2022. URL https:
+  //openreview.net/forum?id=nZeVKeeFYf9.
+
+Benoit Jacob, Skirmantas Kligys, Bo Chen, Menglong Zhu, Matthew Tang, Andrew Howard, Hartwig
+  Adam, and Dmitry Kalenichenko.  Quantization and training of neural networks for efficient
+   integer-arithmetic-only inference. In Proceedings of the IEEE/CVF Conference on Computer
+  Vision and Pattern Recognition, pages 2704–2713, 2018.
+
+
+                                       13
+
+Alexander Khazatsky, Karl Pertsch, Suraj Nair, Ashwin Balakrishna, Sudeep Dasari, Siddharth
+  Karamcheti, Soroush Nasiriany, Mohan Kumar Srirama, Lawrence Yunliang Chen, Kirsty Ellis,
+   et al. DROID: A large-scale in-the-wild robot manipulation dataset. In Proceedings of Robotics:
+  Science and Systems, 2024. doi: 10.15607/RSS.2024.XX.120.
+
+Moo Jin Kim, Chelsea Finn, and Percy Liang. Fine-tuning vision-language-action models: Optimizing
+  speed and success. In Proceedings of Robotics: Science and Systems, 2025a. doi: 10.15607/RSS.
+  2025.XXI.017. URL https://www.roboticsproceedings.org/rss21/p017.html.
+
+Moo Jin Kim, Karl Pertsch, Siddharth Karamcheti, et al. OpenVLA: An open-source vision-language-
+  action model. In Proceedings of the Conference on Robot Learning, volume 270 of PMLR, pages
+  2679–2713, 2025b. URL https://proceedings.mlr.press/v270/kim25c.html.
+
+Raghuraman Krishnamoorthi. Quantizing deep convolutional networks for efficient inference: A
+  whitepaper. arXiv preprint arXiv:1806.08342, 2018.
+
+Xuanlin Li, Kyle Hsu, Jiayuan Gu, et al.  Evaluating real-world robot manipulation policies in
+  simulation. In Proceedings of the Conference on Robot Learning, volume 270 of PMLR, pages
+  3705–3728, 2025. URL https://proceedings.mlr.press/v270/li25c.html.
+
+Yuhang Li, Ruihao Gong, Xu Tan, et al. BRECQ: Pushing the limit of post-training quantization
+  by block reconstruction. In International Conference on Learning Representations, 2021. URL
+  https://openreview.net/forum?id=POWv6hDd9XH.
+
+Ji Lin, Jiaming Tang, Haotian Tang, et al. AWQ: Activation-aware weight quantization for on-device
+ LLM compression and acceleration. Proceedings of Machine Learning and Systems, 6:87–100,
+  2024.
+
+Bo Liu, Yifeng Zhu, Chongkai Gao, et al. LIBERO: Benchmarking knowledge transfer for lifelong
+  robot learning. Advances in Neural Information Processing Systems, 36:44776–44791, 2023.
+
+Oier Mees, Lukas Hermann, Erick Rosete-Beas, et al. CALVIN: A benchmark for language-
+  conditioned policy learning for long-horizon robot manipulation tasks. IEEE Robotics and Au-
+  tomation Letters, 7(3):7327–7334, 2022.
+
+Markus Nagel, Mart van Baalen, Tijmen Blankevoort, and Max Welling. Data-free quantization
+  through weight equalization and bias correction. In Proceedings of the IEEE/CVF International
+  Conference on Computer Vision, pages 1325–1334, 2019.
+
+Markus Nagel, Rana Ali Amjad, Mart Van Baalen, et al. Up or down? adaptive rounding for
+   post-training quantization. In Proceedings of the International Conference on Machine Learning,
+  pages 7197–7206. PMLR, 2020.
+
+Abby O’Neill, Abdul Rehman, Abhiram Maddukuri, Abhishek Gupta, Abhishek Padalkar, Abraham
+  Lee, Acorn Pooley, Agrim Gupta, Ajay Mandlekar, Ajinkya Jain, et al. Open X-Embodiment:
+  Robotic learning datasets and RT-X models. In 2024 IEEE International Conference on Robotics
+  and Automation (ICRA), pages 6892–6903. IEEE, 2024.
+
+Mustafa Shukor, Dana Aubakirova, Francesco Capuano, et al. SmolVLA: A vision-language-action
+  model for affordable and efficient robotics. arXiv preprint arXiv:2506.01844, 2025.
+
+Hongyu Wang, Chuyan Xiong, Ruiping Wang, et al. BitVLA: 1-bit vision-language-action models
+   for robotics manipulation. arXiv preprint arXiv:2506.07530, 2025.
+
+Xiuying Wei, Ruihao Gong, Yuhang Li, et al. QDrop: Randomly dropping quantization for extremely
+  low-bit post-training quantization. In International Conference on Learning Representations, 2022.
+  URL https://openreview.net/forum?id=ySQH0oDyp7.
+
+Junjie Wen, Yichen Zhu, Jinming Li, et al. TinyVLA: Toward fast, data-efficient vision-language-
+  action models for robotic manipulation. IEEE Robotics and Automation Letters, 10(4):3988–3995,
+  2025. doi: 10.1109/LRA.2025.3544909.
+
+Guangxuan Xiao, Ji Lin, Mickael Seznec, et al. SmoothQuant: Accurate and efficient post-training
+  quantization for large language models. In Proceedings of the International Conference on Machine
+  Learning, pages 38087–38099. PMLR, 2023.
+
+
+                                       14
+
+Yuhao Xu, Yantai Yang, Zhenyang Fan, et al. QVLA: not all channels are equal in Vision-Language-
+  Action model’s quantization. In International Conference on Learning Representations, 2026.
+  URL https://openreview.net/forum?id=TpL2nXanru.
+
+Xin Yan, Zhenglin Wan, Feiyang Ye, et al. HBVLA: pushing 1-Bit Post-Training quantization for
+  Vision-Language-Action models. arXiv preprint arXiv:2602.13710, 2026.
+
+Jingxuan Zhang, Yunta Hsieh, Zhongwei Wan,  et  al.   QuantVLA: Scale-calibrated post-
+   training quantization for vision-language-action models.  In Proceedings of the IEEE/CVF
+  Conference on Computer  Vision and  Pattern  Recognition,  pages 39539–39549,  2026.
+ URL   https://openaccess.thecvf.com/content/CVPR2026/html/Zhang_QuantVLA_
+  Scale-Calibrated_Post-Training_Quantization_for_Vision-Language-Action_
+  Models_CVPR_2026_paper.html.
+
+Shiduo Zhang, Zhe Xu, Peiju Liu, et al. VLABench: A large-scale benchmark for language-
+  conditioned robotics manipulation with long-horizon reasoning tasks.  In Proceedings of the
+  IEEE/CVF International Conference on Computer Vision, pages 11142–11152, 2025.
+
+Jinliang Zheng, Jianxiong Li, Zhihao Wang, et al. X-VLA: Soft-prompted transformer as scal-
+  able cross-embodiment vision-language-action model. In International Conference on Learning
+  Representations, 2026a. URL https://openreview.net/forum?id=kt51kZH4aG.
+
+Zihao Zheng, Hangyu Cao, Sicheng Tian, et al. DyQ-VLA: Temporal-Dynamic-Aware quantization
+   for embodied Vision-Language-Action models. arXiv preprint arXiv:2603.07904, 2026b.
+
+Brianna Zitkovich, Tianhe Yu, Sichun Xu, et al. RT-2: Vision-language-action models transfer
+  web knowledge to robotic control. In Proceedings of the Conference on Robot Learning, pages
+  2165–2183. PMLR, 2023.
+
+
+
+
+
+                                       15
+
+     VLA Models              Quantization          Component and Layer Scopes            Benchmarks
+
+
+                                                   Image  VE  MP  LLM AH  Actions
+                   RTN
+                                                    Language                            LIBERO   SIMPLER
+ OpenVLA-OFT      π0        W3  W4  W8
+                                                             Proprioception
+                       W4A4 W4A8 W8A8                                     CALVIN  VLABench
+
+                                                   Component   Layer group    Projection
+         π0.5      X-VLA                                                                                 Real robot
+
+
+Figure 3: Evaluation axes of VLAQuantBench. RTN anchors comparisons across numerical formats
+and layer scopes. The physical-robot study uses separate fine-tuned policies. Connections summarize
+component scopes rather than a single architecture shared by all models.
+
+
+A  Quantization Definitions and Implementation
+
+A.1  Round-to-nearest grids
+
+For a tensor group x, quantization maps values to an integer grid and immediately dequantizes them:
+                                   bx = s [clip(round(x/s) + z, qmin, qmax) −z] .                        (1)
+Here s is the scale and z the zero point. Rounding follows torch.round, including nearest-even tie
+handling. Grid arithmetic uses float32 and returns to the original tensor dtype. The main accuracy
+experiments retain floating-point storage and matrix multiplication after this transformation.
+For symmetric b-bit quantization, qmin = −2b−1, qmax = 2b−1 −1, z = 0, and
+
+                             max(maxj |xj|, 10−8)
+                              s =                                   .                                  (2)
+                                        2b−1 −1
+
+For asymmetric quantization, the observed range  is extended to include zero.   Let m =
+min(minj xj, 0), M = max(maxj xj, 0), and L = 2b −1. Then
+
+            M −m
+              s = max               , 10−8   ,     z = clip(round(−m/s), 0, L) ,              (3)
+                  L
+
+with integer range [0, L]. Including zero and bounding the scale handle constant or single-sign groups
+explicitly.
+
+A.2  Granularity, scope, and exclusions
+
+A linear weight matrix has shape Cout × Cin. Per-channel quantization computes one scale per
+output row. Per-group quantization partitions each row into consecutive groups along the input
+dimension; a shorter final group gets its own scale without padding. Activations are flattened over
+leading dimensions and quantized independently along the last dimension, giving one dynamic scale
+per token.
+
+
+            Preset   Weight bits   Weight grid                     Activation grid
+
+       W3         3       Asymmetric, group 128         Released precision
+       W4         4       Asymmetric, group 128         Released precision
+       W8         8       Symmetric, per output channel   Released precision
+        W4A4       4       Asymmetric, group 128           4-bit symmetric, per token
+        W4A8       4       Asymmetric, group 128           8-bit symmetric, per token
+        W8A8       8       Symmetric, per output channel    8-bit symmetric, per token
+Table 12: Main RTN presets. W2 uses the W3/W4 weight-grid convention. Additional activation
+widths and alternative weight grids are restricted to the corresponding ablations.
+
+
+
+                                       16
+
+Component scopes select disjoint module roots for VE, MP where present, LLM, and AH. In-
+clude/exclude patterns then define layer groups. Only selected linear weights and their inputs are
+quantized. Biases, embeddings, normalization, attention matrix products, and the language vocabu-
+lary head remain at released precision. The X-VLA action decoder implemented through embedding
+operations is excluded. Thus, “end-to-end” denotes all eligible linear scopes, not every operation in
+the policy. Layer and parameter counts refer to the selected linear weights, not the total model size.
+
+
+               Model             VE    MP      LLM      AH
+
+                   π0.5            162 / 411.1    1 / 2.4   126 / 1981.8   167 / 430.0
+                π0              162 / 411.1    1 / 2.4   126 / 1981.8   131 / 314.7
+             OpenVLA-OFT   209 / 728.3   5 / 88.2   224 / 6476.0     4 / 151.0
+            X-VLA          96 / 335.0    0 / 0.0     72 / 151.0    98 / 304.1
+Table 13: Selected linear-layer counts / weight parameters in millions for the LIBERO-Spatial W4
+end-to-end scopes. Excluded modules are not counted. These are quantized linear weights, not total
+model parameters or memory measurements. Zero denotes an empty separate scope.
+
+
+
+A.3  Alternative quantizers
+
+AWQ, NF4, LLM.int8(), and SmoothQuant are evaluated on OpenVLA-OFT’s LLM scope, while
+its vision and action modules remain unquantized. These methods differ in their grids, calibration,
+scaling, and outlier handling; equal nominal bit widths do not make them identical interventions. NF4
+evaluates the representation introduced with QLoRA, without QLoRA fine-tuning. The calibration
+controls on π0.5 use a separate rollout-based smoothing-and-clipping procedure, detailed in App. C.
+The real-kernel OpenVLA-OFT configuration uses text calibration.
+
+B  Benchmark Coverage and Record Selection
+
+LIBERO. We evaluate the Spatial, Object, Goal, and Long (LIBERO-10) suites, with ten tasks
+per suite. All four models cover all four suites in the end-to-end grid. X-VLA uses one LIBERO
+checkpoint across suites. Most configurations use 20 episodes per task. X-VLA normally uses 19
+per task under its client, giving 190 episodes; the MLP-fc2 ablation contains 191 distinct episodes
+and retains that denominator. Policies use official initial states and their own released inference
+conventions. A cross-model comparison therefore includes checkpoint and client differences, whereas
+precision comparisons use the corresponding model baseline.
+
+SIMPLER.  The reported X-VLA visual-matching experiment uses the Google Robot tasks and 864
+episodes for each precision setting. To prevent families with more trials from dominating, success is
+averaged within variants, then across variants within each task family, and finally across families.
+All seven reported settings have matching variant coverage. The available variant-aggregation runs
+contain different sets and counts of variants, so their pooled success rates are not used as a controlled
+precision comparison.
+
+CALVIN.  The X-VLA experiment uses the ABC →D setting. Each evaluation chain contains
+five sequential subtasks, and the metric is the mean number completed before failure. Six settings use
+1,000 chains; W4A4 uses 300. This chain-length metric should not be interpreted as a percentage
+success rate or assigned a binomial Wilson interval.
+
+VLABench.  Five evaluation tracks contribute episode progress scores. Baseline, W4, and W8 use
+50 episodes per task; W3, W4A8, and W8A8 use 20; W4A4 uses ten. The paper reports the pooled
+mean progress over the retained episodes, so the weighting follows episode counts. Scenes that fail to
+compile are omitted consistently across settings. The reduced budgets affect uncertainty and are not
+hidden by reporting only the mean.
+
+Evaluation seeds.  The LIBERO runner seeds the simulator, then loads the fixed indexed initial
+state; changing the seed does not select a different list of initial states. The π and X-VLA adapters
+additionally reset model random-number generators between episodes, affecting stochastic action
+
+
+                                       17
+
+generation. OpenVLA-OFT uses a deterministic regression head and a fixed model seed (default 7);
+its evaluation-seed repeats primarily vary simulator random state, not learned weights or sampled
+action tokens. These are evaluation replications, not independent training runs.
+
+
+        Model / setting            Checkpoint identifier
+
+      OFT / Spatial           moojink/openvla-7b-oft-finetuned-libero-spatial
+      OFT / Object           moojink/openvla-7b-oft-finetuned-libero-object
+      OFT / Goal             moojink/openvla-7b-oft-finetuned-libero-goal
+      OFT / Long            moojink/openvla-7b-oft-finetuned-libero-10
+        π0 / LIBERO           lerobot/pi0_libero_finetuned_v044
+          π0.5 / LIBERO          lerobot/pi05_libero_finetuned_v044
+      X-VLA / LIBERO       2toINF/X-VLA-Libero
+      X-VLA / SIMPLER-VM   2toINF/X-VLA-Google-Robot
+      X-VLA / CALVIN       2toINF/X-VLA-Calvin-ABC_D
+      X-VLA / VLABench     2toINF/X-VLA-VLABench
+
+         Recollection checkpoints: recorded revision
+      OFT / Spatial           6d0231af0e48c5985f1ff86908f4674b84bc049b
+        π0 / LIBERO           45dcc8fc0e02601c8ccf0554fbd1d26a55070c1f
+          π0.5 / LIBERO          8e174154ef5f6c60a8da12ae99c303d8963138c1
+      X-VLA / LIBERO       129e71460678b7236cee6fc9707f09d9fa0c3590
+Table 14: Checkpoint identifiers recorded for the main simulation sweeps. Each π checkpoint and
+the X-VLA LIBERO checkpoint are shared across their four suites. The lower block gives revisions
+recorded by the four LIBERO diagnostic recollections.
+
+
+
+Inventory and provenance.  The analysis manifest lists result-file paths, episode counts, checkpoint
+identifiers, and SHA-256 hashes. The frozen source list includes the previous 381 runs plus 28 new
+calibration, scope-split, protected-output, and seed-replication runs; it is not a complete Cartesian
+product of every model, benchmark, scope, and precision. Separate precision-search experiments
+and the broader 387-layer exclusion trial are excluded. The 20 reference trajectories collected for
+π0.5 replay are listed separately and are not added to the 94,574 closed-loop evaluation episodes.
+Duplicate task/episode/seed keys are checked within each file. This does not establish independence
+across files: configurations may share initial states, and layer scopes may overlap. The analyzed
+inventory comprises 409 evaluation runs and 94,574 simulation episodes. Each run corresponds to
+one result file; this count includes baseline runs and evaluation-seed repetitions, not 409 distinct
+precision assignments.
+
+C  Calibration Details
+
+The rollout-based control collects statistics at target linear inputs during two unquantized closed-
+loop episodes. For channel j, let aj be the running maximum of activation magnitude and wj =
+maxi |Wij|. After bounding both by 10−5, the smoothing vector is
+                                 dj = max aαj /w1−αj     , 10−5  .                                 (4)
+
+Weights become W diag(d) before weight quantization, while the input hook divides activations by
+d. Without clipping or quantization, these inverse transforms preserve the original linear output.
+
+The observer also computes each channel’s 99.9th percentile separately for every call and retains the
+maximum of these per-call quantiles. This is not the percentile of all concatenated calibration tokens.
+Calls with a single token use its magnitude; exceptionally large inputs are sampled at a fixed stride
+for quantile computation. The post-smoothing clipping threshold is the retained quantile divided by
+dj, bounded below by 10−5. Clipping generally changes the floating-point function and is not part
+of the exact scaling identity. The dynamic per-token activation quantizer operates after division and
+clipping.
+
+Calibration episodes and provenance.  The cells in Table 15 collected statistics on init states 0–1
+of task 0, which are also evaluation states; the replication in Table 16 collects on init states 20–25,
+disjoint from evaluation. The default first calibration state is 20; the statistics cache is keyed on the
+
+
+                                       18
+
+calibration states, task count, RNG seed, and code revision to distinguish these recorded collection
+conditions, and every run header records the calibration components, episode range, seed, α, clip
+quantile, cache tag, and code revision.
+
+The real-kernel OpenVLA-OFT SmoothQuant experiment instead uses the method implementation’s
+text calibration with 512 samples and α = 0.85. AWQ uses 128 calibration samples and group size
+128. Their real-kernel settings are separate from the two-episode robot calibration controls and from
+the RTN accuracy grid.
+
+Model-specific coverage in the new controls.  New cells collect task-0 states 20–21 at α = 0.5
+unless another strength is stated. Reused π0.5 LLM/AH/end-to-end reference cells retain their original
+states 0–1; the separate stability study addresses this overlap. Both π models leave MP uncalibrated.
+OpenVLA-OFT end-to-end calibration includes all five MP layers, all 224 LLM layers, all four AH
+layers, and 204 of the 209 quantized VE layers observed during calibration. OpenVLA-OFT VE-only
+coverage is likewise 204/209. Thus, the smoothing/clipping recipe is shared, but observed module
+coverage and calibration data are explicitly distinguished.
+
+
+                       Quantized scope   Calibrated          SR %
+
+               AH only          none                      70.5
+                           AH                       98.5
+
+                LLM only         none                        0.0
+                            LLM                      70.5
+
+                          end-to-end        none                        0.0
+                           AH                         0.0
+                            LLM                       0.0
+                             VE+LLM+AH              0.0
+                               VE+LLM+AH, α=0.75    91.5
+Table 15: Calibration scope and strength for π0.5-Spatial at W4A4 (200 evaluation episodes). Statistics
+use two unquantized-policy episodes, with smoothing strength α = 0.5 unless noted and 99.9th-
+percentile clipping. VE+LLM+AH excludes the quantized projector. These are calibration controls,
+not an optimized SmoothQuant comparison.
+
+
+
+
+                                                        calibration init states (task 0)
+
+                  Configuration                   0–1  20–21  22–23  24–25
+
+           AH only, α=0.5                    98.5   97.0    97.0    97.0
+                   end-to-end VE+LLM+AH, α=0.75   91.5   90.5    88.0    90.5
+Table 16: Calibration-set stability for π0.5-Spatial at W4A4 (SR %, 200 evaluation episodes on init
+states 0–19 per cell). Each column calibrates on a different two-episode set; the 0–1 column is the
+original run, whose calibration episodes overlap the evaluation states, and the three others are disjoint
+from them and from each other. The 95% Wilson intervals for the disjoint sets are: AH only, [93.6,
+98.6] for each set; end-to-end, [85.6, 93.8], [82.8, 91.8], [85.6, 93.8].
+
+
+
+
+
+                                       19
+
+                Quantized scope  RTN W4A4   calibrated α=0.25   α=0.5   α=0.75
+
+           VE only                  76.5                –     72.0        –
+           LLM only                72.0                –     11.0        –
+          AH only                 58.0                –     39.5        –
+                 end-to-end               61.0                 9.0     10.5       8.0
+Table 17: π0-Spatial W4A4 calibration controls (SR %, 200 episodes). Two unquantized episodes
+at task-0 states 20–21 provide statistics; MP is not calibrated. Dashes denote unmeasured settings.
+Calibration lowers the measured success point estimates at every scope; the smoothing-strength
+sweep does not recover the end-to-end baseline.
+
+
+D  Replication and Uncertainty
+
+
+                           Cell                 SR % across seeds
+
+                             π0.5 attn+adaRMS (W4A4)      1.5 / 4.0 / 2.5
+                             π0.5 all-AH (W4A4)           70.5 / 70.5 / 68.5
+                             π0.5 down_proj (W4A4)          83.5 / 86.0
+                             π0.5 attention (W4A4)            98.0 / 98.5
+                             π0.5 adaRMS (W4A4)            93.5 / 95.5
+                   X-VLA attention (W4A4)         13.2 / 13.7
+                   X-VLA qkv (W4A4)              11.6 / 14.7
+                   OFT fc2 (W4A8)                18.0 / 17.0
+Table 18: Selected independent evaluation-seed replications on LIBERO-Spatial. Each run uses 200
+episodes, or 190 for X-VLA. These repetitions do not vary the training checkpoint or calibration-data
+selection.
+
+For k successful episodes out of n, let bp = k/n. The reported 95% Wilson interval uses z = 1.96:
+                                   bp + z2/(2n) ± z p bp(1 −bp)/n + z2/(4n2) .                         (5)
+                                    1 + z2/n
+
+Intervals describe marginal episode-sampling uncertainty under a binomial approximation. Fixed
+task allocations, shared initial states, and within-task dependence can limit this approximation. They
+do not capture training-seed or task-distribution uncertainty. Intervals on individual rates are distinct
+from intervals on contrasts. Table 19 uses a two-stage percentile bootstrap (5,000 draws, random
+seed 0): resample ten task identities with replacement, using the same identities for both cells, then
+independently resample each cell’s episodes within the selected task. The task-wise differences are
+averaged with equal task weight. This implementation preserves task pairing, not paired initial-state
+outcomes. Only observed tasks enter the resampling distribution.
+
+The table reports selected evaluation-seed repetitions. The attention+adaRMS union and full-head
+π0.5 configurations have three seeds, while several other interventions have two. Table 30 additionally
+repeats the full six-setting isolated/joint/recovery comparison on Object at three seeds. Long provides
+a union-failure observation, but not the complete six-setting comparison. Threshold tables use point
+estimates within five or ten pp of baseline and are screening summaries, not demonstrated equivalence
+regions.
+
+
+                  Table 19: Task-clustered uncertainty for selected contrasts. A and B are success rates (%); ∆= A −B
+                    in pp. Intervals are two-stage bootstrap percentiles (5,000 draws): task identities are paired across cells,
+                  but episodes within each selected task are resampled independently. The procedure does not preserve
+                   paired initial-state outcomes.
+
+
+           Contrast                                   A    B  ∆ 95% interval
+
+         π0.5 Spatial W4A4: attention vs. baseline                        98.0   99.0    -1.0  [-4.0, +1.0]
+         π0.5 Spatial W4A4: adaRMS vs. baseline                        93.5   99.0    -5.5  [-11.5, -1.0]
+         π0.5 Spatial W4A4: attention+adaRMS vs. baseline                 1.5   99.0   -97.5  [-100.0, -93.0]
+         π0.5 Spatial W4A4: full head (167) vs. 126-layer subset           70.5    7.0  +63.5  [+46.0, +80.5]
+         π0.5 Spatial W4A4: 126 + five conditioning layers (131) vs. 126   78.5    7.0  +71.5  [+51.0, +90.5]
+         π0.5 Spatial W4A4: 126 + gate/up (162) vs. 126                  26.5    7.0  +19.5  [+6.5, +34.5]
+         π0.5 Spatial W4A4: full head vs. baseline                        70.5   99.0   -28.5  [-46.5, -11.5]
+
+
+
+                                       20
+
+           Contrast (continued)                            A    B  ∆ 95% interval
+
+         π0.5 Spatial W4A4, AH-calibrated: attention+adaRMS vs. baseline  97.5   99.0    -1.5  [-5.0, +1.5]
+         π0.5 Spatial W4A4, AH-calibrated: 126-layer subset vs. baseline   99.0   99.0   +0.0  [-2.5, +2.5]
+         π0.5 Spatial W4A4, calibrated end-to-end (α=0.75) vs. baseline    91.5   99.0    -7.5  [-16.5, +0.0]
+         π0.5 Object W4A4: full head vs. 126-layer subset                 60.0    1.0  +59.0  [+37.5, +78.0]
+       X-VLA Spatial W4A4: MLP fc1+fc2 vs. baseline                 24.2   96.8   -72.6  [-91.6, -49.5]
+       OFT Spatial W4A8: fc2 only vs. residual blocks only              18.0   99.5   -81.5  [-92.5, -68.0]
+       OFT Spatial W4A8: end-to-end vs. baseline                      21.5  100.0   -78.5  [-91.5, -64.5]
+       OFT Spatial W4A8: all but fc2 vs. baseline                       97.5  100.0    -2.5  [-6.0, +0.0]
+       OFT Object W4A8: all but fc2 vs. baseline                       97.0   97.5    -0.5  [-5.0, +4.0]
+       OFT Goal W4A8: all but fc2 vs. baseline                         98.0   96.0   +2.0  [-2.5, +8.0]
+       OFT Long W4A8: all but fc2 vs. baseline                         94.0   92.5   +1.5  [-6.0, +10.0]
+       OFT Long W3: end-to-end vs. baseline                             8.0   92.5   -84.5  [-96.5, -66.5]
+       OFT Long W3: fc2 only vs. baseline                             12.5   92.5   -80.0  [-92.5, -63.5]
+       OFT Long W3: all but fc2 (441 layers) vs. baseline                93.5   92.5   +1.0  [-9.5, +11.5]
+       OFT Goal W4: end-to-end vs. baseline                           82.0   96.0   -14.0  [-27.0, -2.0]
+        π0 Spatial W4: end-to-end vs. baseline                           69.0   78.0    -9.0  [-20.0, +2.5]
+        π0 Spatial W4A4: end-to-end vs. baseline                        61.0   78.0   -17.0  [-31.5, -3.5]
+        π0 Spatial W4A4, calibrated end-to-end (α=0.5) vs. uncalibrated   10.5   61.0   -50.5  [-66.0, -31.5]
+        π0 Spatial W4A4, AH-calibrated AH-only vs. uncalibrated AH-  39.5   58.0   -18.5  [-31.5, -5.5]
+          only
+        π0 Spatial W4A4, LLM-calibrated LLM-only vs.  uncalibrated  11.0   72.0   -61.0  [-75.5, -45.0]
+         LLM-only
+         π0.5 Spatial W4A4, 126 + five conditioning layers vs. full head    78.5   70.5   +8.0  [-5.0, +23.0]
+       OFT Spatial W4A4, LLM-calibrated LLM-only vs. uncalibrated  33.0    0.0  +33.0  [+12.0, +55.5]
+         LLM-only
+       OFT Spatial W4A4, AH-calibrated AH-only vs. uncalibrated AH-  38.5    0.0  +38.5  [+27.5, +49.5]
+          only
+
+
+E  Diagnostic Reanalysis
+
+
+         Model           Scopes   Kurtosis   Output error   Activation error   Dispersion
+
+           π0.5                19     +0.35         +0.31            +0.46         -0.04
+         π0                  4      -1.00          -0.40             -0.40         -0.80
+        OpenVLA-OFT       4      -0.20         +0.40             -0.20         -0.40
+       X-VLA              8      -0.16         +0.26            +0.02         -0.29
+Table 20: Exploratory Spearman correlations between saved layer-averaged diagnostics and success
+loss. Average ranks handle ties; repeated seeds are excluded. Scope sets overlap and per-model
+samples are small, limiting interpretation; a separately documented recollection reproduces the
+kurtosis correlations to the reported precision.
+
+
+The saved diagnostics contain per-layer activation kurtosis, relative output error, relative activation
+error, and activation dispersion. For each matching action-head ablation, the reanalysis applies the
+recorded include/exclude patterns to diagnostic layer names and checks the selected count against the
+quantization record. It averages each diagnostic equally across layers in that scope. This weights
+layers rather than parameters or tokens. Repeated evaluation seeds of the same configuration are
+excluded from the correlation calculation. Spearman correlations use average ranks for ties.
+
+The diagnostic cohort is frozen to the 35 scopes listed in its source manifest; the new recovery-
+decomposition scopes are reported separately in Table 4. These 35 scopes are neither disjoint
+interventions nor independent samples from a population of models. Two models contribute only four
+scopes each. The original diagnostic files lack complete collection metadata. A separate recollection
+on initial states 20–21 records checkpoint revision, seed, initial states, MuJoCo, PyTorch, and GPU
+for each model; code revision is also recorded for the two π models. Reapplying the same group-
+selection and average-rank procedure preserves the four kurtosis–damage rank correlations. This
+corroborates those rank comparisons under documented collection conditions; it does not supply the
+missing historical metadata or establish invariance of every diagnostic. The accompanying records
+distinguish the original analysis from the recollection.
+
+F  Deployment Measurement Definitions
+
+The RTX 4090 comparison uses batch size one, the OpenVLA-OFT Spatial checkpoint, and 20
+episodes per method. The LLM scope contains 224 selected linear layers. AWQ uses an INT4 GEMM
+
+
+                                       21
+
+                    Memory (GiB)          Control call (ms)        Full inference (ms)
+
+     Method            ref.     s1     s2     s3   ref.   s1   s2   s3     ref.     s1     s2     s3
+
+     BF16         14.98 14.98 14.98 14.98  18.8  18.6  18.5  18.6 139.9 138.1 137.7 137.7
+    AWQ          6.07   6.07   6.07   6.07  24.1  24.2  23.9  23.9 181.1 181.4 179.9 179.8
+     NF4           6.31   6.31   6.31   6.31  20.2  20.3  20.4  20.7 152.6 152.2 153.0 154.4
+      LLM.int8()     8.97   8.97   8.97   8.97  48.3  47.9  47.9  47.9 379.5 376.8 375.8 376.0
+      SmoothQuant   8.95   8.95   8.95   8.95  23.8  23.9  24.2  23.8 181.8 181.7 183.3 180.3
+Table 21: Real-kernel measurements of Table 10 (ref.) and three further independent profiling
+sessions (s1–s3), each a fresh process with the five methods interleaved, 20 LIBERO episodes per
+entry; same GPU and definitions. Across s1–s3, the largest within-method ranges are approximately
+0.38 ms (control call) and 3.00 ms (full inference); memory variation is below 0.01 GiB. Ranges are
+calculated across s1–s3 only.
+
+
+
+implementation; NF4 and LLM.int8() use their packed method implementations; SmoothQuant uses
+a torch._int_mm path with online activation quantization. Other policy modules remain at released
+precision.
+
+The control-call timer encloses the policy adapter call and excludes simulator stepping. An adapter
+call can either run the network or retrieve an action from a cached chunk. The inference timer
+measures new network evaluations that generate chunks. The runner discards the first three control
+calls and first inference in each episode and synchronizes CUDA around timed regions. For both
+columns in Table 10, an episode contributes its recorded mean latency, and the reported value is the
+median over episodes. These are different estimands from median individual-call latency or total
+wall-clock time per successful task.
+Peak allocated CUDA memory is reported in GiB, with one GiB equal to 230 bytes.  It excludes
+nonallocated device memory and is not the checkpoint file size. Actual kernels and packed representa-
+tions are required for this comparison: simulated RTN keeps floating-point storage. Three additional
+sessions repeat the rollout-based measurement with 20 episodes per method and show that every
+quantized path remains slower than BF16; AWQ and SmoothQuant exchange order in control-call
+latency. Rollout trajectories can differ across methods; these repetitions are not a fixed-observation
+timing replay. The paired-observation action-fidelity experiment in App. G evaluates action errors,
+not kernel latency. Accordingly, the results describe the measured implementations and workload
+rather than a universal ordering of quantization algorithms.
+
+G  Action-Fidelity Measurement
+
+
+                                 Bits    Method       SR % [CI]
+
+                           RTN           100.0 [98,100]
+                   W3
+                       AWQ            98.5 [96,99]
+
+                           RTN            98.0 [95,99]
+                   W4   AWQ           99.0 [96,100]
+                              NF4             98.0 [95,99]
+
+                           RTN            99.0 [96,100]
+                   W8
+                                       LLM.int8()      98.5 [96,99]
+
+                           RTN           100.0 [98,100]
+                     W8A8
+                                   SmoothQuant    99.0 [96,100]
+Table 22: LLM-only PTQ on OpenVLA-OFT, LIBERO-Spatial (baseline 100%; 200 episodes per
+setting). Brackets give 95% Wilson intervals. The near-ceiling setting limits resolution of small
+method differences.
+
+
+The paired-observation test of Table 23 rolls out the full-precision policy once on LIBERO-Spatial
+task 0 from init state 20 (outside the evaluation states 0–19), recording every observation the policy
+received (all camera images, the proprioceptive state, and the instruction) together with the action it
+returned. Each quantized policy is then reset for the same task and fed the recorded observations in
+
+
+                                       22
+
+                        Bits  Method                       mean |∆a|
+
+                    –       full precision (replay of the reference)      0.00000
+
+                    RTN                                  0.00752
+              W4
+                 AWQ                                  0.00521
+
+                    RTN                                  0.01616
+              W3
+                 AWQ                                  0.01411
+Table 23: Action-space fidelity on paired observations (OpenVLA-OFT, LLM-only quantization).
+One held-out LIBERO-Spatial episode (task 0, init state 20, 80 steps) is rolled out at full precision
+and its observation sequence is replayed open-loop through each quantized policy; the entry is the
+mean over steps and the seven action dimensions of the absolute deviation from the reference actions,
+in the environment’s unnormalized action units (App. G). The full-precision replay has zero measured
+deviation on this trajectory.
+
+
+
+
+              Method     Statistic     a1     a2     a3    a4    a5    a6    a7
+
+           RTN W4   Signed     -1.03   -1.05   -7.08  -0.30   2.74  1.66  0.00
+           RTN W4   Absolute  17.90   9.57   14.96   1.71   5.45  3.06  0.00
+          AWQ W4  Signed     1.46   2.93   -1.77   0.28  -0.39  0.66  0.00
+          AWQ W4  Absolute   9.80  10.62   10.24   1.34   2.86  1.63  0.00
+           RTN W3   Signed     -1.14   -7.49  -12.37  -0.15   0.75  3.90  0.00
+           RTN W3   Absolute  48.15  18.02   27.21   4.53   9.07  6.15  0.00
+          AWQ W3  Signed     -8.40   -1.72   -5.16   1.38   1.83  3.21  0.00
+          AWQ W3  Absolute  35.06  21.41   24.72   4.14   8.65  4.79  0.00
+Table 24: Per-coordinate action deviations on the same held-out OFT trajectory as Table 23. Values
+are multiplied by 103 for readability. Signed error is quantized minus reference action; absolute error
+is averaged after taking magnitudes. Coordinates follow the client order (three translations, three
+rotations, gripper); scales are not pooled across coordinates. There are 80 control calls, including
+actions served from the chunk cache. Full-precision replay is zero in every coordinate.
+
+
+
+
+order, open-loop, so that every policy sees identical inputs; the quantization is applied by the same
+code path as the closed-loop runs. The reported quantity is the mean over the 80 steps and the seven
+action dimensions of the absolute difference from the recorded reference actions, in the environment’s
+unnormalized action units. The full-precision replay gives zero measured deviation on this trajectory,
+checking consistency of this recording and replay. The recorded observations, replayed actions, and
+per-dimension deviations are retained with the experiment records. Table 24 additionally reports
+signed mean error and mean absolute error per coordinate over the same 80 control calls. Signed
+averages can reveal directional bias on this trajectory, but do not establish its accumulation under
+closed-loop feedback. A single trajectory does not support a population-level estimate of action
+fidelity or its relationship to task success.
+
+
+H  Physical-Robot Setup
+
+
+H.1  Hardware and control
+
+The physical study uses a Franka Research 3 with a Franka Hand gripper on a tabletop workstation
+(Figure 4). Two Intel RealSense D415 cameras provide frontal and wrist RGB views; depth is not
+used. An RTX 4090 workstation runs policy inference, and a separate control computer runs the
+Polymetis interface to the robot. The machines communicate over Ethernet.  The collection and
+control software follows DROID [Khazatsky et al., 2024]. Demonstrations use VR teleoperation with
+a Meta Quest 3 controller; the controller pose specifies end-effector motion and the trigger controls
+the gripper. The policy control rate is 15 Hz. Predicted action chunks and the number of actions
+executed before re-observation are distinct settings and must be recorded with the deployed client.
+
+
+                                       23
+
+Figure 4: Assembled real-robot platform used in the physical evaluation. The setup consists of the
+robot arm, end-effector, workspace, and the camera configuration described in this appendix.
+
+
+H.2  Fine-tuning and evaluation
+
+OpenVLA-OFT and π0.5 are each LoRA-fine-tuned using 200 demonstrations. Tables 25 and 26
+report the study’s training configurations. These are robot-adapted policies, not the unchanged simula-
+tion checkpoints. The OpenVLA-OFT robot configuration uses two image inputs, proprioception, and
+a ten-action prediction chunk; its simulation client uses a different chunk convention. For deployment,
+OpenVLA-OFT follows its official fine-tuning script, which merges the LoRA adapter into the base
+weights before saving, so quantization acts on merged weights; π0.5 uses LeRobot’s PEFT loading
+path, which attaches the adapter without merging.
+
+Each model is evaluated on Pick and Pick-and-Place at six precision settings, with 50 rollouts per
+condition. Thus the table contains 1,200 physical rollouts. These comparisons measure precision
+changes within the physical study. They do not identify the effect of transferring a fixed policy from
+simulation to reality. The images below illustrate successful and unsuccessful executions; individual
+examples do not establish mechanisms of quantization failure.
+
+
+
+
+
+                                       24
+
+                   Table 25: Hyperparameters for LoRA fine-tuning of π0.5.
+
+                     Parameter                           Value
+
+                  policy.type                        pi05
+                  policy.pretrained_path          lerobot/pi05_base
+                  policy.freeze_vision_encoder     true
+                  peft.method_type            LORA
+                  peft.r                           16
+                  policy.optimizer_lr             5 × 10−5
+                  batch_size                       8
+                  steps                              30,000
+                  policy.scheduler_warmup_steps   1,000
+                  policy.scheduler_decay_steps    30,000
+                  policy.scheduler_decay_lr       5 × 10−6
+                  policy.dtype                         bfloat16
+                  policy.gradient_checkpointing   true
+                  policy.compile_model                false
+
+              Fine-tuned on a single NVIDIA A40. All other hyperparameters follow the LeRobot defaults.
+
+              Table 26: Hyperparameters for LoRA fine-tuning of OpenVLA-OFT.
+
+                            Parameter                Value
+
+                        vla_path                openvla/openvla-7b
+                        use_lora               True
+                        lora_rank             16
+                        use_l1_regression     True
+                        use_diffusion           False
+                        use_film                 False
+                        num_images_in_input   2
+                        use_proprio            True
+                        learning_rate         5 × 10−5
+                        batch_size            8
+                        max_steps              100,000
+                        image_aug              True
+                        NUM_ACTIONS_CHUNK†    10
+
+Fine-tuned on a single NVIDIA A100-80GB. †Set via the constant in prismatic/vla/constants.py, not a command-line
+                    argument. All other hyperparameters follow the official OpenVLA-OFT defaults.
+
+
+I  Implementation Checks
+
+Reliable interpretation requires recording both the intended intervention and its executed behavior.
+The checks used in this study concern (i) per-task baseline outcomes under the pinned MuJoCo
+version; (ii) predicted and executed action-chunk lengths; and (iii) selected linear modules and
+activation-hook coverage. Layer counts alone cannot detect hooks that were installed but never
+executed. Known pre-fix results are kept separate from the analyzed corpus.
+
+The evaluation records pair the configuration and checkpoint identifier with simulator versions, seeds,
+per-episode outcomes, selected module names, and actual activation-hook coverage. Calibration
+records additionally retain the observation or episode identifiers and cache provenance. The analysis
+manifest and scripts provide count, aggregation, and source-hash checks. The public repository also
+supplies environment setup scripts and model-adapter documentation.
+
+J  Descriptive Precision Screening
+
+The following summaries apply 10-pp and 5-pp cutoffs to observed point estimates. They describe
+the tested grid, not confidence-qualified precision budgets. Configurations close to a cutoff require
+further evaluation before deployment.
+
+
+
+
+                                       25
+
+                                      Weight-only floor   W4A4 (SR %)
+
+                   Model       VE LLM  AH  VE  LLM  AH
+
+                         π0.5            2    3     3    37.0   0.0   70.5
+                     π0              2    3     3    76.5   72.0   58.0
+                  OpenVLA-OFT   3    3     4     0.0    0.0    0.0
+                 X-VLA         2    2     2    67.9   96.3   0.0
+Table 27: Component-only quantization on LIBERO-Spatial. The weight-only floor is the lowest
+tested width among W2/W3/W4 whose success point estimate is within 10 pp of baseline. W4A4
+columns quantize only the named component. These thresholds do not establish statistical equiva-
+lence.
+
+
+               Model        Comp.  A4  A5  A6  A8  none  Budget
+
+                       VE      37.0   –   98.5  98.0  98.0   A6
+                    π0.5        LLM     0.0   0.0   97.5  96.0  97.5   A6
+                      AH     70.5  87.0  97.0  97.5  97.5   A6
+
+                       VE      76.5   –   75.5  75.0  76.5   A4
+                 π0         LLM    72.0   –   72.0  76.0  76.0   A8
+                      AH     58.0   –   71.5  67.0  68.5     –
+
+                       VE      0.0    –   99.5  99.0  99.5   A6
+              OpenVLA-OFT LLM     0.0    –   98.0  98.5  98.0   A6
+                      AH      0.0    –   17.0  20.5  97.0   none
+
+                       VE      67.9   –   97.9  97.4  97.4   A6
+             X-VLA      LLM    96.3   –   97.9  96.3  95.8   A4
+                      AH      0.0   36.8  91.1  96.8  97.4   A8
+Table 28: Component-only activation precision with W4 weights (LIBERO-Spatial success %).
+Budget denotes the lowest tested activation width within 5 pp of the model baseline; none retains
+released activation precision. Dashes denote unmeasured settings or no qualifying budget. The
+criterion uses point estimates and does not guarantee joint performance.
+
+
+K  Complete Action-Head Interventions
+
+
+                    Quantized subset (of the AH)  #L   SR % [CI]   ∆
+
+                         attention                     72   98.0 [95,99]    -1.0
+                 adaRMS                     36   93.5 [89,96]    -5.5
+                         attention + adaRMS          108       1.5 [1,4]  -97.5
+                   gate_proj                  18  99.0 [96,100]   +0.0
+                   up_proj                     18   98.5 [96,99]    -0.5
+                   down_proj                  18   83.5 [78,88]  -15.5
+              MLP (gate+up+down)         54   88.0 [83,92]  -11.0
+              MLP + adaRMS              90   88.5 [83,92]  -10.5
+                    down+attn                   90   80.0 [74,85]  -19.0
+                  down+attn+adaRMS         126      7.0 [4,11]  -92.0
+                              all but adaRMS              131   84.5 [79,89]  -14.5
+                   action_out_proj             1   97.0 [94,99]    -2.0
+                              all but action_out_proj      166   72.0 [65,78]  -27.0
+                            all 167 layers                167   70.5 [64,76]  -28.5
+Table 29: Action-head subsets under W4A4 on π0.5-Spatial (baseline 99.0%; 200 episodes per
+setting). Brackets give 95% Wilson intervals; ∆is the change from baseline in pp. The 167-layer
+head contains the 126-layer subset. Selected seed replications appear in App. D.
+
+
+Table 31 collects the additional modulation, activation-width, suite, and flow-step controls referenced
+in the main text. Its source manifest records the underlying result file and episode denominator for
+each entry.
+
+
+
+                                       26
+
+                  Quantized subset (of the AH)  #L  seed 0  seed 1  seed 2
+
+                          full precision                   0   99.0    98.5    99.5
+                       attention                     72   98.5    98.5    97.5
+                adaRMS                     36   95.0    96.0    97.0
+                       attention + adaRMS           108    2.0      2.0      2.5
+           + down_proj                126    1.0      0.0      2.0
+                          full action head               167   60.0    63.0    61.0
+Table 30: The six-setting comparison of Table 29 repeated on LIBERO-Object at three evaluation
+seeds (π0.5, W4A4 on subsets of the action head; SR %, 200 episodes per cell). Non-additivity (the
+108-layer union) and recovery (126 to 167 layers) both replicate at every seed.
+
+
+           Model   Suite   Format  Intervention                   n SR (%)
+
+              π0.5      Spatial W4A4   Attention + pre-attention modulation   200      0.0
+              π0.5      Spatial W4A4   Attention + post-attention modulation  200     94.0
+              π0.5      Spatial W4A4  q + adaRMS                      200     72.0
+              π0.5      Spatial W4A4  k + adaRMS                      200     88.5
+              π0.5      Spatial W4A4  v + adaRMS                      200     89.5
+              π0.5      Spatial W4A4  o + adaRMS                      200     96.5
+              π0.5      Spatial W4A6   Attention + adaRMS               200     98.0
+              π0.5      Spatial W4A8   Attention + adaRMS               200     98.0
+              π0.5    Long  W4A4   Attention + adaRMS               200      0.0
+         X-VLA  Spatial W4A4  Both MLP projections              190     24.2
+              π0.5      Spatial  BF16    Baseline, 1 flow step               200     98.5
+              π0.5      Spatial W4A4  Output projection, 1 flow step        200     98.0
+              π0.5      Spatial  BF16    Baseline, 2 flow steps               200     97.0
+              π0.5      Spatial W4A4  Output projection, 2 flow steps       200     99.0
+Table 31: Supporting scope, format, and flow-step controls. All entries use evaluation seed 0. The
+source manifest records the exact result files; no new rollouts are introduced by this consolidation.
+
+
+L  Matched-Format Replay and Numerical Diagnostics
+
+Records and matched inputs.  We record a full-precision π0.5 rollout from initial states 20 and 21
+for each of LIBERO-Spatial’s ten tasks. These states are disjoint from evaluation states 0–19. All
+20 reference rollouts succeed and supply 219 replanning calls, with ten executed actions between
+replans. Each call predicts a normalized 50-step chunk through ten flow updates. Replay resets the
+policy per trajectory, restores its recorded random seed, and supplies exactly the recorded images,
+proprioceptive states, and instruction. Each configuration is loaded separately and uses the same
+quantization path and checked layer count as closed-loop evaluation. Two full-precision replays
+reproduce the recorded actions exactly. Quantized policies do not drive the simulator during replay.
+
+Error definitions and aggregation.  Let cQ,j be predicted normalized chunk j under scope Q,
+and eQ,j = vec(cQ,j −c∅,j). Chunk MAE averages absolute coordinate errors within each full
+chunk and then over all 219 chunks. Norm ratios, residuals, and cosines are computed per chunk
+and summarized by medians and interquartile ranges (Table 33). Executed-action MAE and signed
+bias use the seven environment-action coordinates and pool recorded control calls, including cached
+actions; coordinate-wise values are supplied separately. Longer trajectories therefore receive more
+weight in these pooled summaries. Chunks are nested in 20 trajectories and are not treated as 219
+independent statistical replicates.
+
+Flow states and input statistics.  The recorded xt is the state entering each denoising step, so the
+tenth-state deviation precedes the final update and differs from final chunk MAE. The state can include
+padded action coordinates, while returned chunks use the seven action coordinates. Down-projection
+hooks observe raw inputs before their activation quantizer. Each call records token-wise absmax
+statistics and the fourth standardized moment of absolute activation values. These summaries are
+averaged over calls within each trajectory, then over trajectories and the 18 expert down projections.
+This absolute-value kurtosis differs from a signed-activation statistic. The aggregates can miss
+particular layers, tokens, or flow steps, and do not establish an outlier-clipping mechanism.
+
+
+                                       27
+
+          Quantized subset (of the AH)   #L        W4      W4A8      W4A4
+
+             full precision                  0    99.0 [96,100]   99.0 [96,100]   99.0 [96,100]
+           attention                    72   100.0 [98,100]   99.0 [96,100]    98.0 [95,99]
+        adaRMS                    36    99.5 [97,100]    98.5 [96,99]    93.5 [89,96]
+           attention + adaRMS          108    99.0 [96,100]    98.0 [95,99]        1.5 [1,4]
+        + down_proj                126    99.0 [96,100]    98.5 [96,99]       7.0 [4,11]
+             full action head              167     97.5 [94,99]    97.5 [94,99]    70.5 [64,76]
+Table 32: Matched action-head scopes on π0.5-Spatial (success %, 200 episodes per cell; brackets:
+95% Wilson intervals). The six W4/W4A8 settings are within 1.5 pp of the full-precision baseline.
+W4A4 repeats the reference cells from Table 29.
+
+
+
+
+            Format  Norm ratio   Residual   Cosine  MAE: 126 / 167   167 lower (%)
+
+        W4            0.80       0.17     0.99      0.014 / 0.023              0.0
+         W4A8          0.80       0.20     0.98      0.015 / 0.024              0.0
+         W4A4          2.90       0.82     0.73      0.514 / 0.390            99.1
+Table 33: Replay composition statistics over 219 chunks. Norm ratio is ∥eA∪B∥2/(∥eA∥2 + ∥eB∥2);
+residual is ∥eA∪B −eA −eB∥2/∥eA∪B∥2; cosine compares eA∪B with eA + eB. These columns
+report medians. MAE is averaged over normalized chunk coordinates and chunks.
+
+
+
+
+              Format  Scope     #L SR (%)  Exec. MAE  Chunk MAE  State MAE
+
+          W4A4   Attention   72     98.0      0.0118        0.066       0.019
+                  adaRMS   36     93.5      0.0373        0.114       0.083
+                     Union    108      1.5      0.1247        0.547       0.176
+                   + down   126      7.0      0.1379        0.514       0.217
+                          Full head  167     70.5      0.0889        0.390       0.145
+
+         W4      Attention   72    100.0      0.0018        0.012       0.004
+                  adaRMS   36     99.5      0.0010        0.004       0.002
+                     Union    108     99.0      0.0020        0.012       0.004
+                   + down   126     99.0      0.0023        0.014       0.006
+                          Full head  167     97.5      0.0048        0.023       0.018
+
+          W4A8   Attention   72     99.0      0.0018        0.012       0.004
+                  adaRMS   36     98.5      0.0011        0.004       0.002
+                     Union    108     98.0      0.0020        0.012       0.004
+                   + down   126     98.5      0.0027        0.015       0.006
+                          Full head  167     97.5      0.0051        0.024       0.018
+Table 34: Replay across formats on the same 20 held-out trajectories. Executed-action MAE uses
+environment units; chunk MAE uses the full normalized 50-step output. State MAE is measured
+before the tenth flow update. SR comes from separate closed-loop evaluations (200 episodes per cell),
+not the replay trajectories. Definitions and weighting follow App. L.
+
+
+
+
+
+                    Scope       a1    a2    a3    a4    a5    a6    a7  Absmax P99  |x| kurt.
+
+                       Attention   -0.005  -0.002  0.004  0.000  0.000  -0.000   0.005        14.99     303.0
+                 adaRMS   -0.026  -0.011  0.010  0.003  0.002   0.001   0.007        15.25     213.4
+                   Union      -0.039  -0.023  0.044  0.005  0.009   0.000   0.073        13.06     145.9
+                   126 layers  -0.059  -0.037  0.039  0.006  0.008   0.002  -0.057        14.30     157.8
+                   167 layers  -0.032  -0.017  0.008  0.002  0.005   0.001  -0.004        14.18     170.9
+Table 35: W4A4 signed action deviations (quantized minus full precision, environment units) and
+down-projection input summaries. Coordinates follow client order: translation, rotation, gripper. The
+full-precision input summaries are 15.23 for token-absmax P99 and 315.0 for absolute-value kurtosis.
+These are averages of per-call statistics, not quantiles of all concatenated tokens.
+
+
+
+
+                                       28

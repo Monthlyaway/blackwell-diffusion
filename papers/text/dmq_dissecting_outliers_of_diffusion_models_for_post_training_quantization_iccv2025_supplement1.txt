@@ -1,0 +1,299 @@
+ DMQ: Dissecting Outliers of Diffusion Models for Post-Training Quantization
+
+                           Supplementary Material
+
+1. Implementation details                             3. Quantization granularity
+
+This  section  provides  a more  detailed  description  of     In this section, we provide a detailed explanation of quanti-
+the experimental implementation presented in the main      zation granularity. This expands on the concepts introduced
+manuscript. Tab. 1 summarizes the hyperparameters used      in the Preliminary section of the main paper, providing addi-
+across all experiments for W4A8. The number of sampling      tional details. If you are already familiar with quantization,
+steps for generating calibration data is denoted by T, while     you may skip this section. The basic quantization and de-
+n represents the amount of calibration data sampled per     quantization functions follow Eq. 3 in the main paper. Note
+step. For training, we set the batch size to B and use itera-      that modern libraries implement convolutions using algo-
+tion to denote the number of training steps required to learn     rithms such as img2col [1] or implicit GEMM [2], making
+the LES factors τ. The adaptive timestep weighting loss is     them functionally equivalent to linear layers. Therefore, we
+controlled by α, where a higher value prioritizes optimiza-     describe our approach in the context of linear layers. To
+tion on early denoising steps. κ determines the agreement      recap, the linear layer defined in the main text is given by:
+threshold for selecting PTS factors, ensuring stability in the                                    Y = XW ≈(s(X) ˜X)(s(W) W)˜            (1)
+voting mechanism. The momentum parameter ξ smooths
+the moving average update of accumulated loss values, pre-     where X ∈RB×Cin is the activation, W ∈RCin×Cout is
+venting abrupt changes in timestep weights. D represents      the weight, and Y ∈RB×Cout is the output. s(X) and s(W)
+the range of candidate PTS factors, allowing for optimal     denote the scales for X and W, respectively.
+scaling adjustments across channels. Specifically, the cali-       To investigate which quantization granularity  is ap-
+bration dataset for the unconditional generation consists of      propriate, we first examine per-element quantization—the
+256 randomly generated samples, sampled using a 20-step      finest granularity—where each element of a weight or ac-
+DDIM sampler. By including all samples from the inter-      tivation has its own scale. Matrix multiplication with per-
+mediate steps, the total number of calibration data points     element quantization can be expressed as:
+is 5120. For a class-conditional generation, we further uti-                         p             !
+lize calibration data with classifier-free guidance [5] (cfg),            Yij ≈ X (s(X)ik  ˜Xik) · (s(W)kj Wkj)˜         .       (2)
+where a guidance scale is set to 3.0. For text-guided gen-                    k=1
+eration, the data is sampled using a 25-step DDIM sampler,     However, since the scales are floating-point values, includ-
+resulting in a total of 6400 calibration data points. These     ing them inside the summation results in floating-point ma-
+hyperparameters are carefully tuned for different datasets       trix multiplication, defeating the purpose of quantization.
+and model architectures to achieve robust and stable quan-    To enable efficient integer matrix multiplication, it is nec-
+tization performance.                                          essary to factor out the scale s from the summation. This
+                                                                 requires the scales to be independent of k [14]. Specifically,
+2. Experiment setup details                                                                   activation scale s(X) must be constant across columns (i.e.,
+We build upon official PyTorch implementation1 of LDM     one scale per row), and weight scale s(W) must be constant
+and used provided pre-trained models. For a fair compar-     across rows (i.e., one scale per column). Under this condi-
+ison, all methods quantize each layer except the input and      tion, the matrix multiplication can be formulated as:
+output layers, which remain in full precision per common                                  Cin      !
+practice. Specifically, the original implementaion of PTQD             Yij ≈s(X)i  s(W)j  X ˜Xik · Wkj˜        .        (3)
+[4] and TFMQ-DM [6] do not quantize skip-connection,                              k=1
+downsample, and upsample layers. Thus, we modify their     This formulation shows that integer matrix multiplication
+code to quantize those layers for fair comparison. Then we       is feasible when activations are quantized with per-tensor
+directly run original code provided by the baselines.            or per-sample (row) granularity and weights are quantized
+  To control for metric fluctuations caused by differences      in per-tensor or per-channel (column) granularity.  Since
+in generated samples, we unified all baselines into a single     per-sample quantization requires online computation, per-
+codebase and ensured identical samples were generated us-      tensor quantization is generally used for activations. In this
+ing the same random seed. Evaluation was conducted using      paper, we use per-tensor activation quantization, meaning
+the implementation of guided-diffusion2.                          that s(X) is a scalar value. However, for consistency with
+  1https://github.com/CompVis/stable-diffusion         the general formulation, we retain the index i rather than
+  2https://github.com/openai/guided-diffusion         removing it.
+
+       Experiment                  T   n   cfg   N    α   κ      ξ  D  B   iteration
+
+      LDM-8 LSUN-Church (uncond.)    20  256   –    5120   25   0.85   0.95   3   32    4000
+      LDM-4 LSUN-Bedroom (uncond.)  20  256   –    5120   20   0.85   0.95   3   32    6000
+      LDM-4 FFHQ (uncond.)           20  256   –    5120   20   0.85   0.95   3   32    6000
+      LDM-4 ImageNet (class cond.)     20  256  ✓   10240  20   0.85   0.95   3   32    6000
+        Stable Diffusion (text cond.)        25  256   ✗    6400   20   0.85   0.95   3   8     6000
+
+
+Table 1. Hyperparameters for all experiments. T/c is the number of sampling steps for generating the calibration data. n is the amount of
+calibration data per sampling step, and N is the size of calibration dataset. cfg indicates whether classifier-free guidance was used or not.
+B is the batch size. iteration is the number of training steps used to learn τ.
+
+
+4. Details of quantization approach                      this method would require dividing by τ at every inference
+                                                                step just before quantization, introducing additional compu-
+In this section, we provide a detailed explanation of the
+                                                                     tational overhead. To resolve this, we leverage the follow-
+quantization process, combined with proposed Learned                                                             ing transformation, which allows τ to be seamlessly fused
+Equivalent Scaling (LES) and Power-of-Two Scaling (PTS).                                                                   into the scale factor:
+Note that LES are applied to all layers and LES combined
+with PTS are only applied to skip connection layers. Before                     ˆX   X/τ    X
+                                             =   =               .             (9)
+introducing each method, we first recap the basic quantiza-                    s(X)    s(X)    τ ⊙s(X)
+tion process.
+                                                          This eliminates the need to divide activations by τ at everyBasic quantization. The standard quantization and dequan-
+                                                                      step, effectively reducing the computational overhead. Thistization functions for activations and weights are defined as
+                                                              optimization is feasible because we use static quantization,follows:
+                                                     where the activation scale remains constant.  In contrast,
+            X
+        ˜X = clamp                                            , l, u   , X ≈s(X) · ˜X,        (4)     dynamic quantization, which updates the activation scale at
+                      s(X)                                  each step, does not allow fusing τ into the scale. The quan-
+        W                                         tization functions incorporating this method are formulated
+   W˜ = clamp                , l, u   , W ≈s(W) · W,˜       (5)
+                   s(W)                                    as follows:
+
+                                                X
+where  ⌊·⌉  denotes  round-to-nearest-integer  operator.                   ˜X = clamp                         , l, u            (10)
+                                                                                     {τ ⊙s(X)}clamp(·)  truncates  values  to  [l, u],  yielding a  low-bit
+                                                                                     {τ ⊤⊙W}representation ˜X of X. Here, the range [l, u] is determined                            W˜ = clamp                                                                                                                                                                   , l, u   ,         (11)
+by the bit-width of the quantization. When s is a vector,                               s(W)
+X/s implies channel-wise division.                                                     where {·} indicates pre-computed values that are stored in
+Quantization with LES. To recap Eq. 5 from the main                                                    memory. The matrix multiplication with dequantization re-
+paper, matrix multiplication with Equivalent Scaling can be                                                      mains the same as in Eq. (3). This approach allows us to
+expressed as:                                                               eliminate additional overhead while efficiently integrating
+      Y = (X/τ) τ ⊤⊙W = ˆX W,ˆ            (6)    LES into the quantization process.
+                                                        Quantization with LES and PTS. For skip connection lay-
+where / and ⊙denote channel-wise division and multipli-      ers in residual block, where extreme outliers are observed,
+cation, respectively. We apply quantization and dequantiza-    PTS is applied alongside LES. The quantization and de-
+tion to the scaled activation ˆX and weight W,ˆ  formulated     quantization functions incorporating both LES and PTS are
+                                                           formulated as follows:as:
+                                           X
+              $ ˆX '  !                               ˜X = clamp                                 , l, u   , ˆX ≈(2δ ⊙s(X)) · ˜X
+        ˜X = clamp                , l, u   , ˆX ≈s(X) · ˜X,        (7)                   {2δ ⊙τ ⊙s(X)}
+                      s(X)                                                                                                                                 (12)
+              $        Wˆ '  !                                         {τ ⊤⊙W}
+   W˜ = clamp                 , l, u   , Wˆ ≈s(W) · W.˜      (8)  W˜ = clamp                          , l, u   , Wˆ ≈s(W) · W.˜      (13)
+                   s(W)                                                s(W)
+
+However, this formulation presents a key challenge. Since      Additionally, the matrix multiplication with dequantization
+the weight W remains fixed, τ ⊤⊙W can be precom-     can be expressed as:
+puted and stored for direct use.  In contrast, activation X
+                                                                           Cin              !
+change dynamically, making it impractical to precompute                                                         Yij ≈ X (2δks(X)i   ˜Xik) · (s(W)j  Wkj)˜         .     (14)
+and store their scaled values. As a result, directly applying                                                                  k=1
+
+                                                          6. Limitation and future Work
+
+                                                              In this paper, we consider robust quantization to allevi-
+                                                                   ate the inter-channel variance of the neural network, which
+                                                                              is often overlooked by the current quantization methods
+                                                                   for diffusion models.  Consequently, we propose Learned
+                                                             Equivalent Scaling and channel-wise Power-of-Two Scal-
+                                                                    ing, the optimization processes that consider the inter-
+                                                          channel variance and the iterative nature of the generative
+                                                             process in diffusion models.
+                                                 As our approach follows the common configuration used
+                                                                   in previous research and does not contain specific assump-
+                                                                   tions for the calibration dataset or intermediate distribu-
+                                                                   tion of diffusion trajectory, some settings for quantization
+Figure 1. Comparison on latency between pytorch fp32 GEMM     can be further optimized to improve the upper bound of
+and our custom W4A8 GEMM kernel including quantization, bit-                                                                the proposed method. For instance, we have adopted uni-
+shifting on weight, GEMM, and dequantization.
+                                                     form timestep sampling for calibration data, following Q-
+                                                             Diffusion [7].  However, one can freely adopt other data
+                                                          composition strategies such as sampling from normally dis-Since the PTS factor 2δk is indexed by k, it cannot be fac-
+                                                                   tributed timesteps [11] or aligning more closely with origi-tored out of the summation. Moreover, modern GPU archi-
+                                                                nal training samples [8]. Furthermore, various quantizationtectures do not natively support multiply-bitshift-add oper-
+                                                               techniques, including noise correction [4, 15] and introduc-ations, making direct computation of the above formulation
+                                                             ing timestep-specific quantization parameters [6, 12], caninefficient. To address this, we apply bit-shifting to weights
+                                                       be orthogonally adapted to our method.immediately after loading them during kernel execution, en-
+                                                                  Nevertheless, various quantization methods for diffusionsuring efficient computation:
+                                                          models, including ours, only consider reconstructing the
+         Wshifted˜ kj   = 2δk Wkj˜  = Wkj˜  ≪δk,       (15)     output of diffusion models exactly with low-bit precision.
+                                                 Moving towards robustness and efficiency in more extreme
+where ≪denotes the left-bit-shift operation. Dequantiza-      low-bit quantization, such as 2- or 3-bit representation, an-
+tion functions incorporating Eq. (15) are formulated as:         alyzing the feature map of diffusion models and prioritizing
+                                                                the salient feature could prove more effective, such as uti-
+                          Cin        !                lizing mixed-precision weight [13]. In addition, extending
+       Yij ≈s(X)i  s(W)j  X ˜Xik · Wshifted˜ kj           .    (16)      the our approach to include various downstream tasks that
+                       k=1                                 require efficient fine-tuning, such as personalized text-to-
+                                                     image diffusion models [10, 16], holds significant potentialAs a result, PTS effectively handles extreme outliers with
+                                                                   for the practical application of our method.minimal computational overhead,  requiring only a  bit-
+shifting operation on weight.
+                                                          7. Societal impact
+5. Speedup of Power-of-Two Scaling                While our research primarily focuses on the quantization of
+                                                                 diffusion models to achieve efficient generation, it is impor-
+To evaluate the speedup effect of Power-of-Two Scaling
+                                                                     tant to acknowledge the broader societal impact of genera-
+in quantization, we implemented a custom CUDA kernel
+                                                                       tive models. By enabling more efficient generation, our ap-
+that integrates quantization, bit-shifting on weights, GEMM
+                                                         proach could make generative models more accessible to a
+(General Matrix Multiplication), and dequantization. The
+                                                         wider range of users, increasing the potential for both posi-
+comparison of latency between our custom W4A8 GEMM
+                                                                       tive and negative applications such as generating deepfakes,
+kernel and PyTorch FP32 GEMM  is shown in Fig. 1.
+                                     NSFW content, or copyright-infringing materials. Integrat-
+Our method achieves up to 5.17× speedup over FP32 at
+                                                             ing safeguards like erasing NSFW content from diffusion
+M=3072, demonstrating the efficiency of our approach. Al-
+                                                      models [3] into the quantization process should be consid-
+though bit-shifting introduces minor additional overhead,
+                                                            ered to mitigate potential risks.
+these results confirm that it can be handled highly efficiently
+in practice. Additionally, since Power-of-Two Scaling is ap-                                                          8. More Visual Results
+plied only to a small subset of the network (specifically, skip
+connection layers with extreme outliers), its overall impact      Figs. 2 to 5 shows samples generated with W4A6 quantized
+on network latency remains minimal.                       models using state-of-the art methods on various datasets.
+
+The results demonstrate that the proposed quantization      [13] Yang Sui, Yanyu Li, Anil Kag, Yerlan Idelbayev, Junli Cao,
+method effectively generates high-quality images while           Ju Hu, Dhritiman Sagar, Bo Yuan, Sergey Tulyakov, and Jian
+maintaining the structure of samples from full-precision          Ren. Bitsfusion: 1.99 bits weight quantization of diffusion
+models.                                                            model. arXiv preprint arXiv:2406.04333, 2024. 3
+                                                                     [14] Hao Wu, Patrick Judd, Xiaojie Zhang, Mikhail Isaev, and
+References                                                           Paulius Micikevicius.  Integer quantization for deep learn-
+                                                                         ing inference:  Principles and empirical evaluation.  arXiv
+ [1] Kumar Chellapilla, Sidd Puri, and Patrice Simard. High per-            preprint arXiv:2004.09602, 2020. 1
+     formance convolutional neural networks for document pro-      [15] Yuzhe Yao, Feng Tian, Jun Chen, Haonan Lin, Guang
+      cessing.  In Tenth international workshop on frontiers in           Dai, Yong Liu, and Jingdong Wang.  Timestep-aware cor-
+     handwriting recognition. Suvisoft, 2006. 1                              rection for quantized diffusion models.   arXiv preprint
+ [2] Sharan  Chetlur,  Cliff Woolley,  Philippe Vandermersch,           arXiv:2407.03917, 2024. 3
+     Jonathan Cohen, John Tran, Bryan Catanzaro, and Evan      [16] Lvmin Zhang, Anyi Rao, and Maneesh Agrawala. Adding
+     Shelhamer.  cudnn:  Efficient primitives for deep learning.            conditional control to text-to-image diffusion models, 2023.
+     arXiv preprint arXiv:1410.0759, 2014. 1                         3
+ [3] Rohit  Gandikota,  Joanna  Materzynska,  Jaden  Fiotto-
+    Kaufman, and David Bau. Erasing concepts from diffusion
+     models. In Proceedings of the IEEE/CVF International Con-
+     ference on Computer Vision, pages 2426–2436, 2023. 3
+ [4] Yefei He, Luping Liu, Jing Liu, Weijia Wu, Hong Zhou, and
+    Bohan Zhuang.  Ptqd: Accurate post-training quantization
+      for diffusion models. Advances in Neural Information Pro-
+     cessing Systems, 36, 2024. 1, 3
+ [5] Jonathan Ho and Tim Salimans.   Classifier-free diffusion
+     guidance. arXiv preprint arXiv:2207.12598, 2022. 1
+ [6] Yushi Huang, Ruihao Gong, Jing Liu, Tianlong Chen, and
+     Xianglong Liu.  Tfmq-dm: Temporal feature maintenance
+     quantization for diffusion models.  In Proceedings of the
+    IEEE/CVF Conference on Computer Vision and Pattern
+     Recognition, pages 7362–7371, 2024. 1, 3, 5, 6
+ [7] Xiuyu Li, Yijiang Liu, Long Lian, Huanrui Yang, Zhen
+    Dong, Daniel Kang, Shanghang Zhang, and Kurt Keutzer.
+     Q-diffusion: Quantizing diffusion models.  In Proceedings
+      of the IEEE/CVF International Conference on Computer Vi-
+      sion, pages 17535–17545, 2023. 3, 5, 6
+ [8] Xuewen Liu, Zhikai Li, Junrui Xiao, and Qingyi Gu. En-
+     hanced distribution alignment for post-training quantization
+     of diffusion models. arXiv preprint arXiv:2401.04585, 2024.
+    3
+ [9] Robin Rombach, Andreas Blattmann, Dominik Lorenz,
+      Patrick Esser, and Bj¨orn Ommer.  High-resolution image
+     synthesis with latent diffusion models.  In Proceedings of
+     the IEEE/CVF conference on computer vision and pattern
+      recognition, pages 10684–10695, 2022. 5, 6
+[10] Nataniel Ruiz, Yuanzhen Li, Varun Jampani, Yael Pritch,
+     Michael Rubinstein, and Kfir Aberman. Dreambooth: Fine
+     tuning text-to-image diffusion models for subject-driven
+     generation.  In Proceedings of the IEEE/CVF conference
+    on computer vision and pattern recognition, pages 22500–
+     22510, 2023. 3
+[11] Yuzhang Shang, Zhihang Yuan, Bin Xie, Bingzhe Wu, and
+    Yan Yan. Post-training quantization on diffusion models. In
+     Proceedings of the IEEE/CVF conference on computer vi-
+     sion and pattern recognition, pages 1972–1981, 2023. 3
+[12] Junhyuk So, Jungwon Lee, Daehyun Ahn, Hyungjun Kim,
+     and Eunhyeok Park. Temporal dynamic quantization for dif-
+     fusion models. Advances in Neural Information Processing
+     Systems, 36, 2024. 3
+
+   Full-precision
+  Q-Diffusion
+
+ TFMQ-DM
+
+
+ Ours
+
+
+
+
+Figure 2. Visualization of samples on LSUN-Bedrooms 256×256 generated by full precision LDM [9] and W4A6 quantized models using
+Q-Diffusion [7], TFMQ-DM [6], and ours.
+
+  Full-precision
+ Q-Diffusion
+
+ TFMQ-DM
+
+
+Ours
+
+
+
+
+Figure 3. Visualization of samples on LSUN-Chruches 256×256 generated by full precision LDM [9] and W4A6 quantized models using
+Q-Diffusion [7], TFMQ-DM [6], and ours.
+
+  Full-precision
+ Q-Diffusion
+
+ TFMQ-DM
+
+
+Ours
+
+
+
+
+Figure 4.  Visualization of samples on FFHQ 256×256 generated by full precision LDM [9] and W4A6 quantized models using Q-
+Diffusion [7], TFMQ-DM [6], and ours.
+
+  Full-precision
+ Q-Diffusion
+
+ TFMQ-DM
+
+
+Ours
+
+
+
+
+Figure 5. Visualization of samples on ImageNet 256×256 generated by full precision LDM [9] and W4A6 quantized models using Q-
+Diffusion [7], TFMQ-DM [6], and ours.

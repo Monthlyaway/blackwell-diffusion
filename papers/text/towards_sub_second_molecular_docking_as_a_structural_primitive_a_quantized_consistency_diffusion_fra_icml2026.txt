@@ -1,0 +1,1926 @@
+Towards Sub-Second Molecular Docking as a Structural Primitive: A Quantized
+                     Consistency Diffusion Framework
+
+
+
+Kexin Zhang 1 2 3 Weichen Qin 1 Yue Teng 1  Jiale Yu 1 Yuanyuan Ma 4 3 Jinyu Lin 4 3 Liping Sun 5  Jie Zheng 1
+                                                   Jingyi Yu 1
+
+
+                 Abstract                                  reports blind docking performance separately un-
+     Agent-centered scientific discovery is turning sci-             der the matched blind protocol, and generates
+      entific models into always-on computational in-                five conformations for a representative 256-token
+     frastructure. In this paradigm, AI agents coor-           complex in 0.17 seconds on a single NVIDIA
+     dinate tools, interpret feedback, and drive high-          H20 GPU, delivering a > 300× speedup over
+     frequency research loops, requiring domain mod-            AlphaFold3 under the benchmarked setting. To-
+     els that are both accurate and callable in real               gether, these results move molecular docking
+     time.  Molecular docking exposes this bottle-            from an offline generative simulator toward a real-
+     neck:  it provides essential structural feedback             time structural primitive for agent-centered drug
+     for drug discovery, yet current high-fidelity dock-              discovery.
+     ing and co-folding models remain limited by
+      iterative generative refinement and heavy com-
+     putation. We present a compute-efficient co-        1. Introduction
+     folding framework that turns molecular dock-
+     ing into a sub-second structural primitive. Be-
+    cause docking methods operate under different
+     levels of structural prior, we report accuracy un-
+     der information-level-matched protocols, com-
+     paring blind settings with blind generative meth-
+    ods and interface-informed settings with surface-
+     or interface-informed baselines. Our framework
+    combines two ideas.  First, Progressive Consis-
+     tency Regularization (PCR) compresses diffusion
+    dynamics into reliable few-step inference through
+     reconstruction-anchored consistency tuning. Sec-
+     ond, Residual-Safe Quantization preserves high-
+      fidelity residual streams and geometry-sensitive
+     operations in BF16 while quantizing selected
+     compute-intensive linear transformations. Our         Figure 1. Bridging the Gap to Real-Time Docking. By combin-
+    model achieves state-of-the-art docking accuracy          ing PCR for few-step sampling with Residual-Safe Quantization
+    under the matched interface-informed protocol,          for deployment efficiency, our model achieves sub-second infer-
+                                                             ence on a single NVIDIA H20 GPU. Exposed through an Model
+    1School of Information Science and Technology, Shang-    Context Protocol (MCP) server or similar tool interface, it can
+haiTech  University,  Shanghai,  China  2Lingang  Labora-    serve as a high-throughput, low-latency structural primitive inside
+tory,  Shanghai,  China 3ProteinDance  Co.,  Ltd.,  Shanghai,    agent-centered discovery workflows.
+China  4School  of  Life  Science  and  Technology,  Shang-
+haiTech  University,  Shanghai,  China  5iHuman  Institute,
+ShanghaiTech  University,  Shanghai,  China.    Correspon-
+dence  to:   Liping Sun <sunlp@shanghaitech.edu.cn>,  Jie    Molecular docking is a central task in structure-based drug
+Zheng  <zhengjie@shanghaitech.edu.cn>,  Jingyi Yu <yu-    discovery (SBDD) (Anderson, 2003; Schneuing et al., 2024).
+jingyi@shanghaitech.edu.cn>.                                                    Given a protein pocket and a candidate ligand, it predicts
+                      rd                                  where the ligand binds and what three-dimensional interfaceProceedings of the 43   International Conference on Machine
+Learning, Seoul, South Korea. PMLR 306, 2026. Copyright 2026      it forms. This structural feedback guides virtual screening,
+by the author(s).                                               lead optimization, and protein–ligand design (Rester, 2008;
+
+
+                                                1
+
+                         Towards Sub-Second Molecular Docking as a Structural Primitive
+
+Maia et al., 2020; Tinberg et al., 2013), making docking a     primitive. The guiding principle is simple: preserve the
+core feedback mechanism for molecular discovery.           computation that determines structural fidelity, and shorten
+                                                              the computation that limits deployment.
+The field has made major progress in accuracy. Classical
+search-and-scoring pipelines rely on simplified scoring func-  We first revisit the generative design of co-folding models.
+tions (Friesner et al., 2004; Halgren et al., 2004; Trott &    Since iterative sampling is the dominant algorithmic bottle-
+Olson, 2010), restricted conformational search, and limited    neck, we ask which generative trajectory is most amenable
+treatment of protein flexibility. Recent deep learning meth-    to low number-of-function-evaluations (NFE) sampling.
+ods have pushed docking from approximate pose search    Under controlled comparisons with matched training and
+toward high-fidelity structure generation (Corso et al., 2022;    sampling factors, we find that few-step molecular gener-
+Cao et al., 2025). At the frontier of this shift are co-folding    ation is not only a matter of fewer solver steps, but also
+models, which jointly model protein–ligand complexes and    a matter of trajectory geometry. The Linear parameteriza-
+better capture global binding topology, protein–ligand con-    tion (Liu et al., 2022; Esser et al., 2024) provides a more
+tacts, and local atomic geometry (Abramson et al., 2024a;    discretization-friendly transport target and update rule than
+Chai Discovery et al., 2024; Wohlwend et al., 2024; Passaro    cosine/EDM-style denoising parameterizations (Nichol &
+et al., 2025; Protenix Team et al., 2026; Zhou et al., 2025).    Dhariwal, 2021; Karras et al., 2022).  This motivates a
+Yet accuracy alone does not make a deployable docking    streamlined design: instead of adding more modules, we
+engine. High-fidelity co-folding models rely on large pair    compress the generative dynamics and the inference path.
+representations, deep attention blocks, and iterative gen-
+                                                Our framework contains two key components.  First, we
+erative refinement. These mechanisms improve structural
+                                                              introduce Progressive Consistency Regularization (PCR),
+quality, but they also make inference sequential, costly, and
+                                                          a reconstruction-anchored consistency strategy (Song et al.,
+difficult to scale. This creates a sharp accuracy–latency gap:
+                                                       2023) that turns diffusion sampling into reliable few-step in-
+co-folding models are making docking more accurate, but
+                                                              ference while preserving structural supervision. Second, we
+not yet efficient enough to become screening-scale infras-
+                                                            introduce Residual-Safe Quantization, a mixed-precision
+tructure.
+                                                       deployment strategy that keeps high-fidelity residual streams
+Evaluation adds a second complication. Modern docking    and geometry-sensitive operations in BF16 while quantiz-
+systems do not operate under a single information regime.    ing selected compute-intensive linear transformations inside
+Some methods perform blind docking with minimal pocket    Pairformer and token-level Diffusion Transformer (DiT)
+information, whereas others use specified pockets, protein    blocks (Peebles & Xie, 2022). Together, these components
+surfaces, residue-level constraints, or interface-informed pri-    transform molecular docking from a slow generative simu-
+ors. Comparing these settings without distinction can con-    lator into a real-time structural skill.
+flate model quality with input prior strength. We therefore
+                                                Our model achieves state-of-the-art docking accuracy un-
+treat input information as part of the evaluation protocol.
+                                                            der the matched interface-informed protocol, remains com-
+Blind docking settings are compared with blind genera-
+                                                                   petitive under blind docking evaluation, and reaches sub-
+tive methods, while strong-prior settings are compared with
+                                                      second inference under the same input-shape deployment
+surface- or interface-informed baselines. This information-
+                                                                protocol. It establishes a new accuracy–latency frontier for
+level-matched view makes the accuracy comparison explicit
+                                                          high-throughput virtual screening and agent-centered drug
+and separates docking capability from the amount of struc-
+                                                               discovery.
+tural context provided at inference time.
+                                                 Our contributions are summarized as follows:
+The need for fast docking is amplified by agent-centered
+scientific discovery. Large language models and scientific
+                                                                            • We identify screening-scale callability as the missingagents are beginning to coordinate tools, generate molecu-
+                                                             requirement for high-fidelity molecular docking: co-lar hypotheses, interpret feedback, and iterate with human
+                                                                   folding models are accurate, but not yet fast enough toresearchers (Wang et al., 2023; Lu et al., 2026). In such
+                                                                 serve as deployable infrastructure.loops, docking is no longer an offline module at the end of
+a pipeline. It becomes a repeatedly invoked structural skill        • We formalize information-level-matched evaluation
+for ranking candidates, revising hypotheses, and exploring          for docking, separating blind docking settings from
+chemical space. In this regime, latency is not a minor engi-         strong-prior surface- or interface-informed settings so
+neering detail; it determines whether docking can remain          that accuracy comparisons reflect comparable input
+inside an active reasoning loop.                                   information.
+
+In this work, we address this accuracy–latency gap. Our                                                                            • We show that few-step molecular generation is a
+goal is not to build a heavier co-folding model, but to turn                                                              trajectory-geometry problem, and that Linear param-
+high-fidelity molecular docking into a sub-second structural                                                                       eterization provides a more discretization-friendly tar-
+
+                                                2
+
+                         Towards Sub-Second Molecular Docking as a Structural Primitive
+
+     get and update rule than cosine/EDM-style denoising     ing.
+     parameterizations under controlled comparisons.
+                                                          Yet this accuracy comes with a deployment cost. Co-folding
+                                                    models typically rely on large pair representations, deep   • We propose Progressive Consistency Regularization
+                                                                  attention blocks, and iterative generative refinement. These    (PCR) to turn diffusion-based docking into reliable
+                                                  mechanisms improve structural fidelity, but they also in-     few-step inference without removing reconstruction
+                                                            crease latency and memory cost. This leaves an accuracy–     supervision.
+                                                             latency gap: co-folding models have advanced the pose-
+                                                          accuracy frontier, but remain difficult to deploy at screening   • We propose Residual-Safe Quantization to preserve
+                                                               scale or inside repeatedly invoked agentic workflows.     geometry-sensitive residual streams while accelerating
+    compute-heavy transformations, enabling sub-second
+    docking with strong pose accuracy.                         2.2. Few-Step Generative Dynamics
+
+                                                 Modern co-folding models often rely on diffusion-style gen-
+2. Related Work                                            erative modeling to produce molecular coordinates. Diffu-
+                                                            sion probabilistic models define a forward corruption pro-
+2.1. Molecular Docking: From Approximate Search to                                                            cess and learn a reverse denoising trajectory (Song et al.,
+    High-Fidelity Co-folding                                                          2020). EDM-style formulations (Karras et al., 2022) are
+Molecular docking has long been a core tool in SBDD.   widely used in structure generation because they provide
+Classical docking pipelines formulate the task as confor-    stable training and strong generative fidelity. Their limita-
+mational search followed by empirical or physics-inspired     tion is inference cost. Accurate sampling usually requires
+scoring (Trott & Olson, 2010; Halgren et al., 2004; Friesner    multiple denoising steps, which directly limits throughput.
+et al., 2004; Verdonk et al., 2003). These methods enabled                                                             Several lines of work aim to reduce this cost. Flow Matching
+practical virtual screening, but their accuracy is limited by                                                     and Rectified Flow learn velocity fields that transport noise
+simplified scoring functions, restricted ligand and protein                                                                to data along straighter probability paths (Lipman et al.,
+flexibility, and approximate treatment of induced fit.                                                       2022; Esser et al., 2024). A key insight is that straighter
+Deep  learning  has  reshaped  this  landscape.    Early     trajectories can be discretized with fewer solver steps. Con-
+models treated docking as direct geometric prediction.    sistency Models further reduce sampling cost by enforcing
+EquiBind (St¨ark et al., 2022) and TANKBind (Lu et al.,    predictions along the same probability-flow trajectory to
+2022) predicted ligand poses or protein–ligand contacts    agree (Song et al., 2023; Song & Dhariwal, 2023). Recent
+efficiently, but often struggled with local physical valid-    formulations such as MeanFlow connect trajectory straight-
+ity and fine-grained atomic geometry. Later methods im-    ening and consistency learning under a unified view of few-
+proved molecular representation and interaction modeling    step generation (Geng et al., 2025).
+through pre-training, attention, or interaction-aware archi-                                                Most of these developments were established in general
+tectures (Alcaide et al., 2024; Lai et al., 2024). A second line                                                       image, video, or latent generative modeling. Their impli-
+of work introduced generative docking. DiffDock (Corso                                                             cations for molecular docking are less direct. Molecular
+et al., 2022) modeled ligand pose prediction as diffusion                                                                structures require both global pose correctness and local
+over rigid-body transformations and torsions, while Surf-                                                       atomic fidelity. Errors introduced by coarse discretization
+Dock (Cao et al., 2025) incorporated surface-level geometry                                                      can disrupt binding geometry, side-chain packing, or in-
+to improve interface recognition.                                                                terface contacts. Thus, low-NFE molecular generation is
+The recent frontier is co-folding.  Models such as Al-    not only a question of fewer solver evaluations. It also de-
+phaFold3 (Abramson et  al., 2024a), Chai-1 (Chai Dis-   pends on the geometry of the probability path. The role
+covery et al., 2024), Boltz (Wohlwend et al., 2024; Pas-    of trajectory geometry under controlled few-step molecular
+saro et al., 2025), Protenix (Protenix Team et al., 2026),    sampling remains underexplored.
+SeedFold (Zhou et al., 2025), IntFold (The IntFold Team
+et al., 2025), NeuralPLexer3 (Qiao et al., 2024), Simple-    2.3. Efficient Co-folding Primitives and Quantization
+Fold (Wang et al., 2025a), OpenFold3 (The OpenFold3
+                                                The deployment of foundation models is increasingly con-
+Team, 2025), and HelixFold3 (Liu et al., 2024) blur the
+                                                                 strained by memory bandwidth and inference latency. Quan-
+boundary between folding and docking by jointly modeling
+                                                                  tization is a standard approach to reduce these costs. Post-
+biomolecular complexes at atomic resolution. Compared
+                                                          Training Quantization (PTQ) compresses a trained model
+with rigid-body docking, co-folding models can better cap-
+                                                           without full retraining (Yao et al., 2022), while Quantization-
+ture global binding topology, protein–ligand contacts, side-
+                                                Aware Training (QAT) exposes the model to quantization
+chain rearrangements, and local atomic geometry. They
+                                                            noise during training (Nagel et al., 2021). Both approaches
+define the high-fidelity direction of modern molecular dock-
+
+
+                                                3
+
+                         Towards Sub-Second Molecular Docking as a Structural Primitive
+
+map high-precision weights or activations to lower-bit rep-   With unit data variance, the EDM preconditioned denoiser
+resentations, often through affine quantization. For large     is
+Transformers, this can reduce memory traffic and exploit          Dθ(xt, t) = cskip(t)xt + cout(t)Fθ(xt, t).     (6)
+efficient low-precision hardware.
+                                                 The preconditioning coefficients are
+However, co-folding models are not generic Transform-                                                                    1                          t
+ers. They propagate geometry-sensitive information through             cskip(t) =           ,     cout(t) = √          .     (7)
+                                                                  1 + t2               1 + t2residual streams while performing expensive transforma-
+tions inside pair, token, and diffusion blocks. Uniformly     If Dθ predicts x0, the raw target of Fθ is
+quantizing all pathways may disturb the numerical stability
+                                                             λ           1
+needed for molecular geometry. Keeping the entire model in          FEDM = √      x0 − √        ϵ.         (8)
+high precision avoids this risk, but leaves the main memory                      1 + λ2       1 + λ2
+and latency bottlenecks unresolved.                                                       Thus, EDM asks the network to learn a noise-level-
+This creates a need for structured precision strategies. For    dependent denoising projection.
+molecular docking, efficiency cannot be pursued by com-
+pression alone. The precision pathway that carries structural    Linear transport.  The Linear parameterization sets
+information must be protected, while compute-heavy trans-
+                                                                     αlin(t) = 1 −t,      σlin(t) = t,      t ∈[0, 1).    (9)formations should be accelerated. This distinction is espe-
+cially important for co-folding models, where deployment                                                                                   It follows that
+efficiency and structural fidelity are tightly coupled.
+                                                                        xt = (1 −t)x0 + tϵ.              (10)
+3. Preliminaries                                                 The corresponding NSR and inverse map are
+3.1. Diffusion and Transport as Gaussian Interpolation                              t              λ
+                                                                             λlin(t) =             tlin(λ) =             (11)We view the diffusion and transport parameterizations con-                   1 −t,             1 + λ.
+sidered in this work through a common Gaussian interpo-                                                 The natural target is the pairwise velocity
+lation (Song et al., 2020; Karras et al., 2022; Lipman et al.,
+2022; Esser et al., 2024). Let x0 ∈RN×3 denote a clean                         dxt                                                                                       vlin =   = ϵ −x0.              (12)
+molecular structure with N atoms, and let ϵ ∼N(0, I) de-                            dt
+note standard Gaussian noise of the same shape. A noisy                                                     Given a predicted velocity vθ(xt, t), the clean endpoint is
+structure is written as
+                                                                                                 ˆx0 = xt −tvθ(xt, t).              (13)
+                xt = α(t)x0 + σ(t)ϵ.                (1)
+                                                      For t >  0, velocity matching is equivalent to a time-
+Equivalently, the perturbation kernel is
+                                                       weighted reconstruction objective. Define
+           q(xt|x0) = N(xt; α(t)x0, σ2(t)I).         (2)
+                                                                       ev = vθ −(ϵ −x0).              (14)
+Here α(t) and σ(t) are the signal and noise scales. For
+                                                         Define the induced reconstruction error as
+clarity, we present the normalized-coordinate case; in imple-
+mentation, coordinates are centered and scaled consistently.                                                                  ex = x0 −(xt −tvθ) .             (15)
+When α(t) > 0, the square root of noise-to-signal ratio
+(NSR) is                                          Then
+        √               σ(t)                                          1            NSR = λ(t) =                      (3)                    ∥ev∥22 =   ∥ex∥22.               (16)                                 α(t).                                                      t2
+The native time t is schedule-dependent, while λ provides a   Root NSR-matched comparison. A common root NSR
+schedule-independent coordinate for relative corruption.       coordinate lets us compare different parameterizations under
+                                                             the same relative corruption level. The normalized noisy
+EDM denoising.  The EDM or variance-exploding param-    input is
+eterization sets                                                                      xt                                                                  zλ =                          .             (17)
+                                   pα2(t) + σ2(t)
+          αEDM(t) = 1,    σEDM(t) = t.          (4)
+                                                     Using λ(t) = σ(t)/α(t), this becomes
+Therefore,
+                                                                        x0 + λϵ
+                                                                     zλ = √          .                 (18)
+           xt = x0 + tϵ,    λEDM(t) = t.          (5)                           1 + λ2
+
+                                                4
+
+                         Towards Sub-Second Molecular Docking as a Structural Primitive
+
+After root NSR matching and input normalization, EDM-    4. Methods: Accuracy–Latency Co-design for
+style denoising and Linear transport can expose the net-     Real-Time Docking
+work to the same normalized noisy structure (zλ, λ). What
+changes is the generative question: EDM predicts a time-   Our goal is to make co-folding-based docking accurate
+dependent denoising projection, while Linear predicts a    enough for pose prediction and fast enough for screening-
+time-independent pairwise transport target, though the    scale deployment.  We decompose inference latency
+model still conditions on λ.                                    into three dominant sources:  representation recycling,
+                                                            coordinate-generation evaluations, and arithmetic cost per
+VP or cosine-style schedules fit the same root NSR view.                                                               evaluation. Accordingly, our design compresses the repre-
+For example,                                                               sentation loop, the generative sampling loop, and the preci-
+                                                             sion pathway.
+           xVPs = cos(s)x0 + sin(s)ϵ.           (19)
+                                                                    4.1. Streamlined Co-folding Backbone
+Its root NSR is
+                                    A co-folding model contains two computational trunks. The                λVP(s) = tan(s).                (20)
+                                                           representation trunk, such as an Evoformer- or Pairformer-
+Thus VP/cosine-style schedules are comparable to EDM-    style module, builds protein–ligand context through pair and
+style denoising under root NSR matching up to a global    token representations. The coordinate-generation trunk,
+scale. By contrast, Linear differs not only in raw interpola-    often implemented as a DiT-style diffusion or transport mod-
+tion, but also in target parameterization and update rule.        ule, refines noisy atomic coordinates into molecular struc-
+                                                                     tures.
+Deterministic updates.  For deterministic samplers, both    These trunks have different repeated-computation costs.
+parameterizations can be viewed as recovering endpoint    Representation modules may be applied multiple times
+estimates and re-encoding them at a lower noise level. For    through recycling, while the coordinate generator is eval-
+EDM, given xt = x0 +tϵ and a clean estimate ˆx0, the noise    uated across denoising or transport steps. We denote the
+estimate is                                         number of recycling passes by R, the number of gener-
+                   xt −ˆx0                                ated candidate conformations by Nc, and the number of                           ˆϵ =              ,      t > 0.            (21)
+                            t                                   coordinate-generation evaluations per conformation by S.
+                                                  The dominant cost of one docking call can be approximatedThe lower-noise state is then
+                                                             as
+                  xr = ˆx0 + rˆϵ.                 (22)
+                                                                                           Ccall ≈R Crepr + NcS Cgen.           (27)
+
+Equivalently,
+                                                         Here, Crepr and Cgen are the costs of one representation
+                        r −t
+            xr = xt +      (xt −ˆx0) .           (23)    pass and one coordinate-generation pass. The candidate
+                                t                             dimension can be partially batched in practice, but Eq. (27)
+                                                             captures the dominant repeated computation.
+For Linear, given a velocity estimate ˆv, the clean and noise
+                                      We set R = 1 and remove auxiliary modules whose em-
+endpoints are
+                                                                     pirical benefits are marginal, including explicit coordinate-
+                          ˆx0 = xt −tˆv.                 (24)    modulation modules and hand-crafted energy-inspired pri-
+                                                             ors (Appendix D). The resulting backbone keeps the op-
+The corresponding noise endpoint is
+                                                               erations most relevant to docking: protein–ligand commu-
+                                                                nication, token-level structural reasoning, and coordinate
+                                ˆϵ = xt + (1 −t)ˆv.               (25)
+                                                              refinement.
+
+Re-encoding at r < t gives                           The model supports protocol-dependent structural condi-
+                                                                tioning. In blind docking settings, it uses ligand identity,
+                xr = xt + (r −t)ˆv.              (26)    receptor structure, and minimal pocket or search-region in-
+                                                         formation when available. In strong-prior settings, it can
+Thus, Linear reduces to an Euler step along the learned     additionally use pocket-centered or interface-informed con-
+transport velocity, whereas EDM-style denoising relies on     text, such as approximate pocket centers and residue-level
+a time-dependent denoising projection. Under very low     interface indicators. We report these settings separately so
+NFE, this difference can change how discretization errors     that accuracy comparisons are made under matched input
+accumulate.                                                 information.
+
+                                                5
+
+                         Towards Sub-Second Molecular Docking as a Structural Primitive
+
+4.2. Progressive Consistency Regularization             where the expectation is taken over x0, ϵ, t, and r. Here
+                                                               wcons and wrec follow the EDM-style weighting convention
+After reducing representation recycling, iterative coordinate
+                                                    and reconstruction-anchored consistency setup detailed in
+generation becomes the main algorithmic bottleneck. We
+                                                  Appendix B.8. The reconstruction term anchors the end-
+introduce Progressive Consistency Regularization (PCR)
+                                                             point prediction to the ground-truth structure and prevents
+to reduce the sampling NFE S while retaining reconstruction
+                                                            consistency tuning from eroding local geometry.
+supervision.
+                                      We use a progressive curriculum over the root NSR grid.
+Let x0 ∈RN×3 be the ground-truth generated structure,                                                         Let
+and let xt be its noisy version at time t. We write the clean-                      Mmax
+                                                     ρM =           .                 (36)
+structure predictor as                                                  Mmin
+                                                   Here k indexes the current PCR tuning step and Ktrain is                         ˆx0 = gθ(xt, t; c),                (28)
+                                                              the total number of tuning steps (100k in our experiments).
+where θ denotes model parameters and c denotes condition-   At step k, the number of grid intervals is
+ing features determined by the evaluation protocol. The
+                                                                  j        k/Ktrain k
+function gθ abstracts over parameterization: EDM-style de-             M(k) = Mmin ρ M           .           (37)
+noising recovers ˆx0 through preconditioning, while Linear
+transport recovers it from a velocity prediction.               In our experiments, we set Mmin = 10 and Mmax = 1000.
+                                                  The discrete noise levels at each step follow a Karras sched-
+For PCR, adjacent consistency states are constructed from                                                              ule (Karras et al., 2022), producing a sequence
+the same clean structure and Gaussian noise. Given ϵ ∼
+N(0, I) and two adjacent noise levels t > r, we form the               λM(k) > λM(k)−1 > · · · > λ0.         (38)
+high-noise point
+                                                        For a sampled index i, λi and λi−1 define adjacent high- and
+                xt = α(t)x0 + σ(t)ϵ.              (29)    low-noise levels, which are mapped to schedule times t and
+                                                                     r. As M(k) increases, adjacent intervals become smaller,
+The lower-noise point is constructed from the same data–   moving the objective from coarse trajectory compression
+noise pair:                                              toward local consistency.
+               xr = α(r)x0 + σ(r)ϵ.             (30)
+                                                                    4.3. Residual-Safe QuantizationThus, xt and xr lie on the same Gaussian interpolation path,
+and no teacher rollout is required to construct the lower-                                       PCR reduces the number of coordinate-generation evalua-
+noise point.                                                                     tions. Residual-Safe Quantization reduces the cost of each
+For compact notation, define the high-noise clean prediction     evaluation. Co-folding blocks contain two numerical path-
+as                                                    ways: residual streams that carry accumulated structural
+                          ˆx0,t = gθ(xt, t; c).               (31)    information, and inner linear transformations that dominate
+                                                             matrix-multiplication cost. We keep residual streams and
+The lower-noise stop-gradient target is                       geometry-sensitive operations in BF16, while quantizing
+                                                              selected compute-heavy linear transformations inside Pair-
+                     ¯x0,r = sg [gθ−(xr, r; c)] .            (32)    former and token-level DiT blocks.
+
+In our implementation, θ−is an exponential moving average    For a residual block, the high-precision computation is
+(EMA) of the online parameters θ and gradients are stopped
+                                                       y = x + F(x; W).               (39)through the lower-noise branch.
+
+The consistency term is                                    Residual-Safe Quantization replaces selected linear opera-
+                                                                tions inside F by quantized matrix multiplication. Let the
+               Lcons = ∥ˆx0,t −¯x0,r∥22 ,            (33)    quantized branch output be
+
+where Lcons is the l2 distance over generated atoms. The        h = QuantOp (xBF16, WINT8; sx, sw) .     (40)
+reconstruction anchor is
+                                                 The residual update is performed in BF16:
+                 Lrec = ∥ˆx0,t −x0∥22 .              (34)
+                                                             yBF16 = xBF16 + DeQuant(h).        (41)
+PCR minimizes
+                                                         Here, WINT8 denotes quantized weights, sw denotes per-
+    LPCR = E [wcons(t, r)Lcons + wrec(t)Lrec] ,     (35)    channel weight scales, sx denotes activation scales used
+
+                                                6
+
+                         Towards Sub-Second Molecular Docking as a Structural Primitive
+
+for W8A8, and DeQuant(·) maps the low-precision branch    ceive stronger spatial cues. Interface-informed methods may
+output back to BF16 before residual accumulation. Thus,    further use residue-level or contact-like priors that substan-
+quantization noise is confined to the local transformation     tially constrain the docking problem. To avoid conflating
+branch, while the residual stream remains in BF16.          model quality with input-information strength, we interpret
+                                                      docking results under an information-level-matched view:
+We use post-training quantization without quantization-
+                                                             blind docking settings should be compared with blind gen-
+aware retraining. For W8A16, selected linear weights are
+                                                                   erative docking methods, while strong-prior settings should
+quantized to 8-bit integers and activations remain in BF16.
+                                                      be compared with surface- or interface-informed baselines.
+For W8A8, both weights and activations are quantized inside
+selected linear operations, with activation scales estimated
+                                                 Docking success rate. We evaluate global pose qualityfrom a validation calibration set before deployment. Atten-
+                                                           using Docking Success Rate (SR). For benchmark accuracytion softmax, normalization layers, triangle multiplication,
+                                                               evaluation, we follow the common sample-and-rank pro-triangle attention, input embedders, and final structure heads
+                                                              tocol used by modern co-folding and generative dockingremain in BF16. This separates the geometry-sensitive resid-
+                                                       models. For each target, we sample N = 25 candidateual pathway from the throughput-critical matrix multiplica-
+                                                      complexes and select the top-5 predictions according to thetion pathway.
+                                                  model confidence score. A target is counted as success-
+Together, representation-loop reduction, PCR, and Residual-    fully docked if at least one of the top-5 predictions achieves
+Safe Quantization address the three main latency sources    ligand RMSD < 2.0 ˚A after pocket alignment. This top-
+considered in this work: recycling passes, sampling evalua-   5 SR evaluates whether the model can place at least one
+tions, and arithmetic cost per evaluation.                      high-quality pose among a standard candidate set.
+
+5. Experimental Analysis                          Pocket side-chain accuracy.  We also report pocket side-
+                                                           chain torsion error, denoted as χ1−4-MAE. Pocket residues
+Our experiments evaluate whether high-fidelity co-folding
+                                                              are defined as protein residues with any heavy atom within
+docking can be compressed into a screening-scale structural                                                  10 ˚A of the reference ligand. Torsion errors are measured
+primitive without losing pose accuracy. We organize the
+                                                                in degrees using periodic angular distance. Residues or
+analysis around four questions. First, does the diffusion-
+                                                               torsion angles without a valid χ angle are not imputed and
+pretrained backbone provide a strong accuracy foundation
+                                                             are excluded from the average. The final χ1−4-MAE is
+under a specified information protocol? Second, how should
+                                                        averaged over valid χ1–χ4 torsions in the pocket and over
+this accuracy be interpreted when different docking meth-
+                                                              the selected top-5 predictions.
+ods use different levels of structural prior? Third, how do
+EDM and Linear parameterizations behave under low-NFE
+                                                 Accuracy and latency protocols.  Table 1 evaluatessampling, and does PCR improve few-step stability? Fourth,
+                                                              diffusion-pretrained models before PCR or quantized de-can Residual-Safe Quantization reduce inference cost while
+                                                        ployment.  Figure 2 evaluates low-NFE sampling, PCRpreserving docking quality?
+                                                              tuning, and precision settings. Latency experiments use a
+                                                             separate deployment-oriented protocol in Section 5.5. The5.1. Evaluation Protocol and Metrics
+                                                          accuracy protocol uses 25 sampled candidates to match stan-
+Data split. We train and evaluate on curated protein–    dard sample-and-rank evaluation, while the latency protocol
+ligand complexes derived from PDBBind2020 (Wang et al.,    generates 5 conformations to measure the cost of a practi-
+2004b). After filtering low-quality entries and resolving     cal screening-time call. Thus, accuracy and latency answer
+chain-level inconsistencies, the curated PDBBind2020 data    complementary questions: the former measures pose quality
+are split into approximately 18k training complexes, 1,024    under sample-and-rank evaluation, while the latter isolates
+hold-out validation complexes, and 428 held-out test com-    runtime under a fixed input-shape and output-count setting.
+plexes. The test set is not used for training, validation, model
+selection, PCR tuning, calibration, or quantization. Unless     5.2. Diffusion Pre-training Establishes a Strong
+otherwise stated, benchmark accuracy results are reported       Accuracy Baseline
+on the 428-complex test set.
+                                      We first evaluate whether the streamlined Pairformer–DiT
+                                                     backbone is accurate before applying PCR or quantized de-
+Information-level-matched evaluation.  Docking meth-    ployment. Table 1 compares our diffusion-pretrained mod-
+ods differ in the amount of structural information available     els with classical search methods, regression-based docking
+at inference time.  Blind docking methods operate with    models, and recent generative or refinement baselines on
+minimal pocket information and must search a broad pose    the PDBBind2020 test set. Because docking methods dif-
+space. Pocket-specified or surface-informed methods re-    fer in the structural information available at inference time,
+
+                                                7
+
+                         Towards Sub-Second Molecular Docking as a Structural Primitive
+
+the table should be read together with the information-level    solver steps, but also a matter of trajectory geometry and
+analysis in Appendix D.2.                                     consistency.
+
+With a standard 20-NFE sampling budget, our Linear and    Figure 2 summarizes the behavior of EDM and Linear pa-
+EDM variants achieve docking SRs of 83.18% and 82.48%,    rameterizations before and after PCR, together with the
+respectively, under the interface-informed protocol. These     effect of Residual-Safe Quantization.
+results place the streamlined co-folding backbone at the
+high-accuracy frontier before few-step consistency tuning or
+Residual-Safe Quantization is applied. They also motivate
+the subsequent analysis: high accuracy is achievable, but its
+interpretation depends on the input-information regime.
+
+Table 1. Comparative Analysis on the PDBBind2020 Test Set.
+We report Docking Success Rate (SR, %), defined as the percentage
+of targets with at least one top-5 prediction achieving ligand RMSD
+< 2.0 ˚A after pocket alignment. The table follows the evaluation
+protocols reported for each method, and different methods may use
+different input-information levels. Our diffusion-pretrained models
+are evaluated under an interface-informed strong-prior protocol;
+therefore, the highest-accuracy numbers should be interpreted as
+interface-informed docking performance rather than blind docking
+performance.
+
+        Method           NFE  SR (%)
+
+           Classical & Regression
+          Vina                   –      52.30
+                                                               Figure 2. Ablation Study on Inference Dynamics and Preci-
+          EquiBind               1      2.58
+                                                                        sion. (a) Docking SR of pretrained and PCR-tuned models across
+        TANKBind             1      14.95
+                                                                varying NFEs. (b) Pocket-residue χ1−4-MAE for pretrained and
+          Generative & Refinement                           PCR-tuned models.  (c) Docking SR under different precision
+          DiffDock              20     47.66                   settings: FP32, BF16, W8A16, and W8A8. (d) Pocket-residue
+          DiffDock-L            20     50.00            χ1−4-MAE under different precision settings.
+         Uni-Mol Docking V2     –      61.21
+           Interformer             –      77.00
+          SurfDock (minimized)    20     81.07          Low-NFE behavior.  For NFE ≥4, EDM and Linear
+         Ours (Linear)          20     83.18             models achieve comparable docking SR, with only modest
+         Ours (EDM)           20     82.48                differences in pocket torsion accuracy. The difference be-
+                                                 comes clear in the ultra-low-NFE regime. At 2 NFE, the
+                                                           standard EDM model degrades sharply, while the Linear
+5.3. Input Information Level and Evaluation Scope       model retains substantially better docking fidelity. PCR im-
+                                                           proves few-step stability for EDM, but Linear-PCR remainsDocking accuracy depends strongly on the amount of struc-
+                                                              stronger in the lowest-NFE setting.tural information available at inference time. Blind docking
+evaluates global search under minimal spatial guidance,    This behavior is consistent with the trajectory-geometry
+while pocket-specified, surface-informed, and interface-   view developed in Section 3.1. The Linear parameteriza-
+informed settings evaluate increasingly constrained pose     tion uses a time-independent pairwise velocity target and a
+generation or refinement. A systematic analysis of this    simple transport update. By contrast, EDM relies on a time-
+information-conditioning hierarchy  is provided in Ap-    dependent denoising projection from which clean and noise
+pendix D.2.                                                endpoints are recovered. When the inference grid becomes
+                                                         extremely coarse, this difference affects how discretizationOur highest-accuracy result in Table 1 uses the interface-
+                                                                   error accumulates. PCR further reduces this error by enforc-informed protocol and should not be interpreted as blind
+                                                          ing cross-time consistency while retaining reconstructiondocking performance.
+                                                               supervision.
+
+5.4. Trajectory Geometry and PCR Enable Few-Step
+                                                        Residual-Safe Quantization.  Panels (c) and (d) evaluate
+    Docking
+                                                       whether Residual-Safe Quantization changes docking qual-
+We next analyze inference dynamics under varying NFEs.     ity. The global docking SR remains stable under W8A16
+This experiment tests the central claim of our method: few-   and W8A8, suggesting that global pose prediction is rel-
+step molecular generation is not only a matter of reducing     atively robust when quantization is restricted to selected
+
+                                                8
+
+                         Towards Sub-Second Molecular Docking as a Structural Primitive
+
+linear transformations and residual accumulation remains
+in BF16. The local torsion metric is more sensitive. Under
+more aggressive quantization, χ1−4-MAE increases, indicat-
+ing that fine-grained side-chain geometry is more sensitive
+to numerical perturbations than global ligand placement.
+
+Together, these results identify the 4–10 NFE range as a
+practical operating window. Within this range, Linear-PCR
+provides strong docking accuracy while substantially re-
+ducing sampling cost. Residual-Safe Quantization further
+reduces per-step compute, making this regime suitable for
+screening-scale inference.
+
+5.5. End-to-End Inference Latency                          Figure 3. Inference Latency Benchmark. GPU time on a sin-
+                                                                    gle NVIDIA H20 GPU to generate 5 conformations for a rep-
+Finally, we evaluate whether the proposed design translates     resentative 256-token complex. The timed region excludes fea-
+into real inference speed. Latency is measured on a sin-     ture preprocessing, confidence ranking, and compilation overhead,
+                                                          and reports synchronized GPU time averaged over 100 runs aftergle NVIDIA H20 GPU. All methods are evaluated under
+                                                        warmup. By combining representation-loop reduction, PCR with
+the same input-shape and output-count setting: generating 5                                                     NFE=5, W8A8 Residual-Safe Quantization, and JIT compilation,
+candidate conformations for a representative 256-token com-    our model reaches 0.17 s latency, corresponding to a > 300×
+plex. We report synchronized GPU time averaged over 100    speedup over AlphaFold3 under the benchmarked input-shape set-
+runs after warmup. The timed region excludes feature pre-     ting.
+processing, confidence ranking, and compilation overhead.
+For external baselines such as AlphaFold3 and Chai-1, we                                                                   serves the core computation needed for protein–ligand
+use their official implementations under the same hardware                                                              reasoning while reducing redundant inference loops.
+and candidate-generation setting whenever supported.                                                    The model achieves strong docking accuracy under
+As shown in Figure 3, existing co-folding models remain        matched information protocols while remaining suit-
+expensive because they rely on large pair/token representa-         able for low-latency deployment.
+tions, recycling-style refinement, and iterative coordinate
+                                                                      2. Trajectory-aware few-step generation. We show that
+generation. Specialized docking models reduce part of this
+                                                   low-NFE molecular generation depends not only on
+cost, but remain limited by their own sampling or implemen-
+                                                                  solver count, but also on trajectory geometry. This
+tation bottlenecks. Our model combines three reductions:
+                                                               motivates Progressive Consistency Regularization
+representation recycling is reduced to a single pass, PCR re-
+                                                      (PCR), which compresses diffusion-based docking
+duces the sampling NFE to 5, and W8A8 Residual-Safe
+                                                                        into reliable few-step inference through reconstruction-
+Quantization with JIT compilation accelerates compute-
+                                                            anchored consistency tuning.
+heavy linear operations. This yields 0.17 s GPU latency
+for generating 5 conformations, corresponding to a > 300×       3. Residual-Safe Quantization for co-folding inference.
+speedup over AlphaFold3 under the benchmarked input-     We introduce a mixed-precision deployment strategy
+shape setting.                                                           that keeps residual streams and geometry-sensitive op-
+                                                                    erations in BF16 while quantizing selected compute-
+These experiments support the main conclusion:  high-
+                                                          heavy linear transformations. This separates the struc-
+fidelity co-folding docking can be compressed into a sub-
+                                                                          tural precision path from the throughput-critical com-
+second structural primitive.
+                                                                   putation path.
+
+6. Contributions                                               4. An accuracy–latency frontier for real-time dock-
+                                                                    ing. Combining representation-loop reduction, PCR,
+This work reframes molecular docking as a real-time struc-       and Residual-Safe Quantization, our system reaches
+tural primitive for screening-scale and agent-centered dis-        sub-second inference while preserving high docking
+covery. Instead of treating accuracy and efficiency as sepa-         accuracy. It establishes molecular docking as a callable
+rate objectives, we co-design the model architecture, genera-         structural module for high-throughput screening and
+tive trajectory, and deployment precision. Our contributions         agent-centered drug discovery.
+are:
+                                       We have released part of the implementation at https://
+  1. Docking as a sub-second structural primitive. We   github.com/KexinZhangResearch/PhysDock
+    develop a streamlined co-folding framework that pre-    to facilitate reproducibility and future research.
+
+                                                9
+
+                         Towards Sub-Second Molecular Docking as a Structural Primitive
+
+Acknowledgements                               ogy teams. Such access is beneficial only when paired with
+                                                              transparent benchmarking, careful validation, and clear re-
+We thank the anonymous reviewers for their constructive                                                            porting of protocol assumptions, including the amount of
+feedback and insightful suggestions. We especially appreci-                                                                   structural prior used at inference time.
+ate their recognition of the industrial potential of low-latency
+molecular docking, which helped us better clarify the de-    This work also raises dual-use considerations. Although the
+ployment motivation, evaluation protocols, and practical    method does not itself generate new molecules or biological
+role of our model as a real-time structural primitive for drug    sequences, faster docking can accelerate the evaluation and
+discovery.                                                          prioritization of molecular candidates, including candidates
+                                                          intended for harmful use. Responsible deployment should
+This work was supported in part by the National Natural                                                              therefore include appropriate access controls, usage mon-
+Science Foundation of China under Grant W2431046, Cen-                                                                    itoring, safety filters for restricted chemical or biological
+tral Guided Local Science and Technology Foundation of                                                                      targets, and experimental validation before downstream de-
+China YDZX20253100001001, ShanghaiTech AI Initiative                                                                    cisions. The broader governance challenge is not only model
+(Grant No. AI2026A02), National Key R&D Program of                                                                   capability, but how high-throughput screening systems are
+China 2025YFA1309603, and by MoE Key Lab of Intelli-                                                                  integrated, audited, and used.
+gent Perceptionand Human-Machine Collaboration (Shang-
+haiTech University), the Shanghai Frontiers Science Center
+of Human-centered Artificial Intelligence, and HPC Plat-   References
+form of ShanghaiTech University.                                                   Abramson, J., Adler, J., Dunger, J., Evans, R., Green, T.,
+                                                                           Pritzel, A., Ronneberger, O., Willmore, L., Ballard, A. J.,
+Impact Statement                                     Bambrick, J., Bodenstein, S. W., Evans, D. A., Hung, C.-
+                                                                   C., O’Neill, M., Reiman, D., Tunyasuvunakool, K., Wu,
+This work aims to make high-fidelity molecular docking                                                                      Z., ˇZemgulyt˙e, A., Arvaniti, E., Beattie, C., Bertolli, O.,
+fast enough to serve as a repeatedly callable structural prim-      Bridgland, A., Cherepanov, A., Congreve, M., Cowen-
+itive. Its main scientific impact is to shift co-folding-based                                                                Rivers, A. I., Cowie, A., Figurnov, M., Fuchs, F. B.,
+docking from an offline generative simulator toward a low-                                                     Gladman, H., Jain, R., Khan, Y. A., Low, C. M. R., Per-
+latency component for structure-based discovery. In virtual        lin, K., Potapenko, A., Savy, P., Singh, S., Stecula, A.,
+screening, this matters because the practical value of a dock-                                                               Thillaisundaram, A., Tong, C., Yakneen, S., Zhong, E. D.,
+ing model depends not only on pose accuracy for individual       Zielinski, M., ˇZ´ıdek, A., Bapst, V., Kohli, P., Jaderberg,
+complexes, but also on how efficiently it can evaluate large                                                        M., Hassabis, D., and Jumper, J. M. Accurate structure
+candidate libraries.                                                                prediction of biomolecular interactions with AlphaFold
+For drug discovery, the proposed framework can increase       3. Nature, 630(8016):493–500, June 2024a. ISSN 0028-
+the practical throughput of deep-learning-based docking.      0836, 1476-4687. doi: 10.1038/s41586-024-07487-w.
+By reducing both the number of generative evaluations and
+the cost of each evaluation, it makes high-fidelity structural    Abramson, J., Adler, J., Dunger, J., Evans, R., Green, T.,
+feedback more compatible with screening-scale use cases        Pritzel, A., Ronneberger, O., Willmore, L., Ballard, A. J.,
+where faster but less expressive approximations are often      Bambrick, J., et al.  Accurate structure prediction of
+preferred. The model is not a replacement for experimental      biomolecular interactions with alphafold 3. Nature, 630
+validation. Rather, it provides faster computational feedback      (8016):493–500, 2024b.
+for prioritizing candidates before expensive wet-lab assays.
+                                                           Alcaide, E., Gao, Z., Ke, G., Li, Y., Zhang, L., Zheng, H.,
+For agent-centered scientific discovery, sub-second docking      and Zhou, G. Uni-Mol Docking V2: Towards Realistic
+enables a more interactive workflow. A scientific agent      and Accurate Binding Pose Prediction, 2024.
+can invoke docking repeatedly while ranking candidates,
+revising molecular hypotheses, or exploring chemical space.   Anderson, A. C. The Process of Structure-Based Drug
+In this setting, latency is not merely a systems metric; it       Design. Chemistry & Biology, 10(9):787–797, September
+determines whether structural prediction can remain inside      2003. ISSN 10745521. doi: 10.1016/j.chembiol.2003.09.
+an active reasoning loop instead of becoming a separate      002.
+offline batch process.
+                                                     Cao, D., Chen, M., Zhang, R., Wang, Z., Huang, M., Yu,The efficiency gains may also broaden access to advanced
+                                                                                       J., Jiang, X., Fan, Z., Zhang, W., Zhou, H., Li, X., Fu,structural modeling. Lower latency and mixed-precision
+                                                                      Z., Zhang, S., and Zheng, M. SurfDock is a surface-deployment can reduce computational barriers for academic
+                                                         informed diffusion generative model for reliable and ac-laboratories, non-profit groups, and early-stage biotechnol-
+                                                                curate protein–ligand complex prediction. Nature Meth-
+
+                                                10
+
+                         Towards Sub-Second Molecular Docking as a Structural Primitive
+
+  ods, 22(2):310–322, February 2025. ISSN 1548-7091,    Karras, T., Aittala, M., Aila, T., and Laine, S. Elucidating
+  1548-7105. doi: 10.1038/s41592-024-02516-y.                the Design Space of Diffusion-Based Generative Models,
+                                                          2022.
+Chai Discovery, Boitreaud, J., Dent, J., McPartlon, M.,
+  Meier, J., Reis, V., Rogozhnikov, A., and Wu, K. Chai-    Lai, H., Wang, L., Qian, R., Huang, J., Zhou, P., Ye, G.,
+  1: Decoding the molecular interactions of life, October     Wu, F., Wu, F., Zeng, X., and Liu, W.  Interformer:
+  2024.                                     An interaction-aware model for protein-ligand docking
+                                                      and affinity prediction.  Nature Communications, 15
+Corso, G., St¨ark, H., Jing, B., Barzilay, R., and Jaakkola,      (1):10223, November 2024.  ISSN 2041-1723.  doi:
+  T.  DiffDock: Diffusion Steps, Twists, and Turns for      10.1038/s41467-024-54440-6.
+  Molecular Docking, 2022.
+                                                            Langley, P. Crafting papers on machine learning. In Langley,
+Esser, P., Kulal, S., Blattmann, A., Entezari, R., M¨uller,        P. (ed.), Proceedings of the 17th International Conference
+   J., Saini, H., Levi, Y., Lorenz, D., Sauer, A., Boesel, F.,     on Machine Learning (ICML 2000), pp. 1207–1216, Stan-
+  Podell, D., Dockhorn, T., English, Z., Lacey, K., Good-       ford, CA, 2000. Morgan Kaufmann.
+  win, A., Marek, Y., and Rombach, R. Scaling Rectified
+                                                                  Li, T. and He, K. Back to basics: Let denoising generative  Flow Transformers for High-Resolution Image Synthesis,
+                                                       models denoise. arXiv preprint arXiv:2511.13720, 2025.  2024.
+                                                      Lipman, Y., Chen, R. T. Q., Ben-Hamu, H., Nickel, M., and
+Friesner, R. A., Banks, J. L., Murphy, R. B., Halgren, T. A.,
+                                                            Le, M. Flow Matching for Generative Modeling, 2022.
+   Klicic, J. J., Mainz, D. T., Repasky, M. P., Knoll, E. H.,
+  Shelley, M., Perry, J. K., Shaw, D. E., Francis, P., and    Liu, J., Su, J., Yao, X., Jiang, Z., Lai, G., Du, Y., Qin, Y.,
+  Shenkin, P. S. Glide: A New Approach for Rapid, Ac-     Xu, W., Lu, E., Yan, J., Chen, Y., Zheng, H., Liu, Y., Liu,
+  curate Docking and Scoring. 1. Method and Assessment        S., Yin, B., He, W., Zhu, H., Wang, Y., Wang, J., Dong,
+  of Docking Accuracy. Journal of Medicinal Chemistry,      M., Zhang, Z., Kang, Y., Zhang, H., Xu, X., Zhang, Y.,
+  47(7):1739–1749, March 2004. ISSN 0022-2623, 1520-     Wu, Y., Zhou, X., and Yang, Z. Muon is scalable for llm
+  4804. doi: 10.1021/jm0306430.                                 training. CoRR, abs/2502.16982, February 2025. URL
+                                            http://dblp.uni-trier.de/db/journals/
+Geng, Z., Deng, M., Bai, X., Kolter, J. Z., and He, K. Mean                                            corr/corr2502.html#abs-2502-16982.
+  Flows for One-step Generative Modeling, 2025.
+                                                             Liu, L., Zhang, S., Xue, Y., Ye, X., Zhu, K., Li, Y., Liu, Y.,
+gil  Lee,   S.,  Kim,  H.,  Shin,  C.,  Tan,  X.,  Liu,     Gao, J., Zhao, W., Yu, H., Wu, Z., Zhang, X., and Fang,
+   C.,  Meng,  Q.,  Qin,   T.,  Chen,  W.,  Yoon,   S.,     X.  Technical Report of HelixFold3 for Biomolecular
+  and  Liu,  T.-Y.      Priorgrad:   Improving  condi-      Structure Prediction, 2024.
+   tional denoising diffusion models with data-dependent
+  adaptive  prior.    In ICLR. OpenReview.net,  2022.    Liu, X., Gong, C., and Liu, Q. Flow Straight and Fast:
+ URL http://dblp.uni-trier.de/db/conf/      Learning to Generate and Transfer Data with Rectified
+  iclr/iclr2022.html#LeeKS0LMQ0YL22.           Flow, 2022.
+
+                                                       Lu, C., Lu, C., Lange, R. T., Yamada, Y., Hu, S., Fo-Halgren, T. A., Murphy, R. B., Friesner, R. A., Beard, H. S.,
+                                                                          erster, J., Ha, D., and Clune, J.  Towards end-to-end  Frye, L. L., Pollard, W. T., and Banks, J. L. Glide: A
+                                                         automation of AI research.  Nature, 651(8107):914–  New Approach for Rapid, Accurate Docking and Scoring.
+                                                           919, March 2026. ISSN 0028-0836, 1476-4687.  doi:   2. Enrichment Factors in Database Screening. Journal
+                                                         10.1038/s41586-026-10265-5.   of Medicinal Chemistry, 47(7):1750–1759, March 2004.
+  ISSN 0022-2623, 1520-4804. doi: 10.1021/jm030644s.                                                       Lu, W., Wu, Q., Zhang, J., Rao, J., Li, C., and Zheng, S.
+                                                TANKBind: Trigonometry-Aware Neural NetworKs for
+Jing,  B.,  Erives,   E.,  Pao-Huang,   P.,  Corso,  G.,
+                                                            Drug-Protein Binding Structure Prediction, June 2022.
+  Berger,  B., and Jaakkola,  T. S.   Eigenfold:  Gen-
+   erative  protein  structure  prediction  with  diffusion    Maia, E. H. B., Assis, L. C., De Oliveira, T. A., Da Silva,
+  models.    CoRR,  abs/2304.02198,  2023.   URL      A. M., and Taranto, A. G. Structure-Based Virtual Screen-
+  http://dblp.uni-trier.de/db/journals/        ing: From Classical to Artificial Intelligence. Frontiers
+  corr/corr2304.html#abs-2304-02198.             in Chemistry, 8:343, April 2020. ISSN 2296-2646. doi:
+                                                          10.3389/fchem.2020.00343.
+Jordan, K., Jin, Y., Boza, V., Jiacheng, Y., Cecista, F.,
+  Newhouse,  L., and Bernstein,  J.  Muon: An opti-    Nagel, M., Fournarakis, M., Amjad, R. A., Bondarenko, Y.,
+  mizer for hidden layers in neural networks, 2024. URL      van Baalen, M., and Blankevoort, T. A White Paper on
+   https://kellerjordan. github. io/posts/muon, 6.                Neural Network Quantization, 2021.
+
+                                                11
+
+                         Towards Sub-Second Molecular Docking as a Structural Primitive
+
+Nichol, A. and Dhariwal, P. Improved Denoising Diffusion   The IntFold Team, Qiao, L., Bai, W., Yan, H., Liu, G., Xi,
+   Probabilistic Models, 2021.                                    N., Zhang, X., and Sun, S. IntFold: A Controllable Foun-
+                                                               dation Model for General and Specialized Biomolecular
+Passaro, S., Corso, G., Wohlwend, J., Reveiz, M., Thaler, S.,       Structure Prediction, 2025.
+  Somnath, V. R., Getz, N., Portnoi, T., Roy, J., Stark, H.,
+  Kwabi-Addo, D., Beaini, D., Jaakkola, T., and Barzilay,   The  OpenFold3  Team.     Openfold3-preview,  2025.
+  R.  Boltz-2: Towards Accurate and Efficient Binding    URL  https://github.com/aqlaboratory/
+  Affinity Prediction, June 2025.                       openfold-3.
+
+Peebles, W. and Xie, S. Scalable Diffusion Models with    Tinberg, C. E., Khare, S. D., Dou, J., Doyle, L., Nelson,
+  Transformers, 2022.                                                     J. W., Schena, A., Jankowski, W., Kalodimos, C. G.,
+                                                           Johnsson, K., Stoddard, B. L., and Baker, D.  Com-
+Protenix Team, Zhang, Y., Gong, C., Zhang, H., Ma, W.,                                                                putational design of ligand-binding proteins with high
+  Liu, Z., Chen, X., Guan, J., Wang, L., Yang, Y., Xia,                                                                        affinity and selectivity.  Nature, 501(7466):212–216,
+   Y., and Xiao, W. Protenix-v1: Toward High-Accuracy                                                      September 2013. ISSN 0028-0836, 1476-4687.  doi:
+  Open-Source Biomolecular Structure Prediction, Febru-                                                            10.1038/nature12443.
+  ary 2026.
+                                                                   Trott, O. and Olson, A. J. AutoDock Vina: Improving
+Qiao, Z., Ding, F., Dresselhaus, T., Rosenfeld, M. A., Han,                                                               the speed and accuracy of docking with a new scoring
+  X., Howell, O., Iyengar, A., Opalenski, S., Christensen,                                                                   function, efficient optimization, and multithreading. Jour-
+  A. S., Sirumalla, S. K., Manby, F. R., Miller, T. F., and                                                               nal of Computational Chemistry, 31(2):455–461, January
+  Welborn, M. NeuralPLexer3: Accurate Biomolecular                                                          2010. ISSN 1096-987X. doi: 10.1002/jcc.21334.
+  Complex Structure Prediction with Flow Models, 2024.
+                                                         Verdonk, M. L., Cole, J. C., Hartshorn, M. J., Murray, C. W.,
+Rester, U. From virtuality to reality - Virtual screening                                                        and Taylor, R. D. Improved protein–ligand docking using
+   in lead discovery and lead optimization: A medicinal                                           GOLD. Proteins: Structure, Function, and Bioinformat-
+  chemistry perspective. Current Opinion in Drug Discov-                                                                            ics, 52(4):609–623, September 2003. ISSN 0887-3585,
+  ery & Development, 11(4):559–568, July 2008. ISSN                                                         1097-0134. doi: 10.1002/prot.10465.
+  1367-6733.
+                                                Wang, H., Fu, T., Du, Y., Gao, W., Huang, K., Liu, Z.,
+Schneuing, A., Harris, C., Du,  Y., Didi, K., Jamasb,                                                      Chandak, P., Liu, S., Van Katwyk, P., Deac, A., Anand-
+  A., Igashov,  I., Du, W., Gomes, C., Blundell, T. L.,                                                        kumar, A., Bergen, K., Gomes, C. P., Ho, S., Kohli,
+  Lio, P., Welling, M., Bronstein, M., and Correia, B.                                                                                  P., Lasenby,  J., Leskovec,  J., Liu, T.-Y., Manrai, A.,
+  Structure-based drug design with equivariant diffusion                                                       Marks, D., Ramsundar, B., Song, L., Sun, J., Tang, J.,
+  models. Nature Computational Science, 4(12):899–909,                                                                          Veliˇckovi´c, P., Welling, M., Zhang, L., Coley, C. W.,
+  December 2024.  ISSN 2662-8457.   doi:  10.1038/                                                         Bengio, Y., and Zitnik, M.  Scientific discovery in the
+  s43588-024-00737-x.                                                        age of artificial intelligence.  Nature, 620(7972):47–
+                                                              60, August 2023. ISSN 0028-0836, 1476-4687.  doi:Song, Y. and Dhariwal, P. Improved Techniques for Training
+                                                         10.1038/s41586-023-06221-2.  Consistency Models, 2023.
+
+                                                Wang, R., Fang, X., Lu, Y., and Wang, S. The pdbbindSong, Y., Sohl-Dickstein, J., Kingma, D. P., Kumar, A., Er-
+                                                              database: Collection of binding affinities for protein-  mon, S., and Poole, B. Score-Based Generative Modeling
+                                                              ligand complexes with known three-dimensional struc-  through Stochastic Differential Equations, 2020.
+                                                                         tures. Journal of medicinal chemistry, 47(12):2977–2980,
+Song, Y., Dhariwal, P., Chen, M., and Sutskever, I. Consis-      2004a.
+  tency Models, 2023.
+                                                Wang, R., Fang, X., Lu, Y., and Wang, S. The PDBbind
+St¨ark, H., Ganea, O.-E., Pattanaik, L., Barzilay, R., and      Database: Collection of Binding Affinities for Protein-
+  Jaakkola, T. EquiBind: Geometric Deep Learning for      Ligand Complexes with Known Three-Dimensional
+  Drug Binding Structure Prediction. 2022. doi: 10.48550/       Structures. Journal of Medicinal Chemistry, 47(12):2977–
+  ARXIV.2202.05146.                                     2980, June 2004b. ISSN 0022-2623, 1520-4804. doi:
+                                                          10.1021/jm030580l.
+Su, J., Lu, Y., Pan, S., Wen, B., and Liu, Y. Roformer:
+  Enhanced transformer with rotary position embedding.   Wang, Y., Lu, J., Jaitly, N., Susskind, J., and Bautista, M. A.
+  CoRR, abs/2104.09864, 2021. URL https://arxiv.     SimpleFold: Folding Proteins is Simpler than You Think,
+  org/abs/2104.09864.                                2025a.
+
+                                                12
+
+                         Towards Sub-Second Molecular Docking as a Structural Primitive
+
+Wang, Y., Lu, J., Jaitly, N., Susskind, J. M., and Bautista,
+  M.  Simplefold: Folding proteins is simpler than you
+   think. CoRR, abs/2509.18480, September 2025b. URL
+  http://dblp.uni-trier.de/db/journals/
+  corr/corr2509.html#abs-2509-18480.
+
+Wohlwend, J., Corso, G., Passaro, S., Getz, N., Reveiz,
+  M., Leidal, K., Swiderski, W., Atkinson, L., Portnoi,
+   T., Chinn, I., Silterra, J., Jaakkola, T., and Barzilay, R.
+  Boltz-1 Democratizing Biomolecular Interaction Model-
+   ing, November 2024.
+
+Yao, J., Wang, C., Liu, W., and Wang, X. Fasterdit: Towards
+   faster diffusion transformers training without architecture
+   modification. Advances in Neural Information Processing
+  Systems, 37:56166–56189, 2024.
+
+Yao, J., Yang, B., and Wang, X. Reconstruction vs. gener-
+   ation: Taming optimization dilemma in latent diffusion
+  models. In Proceedings of the IEEE/CVF Conference on
+  Computer Vision and Pattern Recognition, 2025.
+
+Yao, Z., Aminabadi, R. Y., Zhang, M., Wu, X., Li, C., and
+  He, Y. ZeroQuant: Efficient and Affordable Post-Training
+  Quantization for Large-Scale Transformers, 2022.
+
+Zeng,  C., Dong,  Y.,  Peers,  P., Wu,  H., and Tong,
+  X.   Renderformer:  Transformer-based neural ren-
+  dering of triangle meshes with global illumination.
+  In  Alford,  G.,  Zhang,  H.  R.,  and  Schulz,  A.
+   (eds.), SIGGRAPH  (Conference Paper  Track),  pp.
+  48:1–48:11. ACM, 2025.  ISBN 979-8-4007-1540-2.
+ URL http://dblp.uni-trier.de/db/conf/
+  siggraph/siggraph2025.html#00010PW025.
+
+Zhang, K., Ma, Y., Yu, J., Luo, H., Lin, J., Qin, Y., Li, X.,
+  Jiang, Q., Bai, F., Dou, J., et al. Physdock: A physics-
+  guided all-atom diffusion model for protein-ligand com-
+  plex prediction. bioRxiv, pp. 2025–04, 2025.
+
+Zhou, Y., Lu, C., Ma, Y., Qu, W., Ye, F., Zhang, K., Wang,
+   L., Gui, M., and Gu, Q. SeedFold: Scaling Biomolecular
+  Structure Prediction, 2025.
+
+
+
+
+
+                                                13
+
+                         Towards Sub-Second Molecular Docking as a Structural Primitive
+
+A. Unifying Diffusion and Transport Parameterizations
+
+This appendix formalizes the diffusion and transport parameterizations used in our controlled comparison. The purpose is
+not to claim that EDM, VE, VP, cosine, and Linear formulations are identical algorithms. They differ in native variables,
+raw coordinate scales, prediction targets, and deterministic update rules. Our claim is narrower: after expressing corruption
+by the noise-to-signal ratio (NSR) and normalizing the noisy input, several schedule-level differences can be aligned. This
+allows us to compare target parameterizations and update geometries under the same relative corruption coordinate.
+Throughout this appendix, let x0 ∈RN×3 denote the clean molecular coordinates of the generated atoms, and let ϵ ∼N(0, I)
+denote Gaussian noise of the same shape. All norms are understood over the generated coordinate entries; masks are omitted
+for clarity.
+
+
+A.1. Common Gaussian Form and NSR
+
+A broad class of noising processes can be written as
+
+                                   xSs = αS(s)x0 + σS(s)ϵ,                                          (42)
+
+where S denotes the parameterization, s is its native variable, αS(s) is the signal scale, and σS(s) is the noise scale. The
+perturbation kernel is
+                               qS(xSs  | x0) = N xSs ; αS(s)x0, σ2S(s)I  .                                  (43)
+
+When αS(s) > 0, the amplitude-level root noise-to-signal ratio is
+
+                                                    σS(s)
+                                           λS(s) = αS(s).                                               (44)
+
+The native variable s is schedule-dependent, while λ is a schedule-independent coordinate for relative corruption.
+
+Using λ = σS(s)/αS(s), Eq. (42) can be rewritten as
+
+                                    xSs = αS(s) (x0 + λϵ) .                                           (45)
+
+We define the NSR-normalized input by removing the total signal–noise scale:
+
+                                             xSs
+                                       zλ =                           .                                           (46)
+                      p α2S(s) + σ2S(s)
+
+Substituting Eq. (45) into Eq. (46) gives
+                                               x0 + λϵ
+                                           zλ = √          .                                               (47)
+                                                 1 + λ2
+
+Thus, different native schedules can expose the network to the same normalized noisy structure once they are matched by λ.
+This statement concerns the input coordinate. It does not imply that the prediction targets or sampling updates are the same.
+
+
+A.2. Denoising Parameterizations
+
+The denoising parameterizations considered here can be written as scaled versions of the same canonical noisy direction:
+
+                                    xdenλ = a(λ) (x0 + λϵ) ,     a(λ) > 0.                                   (48)
+
+The scale a(λ) depends on the chosen native schedule. After normalization, all of these forms reduce to Eq. (47).
+
+VE / EDM form.  For the VE or EDM-style raw coordinate,
+
+                                               xt = x0 + tϵ,                                                (49)
+
+we have
+                                  λ = t,     a(λ) = 1.                                            (50)
+
+                                                14
+
+                         Towards Sub-Second Molecular Docking as a Structural Primitive
+
+Normalized EDM / VP-like form.  For the unit-total-scale form,
+
+                                               x0 + tϵ
+                                               xt = √          ,                                               (51)
+                                                 1 + t2
+
+we have
+                                                        1
+                                λ = t,     a(λ) = √          .                                        (52)
+                                                       1 + λ2
+
+VP noise-amplitude form.  For the VP noise-amplitude parameterization,
+
+                                     xt = p 1 −t2x0 + tϵ,      t ∈[0, 1),                                    (53)
+
+the root NSR is
+                                                                     t
+                                     λ = √          .                                                (54)
+                                                 1 −t2
+Solving for the native noise amplitude gives
+
+                                 λ                     1
+                                            t = √          ,  p 1 −t2 = √          .                                  (55)
+                                     1 + λ2                 1 + λ2
+
+Therefore,
+                                                   1
+                                            a(λ) = √          .                                              (56)
+                                                  1 + λ2
+Here “VP” refers to this noise-amplitude form, not to a particular continuous-time VP SDE schedule.
+
+Cosine-style form.  For the cosine-angle parameterization,
+
+                                xτ = cos(τ)x0 + sin(τ)ϵ,     τ ∈[0, π/2),                                 (57)
+
+the root NSR relation is
+                              λ = tan(τ),     τ = arctan(λ).                                       (58)
+
+Thus,
+                                          1                 λ
+                                  cos(τ) = √          ,     sin(τ) = √          ,                                 (59)
+                                         1 + λ2               1 + λ2
+and again
+                                                   1
+                                            a(λ) = √          .                                              (60)
+                                                  1 + λ2
+
+A.3. Canonical Denoising Target and Recovery
+
+For denoising parameterizations, the normalized noisy input is
+
+                                               x0 + λϵ
+                                           zλ = √          .                                               (61)
+                                                 1 + λ2
+
+We use the orthogonal denoising target
+                                              λx0 −ϵ
+                                            ddenλ = √          .                                              (62)
+                                                  1 + λ2
+Together, Eqs. (61) and (62) define the transform
+
+                                    zλ        1     1  λ   x0
+                          = √                                  .                                     (63)
+                                     ddenλ       1 + λ2 λ  −1   ϵ
+
+The matrix in Eq. (63) is self-inverse after normalization. Therefore, given a prediction dθ ≈ddenλ   , the endpoints are
+recovered by
+                                                zλ + λdθ
+                                                               ˆx0 = √           ,                                               (64)
+                                                 1 + λ2
+
+                                                15
+
+                         Towards Sub-Second Molecular Docking as a Structural Primitive
+
+and
+                                            λzλ −dθ
+                                                                                     ˆϵ = √           .                                               (65)
+                                                1 + λ2
+
+If the raw state is xdenλ = a(λ)(x0 + λϵ), then the normalized input used in Eqs. (64)–(65) is
+
+                                                     xdenλ                                         zλ =   √          .                                             (66)
+                                                a(λ)  1 + λ2
+
+
+The same target can be expressed in native variables. For VE / EDM and the normalized EDM / VP-like form, t = λ, so
+
+                                                      tx0 −ϵ
+                                 dEDMt  = √          .                                             (67)
+                                                   1 + t2
+                    √
+For the VP noise-amplitude form, t = λ/  1 + λ2, hence
+
+                                 dVPt = tx0 − p 1 −t2ϵ.                                           (68)
+
+For the cosine-style form, λ = tan(τ), hence
+
+                                            dcosτ = sin(τ)x0 −cos(τ)ϵ.                                         (69)
+
+Deterministic denoising update. A deterministic step from λ to a lower noise level λ′ < λ is obtained by recovering the
+endpoints and re-encoding them:
+                                          xdenλ′ = a(λ′) (ˆx0 + λ′ˆϵ) .                                          (70)
+
+If the sampler is represented in normalized coordinates, the corresponding next normalized state is
+
+                                                                       ˆx0 + λ′ˆϵ
+                                                   zλ′ =                   .                                             (71)
+                       p1 + (λ′)2
+
+Equation (70) gives the VE / EDM, normalized EDM / VP-like, VP noise-amplitude, and cosine-style deterministic updates
+after applying the appropriate native map.
+
+
+A.4. Linear Transport Parameterization
+
+The Linear parameterization uses
+                                            xlinu = (1 −u)x0 + uϵ,    u ∈[0, 1).                                    (72)
+
+Its root NSR is
+                                            u
+                                      λ =                                                        (73)                                                1 −u,
+so
+                                   λ                1
+                               u =           1 −u =                                              (74)                                        1 + λ,            1 + λ.
+
+The raw Linear state can therefore be written as
+
+                                              1
+                                                    xlinu =      (x0 + λϵ) .                                           (75)
+                                             1 + λ
+
+The total scale of the Linear state is                √
+                                                         1 + λ2
+                                      cu = p (1 −u)2 + u2 =               .                                     (76)
+                                                         1 + λ
+
+Thus the normalized Linear input is
+                                                           xlinu    x0 + λϵ
+                                        zλ =   = √          .                                           (77)
+                                                  cu      1 + λ2
+
+                                                16
+
+                         Towards Sub-Second Molecular Docking as a Structural Primitive
+
+Therefore, Linear transport can use the same normalized noisy input as the denoising family. The difference lies in the
+supervised target and the update rule.
+
+The natural pairwise Linear target is the velocity
+
+                                                       dxlinu
+                                 v =    = ϵ −x0.                                            (78)
+                                         du
+
+For a fixed data–noise pair (x0, ϵ), this target is independent of u and λ. The learned velocity field may still depend on the
+noisy input and the noise level, but the supervised pairwise target itself is time-independent.
+
+Given a prediction dθ ≈v, the endpoint recovery in raw Linear coordinates is
+
+                                                              ˆx0 = xlinu −udθ,                                              (79)
+
+and
+                                                                                ˆϵ = xlinu + (1 −u)dθ.                                            (80)
+If the network input is the normalized coordinate zλ, then xlinu = cuzλ, and the same recovery can be written as
+
+                                                              ˆx0 = cuzλ −udθ,                                              (81)
+
+                                                                               ˆϵ = cuzλ + (1 −u)dθ.                                           (82)
+
+A deterministic step from u to a lower noise level u′ < u is obtained by re-encoding the recovered endpoints:
+
+                                                    xlinu′ = (1 −u′)ˆx0 + u′ˆϵ.                                           (83)
+
+Substituting Eqs. (79)–(80) into Eq. (83) gives
+
+                                                   xlinu′ = xlinu −(u −u′)dθ.                                          (84)
+
+Thus the Linear deterministic update is an Euler step along the learned transport velocity.  If the sampler is stored in
+normalized coordinates, the next normalized state is
+
+                                                        xlinu′               λ′                                              zλ′ =       ,     u′ =           .                                        (85)
+                                                         cu′          1 + λ′
+
+A.5. Training-Time Sampling and Network Time Conditioning
+
+Let pλ(λ) be the training distribution over root NSR. For a parameterization S with native variable s and monotone map
+λ = λS(s), sampling λ ∼pλ induces the native-variable density
+
+                                                       dλS(s)
+                                       pS(s) = pλ (λS(s))               .                                        (86)
+                                                        ds
+
+Equivalently, one may sample λ first and map it to the native variable:
+
+                                    sVE/EDM(λ) = λ,
+                                            snorm(λ) = λ,
+                                               λ
+                                          sVP(λ) = √          ,
+                                                     1 + λ2                                           (87)
+                                                  scos(λ) = arctan(λ),
+                                             λ
+                                                      slin(λ) =                                                   1 + λ.
+
+Here sVE/EDM, snorm, and sVP correspond to native time t; scos corresponds to the cosine angle τ; and slin corresponds to
+the Linear interpolation time u.
+
+                                                17
+
+                         Towards Sub-Second Molecular Docking as a Structural Primitive
+
+Although the native variables differ across parameterizations, the scalar time input to the network is shared. To avoid
+confusion with the cosine angle τ, we denote the network time embedding input by ϕnet:
+                                                 1
+                                                  ϕnet =   ln(λ).                                               (88)
+                                                 4
+Thus all schedules use the same schedule-independent root NSR coordinate for network conditioning. Native variables are
+used only to construct the noisy state and to define the recovery/update map. In practice, we use λmin > 0 so that ln(λ) is
+well defined.
+
+
+A.6. Reconstruction-Equivalent Loss Weighting
+
+Let wx(λ) denote the desired endpoint reconstruction weight:
+                              Lx = Eλ∼pλ  wx(λ)∥ˆx0 −x0∥2F   .                                      (89)
+If training is implemented directly on the recovered endpoint ˆx0, the same endpoint weight wx(λ) can be used across
+parameterizations. If training is instead written as a raw-target regression loss, the raw-target weights must account for the
+parameterization-specific recovery map.
+
+For the denoising target, Eq. (64) gives
+
+                                        λ
+                                                    ˆx0 −x0 = √       dθ −ddenλ     .                                      (90)
+                                              1 + λ2
+Therefore, the raw denoising loss
+                                  Lden = Eλ∼pλ wden(λ)∥dθ −ddenλ  ∥2F                                     (91)
+is reconstruction-equivalent to Eq. (89) when
+                                                        λ2
+                                        wden(λ) = wx(λ)           .                                          (92)
+                                                     1 + λ2
+For Linear transport, Eq. (79) gives
+                                                         ˆx0 −x0 = −u (dθ −v) .                                          (93)
+Since u = λ/(1 + λ), the raw velocity loss
+                                            Llin = Eλ∼pλ  wlin(λ)∥dθ −v∥2F                                       (94)
+
+is reconstruction-equivalent to Eq. (89) when
+                                               λ    2
+                                           wlin(λ) = wx(λ)                 .                                        (95)
+                                                     1 + λ
+
+Thus, matched endpoint weighting does not imply identical raw-target weights. The raw weights differ because the endpoint
+recovery maps differ.
+
+
+A.7. Inference-Time Root NSR Grids
+
+Inference can also be specified in the root NSR coordinate. Let λmax and λmin be the largest and smallest noise levels, and
+let K be the number of solver intervals. For a monotone warping function ψ, define
+
+                            ∆ψ = ψ(λmax) −ψ(λmin).                                         (96)
+
+An increasing grid from low to high noise is
+
+                                                                     i
+                                λi = ψ−1  ψ(λmin) +  ∆ψ    ,      i = 0, . . . , K.                             (97)
+                            K
+
+Then λ0 = λmin and λK = λmax. Deterministic sampling proceeds from i = K down to i = 0.
+
+A Karras-style grid can be written as
+                                      ψ(λ) = λ1/ρ,    ρ > 0.                                          (98)
+
+The same root NSR grid is mapped to each native variable using Eq. (87). Therefore, different parameterizations can use the
+same number of function evaluations and the same sequence of relative corruption levels, even though their native time
+values differ.
+
+                                                18
+
+                         Towards Sub-Second Molecular Docking as a Structural Primitive
+
+Table 2. Summary of diffusion and transport parameterizations. All parameterizations can be expressed by the root NSR coordinate λ
+and can use the same normalized input zλ. They differ in native variable, raw state scale, supervised target, and deterministic update.
+
+
+    Parameterization   Raw noisy state                    Native map from λ        Supervised target             Deterministic update
+
+                                                                         tx0 −ϵ
+   VE / EDM         xt = x0 + tϵ                       t = λ          √                          xt′ = ˆx0 + t′ˆϵ
+                                                                      1 + t2
+                        x0 + tϵ                                         tx0 −ϵ                                  ˆx0 + t′ˆϵ
+    Normalized EDM  / xt = √                            t = λ          √                          xt′ =
+    VP-like                 1 + t2                                       1 + t2           p 1 + (t′)2
+
+              √                        λ           √
+   VP noise-amplitude  xt =  1 −t2x0 + tϵ              t = √                tx0 −  1 −t2ϵ            xt′ = p 1 −(t′)2ˆx0 + t′ˆϵ
+                                                     1 + λ2
+    Cosine-style       xτ = cos(τ)x0 + sin(τ)ϵ        τ = arctan(λ)          sin(τ)x0 −cos(τ)ϵ        xτ′ = cos(τ ′)ˆx0 + sin(τ ′)ˆϵ
+
+                                             λ
+    Linear          xu = (1 −u)x0 + uϵ         u =               v = ϵ −x0               xu′ = xu −(u −u′)dθ
+                                                   1 + λ
+
+
+
+A.8. What Is Matched and What Remains Different
+
+The root NSR alignment above matches three things. First, all parameterizations can expose the network to the same
+normalized noisy coordinate zλ. Second, all parameterizations use the same scalar network time input ϕnet = ln(λ)/4.
+Third, training-time sampling and inference-time discretization can be specified by the same root NSR distribution or grid.
+
+What remains different is the predicted object and the deterministic update geometry. Denoising parameterizations predict
+the noise-level-dependent projection ddenλ   . Linear transport predicts the pairwise velocity v = ϵ −x0, which is independent
+of u for a fixed data–noise pair. Consequently, denoising samplers update by recovering and re-encoding endpoints along a
+denoising trajectory, whereas Linear transport updates by an Euler step along a learned velocity field. This distinction is
+especially important in few-step sampling, where coarse updates make error accumulation strongly dependent on update
+geometry rather than on the native schedule alone.
+
+Table 2 summarizes the parameterizations used in our comparison.
+
+
+A.9. Summary
+
+Root NSR matching is a control device, not an equivalence claim. Under the normalization used in this work, EDM/VE,
+normalized VP-like, VP noise-amplitude, cosine-style, and Linear parameterizations can share the same corrupted input
+coordinate, the same network time conditioning, and the same inference grid. The remaining difference is the target
+parameterization and the update induced by that target. Denoising models predict a noise-level-dependent projection and
+update by endpoint recovery and re-encoding. Linear transport targets a time-independent pairwise velocity and updates by
+an Euler step along the learned transport direction. This algebraic distinction provides the basis for our few-step comparison
+in the main text.
+
+B. Implementation Details: Featurization, Architecture, and Objectives
+
+This appendix describes the implementation details of our docking model. The main text defines the method at the conceptual
+level. Here we specify the input features, representation spaces, model topology, generative parameterizations, training
+objectives, quantization implementation, and inference configuration at a reproducible level. We follow the notation of
+previous section: λ denotes the root NSR, the native interpolation time depends on the parameterization, and τnet denotes
+the scalar time variable fed into the network time encoder.
+
+
+B.1. Data Curation and Splits
+
+We train, validate, and test the model on curated protein–ligand complexes derived from PDBBind2020 (Wang et al.,
+2004a). After filtering low-quality entries and resolving chain-level inconsistencies, the curated data are partitioned into
+approximately 18k training complexes, 1,024 hold-out validation complexes, and 428 held-out test complexes. The test set
+is not used for training, validation, model selection, PCR tuning, calibration, or quantization. During training, complexes are
+sampled uniformly to expose the model to diverse pocket environments, ligand chemotypes, and binding-affinity regimes.
+
+The model is designed for MSA-free docking. It does not use MSA search, MSA row attention, or MSA column attention.
+Instead, all conditioning information is constructed from atom-level chemistry, token identity, pairwise geometry, ligand
+
+                                                19
+
+                         Towards Sub-Second Molecular Docking as a Structural Primitive
+
+connectivity, protein structural priors, and pocket context.
+
+
+B.2. Protocol-Dependent Structural Priors
+
+Docking methods differ in the amount of structural information available at inference time. To make this distinction explicit,
+we construct pocket and interface features according to the evaluation protocol. In blind docking, spatial prior features
+are absent or set to their default “not available” values. In noisy-pocket settings, the pocket center is perturbed from the
+reference pocket center by a controlled random shift. In exact-pocket settings, the pocket center is provided as a strong
+re-docking prior. In interface-informed strong-prior settings, residue-level interface indicators are additionally provided to
+match surface- or interface-informed docking baselines.
+
+This design makes structural prior strength an explicit part of the evaluation protocol. The same feature schema is used
+across settings, but the availability and accuracy of pocket/interface fields vary with the protocol. Strong-prior results should
+therefore be interpreted as interface-informed docking results, not as blind docking results.
+
+
+B.3. Input Feature Construction
+
+The model represents a protein–ligand complex at two resolutions. At the atom level, it keeps explicit atom states and
+atom-pair states. At the token level, standard protein residues are represented as residue tokens, while ligand atoms or
+non-standard chemical components are represented at finer token resolution. An atom-to-token assignment connects the two
+spaces. Mask and padding variables are omitted from Table 3.
+
+Several composite features deserve explicit definition. The atom feature vector is
+
+          fatom =  rref, qformal, onehot(element), ⊮aromatic, onehot(degree),
+                                                                                                                 (99)
+                   onehot(hybridization), onehot(implicit valence), onehot(chirality), ⊮ring3, . . . , ⊮ring8  .
+
+The relative token pair feature for chemical components is
+
+                                 fref(i, j) =  onehot(dtoken(i, j)), onehot(bond typeij), ⊮bondij,
+                                                                                                            (100)
+                                         ⊮doubleij, ⊮ringbondij, ⊮conjugatedij, ⊮aromaticij  .
+
+The relative-position feature is
+
+                                  frel(i, j) =  onehot(clip(ri −rj + rmax)), ⊮same chain, ⊮same entity  ,                     (101)
+
+where rmax is the clipping radius for residue-index offsets, and a separate bin is used for different-chain pairs.
+
+The template-like pair feature is not an external homologous template. It is a structural prior derived from the input/reference
+protein coordinates:
+                               ftempl(i, j) = dgram(xtoki   , xtokj  ) · ⊮i,j∈protein, ⊮i,j∈protein  .                      (102)
+
+The pocket feature is
+
+                          fpocket,i =  hist(|xtoki  −cpocket|) · ⊮i∈protein, ⊮i∈protein, ⊮has pocket center  .                (103)
+
+The center cpocket is constructed according to the evaluation protocol: it is absent in blind settings, perturbed in noisy-pocket
+settings, exact in exact-pocket re-docking settings, and accompanied by residue-level interface indicators in the strong-prior
+setting. The dgram and hist setting follow AlphaFold3 (Abramson et al., 2024b).
+
+
+B.4. Representation Spaces
+
+The model maintains four latent spaces:
+
+         A ∈RNa×da,    Pa ∈RNa×Na×dap,   S ∈RNt×ds,   P ∈RNt×Nt×dz,              (104)
+
+where Na is the number of atoms, Nt is the number of tokens, A is the atom representation, Pa is the atom-pair
+representation, S is the token/single representation, and P is the token-pair representation. Atom-level states preserve
+local chemistry and coordinate-related structure, while token-level states support global protein–ligand communication and
+long-range geometric reasoning.
+
+                                                20
+
+                         Towards Sub-Second Molecular Docking as a Structural Primitive
+
+B.5. Atom and Token Embedding
+
+The atom embedder initializes atom states from chemistry and local component geometry:
+
+                         (A, Pa) = AtomEmbedder(fatom, rref, atom relations).                        (105)
+
+Atom-to-token pooling constructs initial token states:
+
+                                Si = Pool ({Aa : π(a) = i}) + Embed(ftype,i).                             (106)
+
+Initial token-pair states combine relative residue position, ligand/component connectivity, pocket context, and template-like
+protein geometry:
+                          Pij = Fz (frel(i, j), fref(i, j), fpocket,i, fpocket,j, ftempl(i, j)) .                       (107)
+
+B.6. MSA-Free Pairformer Representation Trunk
+
+The representation trunk is an MSA-free Pairformer. Each block alternates token attention, token transition, single-to-pair
+lifting, triangle-based pair refinement, and pair transition. Token attention uses pair bias:
+
+                            S ←S + AttnWithBias(S; P),                                    (108)
+
+followed by a token transition:
+                              S ←S + Transition(S).                                        (109)
+
+The token states are lifted back into pair space through an outer-product-mean style operation:
+
+                          P ←P + OPM(S).                                          (110)
+
+The pair representation is then refined by triangle multiplication and triangle attention in standard co-folding models:
+
+                   P ←P + TriMulout(P) + TriMulin(P),
+                   P ←P + TriAttnstart(P) + TriAttnend(P),                              (111)
+                   P ←P + Transition(P).
+
+Overall, one Pairformer block is
+                        S ←S + AttnWithBias(S; P),
+                        S ←S + Transition(S),
+                   P ←P + OPM(S),
+                                                                                                            (112)
+                   P ←P + TriMulout(P) + TriMulin(P),
+                   P ←P + TriAttnstart(P) + TriAttnend(P),
+                   P ←P + Transition(P).
+
+After Pairformer refinement, token and token-pair context are injected back into atom spaces:
+
+                     A ←A + Unpool (Fa(S)) ,                                      (113)
+
+and
+                            Pa ←Pa + Unpool2D (Fap(P)) .                                   (114)
+
+This feedback step ensures that the atom-level coordinate generator receives both local chemistry and token-level protein–
+ligand context.
+
+
+B.7. Dual-Scale DiT Coordinate Generator
+
+The coordinate generator maps noisy atom coordinates to the raw generative target. It receives conditioning states
+
+                        C = {A, Pa, S, P}.                                          (115)
+
+                                                21
+
+                         Towards Sub-Second Molecular Docking as a Structural Primitive
+
+We distinguish three quantities:
+
+          λ : Root NSR coordinate,     s : native interpolation time,      τnet : network time input.
+
+The native time s depends on the parameterization, while τnet is the scalar variable encoded by the network time encoder.
+For EDM, s = λ. For Linear interpolation, s = u = λ/(1 + λ).
+
+Given noisy coordinates z and conditioning states C, the DiT predicts a raw target:
+
+                                   dθ = DualScaleDiT(z, τnet; C).                                    (116)
+
+The raw target is decoded into a clean endpoint by a parameterization-specific recovery map:
+
+                                                 ˆx0 = gθ(z, λ; C) = Recover(dθ, z, λ).                                 (117)
+
+For Linear interpolation, recovery is
+                                                  λ
+                                                     ˆx0 = zu −udθ,    u =                                           (118)                                                         1 + λ.
+
+B.8. Training Objectives
+
+Training objectives are defined in endpoint space. For both EDM/VE-style denoising and Linear interpolation, the raw
+network output is first decoded into a clean-structure estimate:
+
+                                                 ˆx0 = gθ(z, λ; C) = Recover(dθ, z, λ).                                 (119)
+
+
+Reconstruction weight.  We use the EDM-style reconstruction-equivalent endpoint weight
+
+                                                  1 + λ2
+                                        wx(λ) =            .                                           (120)
+                                                    λ2
+
+This weight is inversely proportional to the noise variance, so it naturally emphasizes low-noise structural refinement. If the
+objective were rewritten directly in raw-target space, the induced raw-target weights would differ by parameterization (§A);
+by decoding to ˆx0 first, the same wx(λ) applies uniformly.
+
+Primary reconstruction losses.  Let dalign(·, ·) denote a rigid-aligned squared distance (Kabsch alignment over the
+generated atom set). The all-atom reconstruction loss is
+
+                                 Lx = wx(λ) dalign(ˆx0, x0).                                       (121)
+
+A ligand-focused aligned reconstruction loss supplements the all-atom objective:
+
+                                               Llig = wx(λ) dalign,lig(ˆx0, x0),                                     (122)
+
+where the alignment and MSE are computed over ligand atoms only. Llig emphasizes ligand placement while the all-atom
+Lx retains global structural context.
+
+Auxiliary local geometry losses.  In addition to the primary reconstruction losses, we apply two auxiliary local geometry
+losses that provide fine-grained structural supervision:
+
+                        LsLDDT  (smooth local distance difference deviation),                          (123)
+                                 Lwithin  (within-component coordinate consistency).                          (124)
+
+LsLDDT computes smooth deviations of local inter-atomic distances (within an 8 ˚A radius cutoff) relative to the ground truth,
+acting as a differentiable proxy for the smooth lDDT metric (Abramson et al., 2024a). Lwithin focuses on preserving local
+component geometry (bond lengths and angles within each residue or ligand fragment). When coordinates are internally
+normalized by a data-dependent scale, both auxiliary losses are evaluated after rescaling to physical coordinate units
+(˚Angstr¨oms).
+
+                                                22
+
+                         Towards Sub-Second Molecular Docking as a Structural Primitive
+
+Diffusion pre-training objective.  The combined pre-training objective balances primary and auxiliary terms:
+
+                                   Lpre = 4Lx + 4LsLDDT + Lwithin + Llig .                               (125)
+                                                           primary|{z}   |             auxiliary{z          }
+
+The coefficient 4 on Lx and LsLDDT reflects their relative scale and ensures that both coarse global pose and fine-grained
+local geometry contribute meaningfully to the gradient. This objective is shared by EDM/VE-style denoising and Linear
+interpolation after parameterization-specific endpoint recovery.
+
+PCR consistency tuning.  After pre-training, we apply Progressive Consistency Regularization (PCR) as a tuning stage to
+enable reliable few-step inference. PCR samples two adjacent root NSR levels λ > λ′ on the same interpolation path. The
+corresponding native times are:
+
+                                             λ            λ′
+                              t = λ,  t′ = λ′  (EDM),    u =         u′ =          (Linear).                    (126)                                                  1 + λ,      1 + λ′
+
+Let G denote the set of generated atoms (atoms for which coordinates are predicted, excluding padding and reference-only
+atoms), with Ngen = |G|. The clean endpoint predictors are
+
+                                         ˆx0,λ = gθ(zλ, λ; C),       ˆx0,λ′ = gθ−(zλ′, λ′; C),                            (127)
+
+where θ−is the EMA of the online parameters θ and gradients are stopped through the lower-noise branch. The EMA
+parameters are the same as during inference; no additional teacher rollout is required.
+
+The consistency term quantifies agreement between predictions at two noise levels, expressed as per-atom MSE over G:
+
+                                          1                         2
+                                                                                                            (128)                                      Lcons =  X  ˆx(i)0,λ −sg ˆx(i)0,λ′   2,                                             Ngen                                                    i∈G
+
+with an optional ligand-focused variant Lcons,lig computed over the ligand atom subset Glig.
+
+The consistency loss is weighted by the EDM-style inverse-gap weight:
+
+                                                      1
+                                               wcons(λ, λ′) =                ,                                       (129)
+                                                    (λ −λ′)2
+
+so that tighter agreement is enforced when adjacent levels are close. For the Linear parameterization, this becomes
+wlincons(u, v) = (1 −u)2(1 −v)2/(u −v)2.
+
+All primary and auxiliary reconstruction losses remain active at both adjacent levels during PCR tuning:
+
+                                      1 h                         i                            Lx =    Lx(ˆx0,λ, x0) + Lx(ˆx0,λ′, x0)  ,                                (130)
+                                      2
+
+and analogously for Llig, LsLDDT, and Lwithin.
+
+The full PCR objective combines the reconstruction-anchored terms with consistency:
+
+                     LPCR = 4Lx + 4LsLDDT + Lwithin + Llig
+                                     |     primary and auxiliary{z   (both levels)   }
+
+                     + η  wcons(λ, λ′) Lcons + wcons(λ, λ′) Lcons,lig  ,                        (131)
+
+where η controls the consistency strength. Thus, PCR compresses the trajectory through cross-time consistency while the
+active reconstruction terms keep the model anchored to the ground-truth molecular structure at both noise levels.
+
+
+B.9. Residual-Safe Quantization Implementation
+
+Residual-Safe Quantization is implemented as post-training quantization. Only selected compute-heavy linear transforma-
+tions inside the Pairformer and token-level DiT blocks are quantized. Residual streams, residual additions, attention softmax,
+
+
+                                                23
+
+                         Towards Sub-Second Molecular Docking as a Structural Primitive
+
+normalization layers, triangle operations, input embedders, and final structure heads remain in BF16. This preserves the
+geometry-sensitive pathway while reducing the cost of matrix multiplications.
+
+For W8A16, selected linear weights are quantized to 8-bit integers and activations remain in BF16. For W8A8, both weights
+and activations are quantized inside selected linear operations. Weight quantization uses per-channel scales. Activation
+scales are estimated from a calibration set before deployment using the default settings of the quantization backend. After
+each quantized linear operation, the output is dequantized back to BF16 before residual accumulation. No quantization-aware
+retraining is used.
+
+
+B.10. Overall Model Summary
+
+The complete computation is
+                       (A, Pa) = AtomEmbedder(fatom, rref, atom relations),
+                          (S0, P0) = TokenEmbedder(A, ftype, frel, fref, fpocket, ftempl),
+                             (S, P) = Pairformer(S0, P0),
+                                                                                                            (132)
+                 C = {A, Pa, S, P},
+                           dθ = DualScaleDiT(z, τnet; C),
+                                          ˆx0 = Recover(dθ, z, λ).
+
+The model follows the co-folding principle of PhysDock and AlphaFold-style architectures, but removes the explicit
+MSA-processing track.  It retains the components most relevant to docking: atom-level chemistry, token-level global
+reasoning, pairwise protein–ligand communication, OPM-style single-to-pair lifting, triangle-based geometric consistency,
+dual-scale coordinate refinement, and reconstruction-anchored few-step generative training.
+
+C. Architecture Configuration, Training, and Inference Details
+
+This section summarizes the concrete model configuration, training protocol, and inference setup used in our main
+experiments. The goal of this configuration is not to maximize model size, but to preserve the core co-folding operations
+required for docking while keeping the system suitable for low-latency deployment.
+
+Architecture configuration. We instantiate the PhysDock (Zhang et al., 2025) framework with a compact MSA-free
+co-folding configuration. The channel dimensions of the Single, Pair, Atom, and Atom-Pair representations are set to
+
+                             ds = 512,     dz = 128,     da = 128,     dap = 16.                         (133)
+
+The representation trunk contains 8 MSA-free Pairformer blocks. Each block retains the operations most relevant to docking:
+token-level attention with pair bias, OPM-style single-to-pair lifting, triangle-based pair refinement, and pair transition. The
+coordinate-generation trunk uses a lightweight 6-block token-level DiT stack for dual-scale atom–token–atom coordinate
+refinement.
+
+This configuration is deliberately asymmetric. The Pairformer trunk is kept expressive enough to build protein–ligand
+context and interface geometry, while the DiT trunk is kept lightweight because it is repeatedly evaluated during coordinate
+generation. This reflects the accuracy–latency principle used throughout the paper: preserve the computation that determines
+structural fidelity, and shorten the computation that limits deployment.
+
+Training setup.  Training is conducted on 8 NVIDIA H20 GPUs in FP32, with TF32 acceleration enabled for matrix
+multiplications. Due to the memory cost of Pairformer-based pair representations, the physical mini-batch size is set to 1
+complex per GPU. To stabilize diffusion training under this memory constraint, we use a diffusion batch strategy: for each
+physical complex, we generate 48 independently noised and randomly rigid-transformed views. This increases the number
+of diffusion supervision signals per optimization step without increasing the number of distinct complexes loaded into GPU
+memory.
+
+Input complexes are spatially cropped to at most 256 tokens. The diffusion pre-training stage is run for 200k global steps,
+taking approximately 60 hours on the 8-GPU H20 cluster. We use Adam with
+
+                                        β1 = 0.9,    β2 = 0.95,                                       (134)
+
+                                                24
+
+                         Towards Sub-Second Molecular Docking as a Structural Primitive
+
+and a peak learning rate of 1 × 10−3. The learning rate is linearly warmed up for the first 1,000 steps and then decayed
+exponentially by a factor of γ = 0.99 every 5,000 steps. For PCR tuning, we use a 100k-step tuning budget on top of the
+diffusion-pretrained checkpoint.
+
+
+
+PCR tuning protocol.  PCR tuning uses the same data split and structural conditioning protocol as diffusion pre-training.
+For each training sample, two adjacent root NSR levels are selected from the progressive grid described in Section 4.2. The
+higher-noise prediction is trained to remain consistent with the stop-gradient lower-noise prediction, while reconstruction
+and local geometry losses remain active. This keeps the few-step predictor anchored to the molecular structure rather than
+turning consistency learning into a purely self-distillation objective.
+
+
+
+Inference setup.  For all inference experiments, we use exponential moving average (EMA) weights with decay rate
+0.999. EMA stabilizes the final predictor and reduces sensitivity to optimization noise, which is especially important for
+few-step generative sampling. Unless otherwise specified, inference follows the NSR-based sampling schedule, with the
+parameterization-specific recovery map used to decode the raw network output into a clean structural prediction.
+
+Accuracy and latency are evaluated under different but explicitly reported protocols. Accuracy experiments use the sample-
+and-rank setting described in Section 5.1. Latency experiments use the deployment-oriented setting in Section 5.5: generating
+5 conformations for a representative 256-token complex under the same input-shape and output-count protocol. This separates
+pose-quality evaluation from pure runtime measurement while keeping the deployment benchmark reproducible.
+
+
+
+Quantized deployment.  For the low-latency deployment setting, we apply Residual-Safe Quantization after training.
+Only selected compute-heavy linear transformations inside Pairformer and token-level DiT blocks are quantized. Residual
+streams, residual additions, attention softmax, normalization layers, triangle operations, input embedders, and final structure
+heads remain in BF16. For W8A16, selected weights are quantized to 8-bit integers and activations remain in BF16. For
+W8A8, both selected weights and activations are quantized inside linear operations, with per-channel weight scales and
+calibration-based activation scales provided by the quantization backend. Quantized outputs are dequantized back to BF16
+before residual accumulation.
+
+This deployment configuration preserves the geometry-sensitive pathway while accelerating the matrix-multiplication-heavy
+branches. Together with single-pass representation recycling and low-NFE PCR sampling, it defines the sub-second
+operating point used in the main latency benchmark.
+
+D. Exploratory Experiments
+
+This appendix reports exploratory ablations that guided the final design. These experiments were not intended to introduce
+additional model components; rather, they clarify which factors materially affect docking accuracy and which engineering
+choices can be simplified without loss of performance. The main conclusion is consistent across studies: in co-folding-based
+docking, the dominant determinants of accuracy and latency are the information level of the structural prior, the stability of
+few-step generative dynamics, and the cost of repeated inference blocks.
+
+
+D.1. Optimization Landscape
+
+We first investigated whether training was bottlenecked by optimizer choice or by a difficult optimization landscape. We
+compared standard Adam, AdamW, and the recently proposed momentum-orthogonalized optimizer Muon (Liu et al.,
+2025; Jordan et al.). Muon consistently produced lower gradient norms than AdamW, suggesting a smoother optimization
+trajectory. However, the convergence curves and final validation metrics were nearly unchanged across optimizers.
+
+This result indicates that, for our co-folding docking setting, optimizer choice is not the primary bottleneck once the
+representation trunk, coordinate generator, and reconstruction losses are fixed. Unlike some large-scale language modeling
+regimes where optimizer design can substantially affect scaling behavior, our docking model appears to be more strongly
+governed by input structural information and generative parameterization. We therefore use Adam as the default optimizer
+in the final system and focus subsequent design effort on trajectory compression, structural conditioning, and deployment
+efficiency.
+
+                                                25
+
+                         Towards Sub-Second Molecular Docking as a Structural Primitive
+
+D.2. Information-Conditioning Hierarchy
+
+A central empirical observation is that docking accuracy depends strongly on the amount of structural information provided
+at inference time. This does not imply that strong-prior protocols are invalid; rather, it means they answer a different
+scientific question from blind docking. Blind docking evaluates global search and pocket localization. Pocket-centered
+docking evaluates pose generation under a specified binding region. Interface-informed docking evaluates high-fidelity
+pose refinement when residue-level interaction context is available. These regimes should not be collapsed into a single
+undifferentiated benchmark.
+
+To quantify this effect, we evaluate the same model under a four-level information-conditioning hierarchy. The levels range
+from blind global search to strongly interface-informed re-docking:
+
+
+   • Level 1: Blind Docking. The model receives no spatial prior about the binding site. This is the hardest setting and
+     corresponds most closely to de novo blind docking.
+
+   • Level 2: Noisy Pocket Center. The model receives an approximate pocket center, constructed by applying a random
+      shift within a 6 ˚A radius to the reference pocket center. This approximates practical settings where a binding region is
+     estimated from homologues, pocket predictors, weak experimental evidence, or prior biological knowledge.
+
+   • Level 3: Exact Pocket Center. The model receives the exact reference pocket center. This corresponds to a strong
+     re-docking prior and is common in pocket-specified benchmark settings.
+
+   • Level 4: Interface-Informed Strong Prior. In addition to the pocket center, the model receives residue-level interface
+     indicators, such as residues within a contact radius of the ligand. This setting is substantially more constrained and
+     should be compared with surface- or interface-informed methods rather than blind docking methods.
+
+
+We trained models with the EDM parameterization across these four regimes and evaluated docking success using a
+20-step inference trajectory. Table 4 shows a clear monotonic trend: success rate increases with the amount of structural
+information. This validates the information-level-matched evaluation principle used in the main text. Strong-prior results
+are meaningful for evaluating interface-informed pose refinement, but they should not be interpreted as blind docking
+performance. Conversely, blind and noisy-pocket results better reflect the model’s ability to localize and generate poses
+under weaker structural guidance.
+
+These results have two implications. First, our strongest accuracy number should be read under the Level-4 interface-
+informed protocol and compared with methods that use comparable surface or interface information. Second, improving
+Level-1 and Level-2 performance remains the more realistic route toward prospective blind docking. Thus, the hierarchy
+does not weaken the main result; it clarifies the operating regime in which each result should be interpreted.
+
+Bridging the flexibility gap.  Our current semi-flexible docking setting keeps the receptor backbone fixed and focuses
+on ligand pose and local pocket geometry. This is computationally efficient, but it cannot capture large-scale receptor
+conformational changes. A practical extension is ensemble docking: running the model over multiple receptor conformations
+sampled from molecular dynamics, experimental ensembles, or generative structure priors. This expands the conformational
+search space while preserving the low-latency advantage of the model, offering a pragmatic bridge between rigid efficiency
+and fully flexible co-folding fidelity.
+
+
+D.3. Final Projection Layer of the DiT Decoder
+
+We next examined the final projection layer of the coordinate generator. We compared two designs: a standard linear
+projection, similar to the output projection used in AlphaFold3-style diffusion modules (Abramson et al., 2024b), and an
+adaptive modulation layer, commonly used in latent DiT architectures (Yao et al., 2025; 2024; Li & He, 2025; Wang et al.,
+2025b). The adaptive variant injects timestep information into the final projection through affine modulation.
+
+Both designs achieved similar final docking accuracy and convergence speed. However, the adaptive variant occasionally
+produced late-stage gradient instability, likely because the multiplicative factor (1+γ(t)) can amplify small coordinate-level
+corrections near low noise levels. Since the additional expressivity did not translate into measurable docking gains, we use
+the simpler standard projection in the final model. This choice is consistent with the broader design principle of the paper:
+preserve stable structural computation and avoid components that increase numerical sensitivity without improving accuracy.
+
+
+                                                26
+
+                         Towards Sub-Second Molecular Docking as a Structural Primitive
+
+
+   Listing 1. PyTorch-style pseudocode comparing the standard projection and the adaptive modulation layer. The adaptive variant
+   introduces a timestep-dependent multiplicative factor.
+
+  1
+  2 # 1. Standard linear projection.
+  3 # norm can be RMSNorm or LayerNorm.
+  4 def forward_standard(x):
+  5     return linear(norm(x))
+
+  6
+  7 # 2. Adaptive modulation.
+  8 # norm can be RMSNorm or LayerNorm.
+  9 def forward_adaptive(x, t):
+ 10     gamma, beta = mlp(t).chunk(2)
+ 11     x = norm(x) * (1 + gamma) + beta
+ 12     return linear(x)
+
+
+
+
+D.4. Explicit Coordinate Modulation
+
+We also explored whether injecting instantaneous coordinate information into the DiT attention mechanism improves spatial
+awareness. Motivated by relative positional encodings and rotary position embeddings (Su et al., 2021; Zeng et al., 2025),
+we applied 3D Rotary Positional Embeddings to attention queries and keys using the noisy atomic coordinates xt.
+
+This explicit coordinate modulation did not improve convergence or docking fidelity. We attribute this to two factors.
+First, during high-noise stages, xt is dominated by corruption, so using it as an attention prior can inject unstable spatial
+signals. Second, the conditional representation already contains rich geometric information through token-pair features,
+pocket context, and triangle-updated pair representations. As a result, additional coordinate-dependent attention modulation
+provides limited marginal information.
+
+This ablation suggests that, in our co-folding architecture, the decoder is not the main source of spatial knowledge. Most
+structural context is already encoded in the conditional pair and token representations. We therefore omit explicit 3D RoPE
+from the final model and rely on the Pairformer-conditioned DiT for coordinate refinement.
+
+
+D.5. Thermodynamically-Informed Noise Priors
+
+Standard diffusion models typically start from an isotropic Gaussian prior,
+
+
+                                          p(xT ) ∼N(0, I).                                           (135)
+
+
+Prior work has suggested that structured priors can help generative sampling by aligning the initial distribution with the
+data manifold, such as adaptive priors in PriorGrad (gil Lee et al., 2022) or harmonic priors in EigenFold (Jing et al., 2023).
+Motivated by this idea, we tested a thermodynamically-informed Gaussian prior,
+
+
+                                          p(xT ) ∼N(0, Σ),                                           (136)
+
+
+where Σ encodes pairwise residue correlations derived from Boltzmann-style statistics of the receptor structure. The goal
+was to break the independence assumption of the initial noise and bias sampling toward physically plausible structural
+directions.
+
+Empirically, this structured prior did not produce a statistically significant improvement in docking success. This suggests
+that, in strongly conditional docking, the learned conditional vector field dominates the sampling trajectory after the first few
+denoising steps. The initial noise geometry matters less than the quality of the conditional protein–ligand representation and
+the stability of the generative update. We therefore keep the isotropic Gaussian prior in the final model.
+
+This negative result is useful: it indicates that over-engineering the noise prior is less effective than improving the conditional
+encoder, trajectory parameterization, and low-NFE consistency. It also supports the streamlined design used in the main text,
+where efficiency is gained by simplifying the generative path rather than adding hand-crafted physical priors.
+
+                                                27
+
+                         Towards Sub-Second Molecular Docking as a Structural Primitive
+
+E. Limitations
+
+This work focuses on establishing a controlled accuracy–latency frontier for co-folding-based molecular docking. Several
+limitations remain.
+
+Benchmark scope and data scaling.  Our experiments are conducted under a unified evaluation protocol on curated
+PDBBind2020 complexes. Whenever feasible, we train or re-train baselines under the same data split and evaluation setting
+to reduce confounding factors. However, we do not claim that this benchmark exhaustively covers all docking regimes.
+Docking performance can be strongly affected by training-set scale, dataset overlap, pocket-definition choices, and the
+strength of structural priors available at inference time. For this reason, we emphasize controlled comparison under an
+explicit information-level protocol rather than pursuing the largest possible benchmark number. Future work will release
+stronger models trained on larger and more diverse datasets, and will evaluate them across broader docking benchmarks and
+prospective settings.
+
+Quantization design space.  Residual-Safe Quantization substantially reduces memory footprint and improves deployment
+efficiency, but the current configuration is not necessarily optimal. The choice of weight-only versus weight–activation
+quantization, static versus dynamic activation scaling, calibration data, and parameter-modulation strategy can all affect both
+speed and structural fidelity. In particular, aggressive quantization may preserve global ligand placement while perturbing
+fine-grained local geometry, such as side-chain torsions. A more systematic search over quantization schemes, calibration
+procedures, and hardware-specific kernels may further improve the accuracy–latency trade-off and enable near-lossless
+compression of co-folding docking models.
+
+Scaling with input length.  Co-folding architectures rely heavily on pair representations and pairwise geometric reasoning.
+As a result, their inference cost does not grow linearly with the number of input tokens. This limits direct scaling to very
+long proteins or large biomolecular assemblies. Our deployment benchmark uses 256 tokens, which covers the majority of
+pocket-centered docking scenarios where the binding region is known or can be cropped. Nevertheless, long-context docking
+remains an open challenge. Future architectures may need to reduce the dependence on dense pair modules, for example
+through sparse pair reasoning, adaptive cropping, or pair-light designs inspired by emerging models such as SimpleFold.
+Such directions could make co-folding-style docking more scalable for long sequences while retaining the geometric fidelity
+needed for local protein–ligand interfaces.
+
+
+
+
+
+                                                28
+
+                         Towards Sub-Second Molecular Docking as a Structural Primitive
+
+
+
+
+
+Table 3. Non-mask features used by the model. Training-only supervision variables are separated from inference-time conditioning and
+bookkeeping variables. Pocket and interface fields are instantiated according to the evaluation protocol.
+
+  Group                Feature                      Source and composition
+
+  Training supervision    xgt                            Ground-truth all-atom coordinates. Used for endpoint reconstruction,
+                                                            aligned MSE, local geometry losses, and validation metrics.
+                          xtokgt                            Token-center coordinates derived from the reference structure. For
+                                                             protein residues this is typically the CA coordinate; for non-protein
+                                                   components it is a component or atom-center coordinate. Used to
+                                                              construct supervised structural pair features and pocket context during
+                                                             data preparation.
+
+ Atom chemistry         fatom                          Concatenation of reference coordinate, formal charge, element one-
+                                                                 hot, aromaticity, atom degree one-hot, hybridization one-hot, implicit-
+                                                          valence one-hot, chirality one-hot, and ring-membership indicators for
+                                                          small rings.
+                                rref                           Reference atom coordinates from the component dictionary. These
+                                                                        initialize local component geometry.
+                     rvdW                         Element-dependent van der Waals radius. Used for steric analysis and
+                                                       geometry-aware validation.
+
+  Token identity          residue/component type         One-hot identity over standard residue/component vocabulary. Protein
+                                                                residues, ligand atoms, and non-standard components are mapped into
+                                                              the token vocabulary.
+                             protein/ligand indicators         Binary indicators specifying whether each token or atom belongs to
+                                                              receptor protein or ligand.
+                             chain/entity metadata           Residue index, chain/asymmetry identifier, and entity identifier. Used
+                                                                 for relative-position and chain/entity pair features.
+
+  Atom–token organiza-   atom-to-token map π(a)        Assigns atom a to token π(a). Used for pooling atom features into
+  tion                                                    tokens and unpooling token features back to atoms.
+                           atom-to-residue map            Assigns each atom to its source residue or chemical component. Used
+                                                                 for atom relation features and local component structure.
+                                 split sizes                  Number of atoms assigned to each token. Used by pooling and unpool-
+                                                           ing operators.
+
+  Ligand/component     bond matrix                   Atom-level bonded relations within ligand or non-standard chemical
+  connectivity                                          components.
+                               relative token pair features       Component-level pair features: token distance, bond type, bond exis-
+                                                                 tence, double-bond flag, ring-bond flag, conjugation flag, and aromatic-
+                                                  bond flag.
+
+  Protein and pair ge-   relative  residue-position  fea-   Clipped residue-index offset for same-chain pairs, a special bin for
+  ometry                   tures                              different-chain pairs, plus chain-same and entity-same indicators.
+                            template-like pair features        Pairwise structural features derived from input/reference protein co-
+                                                               ordinates: distance-bin features between token centers, multiplied by
+                                                             protein–protein indicators, plus a protein-pair indicator.
+                       atom relation metadata          Chain-same, residue-same, and atom-same indicators used to define
+                                                                 local atom-pair relations.
+
+  Pocket/interface con-   pocket feature vector             Distance-to-pocket histogram for protein tokens, protein/ligand type in-
+  text                                                              dicator, and an indicator specifying whether a pocket center is available.
+                          pocket indicator                  Indicates residues within the selected pocket radius or from a provid-
+                                                            ed/estimated pocket specification.
+                              interface indicator               Optional residue-level interface cue used only in the interface-informed
+                                                               strong-prior protocol.
+
+  Bookkeeping          component names, residue in-  Used to map model outputs back to molecular components and write
+                              dices, atom indices               predicted structures. Not used as learned continuous features.
+
+
+
+
+
+                                                29
+
+                         Towards Sub-Second Molecular Docking as a Structural Primitive
+
+
+
+
+
+Table 4. Effect of Input Information Level on Docking Success. We evaluate docking success rate, defined by ligand RMSD < 2.0 ˚A,
+across four information-conditioning regimes on 428 test cases. The monotonic improvement shows that prior strength is a major
+determinant of docking difficulty, motivating information-level-matched comparisons.
+
+
+              Information Level                  Prior Description          Success Count   Success Rate
+
+               Level 1: Blind Docking              Zero spatial prior            225 / 428        52.6%
+               Level 2: Noisy Pocket                  Center ± 6 ˚A              253 / 428        59.1%
+               Level 3: Exact Center               Exact pocket center           316 / 428        73.8%
+               Level 4: Interface-Informed   Center + residue-level interface cue     353 / 428       82.48%
+
+
+
+
+
+                                                30

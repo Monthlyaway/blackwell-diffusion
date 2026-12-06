@@ -1,0 +1,530 @@
+         D2-DPM: Dual Denoising for Quantized Diffusion Probabilistic Models
+
+                      Qian Zeng1, Jie Song1*, Han Zheng1, Hao Jiang2, Mingli Song1
+                                                                        1 Zhejiang University
+                                                                           2 Alibaba Group
+                             {qianz, sjie, h.zheng, haofeizhang, brooksong}@zju.edu.cn, aoshu.jh@alibaba-inc.com
+
+
+
+
+                               Abstract                              FP32    PTQD   PTQ4DM  Ours(S-D2) Ours(D-D2)
+
+              Diffusion models have achieved cutting-edge performance in2025      image generation. However, their lengthy denoising process
+            and computationally intensive score estimation network im-
+             pede their scalability in low-latency and resource-constrained
+               scenarios. Post-training quantization (PTQ) compresses andMar               accelerates diffusion models without retraining, but  it in-
+4       evitably introduces additional quantization noise, resulting in
+           mean and variance deviations. In this work, we propose D2-
+          DPM, a dual denoising mechanism aimed at precisely miti-
+              gating the adverse effects of quantization noise on the noise
+              estimation network. Specifically, we first unravel the impact
+              of quantization noise on the sampling equation into two com-
+              ponents: the mean deviation and the variance deviation. The
+           mean deviation alters the drift coefficient of the sampling[cs.CV]
+              equation, influencing the trajectory trend, while the variance
+              deviation magnifies the diffusion coefficient, impacting the
+             convergence of the sampling trajectory. The proposed D2-
+        DPM is thus devised to denoise the quantization noise at each
+             time step, and then denoise the noisy sample through the in-
+              verse diffusion iterations. Experimental results demonstrate
+                that D2-DPM achieves superior generation quality, yielding a
+              1.42 lower FID than the full-precision model while achieving         Figure 1: Comparison of generated samples on the Ima-
+             3.99x compression and 11.67x bit-operation acceleration.                                                                 geNet 256×256 between full-precision LDM-4 and its quan-
+                                                                                tized versions using PTQ4DM, PTQD, and our proposed
+        Code — https://github.com/TaylorJocelyn/D2-DPM         D2-DPM (comprising two variants, S-D2 and D-D2).
+
+                        Introduction
+          Diffusion models (Sohl-Dickstein et al. 2015; Ho, Jain, and                                                                   However, the generation speed of diffusion models is con-
+         Abbeel 2020; Song and Ermon 2019; Song et al. 2020)                                                                              strained by two orthogonal factors: the lengthy denoising
+         have rapidly emerged as predominant deep generative mod-                                                                             chain, involving up to 1000 steps (Ho, Jain, and AbbeelarXiv:2501.08180v2             els. By leveraging intricate posterior probability modeling                                                                        2020), and expensive overhead at each iteration of the cum-
+         and stable training regimes, diffusion models effectively pre-                                                                bersome noise estimation network, i.e., the score estima-
+          vent mode collapse while achieving superior generation fi-                                                                                tion network (Song et al. 2020). The former challenge has
+           delity and diversity over GANs (Aggarwal, Mittal, and Bat-                                                                  been significantly alleviated through advanced learning-free
+           tineni 2021) and VAEs (Kingma and Welling 2013). Recent                                                                         samplers, which find more efficient sampling trajectories by
+          multi-domain studies demonstrate that highly flexible dif-                                                                        providing high-precision numerical approximations for the
+          fusion models excel in various applications, including text-                                                                               stochastic differential equations (SDEs) (Dockhorn, Vahdat,
+          to-image (Zhu et al. 2023), image super-resolution (Wang                                                                and Kreis 2021) and ordinary differential equations (ODEs)
+            et al. 2023), inpainting (Lugmayr et al. 2022), style transfer                                                                (Lu et al. 2022; Liu et al. 2022) corresponding to the reverse
+         (Zhang et al. 2023), text-to-video (Singer et al. 2022) and                                                                              diffusion process. However, the latter challenge remains
+            interpretability modeling (Lee, Kim, and Kim 2022).                                                                         formidable. While researchers have employed lightweight
+              *Corresponding author.                                  model paradigms such as pruning (Fang, Ma, and Wang
+           Copyright © 2025, Association for the Advancement of Artificial      2024), knowledge distillation (Meng et al. 2023), and model
+            Intelligence (www.aaai.org). All rights reserved.                      quantization (Shang et al. 2023; Li et al. 2023) to further
+
+accelerate each iteration and reduce runtime computational                    Related Work
+memory overhead for deployment on edge devices, the itera-      Diffusion Model Acceleration. To reduce inference costs
+tive nature of diffusion models inherently accumulates vary-      while maintaining generation quality, two orthogonal dif-
+ing degrees of distortion.                                        fusion model acceleration methods have emerged: i) opti-
+   Specifically, post-training quantization (PTQ) converts a      mizing model-agnostic sampling processes, and ii) develop-
+pre-trained FP32 network directly into fixed-point networks      ing more efficient score estimation models. The former in-
+with lower bit-width representations for weights and ac-      cludes advanced techniques such as diffusion scheme learn-
+tivations, bypassing the necessity for the original training      ing (Chung, Sim, and Ye 2022; Franzese et al. 2023), noise
+pipeline. It has risen as a commonly embraced methodol-       scale learning (Kingma et al. 2021; Kong and Ping 2021),
+ogy owing to its practicality and ease of implementation.      and learning-free samplers based on SDE/ODE acceleration
+Nonetheless, PTQ unavoidably incurs quantization noise       techniques. Meanwhile, the latter leverages model compress
+through the quantification of the noise estimation network,      paradigms tailored to the intrinsic properties of diffusion
+leading to deviations in the estimated mean during the in-      models. (Salimans and Ho 2022; Song et al. 2023; Berth-
+verse diffusion process and discrepancies with the predeter-       elot et al. 2023) employed knowledge distillation, utilizing
+mined variance schedule. The deviation in mean and vari-    ODE formulations parallels mapping the prior distribution
+ance significantly change the sampling trajectory, resulting       to the target distribution through efficient paths within the
+in a decline in the fidelity of generated images.                     distribution domain. (Fang, Ma, and Wang 2024) applied
+  In this work, we initially delve into the pattern of quan-       Diff-Pruning, achieving approximately a 50% reduction in
+tization noise based on its statistical properties, based on     FLOPs. (He et al. 2023) proposed a quantization-aware vari-
+which we derive the denoising mechanism through the lens       ant of the low-rank adapter (QALoRA) that can be merged
+of the reverse-time SDE framework (Song et al. 2020). The      with model weights and jointly quantized to low bit-width.
+reparameterization unveils that the mean and standard devi-      Although these methods significantly lower per-iteration in-
+ation induced by quantization noise impact distinct elements      ference overhead, they require retraining the network, result-
+of the sampling equation at each time step. The mean devia-      ing in substantial additional time and computational costs.
+tion is integrated into the drift term of the reverse-time SDE,     Model Quantization. Quantization is a widely used tech-
+altering the direction of the sampling trajectory, while the      nique for memory compression and computational accel-
+variance deviation is superimposed on the stochastic term,       eration (Liu et al. 2021; Fan et al. 2024; Lin et al. 2023).
+resulting in increased volatility and divergence of the sam-         It includes quantization-aware training (QAT) (Nagel et al.
+pling trajectory. Building upon this insight, we propose D2-      2022; Chu, Li, and Zhang 2024), and post-training quan-
+DPM, a dual denoising mechanism to precisely mitigate the       tization (PTQ) (Nagel et al. 2021; Yao et al. 2022; Xiao
+adverse effects of quantization noise on the noise estimation        et al. 2023). QAT retrains the network to model quantiza-
+network. Specifically, we propose to establish a joint Gaus-       tion noise, incurring significant computational overhead. In
+sian model for the quantized output and quantization noise       contrast, PTQ uses a small calibration dataset to quantize
+at each timestep, enabling precise quantization noise mod-      network parameters to low-bit fixed-point values. PTQ com-
+eling based on the quantized output during inference. With     monly employs uniform asymmetric quantization, where the
+the quantization modeling, we propose two variants of D2-      parameters include the scale factor s, zero-point z and quan-
+DPM, named stochastic dual denoising (S-D2) and deter-       tization bit-width b. A floating-point value x is quantized to
+ministic dual denoising (D-D2), to eliminate the quantiza-      a fixed-point value xint through the preceding parameters:
+tion noise during the inverse diffusion process. Experimen-
+                                                              jx m                                                    + z, 0, 2b   ,           (1)tal results demonstrate that the proposed method achieves                         xint = clamp
+                                                                                   ssignificantly superior image generation quality (some exam-
+ples shown in Fig. 1), in both conditional and unconditional      where ⌊·⌉is the round operation and clamp is a truncation
+image generation tasks.                                           function. In practice, quantization parameters are often de-
+  In conclusion, we summarize our contributions as follow:       rived by minimizing the MSE between the pre- and post-
+                                                                 quantization weight or activation tensors. • We make the empirical observation that the quantization
+                                       PTQ on Diffusion Models. Until now, only a limited num-   noise approximately follow a Gaussian distribution at
+                                                               ber of studies have delved into post-training quantization   each time step, which enables precise quantization noise
+                                                                     for diffusion models. PTQ4DM (Shang et al. 2023) intro-   modeling based on the quantized output at inference.
+                                                           duces a calibration sampling strategy based on normal dis-
+ • We propose D2-DPM, a dual denoising mechanism to                                                                      tribution but restricts its experimentation to low-resolution
+   precisely mitigate the adverse effects of quantization                                                                      datasets. Q-diffusion (Li et al. 2023) proposes a time step-
+   noise on the noise estimation network. Innovatively, we                                                        aware calibration strategy and shortcut-splitting quantiza-
+   customize various error correctors for sampling equa-                                                                     tion for Unet. PTQD (He et al. 2024) proposes a PTQ error
+   tions with different stochasticity capacities to fully utilize                                                                  correction method based on the assumption that the quan-
+   the additional standard deviation.                                                                       tization noise is linear correlated with the quantized out, a
+ • Our extensive experiments demonstrate that, regardless      premise that does not always hold true at various time step.
+   of the stochasticity capacity of the sampling equations,       In this work, we adopt a joint Gaussian distribution to mod-
+  D2-DPM achieves state-of-the-art post-training quantiza-       eling the quantization noise, which yield significantly supe-
+   tion performance for diffusion models.                           rior performance in diverse experimental settings.
+
+                Preliminaries                        Pre-analysis: Quantization Noise on Diffusion
+Differential Equation Background in Diffusion                                         We first make an empirical analysis of the quantization noise
+Diffusion models progressively add isotropic Gaussian noise       incurred by the quantized noise estimation model. At time
+with a variance schedule β1, ..., βT ∈(0, 1) to real data x0                                                                  step t, we use ϵ(t)θ  to denote the full-precision output, ˆϵ(t)θ  thealong the forward propagation chain {x0, ..., xT }, then ap-
+                                                                               ∆ϵ(t)θ  the quantization noise, ∆ϵ(t)θ =proximate the posterior probability p(xt−1|xt) by learning      quantized output, and
+the denoising process. During inference, they iteratively de-          ˆϵ(t)θ  −ϵ(t)θ  . Fig. 2 depicts some example results on LDM-4
+noise the noisy sample along the learned posterior probabil-     (Rombach et al. 2022) with the W4A8 (4-bit weights and
+ity chain qθ(xi−1|xi) to generate images.                           8-bit activations) quantization. Experiments on more diffu-
+  The forward SDE. Song et al. (Song et al. 2020) ex-       sion models draw similar conclusions and are provided in
+tend the discrete-time propagation chain to continuous-time       the Appendix. From these results, we make following main
+space by stochastic differential equations. In this theoretical       findings.
+framework, the diffusion process can be modeled as a solu-      Observation  #1:  At each  time  step,  the  quantization
+tion to an Itˆo SDE:                                                               noise ∆ϵ(t)θ  approximately follows a Gaussian distribution:
+           dx = f(x, t) dt + g(t) dw,              (2)      ∆ϵ(t)θ ∼N(µ∆(t), Σ∆(t)).
+where w is the standard Wiener process (a.k.a., Brownian       As a non-cherrypick example, the distribution of the 3rd
+motion), f(·, t) : Rd →Rd is a vector-valued function called                                  )                                                           element in ∆ϵ(0.5Tθ       is illustrated in the Fig. 2a. More re-the drift coefficient of x(t), and g(·)  : R →R is a scalar
+                                                                         sults can be found in the Appendix. It is evident that the
+function known as the diffusion coefficient of x(t), repre-
+                                                            KDE-fitted probability density curve and the Gaussian den-
+senting the stochasticity capacity.
+                                                                          sity curve overlap almost exactly, which leads to the above
+  Inverse Sampling Equation. The predominant sampling
+                                                                 observation.
+methodologies are categorized into stochastic and deter-
+                                                        Observation #2: At each time step, the quantized outputministic sampling. Stochastic sampling follows Anderson’s
+reverse-time SDE (Anderson 1982):                                           ˆϵ(t)θ  approximately follows a Gaussian distribution: ˆϵ(t)θ ∼
+                                                             N(µˆϵ(t), Σˆϵ(t)).  dx =  f(x, t) −g(t)2∇x log pt(x) dt + g(t)d¯w,   (3)
+                                                              This is a straightforward finding as the full-precision out-
+where ∇x log pt(x) is the score function (Bao et al. 2022),                                                               put ϵ(t)θ  follows a Gaussian distribution by its nature. If¯w is a standard Wiener process when time flows backwards
+                                                                 the quantization noise ∆ϵ(t)θ  follows a Gaussian distributionfrom T to 0, and dt is an infinitesimal negative timestep.
+  Deterministic sampling  is typically formalized as the      (Observation #1), then the quantized output ˆϵ(t)θ  also follows
+Probability Flow ODE sampling equation, derived by (Song      a Gaussian distribution. Fig. 2b depicts distribution of the
+et al. 2020) from the Fokker-Planck equation, ensuring that      5th element of ˆϵ(0.5Tθ     ) , which showcase that the quantized
+the corresponding probability densities pt(x) of the reverse-                                                               output ˆϵ(t)θ  approximately follows a Gaussian distribution.time SDE and ODE are equivalent at any given time t. The
+equation is as follows:
+                                                    Quantization Noise on SDE
+      dx =  f(x, t) −1         log pt(x)  dt,      (4)                     2g(t)2∇x                                                      With quantization noise ∆ϵ(t)θ  ∼N(µ∆(t), Σ∆(t)) from
+  To estimate the score ∇x log pt(x)  in Eqn.  (3) and      Observation #1, the SDE-based sampling with quantization
+Eqn. (4), it is common to train a time-independent score-      noise can be reformulated as follows:
+based model sθ(xt, t), which is linearly related to the de-
+                                                                                           ϵθ(xt, t) + µ∆(t)noising network:                                       dx =  f(x, t) + g(t)2                  dt
+                                                                                                σt                                         t)                                                √                 sθ(x, t) ≜−ϵθ(xt,    ,                (5)              "                #                                σt                                              g(t)2σ∆(t)  dt                                        +  g(t) +             d¯w,             (6)
+where σt is the standard deviation of p0t(xt|x0), referred to                                 σt
+as the noise schedule and ϵθ(xt, t) is the noise prediction
+network, from which quantization noise is introduced.          where σ∆(t)  represents  the  standard  deviation  of  the
+  ODE-based samplers achieve faster sampling speeds due       isotropic standard Gaussian component of Σ∆(t). From the
+to the deterministic nature of their components. SDE-based      above equation,  it is evident that µ∆(t) and σ∆(t) inde-
+samplers leverage the stochasticity provided by stochas-      pendently affect the inverse sampling equation. Specifically,
+tic term g(t)d¯w to achieve better generation quality. This       the mean alters the drift term, altering the sampling direc-
+stochasticity essentially functions as implicit Langevin dif-        tion, while the variance increases the diffusion coefficient,
+fusion, driving the sample towards the desired marginal dis-      impacting the fluctuation and convergence of the sampling
+tribution over time while correcting any errors made in ear-       trajectory. Therefore, we separately formulate equations for
+lier sampling steps. Inspired by this, we utilize the effective      expectation and variance to conduct the analysis, followed
+components of quantization errors to supplement stochastic-     by performing mean and variance corrections in a fully dis-
+ity, thereby ensuring high generation quality.                    entangled manner.
+
+         Statistical Distribution of the 3rd                  Statistical Distribution of the 5th            Probability Density Heatmap for
+          element in     at t = 0.5T                    element in    at t = 0.5T             Element Set of (   ,     ) at t = 0.5T
+                                                                                             3                                                                                                                                                   0.25     12                                                             0.4
+                                                                                             2                                                                                                                                                   0.20                                                                                                                                          Error      9                                                             0.3                                                                                             1                               Gaussian KDE PDF                                       Gaussian KDE PDF                                                                                                                                                   0.15
+                                    Empirical PDF                                                                                                   Empirical PDF               0      6                                                                    0.2   Density                           Freqency Histogram                     Density                          Freqency Histogram                                                      0.11
+                                                                                             1
+      3                                                             0.1                                                                                          0.06                                                                                                                                                                                                                                                                                                                                          Quantization 2
+      0                                                             0.0                                                                                          0.01
+                   0.1            0.0             0.1                            2          0          2                      4       2      0       2       4
+                   Range                                    Range                              Quantized Output
+
+                      (a)                                             (b)                                                  (c)
+
+Figure 2: The statistical characteristics of ∆ϵθ and ˆϵθ on quantifying full-precision LDM-4 (Rombach et al. 2022) to W4A8
+(4-bit for weights, 8-bit for activations) LDM-4. (a) The statistical distribution of the 3rd element of ∆ϵ(0.5Tθ     ) . (b) The statistical
+distribution of the 5th element of ˆϵ(0.5Tθ     ) . (c) The probability density heatmap for element set of  ˆϵ(0.5Tθ     ) , ∆ϵ(0.5Tθ     )   .
+
+
+         The Proposed Method               The Proposed D2-DPM
+Time Step-aware Quantization Noise Modeling       Now we provide the proposed dual denoising mechanism.
+                                         We coin the proposed method “dual denoising” as  it de-
+For the sake of clarity, we use ˆE and ∆E to denote the vari-       noises two types of noise during the inverse diffusion
+ables of ˆϵ and ∆ϵ, respectively. With Observation #1 and       process, including quantization noise and diffusion noise.
+#2, we can employ a Gaussian distribution to model the joint       Specifically, we propose two variants of dual denoising,
+distribution of ˆE and ∆E (as shown in Fig. 2c):              named stochastic dual denoising (S-D2) and deterministic
+                                                              dual denoising (D-D2).
+            ˆE               ˆµ       ΣˆE,ˆE    ΣˆE,∆E      ∼N              ,                             (7)
+     ∆E      ∆µ    Σ∆E,ˆE  Σ∆E,∆E                Stochastic Dual Denoising.  In the stochastic variant of
+                                                              dual denoising, we recover the distribution of the diffusion
+Note that at different time step t, ˆE and ∆E jointly fol-      noise by subtracting the estimated quantization noise ∆E ′
+low a different Gaussian distribution (thus termed time step-      from the quantized output ˆE:
+aware). Here we omit the time step t for the symbol sim-
+plicity. ˆµ and ∆µ denote the mean of the quantized out-                   E ′ = ˆE −∆E ′.                 (11)
+put and the quantization noise, respectively. ΣˆE,∆E denote                                   ′
+the cross-covariance between the quantized output ˆE and the      Obviously E  also follows a Gaussian′       distribution. If the es-
+quantization noise ∆E. With Eqn. 7, we can derive the dis-      timated quantization noise ∆E  accurately captures the real
+tribution of the quantization noise ∆E conditioned on the       quantization noise ∆E, then the expectation and the covari-
+quantized output ˆE = ˆϵ as follows:                            ance matrix of the recovered diffusion noise can be derived
+                                                                as follows:
+     n∆E|ˆE = ˆϵo ∼N  µ∆E|ˆE=ˆϵ, Σ∆E|ˆE=ˆϵ   ,     (8)                                                     E[E ′] = E[E] + E[∆E] −E[∆E ′] = E[E]      (12)
+
+         µ∆E|ˆE=ˆϵ = Σ∆E,ˆEΣ−1ˆE,ˆE(ˆϵ −ˆµ) + ∆µ,       (9)                                                       Var[E ′] = Var[E] + Var[∆E] + Var[∆E ′]
+    Σ∆E|ˆE=ˆϵ = Σ∆E,∆E −Σ∆E,ˆEΣ−1ˆE,ˆEΣˆE,∆E.     (10)            + 2Cov[E, ∆E] −2Cov[E, ∆E ′]
+However, directly estimating the joint distribution in Eqn. 7               −2Cov[∆E, ∆E ′]
+can be problematic due to the high dimensions of the joint            = Var[E]                            (13)
+space of ˆE and ∆E. In this work, we make the assumption
+that elements in ˆE (∆E) are uncorrelated (but the i-th el-         It can be seen that recovered diffusion noise follows the
+ement in ˆE can be correlated to the i-th element in ∆E).     same distribution as that of the original diffusion noise. The
+                                                          sampling can be achieved by solving the following SDE:
+With the assumption, the covariance matrices ΣˆE,ˆE, ΣˆE,∆E,
+Σ∆E,ˆE and Σ∆E,∆E become diagonal matrices. We further            "                          #                                                                                                       ˆϵθ(xt, t) −∆ϵ ′(xt, t)
+assume the distributions of ˆE and ∆E to be isotropic (i.e.,        dx =  f(x, t) + g(t)2                      dt                                                                                                σt
+Σ = σ2I), which significantly simplify the estimation of
+the joint distribution.                             + g(t)d¯w                                 (14)
+
+Deterministic Dual Denoising  In the deterministic vari-      Algorithm 1: The Methodological Framework of D2-DPM
+ant of dual denoising, the distribution of the diffusion noise                                                             Description: S: the number of sampling times; M: the num-
+is recovered by subtracting the mean vector ∆µ of quanti-                                                               ber of sampling steps; TSQNM: Time Step-aware Quanti-
+zation noise from the quantized output ˆE:                         zation Noise Modeling. {Σt = σ2t I}Tt=1 and {αt}Tt=1 are
+                                                             parameters within the DDIM sampler.
+                                            ′                                     Input: Full precision model modelfp, quantization param-               E = ˆE −∆µ.                 (15)
+                                                                           eters qparams, sampling inputs {xiT }Ni=1 ∼N(0, I)   ′
+E  again follows a Gaussian distribution. The expectation      Output: Generated samples {xi0}Ni=1
+and the covariance matrix of the recovered diffusion noise         1: {(xt, t, c)i}M×Ti=1 = collect calibration(modelfp)
+can be derived as follows:                                                2:  modelq = BRECQ(modelfp, qparams, {(xt, t, c)i}M×Ti=1  )
+                                                                              3:  {(ˆE, ∆E)i}S×Ti=1 = collect quant error(modelfp, modelq)
+      E[E ′] = E[E] + E[∆E] −E[∆µ] = E[E]    (16)                                                                              4: µT ×2, ΣT ×4 = gaussian modeling({(ˆE, ∆E)i}S×Ti=1  )
+                                                                              5: for sample num i in 1, . . . , N do
+
+                                                                          T     Var[E ′] = Var[E] + Var[∆E] + Var[∆µ]                 6:    xT = xi
+                                                                              7:     for timestep t in T, . . . , 1 do
+        + 2Cov[E, ∆E] −2Cov[E, ∆µ]                                                                              8:            ˆϵ(t)θ = modelq(xt)
+           −2Cov[∆E, ∆µ]                                     9:                                                                                                                                θ  , µ[t], Σ[t])                                                                                         µ∆E|ˆE=ˆϵ(t)θ  , Σ∆E|ˆE=ˆϵ(t)θ  = TSQNM(ˆϵ(t)
+        = Var[E] + σ2∆I                     (17)       10:            if stochastic dual denoising then
+                                                                      11:          z ∼N(0, I)
+It can be seen that deterministic dual denoising introduces                                             ′
+                                                                      12:       ∆E = µ∆E|ˆE=ˆϵ(t)θ + Σ1/2∆E|ˆE=ˆϵ(t)θ   · zadditional variance σ2∆I, which can be absorbed into diffu-
+sion term:                                                           13:        E ′ ←ˆϵ(t)θ −∆E ′
+                                  ˆϵθ(xt, t) −∆µ                     14:          else    ′
+      dx =  f(x, t) + g(t)2                                           dt                15:        E  ←ˆϵ(t)θ  −µ∆E|ˆE=ˆϵ(t)θ                                   σt
+                                       q          q αt−1(1−αt)
+       s                                                 16:          k =  1 −αt−1 −|Σt|1/d −       αt                              ∆(t)        +   g2(t) −g4(t)σ2                             d¯w            (18)       17:         Σt ←Σt −k2 · Σ∆E|ˆE=ˆϵ(t)θ                          σ2t
+                                                                      18:       end if
+Algorithm 1 summarizes the procedure of the proposed dual       19:         ϵt ∼N(0, I)                                   ′
+                                                               !denoising mechanism.                                                                    xt −√1 −αtE                                                                      xt−1 = √αt−1                                                                         √αt                                                                      20:
+               Experiments                                       q                                    ′
+                                              +  1 −αt−1 −|Σt|1/dE + Σ1/2t    · ϵtExperiments Settings
+                                                                      21:    end for
+Dataset and Metrics. We evaluated proposed D2-DPM       22:    xi0 = x0
+using LDM (Rombach et al. 2022) across three standard       23: end for
+datasets: ImageNet, LSUN-Bedrooms, and LSUN-Churches       24: return {xi0}Ni=1
+(Yu et al. 2015), each with a resolution of 256×256. To
+quantify generation performance, we employ metrics such
+as Frechet Inception Distance (FID), Sliding Fr´echet Incep-                                                       and implement an LDM-compatible version of Qrop (Wei
+tion Distance (sFID), Inception Score (IS), precision, and re-                                                                          et al. 2022). To ensure comparability, we keep all settings
+call for comprehensive evaluation. For each evaluation, we                                                               aligned with PTQD, specifically: 1) using Adaround (Nagel
+generate 50,000 samples and calculate these metrics using                                                                          et al. 2020) as the weight quantizer; and 2) fixing the first
+the OpenAI’s evaluator (Dhariwal and Nichol 2021), with                                                       and last layers to 8 bits, while quantizing other layers to
+BOPs (Bit Operations) as the efficiency metric.                                                                 the target bit-width. For calibration, we collect the diffusion
+LDM settings. We primarily focus on the generative sam-                                                           model’s inputs at each sampling timestep as the calibration
+pler parameters in LDM: classifier-free guidance scale,                                                                              set. Notationally, WxAy indicates that weights and activa-
+sampling step and variance schedule η. Since LDM employs                                                                     tions are quantized to x and y bits. In all experiments, we
+the DDIM sampler, it degrades to an ODE-based sampler                                                            adopt two quantization configurations: W8A8 and W4A8.
+with zero stochasticity capacity when η = 0, becomes an
+SDE-based DDPM sampler with inherent stochasticity ca-
+                                                        Class-conditional Generationpacity when η = 1. Therefore, we simulate stochasticity ca-
+pacity changes by adjusting the scale. In class-conditional    We first compare the proposed D2-DPM with other works on
+generation, we set four parameter configurations: {scale =       class-conditional generation tasks. We conduct experiments
+3.0, η = 0.0|1.0, steps = 20} and {scale = 1.5, η = 0.0|1.0,      using LDM-4 on ImageNet 256×256. The results for the
+steps = 250}. For unconditional generation, we set two pa-       configuration {scale = 3.0, η = 0.0|1.0, steps = 20} are pre-
+rameter configurations: {η = 0.0|1.0, steps = 200}.              sented in Table 1. Regarding efficiency, W8A8 and W4A8
+Quantization Settings. We employ BRECQ (Li et al. 2021)       quantization achieve volume compression ratios of 3.99x
+as the PTQ baseline for extensive comparative experiments      and 7.95x, while reducing BOPs by 11.67x and 23.33x. In
+
+   Model     Method     Bits (W/A)   Size (MB)  BOPs (T)    IS ↑   FID ↓   sFID ↓   Precision ↑   Recall ↑
+
+              FP         32/32      1742.72     102.20    366.03   11.13    7.834     93.93%    27.98%
+
+          PTQ4DM        8/8        436.79       8.76     324.21    9.37     9.87     87.15%    31.77%
+               Q-diffusion       8/8        436.79       8.76     327.16    8.72    10.46     86.91%    33.26%
+           PTQD         8/8        436.79       8.76     324.64    8.46    10.12     87.68%    34.64%
+              OursS-D2        8/8        436.79       8.76     332.55    8.11     8.02     87.35%    36.55%
+             OursD-D2        8/8        436.79       8.76     333.89    8.12     7.92     88.56%    36.69%  LDM-4
+ (η = 0.0)   PTQ4DM        4/8        219.12       4.38     336.28   10.45    13.94     90.61%    28.63%
+               Q-diffusion       4/8        219.12       4.38     347.52   11.13     9.07     90.89%    29.39%
+           PTQD         4/8        219.12       4.38     355.10   10.41     8.45     92.13%    27.54%
+              OursS-D2        4/8        219.12       4.38     358.14    9.75     6.60     92.25%    30.21%
+             OursD-D2        4/8        219.12       4.38     357.57    9.71     6.65     92.22%    30.21%
+
+              FP         32/32      1742.72     102.20    361.84   13.83    20.56     92.22%    19.58%
+
+          PTQ4DM        8/8        436.79       8.76     332.18   12.24    18.63     87.21%    23.60%
+               Q-diffusion       8/8        436.79       8.76     335.61   11.07    16.15     88.50%    24.93%
+           PTQD         8/8        436.79       8.76     335.70   10.86    15.02     88.44%    25.24%
+              OursS-D2        8/8        436.79       8.76     342.71   10.57    14.81     88.58%    26.02%
+             OursD-D2        8/8        436.79       8.76     343.68   10.58    14.72     88.90%    26.03%  LDM-4
+ (η = 1.0)   PTQ4DM        4/8        219.12       4.38     340.10   13.68    22.05     89.50%    20.01%
+               Q-diffusion       4/8        219.12       4.38     349.89   14.22    20.17     89.93%    20.57%
+           PTQD         4/8        219.12       4.38     353.57   13.15    17.41     91.09%    20.42%
+              OursS-D2        4/8        219.12       4.38     355.20   12.60    15.80     91.26%    20.94%
+             OursD-D2        4/8        219.12       4.38     356.39   12.65    15.47     91.44%    21.36%
+
+Table 1: Performance comparison of class-conditioned generation on ImageNet 256×256 using LDM-4 (scale=3.0, step=20).
+
+
+terms of generation quality, S-D2 and D-D2 demonstrates       pler when the quantization bit-width is not too low, meaning
+superior performance across various sampling stochasticity       the variance from quantization noise is limited, as it can ef-
+capacities and quantization bit-width settings. Specifically,       fectively leverage the beneficial components of the noise.
+S-D2 outperforms other works across all metrics, with FID       To further validate the performance of our D2-DPM,
+scores in the best-case scenario up to 0.66 lower than PTQD,     we conduct two sets of high-density step generation ex-
+1.26 lower than PTQ4DM, and 3.24 lower than the full-      periments under the conditions {scale = 1.5, η = 0.0|1.0,
+precision model. This initially demonstrates that the pro-      steps=250}, with the results shown in Table 2. Evidently,
+posed quantization noise model precisely captures quantiza-      our metrics consistently surpass PTQD, which demonstrated
+tion noise during inference. Subsequently, S-D2 effectively       strong competitive advantages in earlier experiments.
+restores the distribution by implicitly correcting the stan-
+dard deviation while correcting the mean. Additionally, its     Unconditional Generation
+inherent stochasticity accumulates positive effects over pro-    We evaluate D2-DPM on unconditional generation tasks,
+longed iterations, steering the data toward a more optimal      employing LDM-4 and LDM-8 models across the LSUN-
+distribution. Moreover, the superior metrics of D-D2 reaf-     Bedroom and LSUN-Church datasets, respectively. Table 3
+firm the efficacy of noise modeling and distribution correc-      and 4 show that our approach narrows the gap with full-
+tion. When the stochastic capacity g(t) is sufficiently large       precision model. Specifically, on LSUN-Bedroom dataset,
+(η = 1.0), FID and sFID decrease by 1.06 and 5.47 on aver-     S-D2 reduces FID and sFID by 1.39 and 0.39 on average,
+age compared to the full-precision model. This indicates that     compared to PTQD. Similarly, D-D2 reduces FID and sFID
+additional standard deviation is effectively utilized by the     by 1.73 and 0.60 on average. On LSUN-Church dataset, S-
+stochastic term without causing detrimental variance over-     D2 reduces the average FID and sFID by 1.14 and 0.37. In
+flow. However, data shows that even when g(t) is too mini-        parallel, D-D2 also achieves significant reductions, lowering
+mal to absorb additional standard deviation, the performance     FID and sFID by an average of 1.13 and 0.39. This demon-
+remains superior. We attribute this to the limited additional       strates that our precise quantization noise modeling, along
+variance from quantization noise effectively compensating      with the decoupled mean and standard deviation corrections
+for the stochastic term, creating a superior Langevin SDE       in D2-DPM, more effectively restores the distribution. Fi-
+over the original SDE (ODE), as discussed in preliminary       nally, we observe a phenomenon consistent with previous
+work. This constructs a larger error buffer, smoothing out the       findings: even when g(t) is minimal, D-D2 still shows supe-
+sharp noise introduced at each step. Therefore, we suggest        rior performance, even partially surpassing S-D2. This con-
+using the D-D2 optimized low-stochasticity-capacity sam-       firms the effectiveness of its deterministic mean correction
+
+  Model    Method    Bits (W/A)   Size (MB)  BOPs (T)    IS ↑   FID ↓   sFID ↓   Precision ↑   Recall ↑
+
+             FP         32/32      1742.72     102.20    213.74    3.32     5.23     83.04%    53.31%
+  LDM-4
+          PTQD         4/8        219.12       4.38     162.77    6.46    10.14     73.88%    58.10%
+ (η = 0.0)
+            OursD-D2       4/8        219.12       4.38     169.03    5.56     9.45     75.20%    58.14%
+
+             FP         32/32      1742.72     102.20    250.97    3.54     5.07     87.10%    49.12%
+  LDM-4
+          PTQD         4/8        219.12       4.38     153.01    7.90     7.87     71.75%    55.15%
+ (η = 1.0)
+             OursS-D2       4/8        219.12       4.38     171.49    6.91     7.49     72.82%    55.64%
+
+Table 2: Performance comparisons of class-conditional generation on ImageNet256×256 using LDM-4 (scale=1.5, step=250).
+
+
+
+            LDM-4 (steps=200, η = 1.0)                          Method       W/A    IS ↑   FID ↓   sFID ↓
+
+  Method   W/A   FID ↓   sFID ↓   Prec. ↑    Rec. ↑                FP            32/32   250.97    3.54     5.07
+
+    FP      32/32    3.03     7.03    64.65%   47.60%             PTQD            4/8    153.01    7.90     7.87
+                                                         + SJC (S-D2)         4/8    171.49    6.91     7.49   PTQD      8/8     9.16    12.94   51.99%   44.32%
+                                                           + DMC            4/8    159.30    7.14     7.67
+  OursS-D2     8/8     7.69    12.61   54.81%   45.03%                                                      + DMC + DVC (D-D2)    4/8    172.13    6.81     7.42  OursD-D2     8/8     7.55    12.56   55.60%   45.80%
+   PTQD      4/8    12.57    16.04   51.31%   42.40%
+                                                             Table 5: Ablation study of denoising components using
+  OursS-D2     4/8    11.26    15.60   51.45%   43.66%                                            LDM-4 (scale=1.5,η=1.0,step=250) on ImageNet 256×256.  OursD-D2     4/8    10.72    15.23   51.44%   43.90%
+
+Table 3: Performance comparisons of unconditional image
+                                               Mean Correction (DMC) and Deterministic Variance Cor-generation on LSUN-Bedroom 256×256.
+                                                                   rection (DVC) are the key components of D-D2. By ap-
+                                                               plying SJC, we achieve FID and sFID reductions of 0.99
+and further validates our earlier hypothesis: the additional      and 0.38 compared to PTQD, showing that S-D2 success-
+variance from quantization noise effectively compensates       fully performs joint correction for more accurate distribu-
+for the stochastic term, thereby implicitly transforming the       tion restoration. In D-D2, the use of DMC alone reduces FID
+sampling equation into the original ODE with an enhanced      and sFID by 0.76 and 0.20, respectively, showing that we ac-
+Langevin diffusion term. The ODE aligns the marginal dis-       curately estimate the conditional mean of quantization nois
+tribution pt(x), while the improved Langevin diffusion term      through joint distribution. Building on this, applying DVC
+better buffers against sharp noise from the quantized diffu-       further reduces FID and sFID by 0.33 and 0.25, indicating
+sion model during each iteration of noise estimation.               that the additional variance is also effectively absorbed by
+                                                                 the stochastic term. The above experiments show that our
+                                            D2-DPM more effectively mitigates the adverse effects of            LDM-8 (steps = 200, η = 0.0)
+                                                                 quantization noise and more precisely corrects distributions.
+  Method   W/A   FID ↓   sFID ↓   Prec. ↑    Rec. ↑
+    FP      32/32    4.17    12.91   66.00%   51.46%              Conclusion and Future Work
+   PTQD      8/8     8.31    12.97   56.57%   54.15%         In this paper, we propose a dual denoising paradigm to elim-
+  OursS-D2     8/8     7.82    12.52   56.75%   54.45%                                                                     inate the residual quantization noise in quantized diffusion
+  OursD-D2     8/8     7.83    12.51   56.86%   54.54%                                                           models. We first establish the joint distribution of quantized
+   PTQD      4/8    12.96    15.42   50.23%   52.80%         outputs and noise, allowing us to instantiate the conditional
+  OursS-D2     4/8    11.18    15.14   52.27%   53.78%         distribution of quantization noise during inference. We then
+  OursD-D2     4/8    11.18    15.11   52.15%   53.68%        design two variants, S-D2 and D-D2, to decouple and cor-
+                                                                       rect the mean and standard deviation shifts introduced by
+Table 4: Performance comparisons of unconditional image       quantization noise. Extensive experiments demonstrate that
+generation on LSUN-Church 256×256.                        our approach effectively corrects the distribution, achieving
+                                                                      high-fidelity quantization of diffusion models.
+                                                                  In essence, this method provides technical support for
+Ablation Study                                                     high-fidelity,  efficient compression  of  diffusion models
+As shown in Table 5, we perform ablation studies on the      aimed at reducing carbon emissions, and is therefore not
+denoising components of dual denoising mechanisms, S-D2       limited by task type. It can be extended to various domains,
+and D-D2. Stochastic Joint Correction (SJC), which implic-      including video generation, text modeling, and molecular
+itly corrects the variance while correcting the mean using       design. Future work will focus on expanding this paradigm
+estimated noise, corresponds to S-D2, while Deterministic       across multiple domains and pursuing a unified framework.
+
+            Acknowledgments                    Ho, J.; Jain, A.; and Abbeel, P. 2020. Denoising diffusion
+This work is supported by Zhejiang Province High-Level       probabilistic models. Advances in neural information pro-
+                                                               cessing systems, 33: 6840–6851.Talents Special Support Program ”Leading Talent of Tech-
+nological Innovation of Ten-Thousands Talents Program”     Kingma, D.; Salimans, T.; Poole, B.; and Ho, J. 2021. Vari-
+(No. 2022R52046) and Alibaba-Zhejiang University Joint       ational diffusion models.  Advances in neural information
+Research Institute of Frontier Technologies.                     processing systems, 34: 21696–21707.
+                                                      Kingma, D. P.; and Welling, M. 2013. Auto-encoding varia-
+                References                               tional bayes. arXiv preprint arXiv:1312.6114.
+Aggarwal, A.; Mittal, M.; and Battineni, G. 2021. Genera-      Kong, Z.; and Ping, W. 2021. On fast sampling of diffusion
+tive adversarial network: An overview of theory and appli-       probabilistic models. arXiv preprint arXiv:2106.00132.
+cations. International Journal of Information Management
+                                                             Lee, J. S.; Kim, J.; and Kim, P. M. 2022.  ProteinSGM:
+Data Insights, 1(1): 100004.
+                                                            Score-based generative modeling for de novo protein design.
+Anderson, B. D. 1982.  Reverse-time diffusion equation                                                                 bioRxiv, 2022–07.
+models. Stochastic Processes and their Applications, 12(3):
+                                                                      Li, X.; Liu, Y.; Lian, L.; Yang, H.; Dong, Z.; Kang, D.;313–326.
+                                                         Zhang, S.; and Keutzer, K. 2023.  Q-diffusion: Quantizing
+Bao, F.; Li, C.; Zhu, J.; and Zhang, B. 2022. Analytic-dpm:                                                                   diffusion models. In Proceedings of the IEEE/CVF Interna-
+an analytic estimate of the optimal reverse variance in diffu-                                                                     tional Conference on Computer Vision, 17535–17545.
+sion probabilistic models. arXiv preprint arXiv:2201.06503.
+                                                                      Li, Y.; Gong, R.; Tan, X.; Yang, Y.; Hu, P.; Zhang, Q.; Yu,
+Berthelot, D.; Autef, A.; Lin, J.; Yap, D. A.; Zhai, S.; Hu,                                                                                F.; Wang, W.; and Gu, S. 2021.  Brecq: Pushing the limit
+S.; Zheng, D.; Talbott, W.; and Gu, E. 2023. Tract: Denois-                                                                of post-training quantization by block reconstruction. arXiv
+ing diffusion models with transitive closure time-distillation.                                                                  preprint arXiv:2102.05426.
+arXiv preprint arXiv:2303.04248.
+                                                                 Lin, J.; Tang, J.; Tang, H.; Yang, S.; Chen, W.-M.; Wang,
+Chu, X.; Li, L.; and Zhang, B. 2024. Make repvgg greater
+                                                             W.-C.; Xiao, G.; Dang, X.; Gan, C.; and Han, S. 2023. Awq:
+again: A quantization-aware approach.  In Proceedings of
+                                                              Activation-aware weight quantization for llm compression
+the AAAI Conference on Artificial Intelligence, volume 38,
+                                                       and acceleration. arXiv preprint arXiv:2306.00978.
+11624–11632.
+                                                                 Liu, L.; Ren, Y.; Lin, Z.; and Zhao, Z. 2022. Pseudo nu-Chung, H.; Sim, B.; and Ye, J. C. 2022.  Come-closer-
+                                                              merical methods for diffusion models on manifolds. arXivdiffuse-faster: Accelerating conditional diffusion models for
+                                                                  preprint arXiv:2202.09778.inverse problems through stochastic contraction.  In Pro-
+ceedings of the IEEE/CVF Conference on Computer Vision       Liu, Z.; Wang, Y.; Han, K.; Zhang, W.; Ma, S.; and Gao,
+and Pattern Recognition, 12413–12422.                   W. 2021. Post-training quantization for vision transformer.
+                                                        Advances in Neural Information Processing Systems, 34:Dhariwal, P.; and Nichol, A. 2021.  Diffusion models beat
+                                                        28092–28103.gans on image synthesis. Advances in neural information
+processing systems, 34: 8780–8794.                           Lu, C.; Zhou, Y.; Bao, F.; Chen, J.; Li, C.; and Zhu, J. 2022.
+                                                          Dpm-solver: A fast ode solver for diffusion probabilisticDockhorn, T.; Vahdat, A.; and Kreis, K. 2021. Score-based
+                                                     model sampling in around 10 steps.  Advances in Neuralgenerative modeling with critically-damped langevin diffu-
+                                                             Information Processing Systems, 35: 5775–5787.sion. arXiv preprint arXiv:2112.07068.
+Fan, Y.; Wei, X.; Gong, R.; Ma, Y.; Zhang, X.; Zhang, Q.;      Lugmayr, A.; Danelljan, M.; Romero, A.; Yu, F.; Timofte,
+and Liu, X. 2024. Selective Focus: Investigating Semantics       R.; and Van Gool, L. 2022.  Repaint: Inpainting using de-
+Sensitivity in Post-training Quantization for Lane Detection.      noising diffusion probabilistic models.  In Proceedings of
+In Proceedings of the AAAI Conference on Artificial Intelli-       the IEEE/CVF conference on computer vision and pattern
+gence, volume 38, 11936–11943.                                 recognition, 11461–11471.
+Fang, G.; Ma, X.; and Wang, X. 2024.  Structural pruning     Meng, C.; Rombach, R.; Gao, R.; Kingma, D.; Ermon, S.;
+for diffusion models. Advances in neural information pro-      Ho, J.; and Salimans, T. 2023. On distillation of guided dif-
+cessing systems, 36.                                             fusion models. In Proceedings of the IEEE/CVF Conference
+                                                     on Computer Vision and Pattern Recognition, 14297–14306.Franzese, G.; Rossi, S.; Yang, L.; Finamore, A.; Rossi,
+D.; Filippone, M.; and Michiardi, P. 2023. How much is      Nagel, M.; Amjad, R. A.; Van Baalen, M.; Louizos, C.; and
+enough? a study on diffusion times in score-based genera-      Blankevoort, T. 2020. Up or down? adaptive rounding for
+tive models. Entropy, 25(4): 633.                                  post-training quantization. In International Conference on
+                                                      Machine Learning, 7197–7206. PMLR.He, Y.; Liu, J.; Wu, W.; Zhou, H.; and Zhuang, B. 2023. Effi-
+cientdm: Efficient quantization-aware fine-tuning of low-bit      Nagel, M.; Fournarakis, M.; Amjad, R. A.; Bondarenko,
+diffusion models. arXiv preprint arXiv:2310.03270.                Y.; Van Baalen, M.; and Blankevoort, T. 2021. A white
+                                                            paper on neural network quantization.   arXiv preprintHe, Y.; Liu, L.; Liu, J.; Wu, W.; Zhou, H.; and Zhuang, B.
+                                                            arXiv:2106.08295.2024.  Ptqd: Accurate post-training quantization for diffu-
+sion models.  Advances in Neural Information Processing      Nagel,  M.;  Fournarakis,  M.;  Bondarenko,   Y.;  and
+Systems, 36.                                                   Blankevoort,  T.  2022.    Overcoming  oscillations  in
+
+quantization-aware  training.    In  International  Confer-      Zhu, Y.; Li, Z.; Wang, T.; He, M.; and Yao, C. 2023. Con-
+ence on Machine Learning, 16318–16330. PMLR.                 ditional Text Image Generation With Diffusion Models. In
+                                                           Proceedings of the IEEE/CVF Conference on Computer Vi-Rombach, R.; Blattmann, A.; Lorenz, D.; Esser, P.; and Om-
+                                                                sion and Pattern Recognition (CVPR), 14235–14245.mer, B. 2022. High-resolution image synthesis with latent
+diffusion models. In Proceedings of the IEEE/CVF confer-
+ence on computer vision and pattern recognition, 10684–
+10695.
+Salimans, T.; and Ho,  J. 2022.   Progressive distillation
+for  fast sampling of diffusion models.   arXiv preprint
+arXiv:2202.00512.
+Shang, Y.; Yuan, Z.; Xie, B.; Wu, B.; and Yan, Y. 2023. Post-
+training quantization on diffusion models. In Proceedings of
+the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition, 1972–1981.
+Singer, U.; Polyak, A.; Hayes, T.; Yin, X.; An, J.; Zhang,
+S.; Hu, Q.; Yang, H.; Ashual, O.; Gafni, O.; et al. 2022.
+Make-a-video: Text-to-video generation without text-video
+data. arXiv preprint arXiv:2209.14792.
+Sohl-Dickstein,  J.; Weiss, E.; Maheswaranathan, N.; and
+Ganguli,  S. 2015.   Deep unsupervised learning using
+nonequilibrium thermodynamics.  In International confer-
+ence on machine learning, 2256–2265. PMLR.
+Song, Y.; Dhariwal, P.; Chen, M.; and Sutskever, I. 2023.
+Consistency models. arXiv preprint arXiv:2303.01469.
+Song, Y.; and Ermon, S. 2019. Generative modeling by esti-
+mating gradients of the data distribution. Advances in neural
+information processing systems, 32.
+Song, Y.; Sohl-Dickstein, J.; Kingma, D. P.; Kumar, A.; Er-
+mon, S.; and Poole, B. 2020. Score-based generative model-
+ing through stochastic differential equations. arXiv preprint
+arXiv:2011.13456.
+Wang, Y.; Yang, W.; Chen, X.; Wang, Y.; Guo, L.; Chau, L.-
+P.; Liu, Z.; Qiao, Y.; Kot, A. C.; and Wen, B. 2023. SinSR:
+Diffusion-Based Image Super-Resolution in a Single Step.
+arXiv preprint arXiv:2311.14760.
+Wei, X.; Gong, R.; Li, Y.; Liu, X.; and Yu, F. 2022. Qdrop:
+Randomly dropping quantization for extremely low-bit post-
+training quantization. arXiv preprint arXiv:2203.05740.
+Xiao, G.; Lin, J.; Seznec, M.; Wu, H.; Demouth, J.; and Han,
+S. 2023. Smoothquant: Accurate and efficient post-training
+quantization for large language models.  In International
+Conference on Machine Learning, 38087–38099. PMLR.
+Yao, Z.; Yazdani Aminabadi, R.; Zhang, M.; Wu, X.; Li,
+C.; and He, Y. 2022.   Zeroquant: Efficient and afford-
+able post-training quantization for large-scale transformers.
+Advances in Neural Information Processing Systems, 35:
+27168–27183.
+Yu, F.; Seff, A.; Zhang, Y.; Song, S.; Funkhouser, T.; and
+Xiao, J. 2015.  Lsun: Construction of a large-scale image
+dataset using deep learning with humans in the loop. arXiv
+preprint arXiv:1506.03365.
+Zhang, Y.; Huang, N.; Tang, F.; Huang, H.; Ma, C.; Dong,
+W.; and Xu, C. 2023. Inversion-based style transfer with dif-
+fusion models. In Proceedings of the IEEE/CVF conference
+on computer vision and pattern recognition, 10146–10156.

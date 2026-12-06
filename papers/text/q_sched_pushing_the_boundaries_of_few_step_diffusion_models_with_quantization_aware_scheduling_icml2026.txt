@@ -1,0 +1,1206 @@
+   Q-Sched: Pushing the Boundaries of Few-Step Diffusion Models with
+                     Quantization-Aware Scheduling
+
+
+
+                                    Natalia Frumkin 1 Diana Marculescu 1
+                                FP16             SVDQuant W4A4 + LoRA        Q-Sched W4A8
+                         DiT Memory: 4.76 GB        DiT Memory: 1.24 GB        DiT Memory: 1.19 GB
+                            ELO: 1008.3               ELO: 1001.1               ELO: 1002.3
+
+
+
+
+
+                            FLUX.1 [schnell]  Prompt: tropical gelato glistened with gold
+                                FP16                MixDQ W8A8            Q-Sched W8A8
+                          U-Net Memory: 1.03 GB       U-Net Memory: 0.257 GB      U-Net Memory: 0.257 GB
+                            ELO: 999.3                ELO: 998.7                ELO: 1000.3
+
+
+
+
+
+                            SDXL-Turbo (4-Step)   Prompt: cute raccoon in cyberpunk attire, standing in front of a futuristic landscape, hyper detailed
+
+Figure 1. When large diffusion model backbones are compressed to 8-bit or 4-bit settings for deployment, image fidelity drops. Q-Sched
+applies scheduler-level tuning to steer the sampler back to FP16-like quality, with no new checkpoints finetuning, or extra FLOPs.
+
+                 Abstract                    We introduce Q-Sched, a scheduler-level PTQ
+                                                           approach that adapts the diffusion sampler while
+     Text-to-image diffusion models remain compu-                                                           keeping the quantized weights fixed.  By ad-
+     tationally intensive: generating a single image                                                                     justing the few-step sampling trajectory with
+     typically requires dozens of passes through large                                                               quantization-aware preconditioning coefficients,
+     transformer backbones (e.g. , SDXL uses ∼50                                              Q-Sched matches or surpasses full-precision
+     evaluations of a 2.6B-parameter model). Few-                                                                     quality while delivering a 4× reduction in model
+     step variants reduce the step count to 2–8 but still                                                                      size and preserving a single reusable checkpoint
+     rely on large, full-precision backbones, making in-                                                                  across bit-widths. To learn these coefficients, we
+     ference impractical on resource-constrained plat-                                                              propose a reference-free Joint Alignment–Quality
+     forms. Existing post-training quantization (PTQ)                                                        (JAQ) loss, which combines text–image compat-
+    methods are further hampered by their depen-                                                                               ibility with an image-quality objective for fine-
+    dence on full-precision calibration.                                                               grained control; JAQ requires only a handful of
+   1The Chandra Family Department of Electrical and Computer          calibration prompts and avoids any full-precision
+Engineering, The University of Texas at Austin. Correspondence         inference during calibration.
+to: Natalia Frumkin <nfrumkin@utexas.edu>.
+
+                      rd                                            Empirically, Q-Sched yields substantial gains:Proceedings of the 43   International Conference on Machine
+Learning, Seoul, South Korea. PMLR 306, 2026. Copyright 2026        a 15.5% FID improvement over the FP16 4-
+by the author(s).                                                    step Latent Consistency Model and a 16.6% im-
+
+                                                1
+
+        Q-Sched : Pushing the Boundaries of Few-Step Diffusion Models with Quantization-Aware Scheduling
+
+    provement over the FP16 8-step Phased Consis-       𝒙
+     tency Model, demonstrating that quantization and                                                                                                                           Full Precision
+     few-step distillation are complementary for high-                                                     Trajectory
+      fidelity generation. A large-scale user study with
+                                         𝑄
+    80,000+ annotations further validates these re-        𝑥0
+      sults on both FLUX.1[schnell] and SDXL-Turbo.                                           Q-Sched
+    Our code is available at https://github.com/enyac-
+     group/q-sched.
+                                                                                            Quantized
+                                                                                                      Trajectory
+1. Introduction
+                                                                               𝒙𝑻
+Diffusion models have firmly established state-of-the-art
+performance across modalities, delivering unprecedented         0       𝑡1          𝑡2              T
+fidelity in image synthesis (Esser et al., 2024; Dai et al.,    Figure 2. Quantization shifts the diffusion sampling trajectory, re-
+2023), video generation (Brooks et al., 2024; Polyak et al.,    ducing image quality and departing from the full precision model’s
+2024), and audio modeling (Liu et al., 2024). Beyond cre-    sampling trajectory. Q-Sched corrects this drift by adapting the
+ative media, they have become indispensable in scientific    sampling scheduler.
+discovery, driving breakthroughs in biomolecular structure
+prediction (Abramson et al., 2024; Watson et al., 2023).
+                                                     aware noise scheduler that adapts the few-step trajectory
+However, these capabilities come with significant computa-
+                                                                to the compressed model while keeping quantized weights
+tional overhead. Leading foundation models such as Stable                                                                      fixed. Instead of correcting the model weights, Q-Sched
+Diffusion 3 (Esser et al., 2024) and Sora (Brooks et al.,                                                                   inserts lightweight coefficients (cx, cϵ) into the scheduler
+2024) rely on massive Diffusion Transformer (DiT) back-
+                                                            (Figures 2 and 3), correcting quantization-induced drift
+bones (Peebles & Xie, 2023), where inference necessitates
+                                                        while keeping a single U-Net/DiT checkpoint reusable
+iterative denoising through tens of billions of parameters,
+                                                            across multiple precision settings. This design directly tar-
+making real-time deployment prohibitively expensive.
+                                                               gets the constraints above: it preserves the latency benefits
+Practical deployment therefore hinges on two levers: (1)    of few-step sampling, fits within on-device and MIG mem-
+reducing the number of function evaluations (few-step sam-    ory budgets, and avoids checkpoint sprawl in production.
+pling), and (2) lowering the cost per evaluation (compression
+                                                 Our contributions are summarized as follows:
+via quantization (He et al., 2024; Guo et al., 2022), prun-
+ing (Fang et al., 2024), or distillation (Huang et al., 2024)).
+                                                                      1. In this work, we introduce Q-Sched, a quantization-These levers are particularly important in two widely used
+                                                         aware scheduler that integrates seamlessly with few-settings. On-device, memory and compute budgets are tight,
+                                                                   step diffusion models.   It achieves up to a 15.5%latency and energy constraints are strict, and privacy/offline
+                                               FID improvement over a 4-step latent consistencyuse cases preclude server offloading (Zhao et al., 2024b). In
+                                                      model (LCM) (Luo et al., 2023) baseline and, asdata centers with MIG partitioning, a single GPU is sliced
+                                                     shown in Figure 1, can match or surpass full-precisioninto multiple smaller instances to increase concurrency and
+                                                                arena scores while simultaneously reducing model sizepredictability; each slice has limited memory/throughput,
+                                                      on SDXL-Turbo (4-Step) (Sauer et al., 2024) andmaking model footprint and per-step cost decisive (Zhang
+                                                            FLUX.1[schnell] (Black Forest Labs, 2024).et al., 2023; Li et al., 2022). In both cases, few-step sam-
+pling and quantization are natural, complementary choices.                                                                      2. Q-Sched’s novel preconditioning coefficients en-
+However, few-step acceleration is sensitive to the accuracy         able quantized models to deliberately deviate from
+of the underlying probability-flow ordinary differential equa-         potentially overfit few-step baselines (Figure 2), alle-
+tion (ODE) or variance-preserving stochastic differential         viating oversmoothing and texture artifacts from dis-
+equation (SDE) that links the noise-estimation network to           tillation and quantization while improving the balance
+the final sample (Song et al., 2021). Quantization perturbs        between fidelity and artifact severity.
+that network, inducing a mismatch that alters the ODE/SDE
+                                                                      3. To optimize these coefficients, we propose the Joint
+trajectory and amplifies artifacts, an effect that becomes
+                                                       Alignment–Quality (JAQ) loss which balances per-
+more pronounced as the number of steps shrinks. Simply
+                                                                 ceptual fidelity with text–image alignment.  Being
+reusing full-precision schedulers on quantized backbones
+                                                                     reference-free, JAQ also enables precise control over
+will inevitably induce quality degradation.
+                                                                     visual properties (e.g., texture, detail, saturation) with-
+To bridge this gap, we introduce Q-Sched, a quantization-         out requiring access to a full-precision model.
+
+                                                2
+
+        Q-Sched : Pushing the Boundaries of Few-Step Diffusion Models with Quantization-Aware Scheduling
+
+  4. We establish a theoretical existence guarantee (The-
+    orem 3.1), proving that there exists Q-Sched coeffi-                          Quantized                                                                                𝑡                                                                              U-Net or DiT          𝜀     cients which reduce expected sampling error relative                                                    𝑐𝑡
+                                                    𝑄          𝜀𝜃𝑄(𝑥𝑡,𝑡)     to the original quantized scheduler. This provides a               𝑥𝑡
+     principled explanation for Q-Sched ’s systematic im-
+     provements.                                                                       𝑐𝑡𝑥          Scheduler     𝑥𝑠𝑄
+  5. Finally,  a  large-scale human preference study
+    with  over  80,000  annotations  demonstrates  that
+   Q-Sched outperforms MixDQ (Zhao et al., 2024a)                 U-Net/DiT    Decoder    Scheduler    ( 𝑐𝜀,𝑐𝑥)
+    on SDXL-Turbo and SVDQuant (Li et al., 2025) on
+    FLUX.1[schnell] in terms of perceived image quality.             Model Parameters in GPU HBM
+
+                                                               Figure 3. At timestep t →s, Q-Sched applies lightweight co-
+As illustrated in Figure 1, Q-Sched attains the highest ELO     efficients (cxt , cϵt) within the scheduler, enabling deployment of
+rating in pairwise image-quality comparisons among evalu-    quantized models from a single U-Net or DiT checkpoint. Unlike
+ated methods. Furthermore, Figure 4 shows that Q-Sched     prior approaches that alter the model backbone through retrain-
+                                                                 ing or post-training adjustments, Q-Sched leaves weights fixed,is Pareto-optimal with respect to both ELO and model size,
+                                                                allowing reuse of one pretrained checkpoint across multiple pre-
+underscoring its ability to balance perceptual quality and                                                                     cision settings. This simplifies model management and reduces
+efficiency more effectively than competing approaches.         storage overhead while preserving image fidelity.
+
+2. Background and Related Work
+                                    ADD (Sauer et al., 2024). Consistency Models (CMs) (Song
+Diffusion models generate samples by denoising corrupted     et al., 2023) frame generation as a self-consistency map-
+data across a trajectory of timesteps t ∈[0, T], where T    ping from any noisy state to the clean sample, yielding
+is typically large (≥25). Each step applies a denoising     efficient few-step samplers. Variants include Latent Con-
+network Eθ, conditioned on both t and its noisy input xt.    sistency Models (LCMs) (Luo et al., 2023) with Stable
+While iterative denoising yields high-fidelity samples, invok-    Diffusion (Rombach et al., 2022) backbones, Trajectory
+ing a large U-Net or DiT backbone across many timesteps    Consistency Distillation (TCD) (Zheng et al., 2024) with
+makes inference prohibitively slow in deployment.Few-step     trajectory-aware schedules, and Phased Consistency Models
+models are an important distillation stratedy to address slow   (PCMs) (Wang et al., 2024) with improved guidance and
+diffusion model inference.                                            stability. Across these designs, the scheduler plays a critical
+                                                                role in determining quality in the few-step regime. The
+One such few-step model, SDXL-Turbo, leverages Ad-
+                                                        update rule for few-step diffusion models using quantized
+versarial Diffusion Distillation (ADD), combining score
+                                                     backbone EQθ  is:distillation with an adversarial loss, to reduce sampling to
+just 1–4 steps, enabling real-time generation on commodity                                                                      xs = Φ(t, xt, EQθ ),                  (1)GPUs (Sauer et al., 2024). More recently, FLUX.1[schnell]
+introduces a 12B-parameter rectified-flow transformer with
+open weights, optimized for 1-4 step inference, making    where xs denotes the intermediate sample at timestep s ∈
+it attractive for latency-constrained serving (Black Forest     [0, t] and Φ(·) is a few-step scheduler. In Section 3, we
+Labs, 2024). Most recently, FLUX.1[kontext] extends the     illustrate our approach using the TCD scheduler (Zheng
+family beyond text-to-image toward in-context generation     et al., 2024) as a running example. However, Q-Sched
+and editing, accepting text and images jointly and unify-     is fully general and can be applied on top of any few-step
+ing both tasks in a flow-matching framework (Labs et al.,    scheduler that fits the abstraction in Equation (1).
+2025). These advances exemplify the field’s shift toward
+deployment-ready diffusion systems that meet strict latency    Quantization for diffusion models.  Post-training quan-
+and memory budgets.                                            tization (PTQ) has largely targeted Eθ and its activations
+                                                            across timesteps. Timestep-aware calibration approaches
+Few-step diffusion and distillation.  Few-step methods   (PTQ4DM (Shang et al., 2022), ADP-DM (Wang et al.,
+compress the teacher’s long trajectory into a handful of    2023a), Q-Diffusion (Li et al., 2023)), dynamic schemes
+evaluations, preserving most of the fidelity at a fraction    such as TDQ (So et al., 2024), and error-compensation
+of the cost.  Distillation is the primary approach: early    methods (Q-DM (Li et al., 2024c)) all operate by modifying
+demonstrations distilled long-run teachers into 1–8 step stu-    weights or activations and require full-precision calibration.
+dents, such as Instaflow (Liu et al., 2023), rectified-flow   MixDQ (Zhao et al., 2024a) extends to few-step models with
+straightening (Liu et al., 2022), and adversarially guided    a mixed-precision allocation strategy guided by beginning-
+
+                                                3
+
+        Q-Sched : Pushing the Boundaries of Few-Step Diffusion Models with Quantization-Aware Scheduling
+
+of-sentence(BOS)-aware quantization and layer sensitivity     s′ ∈[s, t] where noise is added. The degree of randomness
+analysis. SVDQuant (Li et al., 2025) targets 4-bit weights     is defined by the stochastic control parameter η:
+and activations by absorbing outliers into a high-precision
+low-rank branch via SVD.
+                                   s
+We posit that in the few-step regime, quantization bias addi-                   η =   1 −α2s      .                 (3)
+                                                                         α2s′tionally manifests as a scheduler mismatch, where a fixed
+full-precision schedule can systematically over- or under-
+correct and amplify artifacts. A related approach that avoids    which can be adjusted at sampling time to vary image ran-
+modifying network weights is PTQD (He et al., 2024),    domness. The TCD sampler in Equation (2), used in Phased
+which models quantization error as an affine perturbation of    Consistency Models, is a state-of-the-art few-step diffusion
+the full-precision denoiser, EQθ (xt, t) = (1 + γ)Eθ + δ, and    method that depends on two inputs from the previous step,
+compensates via variance scaling and a bias term in the sam-    xt and EQθ (xt, t), which are central to applying Q-Sched.
+pler update. In PTQD, γ is estimated by standard-deviation
+matching, while δ is treated as uncorrelated Gaussian noise.  A Learnable Schedule Pre-Conditioner  To adapt the
+We adapt this bias-correction principle, originally developed    noise schedule of few-step diffusion models, Q-Sched
+for undistilled diffusion models, into TCD (see Section I)    applies two learnable scalar preconditioning coefficients, cxt
+and extend it to other few-step samplers as a baseline.        and cϵt, applied respectively to xt and EQθ (xt, t) at time t.
+                                              As illustrated in Figure 3, Q-Sched operates independentlyCrucially, Q-Sched differs from bias- and variance-scaling
+                                                            of the model backbone (U-Net or transformer), making itmethods such as PTQD (He et al., 2024) by learning its
+                                                           broadly compatible with any few-step scheduler resemblingcorrection coefficients end-to-end using final image quality,
+                                      TCD as shown in Equation (4).rather than relying on Gaussian assumptions or intermediate
+denoising states. By introducing a second coefficient on    Under Q-Sched, the TCD sampling update becomes:
+xt and decoupling accumulated state error from current-
+step noise error, Q-Sched can independently correct both
+sources of distortion, an important property for few-step                                                                    αs      cxt xt−σtcϵtEQθ (xt,t)
+distilled models, where intermediate distributions deviate      xs = αs′  αs′        αt    + σs′cϵtEQθ (xt, t)
+from Gaussianity. Overall, Q-Sched removes dependence                                                              (4)                              r
+                                                                                      z.on full-precision activations and directly optimizes the final      +  1 −α2α2s′s
+output distribution.
+
+                                                      Because the update rule is affine in the preconditioning coef-
+3. Q-Sched Quantization-Aware Scheduling
+                                                                       ficients, (cx, cϵ) := (cxt , cϵt)Tt=0, they can be fused into the
+Q-Sched reframes quantized few-step generation as a     existing TCD coefficients without modifying the computa-
+scheduler adaptation problem. It learns quantization-aware     tional graph or adding inference cost. In the TCD formu-
+pre-conditioning coefficients that correct trajectory drift     lation, the estimate at the proxy timestep s′ is not obtained
+with negligible overhead, leaving the backbone frozen and    from a separate model evaluation but is derived directly
+requiring only lightweight calibration. Unlike prior PTQ    from the prediction at timestep t. As a result, the noise term
+approaches that modify weights or activations, Q-Sched    associated with s′ inherits the same coefficient cϵt.
+adapts the scheduler itself, complementing existing PTQ                                                To learn (cx, cϵ), we perform a targeted hyperparameter
+and distillation techniques while retaining the latency ad-                                                           search as outlined in Algorithm 1. In practice, we use grid
+vantages of few-step sampling.                                                          search and Nevergrad’s meta-optimizer NGOpt (Rapin &
+To prepare the TCD scheduler for optimization with    Teytaud, 2018) to optimize the Q-Sched coefficients. The
+Q-Sched, consider sampling with a quantized network.    search space is intentionally low dimensional, involving
+TCD’s Strategic Stochastic Sampling (SSS) (Zheng et al.,    only four coefficients per timestep across 2–8 timesteps,
+2024) using a quantized network EQθ (xt, t) is given by:       which makes optimization both efficient and robust. In the
+                                                              grid search setting, opt.step deterministically traverses
+                                                        a predefined grid and yields strong, reliable performance
+      αs     xt −σtEQθ (xt, t)                            across models and schedules. Notably, even small coeffi- xs =            αs′                         +σs′EQθ (xt, t) +ηz (2)    cient adjustments consistently produce crisper images and       αs′                    αt
+                                                                 substantially reduce quantization artifacts, highlighting the
+where the noise schedule is given by σ, α, and the sampler    importance of scheduler-level calibration in few-step dif-
+injects stochastic noise sampled from the distribution z ∼     fusion. Additional details on the Q-Sched optimization
+N(0, I). The sampler relies on an intermediary timestep    procedure are provided in Section N.
+
+                                                4
+
+        Q-Sched : Pushing the Boundaries of Few-Step Diffusion Models with Quantization-Aware Scheduling
+
+Algorithm 1 Search for Q-Sched Coefficients                 trajectory. Reference-free metrics such as CLIPScore (Hes-
+    Input: search range [cmin, cmax], search points n, num-    sel et al., 2021) are therefore particularly well suited to this
+ber of diffusion steps ω                                           setting. Unlike comparative metrics such as FID (Heusel
+     loss function JAQ, calibration set C, search optimizer     et al., 2017) or SSIM (Wang et al., 2004), reference-free
+opt                                                        metrics do not rely on a ground-truth reference image. Un-
+  1: Initialize S∗←∞                                       der quantization, the generated image ˆxQ0 follows an altered
+                                                      sampling trajectory (Figure 9), often yielding a different  2: ▷initialize each parameter in uniformly distributed
+                                                    and sometimes cleaner image than its full-precision coun-    range (cmin, cmax)
+                                                                      terpart. As a result, reference-based metrics fail to capture  3: (cxstart, cxend, cϵstart, cϵend) ←opt.init(cmin, cmax)
+                                                               fine-grained visual differences introduced by quantization.  4: for i ∈[0, n] do
+  5:    cx ←linspace(cxstart, cxend, ω)                To better balance prompt fidelity and visual quality, we in-
+  6:     cϵ ←linspace(cϵstart, cϵend, ω)                   troduce the Joint Alignment Quality (JAQ) loss, which
+  7:   S ←[ ]                                         combines a text-to-image compatibility metric TC(x) with a
+  8:     for x ∈C do                                      pure image quality metric IQ(x). Unlike optimizing CLIP-
+  9:       Sx ←JAQ(x; cx, cϵ)                          Score or CLIP-IQA (Wang et al., 2023b) alone, JAQ bet-
+10:      S = S ∪Sx                                            ter discriminates between highly similar images, a regime
+11:    end for                                       where standard metrics are less informative. We define
+12:    ▷¯S is the arithmetic mean of S
+13:       if ¯S < S∗then                                         JAQ(x) = TC(x) + k · IQ(x),           (5)
+14:     S∗←¯S , cx⋆←cx,  cϵ⋆←cϵ                                                   where k controls the tradeoff between semantic alignment
+15:    end if
+                                                      and visual detail. Optimizing only for text-to-image compat-
+16:     (cxstart, cxend, cϵstart, cϵend) ←opt.step(¯S)                                                                            ibility tends to sacrifice fine detail and overlook quantization
+17: end for
+                                                                      artifacts (Figures 8 and 10), while image-only objectives
+18: return cx⋆, cϵ⋆                                                       can introduce extra details. JAQ balances these effects.
+
+                                                   Applying Q-Sched to full precision models?  WhileA natural question arises: why are Q-Sched coefficients
+                                          Q-Sched could in principle be applied to full precisionsufficient to improve quantized sampling quality? Theo-
+                                                       models, it is not designed for this setting. Full precisionrem 3.1 provides theoretical justification that scheduler-level
+                                                    models are better optimized through their original trainingreweighting alone can strictly reduce the reconstruction er-
+                                                                objectives, such as distillation or fine tuning, rather thanror between full precision and quantized outputs at timestep
+                                                               post-training scheduler adjustment. Q-Sched instead tar-
+t = 0. Specifically, letting ∆x0 denote the reconstruction
+                                                               gets degradation introduced by quantization, correcting theerror under na¨ıve quantization, there exist scheduler co-
+                                                                 resulting drift in the sampling trajectory.efficients (cx, cϵ)̸ = 0 such that the reweighted sampler
+achieves lower expected reconstruction error:
+                                                        4. ExperimentsTheorem 3.1 (Strict Existence Guarantees). There exists
+Q-Sched coefficients (cx, cϵ)̸ = 0 such that E[||∆˜x0||] <                                                   Experimental Setup We apply Q-Sched across few-
+E[||∆x0||].                                                               step diffusion models, including U-Net (Ronneberger et al.,
+                                                     2015) and DiT (Peebles & Xie, 2023) backbones, and
+As shown in the proof in Appendix J, ∆x0 is a linear combi-
+                                                            across various distillation strategies:  consistency-based
+nation of per-step denoising errors ∆Eθ(t) with coefficients
+                                         (LCM (Luo et al., 2023), PCM (Wang et al., 2024)) and flow-
+kt, mt.  Since the error is homogeneous in these terms,
+                                                        matching approaches (SDXL-Turbo (Sauer et al., 2024) andrescaling via ˜kt = cxt kt and ˜mt = cϵtmt strictly reduces the                                                       FLUX.1[schnell] (Black Forest Labs, 2024)). We quantize
+expected error over na¨ıve quantization. Thus, re-weighting
+                                                     models in both 4-bit weights, 8-bit activations (W4A8) and
+the sampler, without modifying network weights, guaran-
+                                                                   8-bit weights, 8-bit activations (W8A8). Only the U-Net or
+tees a reduction in error with respect to the full precision
+                                                DiT backbone is quantized, as it dominates model size (see
+images. Next, we will discuss our reference-free metric,
+                                                        Table 9). Latency is measured on an Nvidia RTX A6000
+JAQ, and its advantages over existing PTQ loss objectives.
+                                     GPU with Ampere compute architecture. Using Bitsand-
+                                                       Bytes (Dettmers et al., 2025), we quantize each model to
+JAQ: A Joint Alignment Quality Loss Function  Be-
+                                                                   4-bit weights, 8-bit activations and average latency over 10
+cause full-precision intermediate states become unstable tar-
+                                                           runs with a 3-run warmup phase.
+gets under quantization, due to structural and semantic drift,
+optimizing for downstream image quality provides a more  LCM and PCM are tested at 2, 4, and 8 steps on COCO-
+reliable objective than attempting to match the full-precision    30k (Lin et al., 2014), using FID (vs. real), CLIPScore
+
+                                                5
+
+        Q-Sched : Pushing the Boundaries of Few-Step Diffusion Models with Quantization-Aware Scheduling
+
+Table 1. Comparison of scheduling strategies for Phased Consistency Models (PCMs) and Latent Consistency Models (LCMs) built on
+a Stable Diffusion v1.5 backbone. We evaluate the original schedules, TCD (Zheng et al., 2024) for PCMs and multi step consistency
+sampling (Luo et al., 2023) for LCMs, alongside PTQD (He et al., 2024) and Q-Sched. FID and CLIPScore are computed on the COCO
+30k dataset. NFEs denotes the number of function evaluations, corresponding to the number of passes through the network EQθ (xt, t).
+Latency is reported in milliseconds on an RTX A6000 GPU.
+
+                                           Latency       PCMs            LCMs
+           NFEs   Precision   Schedule
+                                             (ms)    FID ↓  CLIPScore ↑  FID ↓  CLIPScore ↑
+
+                   FP16      Original     148     24.17     25.489      38.74     25.155
+               W4A8     Original     136     28.70     25.343      40.93     24.886
+              2
+               W4A8    PTQD      137     23.33     25.265      37.59     24.919
+               W4A8   Q-Sched    136     22.24     25.543      32.50     25.152
+
+                   FP16      Original     193     23.29     25.482      31.94     25.969
+               W4A8     Original     172     23.08     25.557      38.41     25.456
+              4
+               W4A8    PTQD      172     19.42     25.639      39.72     24.678
+               W4A8   Q-Sched    172     17.39     25.715      26.98     25.336
+
+                   FP16      Original     286     20.15     25.714      27.34     26.052
+               W4A8     Original     245     18.48     25.664      27.55     25.397
+              8
+               W4A8    PTQD      246     15.85     25.770      28.06     25.241
+               W4A8   Q-Sched    245     16.83     25.698      25.82     25.214
+
+
+Table 2. Comparison on a 2-step Phased Consistency model us-    step trajectory that mitigates artifacts and can even surpass
+ing the Stable Diffusion XL backbone. FID-SD (↓) is computed
+                                                        both FP16 and W4A8 in detail.  It achieves strong FID
+relative to images generated by Stable Diffusion XL using corre-
+sponding COCO-30k prompts.                                 scores and outperforms PTQD in 4/6 consistency variants
+                                                   on Stable Diffusion v1-5, while using only a fraction of the
+   Scheduler   Precision    FID    FID-SD   CLIPScore       calibration set. We compare with PTQD (He et al., 2024),
+    TCD      FP16     18.65     10.45      26.531         the only other quantization-aware scheduler for few-step
+                                                                 diffusion. Unlike PTQD, which relies on a 1,024-image
+    TCD    W4A8     22.70     12.51      26.241
+                                                                 full-precision calibration set, Q-Sched requires only 20   PTQD    W4A8    161.96   176.29     25.910
+  Q-Sched   W4A8     18.89     12.17      26.513         representative sDCI prompts (Li et al., 2025), reused across
+                                                               evaluations. Calibration overfitting is a common issue in
+                                        PTQ methods, but we mitigate it by using a highly descrip-
+                                                                    tive long-form sDCI calibration set and optimizing only(prompt alignment), and FID-SD  (vs.   Stable Diffu-
+                                                        a small number of coefficients. This helps the quantizedsion).  FLUX.1 and SDXL-Turbo are evaluated on the
+                                                  model learn to handle complex scenes, which generalizesSVDQuant (Li et al., 2025; 2024b) subset of MJHQ-30k
+                                                          well to simpler prompts. Our results show that this strat-(5,000 high-quality Midjourney prompts in 10 categories),
+                                                    egy yields strong performance on MJHQ and COCO-30k,using FID and human preference studies to capture percep-
+                                                  two distinct downstream datasets. Unlike PTQD, whichtual quality.
+                                                               requires full-precision references, Q-Sched operates with
+We employ two variants of the Joint Alignment Quality     just twenty prompts and can exceed a full precision few-step
+(JAQ) loss: one derived from CLIP-based metrics and an-   model by 16.1%, 15.5%, and 5.6% at 2, 4, and 8 steps,
+other from human preference scores. In the CLIP-based     respectively. This highlights that quantization and few-step
+variant, we set TC(x) = CLIPScore(x) and IQ(x) =     distillation act as complementary compression strategies.
+CLIP-IQA(x). For SDXL-Turbo and FLUX.1, we in-
+                                                         Furthermore, we emphasize that Q-Sched and PTQD dostead adopt a preference-based variant, with TC(x) =
+                                                          not add any additional latency overhead to the sampler,AQ-MAP(x) and IQ(x) = HPSV2(x).  Here, AQ-
+                                                               since their coefficients can be fused to the existing scheduleMAP (Li et al., 2024a) provides a spatial alignment score,
+                                                                      at inference time.while HPSV2 (Wu et al., 2023) is fine-tuned on real human
+judgments. In both cases, we fix k = 2.                      In Table 2, we evaluate a large-scale 2-step Phased Con-
+                                                              sistency Model on the Stable Diffusion XL backbone.
+Results: Latent and Phased Consistency Models  In Ta-   Q-Sched incurs only a 1.2% FID drop in W4A8, showing
+ble 1, we evaluate three schedulers across two consistency     that quantization-aware preconditioning preserves quality
+model families and show that Q-Sched learns a new few-   even under aggressive compression. By contrast, PTQD
+
+                                                6
+
+        Q-Sched : Pushing the Boundaries of Few-Step Diffusion Models with Quantization-Aware Scheduling
+
+Table 3. Comparison across image quality metrics. ”MixDQ” refers to the W8A8 MixDQ (Zhao et al., 2024a) variant and ”SVDQ” refers
+to LoRA-based W4A4 SVDQuant (Li et al., 2025).
+
+                               SDXL-Turbo (4-Step)                FLUX.1 [schnell]
+
+                          FP16 W8A8 MixDQ Q-Sched  FP16  W4A8 SVDQ W4A8 Q-Sched
+
+             CLIP Score ↑  25.62  25.62   25.38     25.36    25.61   25.17   25.52        25.27
+             CLIP IQA ↑   0.725  0.727   0.727     0.731     0.716  0.712   0.714        0.707
+            HPV2 ↑       0.276  0.276   0.275     0.278     0.275  0.274   0.275        0.272
+           AQ-MAP ↑    0.693  0.694   0.693     0.696    0.700   0.700   0.697        0.700
+                Pick Score ↑   18.48  18.49   18.48     18.51    18.43   18.42   18.40        18.46
+           MANIQA ↑   0.508  0.513   0.502     0.511    0.528   0.500   0.514        0.506
+             JAQ (ours) ↑   1.663  1.665   1.659     1.669    1.676   1.675   1.669        1.673
+
+
+
+
+
+Figure 4. ELO Score vs. Model Size for various quantization methods on FLUX.1[schnell] (Black Forest Labs, 2024) and SDXL-
+Turbo (Sauer et al., 2024).
+
+
+degrades sharply, as its Gaussian noise assumption breaks    preference.
+down in few-step diffusion, particularly for large models
+                                                              In Figure 5, we compare Q-Sched across bit-widths using
+where each step approximates an ODE segment rather than
+                                                        a user study. W4A4 proved too aggressive, but W4A5 and
+a Gaussian denoising step.
+                                     W4A6 produced images comparable to full precision. 1v1
+                                                        comparisons with full-precision FLUX.1 (Black Forest Labs,
+Results: SDXL-Turbo and FLUX.1[schnell]  We evalu-    2024) follow the protocol in Appendix C.
+ate Q-Sched on FLUX.1[schnell] and SDXL-Turbo using
+human preference metrics, showing that JAQ effectively
+captures image fidelity. Beyond the metrics we’ve already
+mentioned, we compare with PickScore (Kirstain et al.,
+2023) which predicts human preferences from large-scale
+image–text comparisons, and MANIQA (Yang et al., 2022)
+which uses multi-dimensional attention to assess perceptual
+quality without references. As seen in Table 3, JAQ aligns
+closely with established metrics while uniquely balancing
+fine-grained details often degraded by quantization.
+                                                                   Figure 5. Comparing Q-Sched across various bit-widths.In Figure 4, we present user preference results for Q-Sched
+applied to both SDXL-Turbo and FLUX.1 [schnell], show-
+ing that Q-Sched outperforms MixDQ (Zhao et al., 2024a)    Ablation on Pre-Conditioning Coefficients We ablate
+and SVDQuant (Li et al., 2025), respectively, at similar    the choice of pre-conditioning coefficients in the Phased
+model sizes (see Section C for details). We compute an    Consistency Model by comparing performance when opti-
+ELO rating, a relative quality ranking inspired by chess    mizing only the model-side coefficient cϵ, the sample-side
+scoring, by aggregating all pairwise 1v1 image comparisons     coefficient cx, or both jointly. As shown in Table 4, jointly
+across models, where a higher score reflects consistent user    optimizing both cϵ and cx consistently yields the best results
+
+
+                                                7
+
+         Q-Sched : Pushing the Boundaries of Few-Step Diffusion Models with Quantization-Aware Scheduling
+
+Table 4. Ablation on pre-conditioning coefficient selection. Joint    Table 5. Comparison of optimization strategies for Q-Sched on
+optimization of both the model and sample coefficients consistently    SDXL-Turbo. We use Nevergrad’s OnePlusOne and NGOpt
+yields the best image quality. All metrics are averaged over 1,024     optimizers as representative of evolutionary search and more ad-
+images generated using a 4-step PCM with an SDXL backbone.     vanced meta-optimizers.
+
+           Metric        cϵ      cx     (cϵ , cx)             Metric        Grid Search  OnePlusOne  NGOpt
+        PickScore ↑   21.83   22.25    22.30              Pick Score ↑      18.37          18.43        18.46
+       HPSV2 ↑    0.288   0.262    0.288         MANIQA ↑      0.434          0.506        0.495
+      JAQ (ours) ↑   3.367   3.383    3.392           JAQ (ours) ↑      1.678          1.673        1.674
+
+
+across all three metrics: PickScore, HPSv2, and JAQ Loss.    differences largely within evaluation noise and no single
+These findings highlight the importance of treating both    method consistently dominating. While evolutionary strate-
+denoising and reconstruction terms as tunable components    gies yield modest improvements on certain perceptual or
+rather than fixing one a priori. All metrics are averaged over    preference-based metrics, grid search achieves strong over-
+1024 images generated with the SDXL backbone.                all performance and remains a competitive and reliable
+                                                               choice. These results indicate that Q-Sched is robust to the
+How Do We Choose k For The JAQ Loss?  We optimize    choice of optimizer, and that simple optimization strategies
+the Q-Sched preconditioners using the JAQ loss, which     suffice in practice.
+balances image quality and text-image consistency via a
+tradeoff hyperparameter, k. As shown in Figure 6, small k
+                                                        5. Conclusion
+values can lead to color distortion, while larger values (e.g.,
+k = 5) cause outputs to drift from the true data distribution.    Few-step diffusion models dramatically reduce inference
+In such cases, the JAQ loss behaves similarly to CLIP-IQA-    cost by distilling large generative models, such as Stable
+Q, which lacks sensitivity to concept alignment. We find that    Diffusion XL, into versions requiring only 2–8 denoising
+a hand-tuned value of k is sufficient for producing a high-    steps, achieving a 5–25× speedup. However, these models
+quality noise schedule, and the final results are not highly     typically reduce runtime without addressing model size. Our
+sensitive to its exact choice. Throughout our experiments,    method, Q-Sched, pushes this efficiency frontier further by
+we use k = 2.                                                introducing quantization into the few-step regime. Through
+                                                         noise-aware preconditioning coefficients, Q-Sched en-
+                                                              ables effective quantization with minimal performance loss.
+                                      We report 8.0% and 16.1% FID improvements over full-
+                                                             precision baselines for PCMs and LCMs, respectively. A
+                                                            user preference study also shows that Q-Sched outper-
+                                                    forms existing quantization methods on FLUX.1[schnell]
+                                              and SDXL-Turbo in perceived image quality. These re-
+                                                                      sults demonstrate that quantization and few-step distillation
+    PickScore: 21.496       PickScore: 22.299       PickScore: 21.716       are complementary, enabling substantial efficiency gains
+    HPSV2: 0.2356       HPSV2: 0.2876       HPSV2: 0.2532                                                          without compromising generation quality.
+Figure 6. Choice of k for the JAQ loss. k balances the contribution
+of TC(x) vs. IQ(x). Prompt: ”a car and a bus on a french high-
+way”.                                     Acknowledgements
+
+                                                        This work was supported in part by NSF CCF Grant No.
+                                                      2107085, iMAGiNE - the Intelligent Machine EngineeringChoosing an Optimizer for Q-Sched We evaluate
+                                                     Consortium at UT Austin, and UT Cockrell School of En-Q-Sched using grid search as well as evolutionary and
+                                                            gineering Doctoral Fellowships. Human evaluation studiesmeta-optimization strategies, with a subset of representative
+                                                    were conducted using Rapidata (Rapidata, 2025).metrics shown in Table 5 and the full results reported in Ta-
+ble 7 in the appendix. In Algorithm 1, we intentionally keep
+line 16 generic to emphasize that the optimization problem
+is agnostic to the specific choice of optimizer. Beyond grid
+search, we consider Nevergrad (Rapin & Teytaud, 2018)
+optimizers, specifically OnePlusOne and NGOpt, as rep-
+resentative evolutionary and meta-optimization methods.
+
+Overall, performance across optimizers is comparable, with
+
+
+                                                8
+
+        Q-Sched : Pushing the Boundaries of Few-Step Diffusion Models with Quantization-Aware Scheduling
+
+Impact Statement                                     Fang, G., Ma, X., and Wang, X. Structural pruning for diffu-
+                                                                sion models. Advances in neural information processing
+Model compression broadens the accessibility of AI by                                                                systems, 36, 2024.
+enabling large foundation models to run on resource-
+constrained GPUs. The potential societal consequences    Guo, C., Qiu, Y., Leng, J., Gao, X., Zhang, C., Liu, Y., Yang,
+of our work are similar to those of prior approaches, as both        F., Zhu, Y., and Guo, M. Squant: On-the-fly data-free
+quantization and few-step diffusion serve as compression       quantization via diagonal hessian approximation. arXiv
+methods for text-to-image generative models. Such models       preprint arXiv:2202.07471, 2022.
+can produce synthetic images that may mislead, misrepre-
+sent, or cause social harm. We conduct a user preference    He, Y., Liu, L., Liu, J., Wu, W., Zhou, H., and Zhuang, B.
+study on a crowdsourcing platform in which participants       Ptqd: Accurate post-training quantization for diffusion
+worldwide are shown generated content, which, like all      models.  Advances in Neural Information Processing
+synthetic media, carries inherent potential for misuse and       Systems, 36, 2024.
+harm.
+                                                             Hessel, J., Holtzman, A., Forbes, M., Bras, R. L., and Choi,
+                                                             Y. Clipscore: A reference-free evaluation metric for im-
+References
+                                                         age captioning. arXiv preprint arXiv:2104.08718, 2021.
+Abramson, J., Adler, J., Dunger, J., Evans, R., Green, T.,
+   Pritzel, A., Ronneberger, O., Willmore, L., Ballard, A. J.,    Heusel, M., Ramsauer, H., Unterthiner, T., Nessler, B., and
+  Bambrick, J., et al.  Accurate structure prediction of       Hochreiter, S. Gans trained by a two time-scale update
+  biomolecular interactions with alphafold 3. Nature, 630       rule converge to a local nash equilibrium. Advances in
+  (8016):493–500, 2024.                                     neural information processing systems, 30, 2017.
+
+Black  Forest  Labs.      Flux.1-schnell.    https:   Huang, T., Zhang, Y., Zheng, M., You, S., Wang, F., Qian,
+  //huggingface.co/black-forest-labs/           C., and Xu, C. Knowledge diffusion for distillation. Ad-
+  FLUX.1-schnell, 2024. Accessed: 2025-05-14.          vances in Neural Information Processing Systems, 36,
+                                                           2024.
+Brooks,  T.,  Peebles,  B.,  Holmes,  C.,  DePue,  W.,
+  Guo, Y., Jing, L., Schnurr, D., Taylor,  J., Luhman,    Kirstain, Y., Polyak, A., Singer, U., Matiana, S., Penna,
+   T., Luhman,  E.,  et  al.   Video generation models         J., and Levy, O.  Pick-a-pic: An open dataset of user
+  as  world  simulators.    OpenAI  Technical  Report,      preferences for text-to-image generation. Advances in
+  2024. URL https://openai.com/research/      neural information processing systems, 36:36652–36663,
+  video-generation-models-as-world-simulators.2023.
+
+Chen, J., Xue, S., Zhao, Y., Yu, J., Paul, S., Chen, J., Cai, H.,    Labs, B. F., Batifol, S., Blattmann, A., Boesel, F., Consul,
+  Han, S., and Xie, E. Sana-sprint: One-step diffusion with        S., Diagne, C., Dockhorn, T., English, J., English, Z.,
+  continuous-time consistency distillation. arXiv preprint       Esser, P., Kulal, S., Lacey, K., Levi, Y., Li, C., Lorenz,
+  arXiv:2503.09641, 2025.                                     D., M¨uller, J., Podell, D., Rombach, R., Saini, H., Sauer,
+                                                                A., and Smith, L. Flux.1 kontext: Flow matching for in-
+Dai, X., Hou, J., Ma, C.-Y., Tsai, S., Wang, J., Dai, R.,       context image generation and editing in latent space, 2025.
+  Zhang, P., Vandenhende, S., Wang, X., Dubey, A., et al.    URL https://arxiv.org/abs/2506.15742.
+  Emu: Enhancing image generation models using pho-
+  togenic needles in a haystack.  In Proceedings of the     Li, B., Patel, T., Samsi, S., Gadepally, V., and Tiwari, D.
+  IEEE/CVF Conference on Computer Vision and Pattern      Miso: exploiting multi-instance gpu capability on multi-
+  Recognition, pp. 20359–20369, 2023.                         tenant gpu clusters. In Proceedings of the 13th Sympo-
+                                                        sium on Cloud Computing, pp. 173–189, 2022.
+Dettmers, T. et al. bitsandbytes: Accessible large-language
+  models via k-bit quantization for pytorch.  https:    Li, C., Wu, H., Zhang, Z., Hao, H., Zhang, K., Bai, L.,
+  //github.com/bitsandbytes-foundation/       Liu, X., Min, X., Lin, W., and Zhai, G.  Q-refine: A
+  bitsandbytes, 2025. GitHub repository, accessed       perceptual quality refiner for ai-generated image. In 2024
+  2025-11-30.                                      IEEE International Conference on Multimedia and Expo
+                                                       (ICME), pp. 1–6. IEEE, 2024a.
+Esser, P., Kulal, S., Blattmann, A., Entezari, R., M¨uller,
+   J., Saini, H., Levi, Y., Axelrod, D., Millett, Z., et al.    Li, D., Kamko, A., Akhgari, E., Sabet, A., Xu, L., and Doshi,
+  Scaling rectified flow transformers for high-resolution       S. Playground v2.5: Three insights towards enhancing
+  image synthesis. arXiv preprint arXiv:2403.03206, 2024.       aesthetic quality in text-to-image generation, 2024b.
+
+                                                9
+
+        Q-Sched : Pushing the Boundaries of Few-Step Diffusion Models with Quantization-Aware Scheduling
+
+Li, M., Lin, Y., Zhang, Z., Cai, T., Guo, J., Li, X., Xie, E.,    Rapin,  J. and Teytaud, O.   Nevergrad  - A gradient-
+  Meng, C., Zhu, J.-Y., and Han, S. Svdquant: Absorb-       free optimization platform. https://GitHub.com/
+  ing outliers by low-rank component for 4-bit diffusion     FacebookResearch/Nevergrad, 2018.
+  models. In The Thirteenth International Conference on
+                                                 Rombach, R., Blattmann, A., Lorenz, D., Esser, P., and  Learning Representations, 2025.
+                                                Ommer, B. High-resolution image synthesis with latent
+Li, X., Lian, L., Liu, Y., Yang, H., Dong, Z., Kang, D.,       diffusion models. In Proceedings of the IEEE/CVF Con-
+  Zhang, S., and Keutzer, K. Q-diffusion: Quantizing dif-      ference on Computer Vision and Pattern Recognition, pp.
+  fusion models. arXiv preprint arXiv:2302.04304, 2023.      10684–10695, 2022.
+
+Li, Y., Xu, S., Cao, X., Sun, X., and Zhang, B. Q-dm: An    Ronneberger, O., Fischer, P., and Brox, T.  U-net: Con-
+   efficient low-bit quantized diffusion model. Advances in       volutional networks for biomedical image segmenta-
+  Neural Information Processing Systems, 36, 2024c.             tion. In Medical image computing and computer-assisted
+                                                        intervention–MICCAI 2015: 18th international confer-Lin, T.-Y., Maire, M., Belongie, S., Hays, J., Perona, P., Ra-
+                                                                ence, Munich, Germany, October 5-9, 2015, proceedings,  manan, D., Doll´ar, P., and Zitnick, C. L. Microsoft coco:
+                                                               part III 18, pp. 234–241. Springer, 2015.  Common objects in context. In Computer Vision–ECCV
+  2014: 13th European Conference, Zurich, Switzerland,                                                              Sauer, A., Lorenz, D., Blattmann, A., and Rombach, R. Ad-
+  September 6-12, 2014, Proceedings, Part V 13, pp. 740–                                                                    versarial diffusion distillation. In European Conference
+  755. Springer, 2014.                                                     on Computer Vision, pp. 87–103. Springer, 2024.
+Liu, H., Yuan, Y., Liu, X., Mei, X., Kong, Q., Tian, Q.,
+                                                      Shang, Y., Yuan, Z., Xie, B., Wu, B., and Yan, Y.  Post-
+  Wang, Y., Wang, W., Wang, Y., and Plumbley, M. D.
+                                                                     training quantization on diffusion models. arXiv preprint
+  Audioldm 2: Learning holistic audio generation with
+                                                           arXiv:2211.15736, 2022.
+  self-supervised pretraining. IEEE/ACM Transactions on
+  Audio, Speech, and Language Processing, 2024.           So, J., Lee, J., Ahn, D., Kim, H., and Park, E. Temporal
+                                                     dynamic quantization for diffusion models. Advances inLiu, X., Gong, C., and Liu, Q.  Flow straight and fast:
+                                                         Neural Information Processing Systems, 36, 2024.  Learning to generate and transfer data with rectified flow.
+  arXiv preprint arXiv:2209.03003, 2022.                                                       Song, Y., Sohl-Dickstein, J., Kingma, D. P., Kumar, A., Er-
+                                                    mon, S., and Poole, B. Score-based generative modelingLiu, X., Zhang, X., Ma, J., Peng, J., et al. Instaflow: One
+                                                           through stochastic differential equations, 2021.  step is enough for high-quality diffusion-based text-to-
+  image generation. In The Twelfth International Confer-                                                       Song, Y., Dhariwal, P., Chen, M., and Sutskever, I. Consis-
+  ence on Learning Representations, 2023.                                                             tency models. arXiv preprint arXiv:2303.01469, 2023.
+Luo, S., Tan, Y., Huang, L., Li,  J., and Zhao, H.  La-
+                                                Wang, C., Wang, Z., Xu, X., Tang, Y., Zhou, J., and Lu,
+   tent consistency models: Synthesizing high-resolution
+                                                                                 J. Towards accurate data-free quantization for diffusion
+  images  with  few-step  inference.    arXiv  preprint
+                                                           models. arXiv preprint arXiv:2305.18723, 2(5), 2023a.
+  arXiv:2310.04378, 2023.
+                                                Wang, F.-Y., Huang, Z., Bergman, A. W., Shen, D., Gao,Mittal, A., Moorthy, A. K., and Bovik, A. C. No-reference
+                                                                                  P., Lingelbach, M., Sun, K., Bian, W., Song, G., Liu,  image quality assessment in the spatial domain. IEEE
+                                                                      Y., et al.  Phased consistency model.  arXiv preprint  Transactions on image processing, 21(12):4695–4708,
+                                                           arXiv:2405.18407, 2024.  2012.
+Peebles, W. and Xie, S.  Scalable diffusion models with    Wang, J., Chan, K. C., and Loy, C. C. Exploring clip for as-
+  transformers. In Proceedings of the IEEE/CVF interna-       sessing the look and feel of images. In Proceedings of the
+   tional conference on computer vision, pp. 4195–4205,     AAAI Conference on Artificial Intelligence, volume 37,
+  2023.                                                       pp. 2555–2563, 2023b.
+
+Polyak, A., Zohar, A., Brown, A., Tjandra, A., Sinha, A.,   Wang, Z., Bovik, A. C., Sheikh, H. R., and Simoncelli, E. P.
+  Lee, A., Vyas, A., Shi, B., Ma, C.-Y., Chuang, C.-Y., et al.     Image quality assessment: from error visibility to struc-
+  Movie gen: A cast of media foundation models. arXiv        tural similarity. IEEE transactions on image processing,
+  preprint arXiv:2410.13720, 2024.                          13(4):600–612, 2004.
+
+Rapidata.  Rapidata: An api that provides fast access to    Watson, J. L., Juergens, D., Bennett, N. R., Trippe, B., Yim,
+   large-scale human evaluations, 2025. URL https://         J., Eisenach, H. E., Ahern, W., Borst, A. J., Ragotte, R. J.,
+  www.rapidata.ai/. Accessed: 2025-05-16.               Milles, L. F., et al. De novo design of protein structure and
+
+                                                10
+
+        Q-Sched : Pushing the Boundaries of Few-Step Diffusion Models with Quantization-Aware Scheduling
+
+  function with rfdiffusion. Nature, 620(7976):1089–1100,
+  2023.
+
+Wu, X., Hao, Y., Sun, K., Chen, Y., Zhu, F., Zhao, R., and Li,
+  H. Human preference score v2: A solid benchmark for
+  evaluating human preferences of text-to-image synthesis.
+  CoRR, 2023.
+
+Yang, S., Wu, T., Shi, S., Lao, S., Gong, Y., Cao, M., Wang,
+   J., and Yang, Y.  Maniqa: Multi-dimension attention
+  network for no-reference image quality assessment. In
+  Proceedings of the IEEE/CVF conference on computer
+   vision and pattern recognition, pp. 1191–1200, 2022.
+
+Zhang, H., Li, Y., Xiao, W., Huang, Y., Di, X., Yin, J., See,
+   S., Luo, Y., Lau, C. T., and You, Y. Migperf: A compre-
+  hensive benchmark for deep learning training and infer-
+  ence workloads on multi-instance gpus. arXiv preprint
+  arXiv:2301.00407, 2023.
+
+Zhao, T., Ning, X., Fang, T., Liu, E., Huang, G., Lin,
+   Z., Yan, S., Dai, G., and Wang, Y. Mixdq: Memory-
+   efficient few-step text-to-image diffusion models with
+  metric-decoupled mixed precision quantization. In Eu-
+  ropean Conference on Computer Vision, pp. 285–302.
+  Springer, 2024a.
+
+Zhao, Y., Xu, Y., Xiao, Z., Jia, H., and Hou, T. Mobilediffu-
+   sion: Instant text-to-image generation on mobile devices.
+  In European Conference on Computer Vision, pp. 225–
+  242. Springer, 2024b.
+
+Zheng, J., Hu, M., Fan, Z., Wang, C., Ding, C., Tao, D., and
+  Cham, T.-J. Trajectory consistency distillation. arXiv
+  preprint arXiv:2402.19159, 2024.
+
+
+
+
+
+                                                11
+
+        Q-Sched : Pushing the Boundaries of Few-Step Diffusion Models with Quantization-Aware Scheduling
+
+A. Q-Sched Images
+
+In Figure 7, we provide images comparing SVDQuant with Q-Sched on a W4A4 quantized FLUX.1[schnell].
+
+
+
+
+
+Figure 7. Side by side visual comparison of SVDQuant results and Q Sched corrected outputs for 10 MJHQ prompts. Each pair shows the
+SVDQuant output on the left and the corresponding Q Sched output on the right.
+
+
+B. Additional Experiments on SDXL-Turbo
+
+Table 6 reports FID on MJHQ for SDXL-Turbo under different quantization precisions and calibration strategies. Under
+W4A8 quantization, naive and MixDQ baselines provide limited gains, while Q-Sched substantially reduces FID from
+
+                                                12
+
+        Q-Sched : Pushing the Boundaries of Few-Step Diffusion Models with Quantization-Aware Scheduling
+
+25.75 to 21.41, outperforming the FP16 reference. This indicates that scheduler-level calibration can steer the sampler
+toward a different and more favorable generation trajectory, rather than merely recovering the FP16 solution. For W8A8, all
+methods perform similarly, suggesting that the benefits of Q-Sched are most pronounced in the low-precision regime.
+
+More broadly, we observe that FID trends do not always align with perceptual quality or user preference metrics for
+modern, highly optimized diffusion models such as SDXL-Turbo, where small trajectory changes can induce distinct image
+distributions. In contrast, for older architectures such as consistency models, FID remains a more informative signal and we
+therefore report it as a primary metric in that setting. Accordingly, we present FID here as a complementary diagnostic
+alongside perceptual and preference-based evaluations, rather than as a sole indicator of image quality.
+
+  Table 6. FID (↓) on MJHQ for SDXL-Turbo under different quantization precisions. The baseline FID is 25.48 for the FP16 model.
+
+                                              Precision  Naive MixDQ Q-Sched
+
+                             W4A8    25.75   25.36     21.41
+                             W8A8    25.49   25.16     26.34
+
+
+Table 7. Comparison of optimization strategies for Q-Sched on SDXL-Turbo. We use Nevergrad’s OnePlusOne and NGOpt optimizers
+as representative of evolutionary search and meta-optimizers.
+
+         Method        CLIPScore ↑  CLIP-IQA ↑ HPV2 ↑ AQ-MAP ↑  Pick Score ↑ MANIQA ↑  JAQ (ours) ↑
+
+          Grid Search        25.65        0.709      0.277      0.701        18.37        0.434        1.678
+       OnePlusOne     25.17        0.713      0.274      0.700        18.43        0.506        1.673
+       NGOpt            25.27        0.706      0.272      0.700        18.46        0.495        1.674
+
+
+C. Details on User Preference Assessment
+
+We design our evaluation setup following the user preference study methodology from SDXL-Turbo (Sauer et al., 2024),
+with several improvements. For each model pair in this study, we perform 1-vs-1 comparisons based on shared prompts.
+Human responses, collected via Rapidata (Rapidata, 2025), come from evaluators who are presented with two images, each
+generated by a different model for the same prompt, and are asked: “Which image is of higher quality and more aesthetically
+pleasing?”
+
+Evaluators are globally sourced and must pass a set of validation questions designed to assess annotation quality. Only those
+who successfully complete this qualification step are allowed to rate the models.
+
+ELO scores are computed using the same approach as SDXL-Turbo (Sauer et al., 2024), with K = 32 K=32. We find that
+this value of K enables more noticeable ranking adjustments, especially when models have similar performance levels.
+
+All models in our study are evaluated using 1,000 prompts sampled from the MJHQ-30k dataset. We release this subset,
+which we call the Q-Sched split, to enable consistent benchmarking of future quantization methods. Each prompt is
+evaluated by four unique annotators. Therefore, each 1-vs-1 comparison results in 4,000 total human annotations.
+
+D. Compute Resources & Statistical Significance
+
+We conduct all our experiments on a high-end AI server with eight Nvidia A6000s. Each model can be run independently on
+one A6000 and Q-Sched takes approximately twenty minutes to run the full grid search.
+
+Our main experiments are averaged over two-three runs but we do not report error bars at this time.
+
+E. Ablation Studies
+
+E.1. Comparing Loss Functions for Q-Sched
+
+To evaluate the overall image quality for text-image generative modeling, CLIPScore (Hessel et al., 2021) is specifically
+designed to capture text-image compatibility and does not consider overall image quality. In Figure 8, we illustrate that
+Q-Sched optimized with CLIPScore produces an updated noise schedule that is over saturated and lacks image depth. In
+contrast, Brisque (Mittal et al., 2012) is often used as a standard reference-free image quality metric, but when used in
+
+                                                13
+
+        Q-Sched : Pushing the Boundaries of Few-Step Diffusion Models with Quantization-Aware Scheduling
+
+
+
+
+
+(a) Prompt: ”An Eniac computer balanced on top of a stack of              (b) Prompt: ”Astronaut in a jungle, cold color palette, muted
+rocks over a river”                                                          colors, detailed, 8k”
+
+Figure 8. Optimizing Q-Sched with various reference-less image quality metrics. Our loss function, JAQ, is a linear combination of
+CLIPScore and CLIP-IQA-Q. We compare against three CLIP-IQA prompts: Complexity, Noisiness, and Quality denoted as -C, -N, -Q
+respectively.
+
+
+Table 8. Adding stochasticity and its effect on W4A8 quantization for PCM using a Stable Diffusion v1-5 backbone. We report FID on
+COCO-30k. The stochasticity term, η, controls the amount of added Gaussian noise. η = 0 is deterministic sampling.
+
+                        Method                      η =
+                                    0      0.1     0.3     0.5     0.7     0.9
+
+                   TCD     28.70   24.06   23.44   22.97   26.74   22.40
+                   PTQD    23.33   25.59   24.95   25.69   24.53   26.71
+                    Q-Sched   22.24   19.29   23.44   19.67   19.46   17.87
+
+
+
+Q-Sched it creates images with smoother and less detailed features. We consider three variants of CLIP-IQA (Wang et al.,
+2023b) and find that CLIP-IQA using the predefined quality prompt (we denote this version by CLIP-IQA-Q) achieves a
+noise schedule with high-fidelity images. However, CLIP-IQA-Q has a significant weakness: it cannot properly score images
+with hallucinations because it does not have an understanding of the underlying image prompt or concept. Therefore, we
+combine the benefits of CLIPScore and CLIP-IQA-Q into the JAQ loss and find that the resulting schedule fares extremely
+well with respect to raw image quality as well as to concept adherence.
+
+
+E.2. Adding Stochasticity
+
+Phased Consistency Model’s implementation of the original sampler, TCD, is deterministic, meaning that there is no additive
+noise during sampling. The controllable noise parameter, η, allows a practitioner to adjust the additive noise during the
+sampling process and is defined in Equation (2). In order to compare PTQD’s correction to our method, we ablate across
+different levels of stochasticity and report performance for six stochasticity levels in Table 8. η = 0 refers to deterministic
+sampling and PTQD’s uncorrelated noise correction is not used since it adds stochastic noise by construction. Please see the
+appendix for more details on PTQD’s implementation in both deterministic and stochastic sampling regimes.
+
+We find that Q-Sched outperforms PTQD for all stochasticity regimes on the 2-step phased consistency model. With
+learnable coefficients and no Gaussian priors, Q-Sched can outperform PTQD and the original TCD scheduler in different
+sampling regimes.
+
+F. Quantization-Induced Artifacts
+
+As shown in Figure 9, Q-Sched is able to generate images that differ sufficiently from the full precision model. We ground
+our quantized diffusion model with image quality metrics, rather than it’s error with respect to full preicision.
+
+                                                14
+
+        Q-Sched : Pushing the Boundaries of Few-Step Diffusion Models with Quantization-Aware Scheduling
+
+
+
+
+
+Figure 9. 4-Step (top row) and 8-Step (bottom row) LCMs. Prompt: ”a car and a bus on a french highway”. Q-Sched is capable of
+avoiding artifacts present in the FP16 or INT4 generative images. Q-Sched is close to the original schedule since it generates similar
+images yet our optimized schedule allows for Q-Sched to avoid some artifacts generated from the original schedule.
+
+
+
+In our preliminary analysis using a two-step Consistency Model, we observed several characteristic ways in which
+quantization degrades image quality. As shown in Figure 10, quantized models tend to exhibit three prominent types of
+artifacts: color distortion, image degradation, and hallucinated structures. These issues are especially pronounced in low-bit
+settings and appear consistently across a variety of models and prompts.
+
+G. Latency and Model Size Analysis
+
+In Table 9, we show the full model size breakdown for the diffusion model backbone, text encoders, and the VAE decoder.
+During inference, either one or both text encoders are used, and we do not need the VAE encoder, since this is for training
+exclusively.
+
+For our ELO vs. Model Size Pareto front in Figure 4, we consider the DiT memory and compute model size by taking the
+
+
+
+              (a) Color Distortion                           (b) Degradation                             (c) Hallucinations
+
+
+
+
+
+Figure 10. Three types of image artifacts that occur when quantizing image generation models. Images are unconditionally generated
+from a Two-Step Consistency Model (Song et al., 2023).
+
+
+                                                15
+
+        Q-Sched : Pushing the Boundaries of Few-Step Diffusion Models with Quantization-Aware Scheduling
+
+                                    Table 9. FP16 Diffusion Model Size Breakdown (in GB)
+
+                        LCM   PCM   SDXL-Turbo   FLUX.1[schnell]
+
+                     UNet/DiT       1.72      4.84         1.03             4.76
+                     Text Encoder(s)     0.25      0.29         0.33             1.95
+               VAE Decoder      0.07      0.13         0.02             0.02
+
+                            Total        2.04 GB   5.26 GB     1.37 GB         6.73 GB
+
+
+
+parameter count and multiplying it by the number of bytes required per parameter. For W4A4 + LoRA 64, the setup used
+for SVDQuant (Li et al., 2025), we compute the number of LoRA parameters using the back-of-the-envelope calculation
+provided in SVDQuant and add it to this calculation. We provide raw data for clarity in Table 10.
+
+                                      Table 10. DiT Memory (in GB) for various bitwidths.
+
+                                     Precision      SDXL-Turbo   FLUX.1[schnell]
+
+                              FP16             1.03             4.76
+                        W8A8            0.51             2.38
+                    W4A4 + LoRA 64       0.28             1.24
+                        W4A8            0.26             1.19
+
+
+
+In Table 11, we provide latency on an RTX A6000 on all models following the same benchmarking procedure as in Table 1.
+
+              Table 11. Latency on Nvidia RTX A6000 in milliseconds. All models are evaluated in their 4-step setting.
+
+                                   FLUX.1  SDXL  SDv1.5  SDXL-Turbo
+                            bfloat16           3.881    0.640    0.193       0.252
+                     w4a8              3.372    0.625    0.172       0.190
+                     w4a8 Q-Sched    3.256    0.621    0.172       0.191
+
+
+
+Prior work has already benchmarked latency for SVDQuant on FLUX.1[schnell] and MixDQ on SDXL-Turbo. Here, we
+directly summarize those experiments. In Tables 12 and 13, INT4 and INT8 are the models that we apply Q-Sched with
+no additional overhead.
+
+Table 12. Reported in SVDQuant (Li et al., 2025) and summarized here for easy reference. All measurements are for FLUX.1[schnell] on
+an RTX 4090.
+
+                             Method               Latency (ms)
+
+                             BF16                     657
+                              INT8                     282
+                              INT4                     212
+                             SVDQuant                 250
+                             SVDQuant + Nunchaku      218
+
+
+
+Table 13. Latency for SDXL-Turbo on RTX 4080. These results are reported in MixDQ (Zhao et al., 2024a) and summarized here for
+easy reference.
+
+                                   Method  Latency (ms)
+
+                                   BF16         24
+                                    INT8         16
+
+
+                                                16
+
+        Q-Sched : Pushing the Boundaries of Few-Step Diffusion Models with Quantization-Aware Scheduling
+
+H. Additional Analysis on COCO-30k
+
+This result reinforces the core finding of our paper: quantization, when paired with a scheduler designed to account for noise
+sensitivity (as in Q-Sched), can be synergistic with few-step diffusion rather than detrimental. Notably, our quantized
+model achieves a lower FID than the original full-precision model, suggesting that Q-Sched helps overcome limitations
+introduced by both step reduction and bit-level compression.
+
+These findings complement the results on SDXL-Turbo and FLUX.1[schnell] discussed in the main paper, and further
+establish Q-Sched as a general-purpose solution for high-fidelity, compressed diffusion generation.
+
+
+
+
+
+Figure 11. FID on COCO-30k. A W4A8 compressed model with our Q-Sched scheduler outperforms its FP16 counterpart with a 4×
+reduction in model size.
+
+
+I. Applying PTQD to the TCD Scheduler
+Using PTQD’s linear parameterization for the quantization error, we substitute EQθ (xt, t) = (1+γ)·Eθ +δ into Equation (2):
+
+                                      s                        xt −σtEθ(xt, t)                αs                                                       αs       −αs′σt )δ +  1 −α2s z.           (6)                        αs′                        + σs′Eθ(xt, t) +            xs =                   αs′           αt                         αs′(1 + γ)(σs′    αt           α2s′
+
+PTQD assumes the uncorrelated noise is sampled from a normal distribution δ ∼N(µδ, σδ). This method applies bias
+correction to handle the mean deviation, µδ, and analytically compute standard deviation, σδ. We adapt PTQD’s approach to
+the TCD schedule and use the new standard deviation, σδ for sampling δ:
+
+                                                             δ(σs′ −αs′σtαt  )                                                         s (1 −(                                                                                  )2).                                       (7)                                 σ2δ = 1 −α2
+                                        α2s′          (1 + γ)
+
+For the edge case, where σδ < 0, the deviation is set to zero (σδ = 0). The proof for extending PTQD to the TCD scheduler
+is in the appendix.
+
+PTQD attempts to model the distribution shift from a full precision to quantized model using two assumptions:
+
+
+  1. The quantized model’s distribution shift can be modeled through a linear correction term.
+
+  2. The uncorrelated quantization noise is normally distributed.
+
+
+While these assumptions are similar to prior work on diffusion models, they are likely to break down on the few-step
+
+                                                17
+
+        Q-Sched : Pushing the Boundaries of Few-Step Diffusion Models with Quantization-Aware Scheduling
+
+diffusions where the denoising process is distilled from many steps and is not expected to be linear nor follow a Gaussian
+distribution.
+
+Quantization Noise Correction using PTQD  Based on the PTQD quantization noise assumption, the quantization
+error is linearly parametrized as ∆Eθ = γ · Eθ + δ where γ, δ are learnable parameters corresponding to the correlated
+noise w.r.t. full precision and the uncorrelated noise respectively. PTQD models the uncorrelated noise as Gaussian (i.e.,
+δ ∼N(µq, σq)).
+
+Variance Schedule Calibration for Trajectory Consistency Distillation (TCD)  TCD’s Strategic Stochastic Sampling
+(SSS) using a quantized network EQθ (xt, t) is given by:
+
+                                 s                            αs                                    xt −σtEQθ (xt, t)                        xs =                                       αs′                                + σs′EQθ (xt, t) +  1 −α2s z                          (8)
+                                  αs′           αt                           α2s′
+
+Using PTQD’s linear parametrization for the quantization error, we substitute EQθ (xt, t) = (1 + γ) · Eθ + δ:
+
+
+                                     s             αs     xt −σt((1 + γ) · Eθ(xt, t) + δ)         xs =      αs′                 + σs′((1 + γ) · Eθ(xt, t) + δ) +  1 −α2s z               (9)
+                αs′                 αt                                            α2s′
+                                      s                     xt −σt(1 + γ)Eθ(xt, t)             αs
+       =                     αs′                          + σs′(1 + γ)Eθ(xt, t) −αs′σtδ + σs′δ +  1 −α2s z           (10)
+                αs′              αt                                  αt                 α2s′
+                                        s                     xt −σt(1 + γ)Eθ(xt, t)                                                             αs             αs
+       =                     αs′                          + σs′(1 + γ)Eθ(xt, t) +                                                                                   (σs′ −αs′σt )δ +  1 −α2s z      (11)
+                αs′              αt                                      αs′        αt           α2s′
+
+The correlated noise can be corrected by applying:
+
+                            EQθ (xt, t)    (1 + γ)Eθ(xt, t) + δ                            =                                                           (12)
+                                     1 + γ           1 + γ
+                                                                δ
+                            = Eθ(xt, t) +                                                (13)
+                                                       1 + γ
+
+The resultant SSS sampling step becomes:
+
+                                      s                        xt −σtEθ(xt, t)                αs                                                       αs       −αs′σt )δ +  1 −α2s z          (14)            xs =                         αs′                        + σs′Eθ(xt, t) +                    αs′           αt                         αs′(1 + γ)(σs′    αt           α2s′
+
+The variance schedule becomes:
+
+
+                                                    s −(                                               αs       −αs′σt ))2δ2                               (15)                             σ2δ = 1 −α2                                    α2s′    αs′(1 + γ)(σs′    αt
+                                                          (σs′ −αs′σtαt  )2                     = 1 −α2                                                    s (1 −                                                                 δ2)                                         (16)
+                                    α2s′        (1 + γ)2
+                                                        δ(σs′ −αs′σtαt  )                     = 1 −α2                                                    s (1 −(                                                                       )2)                                         (17)
+                                    α2s′          (1 + γ)
+
+Since z ∼N(µδ, σδ), we must handle the edge case when σδ < 0. If the variance is negative, we simply set σδ = 0.
+
+Upon comparing Q-Sched to PTQD you may ask ”Why is Q-Sched able to learn a better noise schedule when it is also
+a linear correction?” Q-Sched learns scalar coefficients on xt and Eθ that are optimized with respect to the reference-free
+
+                                                18
+
+         Q-Sched : Pushing the Boundaries of Few-Step Diffusion Models with Quantization-Aware Scheduling
+
+JAQ loss. This allows us to learn a new schedule with linear corrections to improve our overall noise schedule, rather than
+matching the existing full precision schedule. This is an important distinction from PTQD, which tries to learn a linear
+correction with respect to full precision, which may not be possible since quantization produces a nonlinear distortion on the
+diffusion model. In short, PTQD attempts to match the full precision sampling trajectory, whereas Q-Sched aims to learn a
+new sampling trajectory given a compressed Eθ.
+
+J. Proof of Theorem 1: Strict Existence Guarantees for Quantization-Aware Scheduling
+
+Theorem 3.1 (Strict Existence Guarantees). There exist Q-Sched coefficients (cϵ, cx)̸ = 0 such that E[||∆˜x0||] <
+E[||∆x0||].
+
+Proof. Let us consider the few-step sampling trajectories for the pre-trained and quantized models, parametrized by Eθ(t)
+and EQθ (t) respectively. These two few-step diffusion models sample at the same time-steps, 0 = t0 < t1, t2 · · · tN = T,
+where N represents the number of steps in the few-step model. For ease of notation, we will use the time-step 0 to refer
+to t0 and 1 to refer to t1, etc. A denoising step going from time t + 1 →t, produces a partially denoised image, xt, and
+its quantized counterpart, xQt . Following directly from Equation 9, the denoising error, ∆xt = xt −xQt , can be explicitly
+computed as:
+
+
+                       αt    ∆xt+1 −σt+1(Eθ(t + 1) −EQθ (t))             ∆xt =      αt′                   + σt′(Eθ(t + 1) −EQθ (t + 1))               (18)                            αt′                 αt+1
+                        αt                                   αt
+            =                        ∆t+1 +                                                (σt′ −σt+1 )(Eθ(t + 1) −EQθ (t + 1))                                  (19)                      αt+1          αt′      αt+1
+            = kt∆xt+1 + mt∆Eθ(t + 1))                                                             (20)
+
+where we define the sampler coefficients as kt = αt+1αt  , mt = αt′αt (σt′ −σt+1αt+1 ) and denote the change in the network as
+∆Eθ(t) = Eθ(t) −EQθ (t). Assuming the initial denoised image is the same (xN = xQN), the error in the final denoised image,
+∆x0, is given by:
+
+
+
+       ∆x0 = k0∆x1 + m0∆Eθ(1)                                                                            (21)
+        = k0k1k2...(kN∆xN + mN−1∆Eθ(N)) + · · · + k0k1m2∆Eθ(3) + k0m1∆Eθ(2) + m0∆Eθ(1)      (22)
+
+                S
+        = X Πs−2v=0kv ms−1∆Eθ(s)                                                                     (23)
+                s=1
+
+The average expected error over all images in a given dataset, x0 ∈D, is given by:
+
+
+
+
+                                          S
+                                  E[||∆x0||] = X ΠS−2v=0 kv ms−1E[||∆Eθ(s)||]                               (24)
+                                            s=1
+
+since E[||∆x0||] is a homogeneous function.
+In Q-Sched, we apply our quantization-aware pre-conditioning on every noise coefficient: ˜mt = cϵt · mt and ˜kt = cxt  · kt .
+Let us denote the expected error induced by Q-Sched with respect to the pre-trained model’s x0 as E[||∆˜x0||].
+
+We empirically show in Tables 1 and 2 that E[||∆x0||]̸ = 0 since the images produced by the naive quantization method
+produce a different FID from the original pre-trained model’s image distribution. Since Equation 24 is a linear function
+of kt, mt, ∀t ∈1 . . . N, and there is a global minimum at E[||x0 −x0||] = 0, it must be that ∃˜m∗t , ˜k∗t ∀t such that
+E[||∆˜x0||] < E[||∆x0||]. In short, we guarantee that there exists quantization-aware coefficients that strictly improve our
+expected quantization error over naive quantization.
+
+                                                19
+
+        Q-Sched : Pushing the Boundaries of Few-Step Diffusion Models with Quantization-Aware Scheduling
+
+Aside: Positive Sampler Coefficients  The TCD Scheduler has β0 = 0.0085, βN = 0.012, αt = 1 −βt, σt = Πti=0αi
+with a scaled linear schedule:
+                                                                              2
+                                        βt = p β0 + t · (p βN − pβ0)                                        (25)
+
+Therefore, 1 > α0 > α1 > · · · > αN > 0 and 1 > σ0 > σ1 > · · · > σN > 0. We note the t′ = (1 −γ)t where γ ∈[0, 1],
+so t′ ≤t. This implies that σt′ > σt+1 so:
+
+                                                       αt
+                                   kt > 0          ,     mt =                                                                          (σt′ −σt+1 ) > 0                               (26)
+                                                                   αt′      αt+1
+
+This illustrates that kt, mt ∈R+.
+
+K. Scheduler coefficients affect final image quality
+
+Two coefficients are expressive enough for modest compression scenarios where quantization causes a mild drift in the
+sampling trajectory. Adjusting the relative contribution of the predicted noise versus the intermediate state is typically
+enough to realign this trajectory. We observe catastrophic error when quantizing further to 3-bit integer weights and in
+contrast, observe only modest gains in the 8-bit scenario across both SDXL-Turbo and FLUX.1 [schnell]. We observe that
+Q-Sched works best in the 4-bit setting, where compression yields noticeable degradation but is not as effective in the
+3-bit setting, where the generated images are very poor quality.
+
+In Figure 12, we illustrate how three different coefficient combinations can yield images with unique artifacts and details.
+We take five images generated from FLUX.1[schnell] with different sampler coefficients parameterized by (cmin, cmax).
+
+
+
+
+
+                                                20
+
+        Q-Sched : Pushing the Boundaries of Few-Step Diffusion Models with Quantization-Aware Scheduling
+
+
+
+
+
+Figure 12. Qualitative comparison of generated samples across three coefficient settings. Each row corresponds to a consistent prompt,
+random seed and model. From left to right, coefficients (cmin, cmax) are (0.8, 0.933), (0.843, 0.909), and (1.10, 0.82).
+
+
+
+
+
+                                                21
+
+         Q-Sched : Pushing the Boundaries of Few-Step Diffusion Models with Quantization-Aware Scheduling
+
+L. Ablation on TC() vs. IQ()
+
+In Table 14, we show that optimizing Q-Sched with respect to TC() or IQ() alone improves some metrics but not others.
+For example, optimizing purely for text compatibility with AQ-MAP yields strong CLIP Score and Pick Score, but noticeably
+lower CLIP-IQA and HPV2. In contrast, optimizing with JAQ produces consistent gains across both image quality and text
+compatibility. We see improvements in CLIP Score and CLIP-IQA while still maintaining strong performance on the text
+compatibility metrics.
+
+
+                                  Table 14. Comparison of scheduler objectives across metrics.
+
+                                  Metric      AQ-MAP  HPV2   JAQ
+
+                            CLIP Score ↑    25.266    25.043   25.269
+                             CLIP-IQA↑      0.698     0.705    0.707
+                        HPV2 ↑         0.271     0.278    0.272
+                       AQ-MAP ↑      0.701     0.696    0.700
+                          JAQ (ours) ↑     1.673     1.669    1.673
+                                  Pick Score ↑     18.50     18.38    18.46
+
+
+M. Scalability to Other Types of Diffusions
+
+In Table 1, we display scalability across 2,4, and 8-step consistency models and have every indication that our method will
+scale to longer trajectories. Yet, we emphasize that the scope of our work is to consider few-step diffusion models, which
+are typically less than 8 steps.
+
+Following the same setting as in Table 1, we also provide a single run on PCM with 16 steps, illustrating exciting performance
+and the potential for Q-Sched to improve on longer step regimes:
+
+            Table 15. Q-Sched on 16-Step Phased Consistency Model, illustrating scalability to a larger number of steps.
+
+                                            16-step         FID
+
+                                    FP16            19.829
+                                   INT4            19.567
+                                   INT4 Q-Sched   15.969
+
+
+Why not other types of few-step models? One popular few-step diffusion model, SANA-sprint (Chen et al., 2025), is a much
+smaller model (0.6B parameters) than SDXL-Turbo or FLUX.1, so quantization offers limited benefit and tends to cause
+more degradation at this scale. Q-Sched is most impactful for distilled, few-step models where size meaningfully affects
+inference speed, making SANA-sprint a less natural target. While Q-Sched could be applied, we leave this direction for
+future work.
+
+N. Optimization Details
+
+Optimizing scheduler coefficients independently at each timestep is a natural baseline, but it induces a prohibitively large
+search space that grows exponentially with the number of denoising steps. Instead, Q-Sched parameterizes the scheduler
+using only two coefficients per variable, (cstart, cend) for both cx and cϵ, and applies linear spacing across timesteps. This
+parameterization avoids an exponentially large search space while yielding strong empirical performance.
+
+Under a naive formulation, the search complexity scales as O(nω · |C|), where:
+
+
+    • n is the number of candidate values per coefficient,
+
+    • ω is the number of diffusion steps, and
+
+    • |C| is the calibration dataset size.
+
+                                                22
+
+        Q-Sched : Pushing the Boundaries of Few-Step Diffusion Models with Quantization-Aware Scheduling
+
+As the number of steps increases, grid search over per-timestep coefficients quickly becomes intractable. As shown in
+Algorithm 1, Q-Sched removes the exponential dependence on ω by learning only the start and end coefficients and
+deterministically interpolating intermediate values. This reduces the effective search space to a constant dimensionality,
+benefiting both grid search and evolutionary optimization methods. As a result, Q-Sched scales linearly with the calibration
+set size and remains independent of the number of denoising steps.
+
+
+
+
+
+                                                23

@@ -1,0 +1,1934 @@
+             ActQuant: Sub-4-bit Action-Guided Backbone
+          Weight-Only Quantization for Vision-Language-Action
+                             Models
+
+
+
+                 Arash Akbari1* Arman Akbari1 Masih Eskandar1 Qitao Tan2 Yixiao Chen1,4 Jingwu Luo1
+                    Bertha Pangaribuan1 Liyun Zhang1 Gaowen Liu3 Xue Lin1 Jennifer Dy1 Geng Yuan2
+                                                     Stratis Ioannidis1 Yanzhi Wang1
+
+                                  1Northeastern University   2University of Georgia   3Cisco Systems  4EmbodyX2026
+                                              Project page: https://actquant.github.io
+
+                                               AbstractNov
+5                      Vision-Language-Action (VLA) models exhibit remarkable action generation for
+                        embodied intelligence, but their heavy compute makes deployment on edge plat-
+                          forms impractical. Aggressive, sub-4-bit weight quantization is the natural solution,
+                             yet existing post-training quantization (PTQ) methods suffer severe performance
+                            degradation in this regime. To address this, we introduce ActQuant, an action-
+                          guided mixed-precision PTQ framework for backbone weight-only quantization:
+                                          it quantizes the weights of the vision encoder and the language backbone, while[cs.CV]
+                              the multimodal projector and the action head are kept at higher precision, so every
+                             bits-per-weight figure we report is a backbone budget and the full-policy average
+                                   is higher. ActQuant operates in two stages: (1) an inter-tensor bit allocator that
+                             assigns each weight matrix a single bit-width based on how much it contributes to
+                             predicting the agent’s actions; (2) an intra-tensor scale optimizer tunes per-block
+                             quantization scales using action-aware curvature, so that dynamic range is concen-
+                                trated on the weights most influential for control. To deliver the on-device benefits
+                            of our aggressive quantization, we further introduce OmniModel.cpp, an agen-
+                                   tic conversion pipeline that ports architectures into a native C/C++ runtime with
+                                 efficient low-bit kernels. We evaluate ActQuant in simulation and on real-world
+                   UR3 hardware, both single-arm and bimanual, with all models deployed through
+                         OmniModel.cpp. On LIBERO it retains 95.0% (OpenVLA-OFT) and 94.8% (π0.5)
+                                  at 3.0 bits-per-weight; at 2.5 bpw on OpenVLA-OFT it reaches 90.1% while QVLA
+                            scores 0.0%, compressing the backbone from 14.3 GB to 2.7 GB (5.3×), and at
+                            2.0 bpw on π0.5 it reaches 48.0% where all evaluated baselines score 0.0%. On
+                             the UR3 arm it matches the fp16 success rate at 2.5× less memory, and on thearXiv:2605.24011v4                          bimanual platform it preserves long-horizon dual-arm skills that AWQ loses at the
+                       same budget.
+
+
+              1  Introduction
+
+                   Vision-Language-Action (VLA) models [44] have become the dominant approach to generalist robotic
+                   manipulation, mapping visual observations and language directly into low-level motor commands.
+                   Their effectiveness is tightly coupled to the scale of both the language backbone and the vision
+                    encoder. OpenVLA [16] and follow-ups [15, 18], pioneered discrete action generation by encoding
+                     action tokens directly into the LLaMA2 vocabulary[33]. A second line, the π family models [1, 14],
+                     instead attaches a flow-matching action head for continuous action generation. As VLA models scale
+
+                          *Corresponding author: akbari.ara@northeastern.edu
+
+
+                        40th Conference on Neural Information Processing Systems (NeurIPS 2026).
+
+                                                            (b) ActQuant vs VLA Quantization Methods
+
+
+
+
+
+    (a)     Success Rate Comparison                         (c) OpenVLA-OFT Memory footprint
+
+Figure 1: (a) Average success rate on LIBERO (π0.5) as the backbone bit-width drops from 4.0 to 2.0
+bpw. (b) Comparison of ActQuant with other VLA quantization methods. (c) Backbone memory
+usage across average bit-widths, with compression ratio against the baseline and success rate (SR).
+
+
+
+
+toward general-purpose robotic foundation models, edge deployment on the robot itself becomes load-
+bearing: OpenVLA-OFT alone is built on a 7B LLM plus a vision encoder, occupying ∼14 GB of
+weight memory in fp16, while on-board accelerators such as the NVIDIA Jetson Orin family expose
+only 8–16,GB of unified memory shared across perception and control. Aggressive quantization is
+therefore the natural lever for closing the gap between model size and memory.
+
+The sub-4-bit regime exposes an inversion of a familiar pattern in machine learning systems: algorith-
+mic advances, such as quantization and pruning, usually outpace system support, with deployment
+efficiency lagging behind model innovation [9, 20, 25]. Intriguingly, mainstream on-device runtimes
+built on the GGML tensor library [10](e.g., llama.cpp [11]) already ship block-quantization kernels
+that make 2–4-bit inference practical for LLMs, potentially transferable to VLA models. However,
+algorithmic methods struggle to preserve model quality once pushed below the 4-bit threshold. The
+gap is particularly pronounced for VLA models, where even small quantization errors can cascade
+through actions and existing methods degrade sharply below 3 bpw, losing the task entirely at 2.0 bpw
+(Figure 1(a)), leaving a significant portion of the efficiency potential offered by modern inference
+systems underutilized in practice.
+
+Existing post-training quantization (PTQ) methods are mainly dedicated to LLMs [9, 20, 17, 34]
+and do not transfer cleanly to VLA models. VLA performance depends on the quantized backbone
+preserving features that a downstream action head can decode into control signals. Meanwhile,
+layer-wise sensitivity-based quantization methods [9, 20] optimize a proxy only loosely connected
+to action prediction. LLM-derived quantization methods calibrate weight importance against the
+language-modeling signal alone. However, many VLA models are trained with a second supervisory
+pathway at the action head, and quantization quality depends on errors along both pathways rather
+than on the language signal in isolation [16, 15, 18]. Critically, quantization error does not vanish at a
+single output; it compounds over the closed-loop rollout, pushing the robot into states the calibration
+set never covered. These properties raise a question that current existing quantization methods do not
+resolve: how can we quantize VLA backbones below four bits while preserving task success rate?
+
+Mixed-precision quantization [26, 5, 3, 13] seems to be a promising solution to extreme low-bit
+accuracy loss, but existing recipes sit at the wrong granularity for hardware-friendly VLA deployment.
+Both codebook-based schemes [7, 34] and channel-wise quantization methods [39, 5] yield irregular
+memory access patterns that are hardware-unfriendly for standard low-bit GPU kernels [41] (further
+discussed in Section 2). On the other hand, layer-wise allocation [6, 2] keeps a single bit-width
+across each layer and stays hardware-friendly, but is too coarse to track the sensitivity variations that
+dominate below four bits. This leaves a per-tensor middle ground unexplored, where bit-widths vary
+across matrices to match action-relevance but stay uniform within each matrix so one dense integer
+kernel suffices for dequantization, all while preserving accuracy in the sub-4-bit regime.
+
+
+                                       2
+
+We propose ActQuant, an action-guided hardware-friendly quantization framework that allocates
+precision at two complementary granularities, both keyed to how much each weight contributes to
+predicting the VLA model’s actions. Our method has two key steps: (1) Inter-Tensor Bit Allocation,
+which assigns each weight matrix its own bit-width based on how much it contributes to action
+prediction, giving more bits to action-critical matrices and fewer bits to redundant ones; and (2)
+Intra-Tensor Scale Optimization, where every block within a matrix keeps the bit-width assigned
+in step (1), but its scale is re-optimized using an action-aware importance signal. ActQuant keeps a
+single bit-width within each weight matrix, letting every matmul dispatch to one dense integer kernel.
+
+While ActQuant is a hardware-friendly quantization, without efficient low-bit kernels at inference time
+it cannot translate into practical edge deployment. We therefore further introduce OmniModel.cpp,
+an agentic pipeline that converts diverse VLA models into a native C/C++ inference build with no
+PyTorch dependency, so ActQuant-quantized models run directly and efficiently on the robot. Our
+contributions are as follows:
+
+        • We introduce ActQuant, an action-guided mixed-precision PTQ framework with two stages.
+         Inter-Tensor Bit Allocation assigns each weight matrix its own bit-width based on how much
+          that matrix contributes to action generation, and Intra-Tensor Scale Optimization refines the
+         per-block scales within each matrix using an action-aware importance signal.
+
+        • We further introduce OmniModel.cpp, an agentic pipeline that delivers the on-device benefits
+         of ActQuant by automatically converting a PyTorch VLA model into an equivalent native
+       C/C++ inference implementation built on GGML’s existing low-bit kernels. We integrate
+       ActQuant directly into OmniModel.cpp, achieving up to 1.5× lower per-token latency.
+
+        • Extensive experiments on LIBERO and on single-arm and bimanual UR3 platforms show
+          that ActQuant compresses OpenVLA-OFT by 5.3× at 90.1% closed-loop success at 2.5
+         bits-per-weight, where QVLA scores 0.0%, and that on π0.5 it is the only evaluated method
+            still functional at 2.0 bits-per-weight (Figure 1(b)). On the UR3 arm, we further deploy π0.5
+          at 2.5× less memory while retaining the success rate.
+
+
+2  Related Work
+
+
+Vision-Language-Action Models.  Vision-Language-Action (VLA) models map perception and
+language instructions into low-level motor commands through a single foundation-scale backbone.
+RT-2 [45] and OpenVLA [16] introduced the transformer-based VLA paradigm by discretizing the
+continuous action space and casting control as next-token prediction over a vision-language backbone.
+Building on this template, subsequent models such as OpenVLA-OFT [15] and CogACT [18] attach
+continuous action heads on top of the OpenVLA family to generate continuous control signals directly.
+A second line of work targets end-to-end continuous action generation by replacing the discrete
+action head with a flow-matching action expert; π0 [1] and π0.5 [14] are the representative members.
+Although these models have produced a substantial leap in generalist action generation, they carry
+immense computational footprint [38, 40]. Consequently, as VLA backbones continue to scale,
+extreme quantization has become a necessity for edge deployment on robotic platforms.
+
+
+Post-Training Quantization.  Quantization for VLA models is an emerging area with a small set of
+representative methods. BitVLA [35] trains a native 1-bit VLA from scratch with a ternary-weight
+backbone and a distillation-aware quantized vision encoder, while QAIL [31] applies quantization-
+aware training to an imitation-learning policy at uniform 4-bit weights and activations. Both rely on
+a full training pipeline and are therefore not training-free post-hoc methods. QuantVLA [43] is a
+training-free framework that targets weight-activation quantization (4-bit weights, 8-bit activations)
+for VLA models with a DiT-style action head, using attention-temperature matching and output-head
+balancing to recover scales after quantization. QVLA [39] allocates bit-widths at channel (per-row)
+granularity using a Taylor proxy of action-space sensitivity, which is too coarse to recover accuracy
+below four bits and is hardware-unfriendly [41]. None of these methods explores the extreme
+weight-only sub-4-bit regime that has been thoroughly studied for pure LLMs (e.g., SliM-LLM [13],
+QTIP [34], and AQLM [7]). Our work fills exactly this gap with a hardware-friendly, mixed-precision
+aggressive weight quantization recipe for VLA models, as summarized in Figure 1(b).
+
+
+                                       3
+
+3  Preliminaries
+
+Vision-Language-Action models. VLA models typically decompose into four modules: a vision
+encoder Ev, a projector P into the language embedding space, a transformer-based language backbone
+G, and an action head H that produces the deployed control signal. Since Ev and G hold the majority of
+the parameter mass while P and H are compact yet highly sensitive to perturbation [39], we quantize
+only the weights of Ev and G and keep P and H in full precision. Both Ev and G are generally
+stacks of L transformer blocks indexed by ℓ= 1, . . . , L, each containing attention projections
+{W Q(ℓ) , WK(ℓ) , WV(ℓ) , WO(ℓ) } and an MLP block with matrices {W up(ℓ) , Wdown,(ℓ) Wgate}.(ℓ)   For brevity, we
+collect the module indices in J = {Q, K, V, O, up, down, gate}, denote any of these matrices as
+W j(ℓ) with j ∈J , and treat each W j(ℓ) as an independent quantization candidate.
+
+Weight quantization.  We adopt the block quantization format as exemplified by QLoRA [4], in
+which the elements of each weight matrix W j(ℓ) are organized into a block / super-block hierarchy.
+Every B consecutive elements form a block b with element index set Bb = {1, . . . , B}, its own
+scale sb ∈R, and its own zero point zb ∈R (the symmetric special case sets zb = 0); every S
+consecutive blocks then form a super-block S with its own scale SS and zero point ZS that compress
+the per-block (sb, zb) themselves. For an n-bit quantizer, every element in block b is encoded with
+the same n bits and dequantized as
+
+                   ˆwi = sb (qi −zb),   qi = arg min wi −sb (q −zb)  ,   i ∈Bb,             (1)
+                                     q∈Qn
+
+where Qn is a format-specific codebook of representable values which can be uniform or non-uniform.
+The per-block parameters (sb, zb) and the assignments {qi}i∈Bb ⊂Qn are jointly chosen to minimize
+a per-block reconstruction error. We denote the quantized counterpart of any weight matrix W j(ℓ) as
+ˆW j(ℓ) , with elements ˆwi defined in Eq. (1).
+
+Hilbert-Schmidt Independence Criterion (HSIC).  The Hilbert-Schmidt Independence Criterion
+(HSIC) [12] is a kernel-based measure of statistical dependence between two random variables that,
+unlike mutual information, is tractable to compute and requires no density estimation. Given K
+i.i.d. samples {(ak, bk)}Kk=1 drawn from (A, B) and kernel functions kA, kB, HSIC is estimated
+empirically as
+    \                   HSIC(A, B) = (K −1)−2 tr(KA C KB C) ,                        (2)
+where KA, KB ∈RK×K are kernel matrices with entries [KA]ij = kA(ai, aj) and [KB]ij =
+kB(bi, bj), and C = I −1K 11⊤is the centering matrix. We use the RBF kernel throughout, under
+ \which HSIC(A, B) →0 if and only if A ⊥B, making HSIC a faithful dependence measure. The
+population form, the universal-kernel guarantee, and prior uses of HSIC as an information-bottleneck
+surrogate are reviewed in Appendix A.
+
+Hessian-based sensitivity and Fisher approximation.  Let θ ∈RP collect all trainable parameters
+of the quantization-target modules Ev and G, with P = PLℓ=1 Pj∈J |W j(ℓ) |, and let L(θ) be the
+action loss averaged over a calibration distribution drawn from the deployed task. Fine-tuned VLA
+backbones operate near a local minimum of L, hence ∇θL ≈0, and a second-order Taylor expansion
+reduces the deployment objective to a Hessian-weighted reconstruction problem (full derivation in
+Appendix B),
+                                    ˆθ⋆= arg min (ˆθ −θ)⊤H (ˆθ −θ),                             (3)
+                                                               ˆθ
+where H = ∇2θL is the Hessian of the action loss and the diagonal entry Hii measures the curvature of
+L along θi.Computing H exactly requires second derivatives at backbone scale, which is prohibitively
+expensive, so we follow standard practice [27, 17] and approximate it by the empirical Fisher
+information matrix
+                                  1
+                       F(θ) =  X ∇θLd ∇θLd ⊤,                             (4)
+                                     |D|
+                                   d∈D
+which agrees with the Hessian at a local minimum under mild regularity conditions (Appendix B).
+Storing the full F ∈RP ×P is infeasible at this parameter scale, so in Section 4.2 we treat each
+
+
+                                       4
+
+Figure 2: Overview of ActQuant. Stage 1 (inter-tensor): an action-aware HSIC sensitivity score
+assigns each matrix a single bit-width under a budget. Stage 2 (intra-tensor): with the bit-width
+fixed, the per-block scales within each matrix are optimized, weighted by per-element sensitivities
+from an Action-Mixed Fisher that combines the action-head loss with an optional LM loss.
+
+
+weight matrix W j(ℓ) as an independent quantization target and use the diagonal approximation of F
+as a per-element importance score.
+
+
+4  Methodology
+
+
+Building on the formulation introduced in Section 3, we propose ActQuant, which decomposes
+weight quantization on the VLA backbone into two action-guided allocation problems, illustrated
+end-to-end in Figure 2. Both LLM-derived and VLA-specific quantization methods significantly hurt
+closed-loop action quality on modern VLA backbones in the sub-4-bit regime (Figure 1a). Therefore,
+recovering accuracy at this scale requires an action-guided, mixed-precision compression method
+that remains hardware-friendly. We propose two complementary, hardware-friendly procedures that
+together answer two questions: (Q1) how can we minimize quantization error on the tensors that
+contribute most to action generation while keeping precision uniform within each tensor? (Q2) while
+preserving that tensor-level uniformity, how do we stay fine-grained enough to retain task success
+rate in the sub-4-bit regime?
+
+Section 4.1 answers Q1 with a novel HSIC-based sensitivity score that allocates one bit-width per
+tensor according to how much it contributes to predicting the ground-truth action. Section 4.2 answers
+Q2 with a novel VLA-specific per-element sensitivity metric, the Action-Mixed Fisher (AMF), which
+is being used to further optimize the per-block scales and zero points rather than changing the bit
+assignment. Section 4.3 then describes how we deploy the resulting quantized models on edge
+hardware through OmniModel.cpp.
+
+
+4.1  Inter-Tensor Bit Allocation
+
+We need a per-tensor sensitivity score that is large for matrices whose output carries action-relevant
+information and small for matrices that can be quantized aggressively without hurting the action
+generation quality.
+
+Action-aware sensitivity.  Let X ∈RK×din collect the input hidden states of the backbone over
+                                                                               j  the corresponding output hidden statesthe calibration set D with K = |D| samples, Z(ℓ)j  ∈RK×d(ℓ)
+
+
+                                       5
+
+of W j(ℓ) , and Y ∈RK×da the ground-truth action labels. We define the sensitivity of W j(ℓ) as
+                            (ℓ)  \   \            S W j   = −λred HSIC X, Z(ℓ)j  + λact HSIC Z(ℓ)j   , Y    ,               (5)
+
+ \where HSIC is the empirical estimator from Eq. (2), and λred, λact ∈R+ are balancing hyperparam-
+eters. The second term, weighted by λact, is a task-relevance score: it grows when the layer’s output
+is statistically aligned with the ground-truth actions Y , marking the layer as critical for closed-loop
+control and therefore deserving of more bits. The first term, weighted by −λred, measures input re-
+dundancy: a large value indicates the layer’s output carries redundant or noisy information contained
+in X, so this layer can absorb more quantization error. We subtract this term so that two matrices
+with identical task relevance are differentiated by how much new information they actually inject into
+the residual stream. The coefficients λred and λact rebalance the two HSIC scales, which can differ
+by orders of magnitude depending on the calibration set and kernel bandwidth, and let us emphasize
+task relevance over input redundancy (or vice versa) without re-scaling the kernels themselves.
+
+Layer-balanced bit allocation.  Turning the sensitivities S(Wj(ℓ) ) into a bit-allocation requires
+pairing each tensor with the cost of quantizing it at a given precision. Following the classical
+quantization theory [23], the per-element squared error of each type t ∈T scales as η(t) = 2−2 b(t).
+Therefore, the predicted reconstruction error of W j(ℓ) at type t(ℓ)j   is S(Wj(ℓ) ) η(t(ℓ)j  ). Aggregating
+these errors linearly across the whole backbone would let the optimizer absorb a large error in a single
+sensitive tensor in exchange for many small savings elsewhere, exactly the failure mode that collapses
+the task success rate. We instead group the per-tensor error by transformer layer and minimize the
+sum of squared per-layer errors under an average bits-per-weight budget,
+
+                                                                                                         (ℓ)           L                         Pℓ,j b  t(ℓ)j   |W j   |                                                         (ℓ)
+     min X E2ℓ,   Eℓ= X S(Wj  ) η  t(ℓ)j     ,   s.t.                    (ℓ)     ≤¯b.   (6)
+       {t(ℓ)j  }ℓ, j ℓ=1               j∈J            Pℓ,j |W j   |
+The squared sum penalizes large per-layer errors disproportionately, forcing every linear layer to stay
+within a comparable error band rather than sacrificing one layer for two others. We revisit this choice
+in the ablation study in Section 5.2.
+
+Solver.  Eq. (6) is a discrete bit-allocation problem with one categorical choice per tensor and
+one global budget; standard greedy and Lagrangian-relaxation methods solve it with bounded
+suboptimality [8, 29]. We adopt a greedy procedure that starts every tensor at the cheapest type and,
+at each step, applies the upgrade that maximizes the gain-per-bit ratio (E2ℓ−˜E2ℓ)/∆bits, where ˜Eℓ
+is the layer error after the candidate upgrade and ∆bits the extra bits it costs. The loop stops once the
+budget is met.
+
+4.2  Intra-Tensor Scale Optimization
+
+With the per-tensor types {t(ℓ)j } from Section 4.1 fixed, we choose the per-block scales {sb} within
+each W j(ℓ) . As shown in Eq. (3), this objective is Hessian-weighted; we employ the empirical
+Fisher information matrix of Eq. (4) as a tractable approximation to the Hessian, and, assuming that
+cross-weight interactions are negligible, use its diagonal elements as a per-element importance score.
+ActQuant tailors this Fisher signal to reflect the deployed action loss.
+
+Action-Mixed Fisher (AMF).  Many architectures, such as OpenVLA-OFT, additionally expose a
+second pathway through a language-modeling head Wlm that outputs logits over a discrete action
+vocabulary V at the sequence positions reserved for action tokens. Let Iclsd  denote those action-token
+positions in calibration sample d and yd,p ∈V the ground-truth action token at position p, giving the
+cross-entropy loss,
+                              1
+                     Lclsd (θ) = −  X log softmax Wlm hd,p(θ) yd,p,                  (7)
+                                       |Iclsd  | p∈Iclsd
+where hd,p(θ) is the backbone hidden state at position p for sample d. We define the Action-Mixed
+Fisher loss as the convex combination
+            LAMFd   (θ) = α Lactd  (θ) + (1 −α) Lclsd (θ),   α ∈[0, 1].                 (8)
+
+
+                                       6
+
+This formulation makes AMF apply uniformly to both kinds of VLA models: for architectures with
+both pathways, such as OpenVLA-OFT, α ∈(0, 1) blends the action-head and categorical signals,
+while for architectures with only the action-head pathway, such as π0.5, we set α = 1 so the second
+term drops out and AMF reduces to the Action-Only Fisher. Applying the diagonal approximation to
+the corresponding AMF Fisher matrix yields the per-element scores
+
+                             1                             ∂LAMFd      2           X                                                                                  ,      i = 1, . . . , P,                     (9)              FAMFii   =
+                               |D|         ∂θi
+                              d∈D
+
+computed from one backward pass per calibration sample. The action-head signal anchors AMF
+to the deployed action quality, and mixing in the categorical signal, when available, additionally
+reflects the joint distribution over discrete action categories that the LM head exposes. Combining
+the two retains both views and additionally exposes a cross-pathway covariance term (Appendix C)
+that single-loss Fishers do not capture.
+
+Block-Level Scale Optimization.  Substituting H ≈diag(FAMF) in Eq. (3) decouples the joint
+quadratic into independent per-block problems. Our per-element weight sensitivity ωb,i multiplies
+the Action-Mixed-Fisher sensitivities by a local weight magnitude factor, so that quantization noise is
+penalized most heavily on elements that are simultaneously task-critical and large within their block.
+For block b with element index set Bb and original weights {wi}i∈Bb,
+
+          q          ωb,i = FAMFii                      σ2b + w2i ,     (s⋆b, q⋆b) =   arg min X ωb,i (wi −sb qi)2,     (10)
+                                                      sb∈R, qi∈Qn                                                                 i∈Bb
+where σ2b = |Bb|−1Pj∈Bb w2j is the mean squared weight in the block; we denote the inner sum by
+Φb(sb, qb). The objective Φb is non-convex in (sb, qb) but becomes tractable when one variable is
+fixed: with sb fixed, each codeword qi is chosen independently as the codebook entry closest to the
+rescaled weight wi/sb, and the importance weight ωb,i drops out because the minimization decouples
+across i; with {qi} fixed, Φb becomes a weighted least-squares problem in sb alone whose stationarity
+condition ∂Φb/∂sb = 0 admits a closed form. We therefore alternate the two steps,
+
+                       P                                                              i∈Bb ωb,i wi q⋆i
+                  q⋆i = arg min wi/sb −q  ,     s⋆b =                            ,               (11)
+                      q∈Qn           P                                                              i∈Bb ωb,i (q⋆i )2
+
+which is the constrained analogue of Lloyd-Max scalar quantization specialized to a fixed codebook
+Qn and a learnable scale; the iterates monotonically decrease Φb and converge to a local minimum in
+a few rounds.
+
+4.3  Deployment with OmniModel.cpp
+
+Aggressive quantization only translates into edge-deployment gains when the quantized model can be
+executed by efficient low-bit kernels. The GGML tensor library [10] together with llama.cpp [11]
+already ships hand-written low-bit kernels that make sub-4-bit inference practical, but their support is
+limited to a narrow set of decoder-only LLMs. To bridge this gap, we introduce OmniModel.cpp,
+an agentic pipeline that automatically rewrites a PyTorch VLA model as a native C/C++ inference
+program expressed in the GGML computation graph. We pair OmniModel.cpp with ActQuant so
+that quantized VLA architectures can be deployed and run efficiently on edge hardware. Because the
+converted model now lives inside this graph, its matrix multiplies dispatch directly to GGML’s existing
+low-bit kernels, and ActQuant’s per-tensor bit-widths and per-block scales translate immediately
+into reduced memory footprint and latency. We describe the pipeline’s planner, agent layers, and
+verification loop in detail in Appendix D.
+
+5  Experiments
+
+5.1  Experimental Setup
+
+We use the widely adopted LIBERO benchmark [21], which provides four object-manipulation
+suites, and two real-world Universal Robots UR3 platforms: a single 6-DoF arm equipped with
+a wrist-mounted RGB camera and a third-person Intel RealSense D435i camera (Figure 3), and a
+
+
+                                       7
+
+Table 1: Comparison of quantization methods on VLA models. RTN, AWQ, and GPTQ use uniform
+integer precision, while QVLA and Ours support mixed-precision (avg. bpw).
+
+                              Vision+LLM             Success Rate (%)              VLA  Mem.
+          Model      Method                        BPW                                 BPW   (GB)
+                                                       Spatial  Object  Goal  Long   Avg.   ∆
+
+                          Baseline         16.0         97.6     98.4    96.8    95.1    96.9    0.00     16.0    14.3
+
+                                             4.0         94.6     98.6    96.8    94.4    96.1   −0.8     4.3      4.1
+               AWQ             3.0         86.4     98.0    90.2    91.4    91.5   −5.4     3.4      3.2
+                                             2.0          0.0       0.0      0.0     0.0     0.0   −96.9     2.7      2.4
+
+                                             4.0         90.8     98.8    96.4    92.6    94.6   −2.3     4.3      4.1
+                 GPTQ            3.0         82.4     98.0    88.8    87.2    89.0   −7.9     3.4      3.2
+                                             2.0          0.0       0.0      0.0     0.0     0.0   −96.9     2.7      2.4
+
+                                             4.0         96.0     98.7    97.4    95.2    96.8   −0.1     4.8      4.5
+         OpenVLA-                                             3.5         82.9     97.2    91.4    93.6    91.3   −5.6     4.3      4.1
+          OFT    QVLA            3.0         40.8     56.8    20.2    31.8    37.4   −59.5     3.9      3.7
+                                             2.5          0.0       0.2      0.0     0.0     0.0   −96.9     3.4      3.1
+
+                                             4.0         96.0     98.2    97.2    95.0    96.6   −0.3     4.4      4.2
+                                             3.5         95.8     98.4    96.0    95.6    96.5   −0.4     3.8      3.4
+                     ActQuant
+                                             3.0         92.8     97.4    94.0    95.6    95.0   −1.9     3.5      3.2
+                                             2.5         86.4     98.2    84.8    91.0    90.1   −6.8     3.0      2.7
+
+                          Baseline         16.0         98.4     98.4    97.6    93.6    97.0    0.00     16.0     6.7
+
+                                             4.0         96.6     98.0    96.8    93.0    96.1   −0.9     5.6      2.4
+               AWQ             3.0         93.4     97.0    91.4    90.2    93.0   −4.0     5.0      2.1
+                                             2.0          0.0       0.0      0.0     0.0     0.0   −97.0     4.1      1.7
+
+                                             4.0         97.2     96.8    97.0    91.8    95.7   −1.3     5.6      2.4
+                 GPTQ            3.0         92.2     95.4    88.6    89.0    91.3   −5.7     5.0      2.1
+                                             2.0          0.0       0.0      0.0     0.0     0.0   −97.0     4.1      1.7
+
+                                             4.0         98.0     97.2    96.4    91.8    95.8   −1.2     6.3      2.7
+         π0.5                           3.5         97.8     96.2    91.4    92.6    94.5   −2.5     6.0      2.5
+                QVLA            3.0         97.4     97.8    87.8    86.8    92.5   −4.5     5.6      2.4
+                                             2.5         93.0     97.6    71.0    55.0    79.2   −17.8     5.3      2.2
+                                             2.0          0.0       0.0      0.0     0.0     0.0   −97.0     4.7      2.0
+
+                                             4.0         98.4     99.4    96.8    91.8    96.6   −0.4     6.2      2.7
+                                             3.5         99.0     99.6    94.0    92.4    96.3   −0.7     5.8      2.5
+                     ActQuant        3.0         98.2     98.8    95.0    87.2    94.8   −2.2     5.6      2.4
+                                             2.5         96.6     98.4    74.0    73.6    85.7   −11.3     5.2      2.2
+                                             2.0         61.2     80.0    25.0    25.0    48.0   −49.0     4.8      2.0
+
+
+
+bimanual UR3 platform used for long-horizon dual-arm manipulation. We evaluate two state-of-the-
+art VLA policies with distinct action-prediction architectures, OpenVLA-OFT [15] and π0.5[14], and
+compare ActQuant against three weight-only PTQ baselines, AWQ[20], GPTQ [9], and the only VLA
+mixed-precision weight quantization method, QVLA [39]. All methods share the same calibration
+set of only 60 episodes drawn from the LIBERO fine-tuning split (Appendix E). We sweep average
+backbone bits-per-weight in {4.0, 3.5, 3.0, 2.5} for OpenVLA-OFT and additionally 2.0,bpw for
+π0.5, with the vision encoder and the language backbone jointly held at the same target bit-width.
+Models quantized with ActQuant are fully integrated with OmniModel.cpp (Appendix D); hardware
+and runtime details are in Appendix K.
+
+
+5.2  Experimental Results
+
+Simulation Results.   Table 1 reports closed-  Table 2: OpenVLA per-token latency (ms): PyTorch
+loop success rate on LIBERO across the  vs three OmniModel.cpp builds across three plat-
+bit-width sweep. On OpenVLA-OFT, Ac-  forms. PyTorch lacks a CPU/GPU split (N/A).
+tQuant retains 95.0% at 3.0 bpw and 90.1%                                   Latency (ms)
+                                                       Impl.        Mode
+at 2.5 bpw, against an fp16 ceiling of 96.9%.                       A6000    M4 Pro   AGX Thor
+AWQ and GPTQ remain functional at 3.0 bpw             GPU    233 ± 1    1319 ± 49    598.5 ± 2
+(91.5% and 89.0%, both below ActQuant) but   PyTorch        50/50    N/A       N/A        N/A
+score 0.0% on every suite at 2.0 bpw, while             GPU    260 ± 2    1269 ± 57     668 ± 4
+                                                           ours F16
+QVLA drops to 37.4% already at 3.0 bpw and                   50/50   1447 ± 7   3511 ± 1822   2602 ± 29
+to 0.0% at 2.5 bpw, the budget at which it             GPU      189      1052 ± 4     529 ± 7                                                           ours Q8_0
+is the only baseline we evaluate against Ac-                  50/50    961 ± 1    1840 ± 417   2455 ± 37
+tQuant. On π0.5, ActQuant achieves 94.8%   Ours Q4_K_M  GPU   153 ± 1    999 ± 5     465 ± 2
+at 3.0 bpw and 85.7% at 2.5 bpw against                   50/50  803 ± 35   1782 ± 34   1539 ± 38
+QVLA’s 79.2%, and at 2.0 bpw it is the only
+evaluated method that still completes tasks (48.0%), where AWQ, GPTQ, and QVLA all score 0.0%.
+
+
+                                       8
+
+              Third-person view
+
+
+
+
+            Wrist-mounted
+              camera
+
+
+
+
+
+                  Parallel-jaw
+                   gripper
+
+                                                         Pick pink cylinder     Pick white cup   Remove nested cups  Single-finger push
+        (a) Single-arm Robot Setup                           (b) Single-arm Task Examples
+
+
+
+                                    Right arm
+
+
+                          Wrist-mounted
+                            camera
+
+
+
+
+
+     Left arm
+
+    (c) Bimanual Robot Setup                              (d) Bimanual Task Examples
+Figure 3: Physical robot setup and real-world task demonstrations. The system consists of a UR3
+robot arm and a bimanual UR3 setup.
+
+
+At its lowest bit-width on OpenVLA-OFT, ActQuant compresses the model from 14.3 GB to 2.7 GB,
+a 5.3× reduction.
+
+Real-World Robot Deployment.  To verify that simulation gains transfer to physical hardware,
+we evaluate ActQuant on the UR3 arm described in Section 5.1. Across four manipulation tasks
+(Table 3), our π0.5 deployment at 3.0 bpw retains 75.0% average success rate against the 77.5% fp16
+baseline, while compressing the model from 6.7 GB to 2.7 GB (2.5×). The success-vs-memory gains
+we observe in simulation therefore carry over to a real robot.
+
+Long-Horizon Bimanual Manipulation.  Single-arm pick-and-place exercises only a narrow slice
+of the behaviors a deployed policy must retain, so we additionally evaluate on a bimanual UR3
+platform over three tasks, at 20 trials per task (Table 4). In place screwdriver, the policy picks up
+a large black screwdriver and places it on a target space. In disassemble screwdriver, it picks the
+orange screwdriver from the table, removes its tip with the second arm, places the tip inside a black
+box, and then picks up the screwdriver body and returns it. In screw hand-off, it picks a screw on
+the left, hands it from the left arm to the second arm and then to the right arm, and places it in the
+screw box. The latter two are long-horizon dual-arm manipulations of a kind that current simulation
+benchmarks do not fully cover. Averaged over the three tasks, ActQuant reaches 53.3% at 3.0 bpw
+and 50.0% at 2.5 bpw, against 41.7% for AWQ at 3.0 bpw and 58.3% for the fp16 baseline. The gap
+is widest exactly where quantization bites hardest: on the two long-horizon dual-arm tasks, ActQuant
+at 3.0 bpw matches the fp16 policy on disassemble screwdriver (7/20) and reaches 8/20 on screw
+hand-off, whereas AWQ falls to 5/20 on both; even on the comparatively easy place screwdriver,
+AWQ drops to 15/20 while ActQuant holds 17/20 against fp16’s 18/20. ActQuant outperforms
+AWQ on every task at the matched 3.0 bpw budget, and at 2.5 bpw it still meets or exceeds AWQ’s
+3.0 bpw counts on all three. The long-horizon dual-arm skills that a standard PTQ baseline loses
+below four bits are therefore preserved under action-guided allocation.
+
+Inference Speedup.   Table 2 reports per-token inference latency for OpenVLA across three
+hardware platforms, an NVIDIA RTX A6000 workstation, an Apple MacBook Pro M4 Pro, and
+an NVIDIA AGX Thor edge box. The Q4_K_M build produced by OmniModel.cpp consistently
+achieves the lowest latency, with up to 1.5× speedup over the PyTorch reference on the RTX A6000
+(233→153 ms), 1.3× on the M4 Pro (1319→999 ms), and 1.3× on the AGX Thor (598→465 ms).
+Unlike PyTorch, the C/C++ build can also fall back to a 50/50 CPU/GPU split when on-board VRAM
+is the limiting resource, making the same quantized model deployable on edge boxes that cannot fit
+the fp16 backbone in GPU memory.
+
+
+
+                                       9
+
+Table 3: Real-world success-rate and memory comparison on a 6-DoF Universal Robots UR3 arm.
+
+              Vision+LLM                             Real-world Task                            Average  Mem.
+    Method
+            BPW                                                           SR     (GB)                                Pick pink cylinder   Pick white cup  Remove nested cups   Single-finger push
+
+     π0.5             16.0            18/20            14/20             16/20               14/20        77.5%     6.7
+    ActQuant        3.0             14/20            14/20             16/20               16/20        75.0%     2.7
+
+Table 4: Real-world evaluation on the bimanual UR3 platform; the last two tasks are long-horizon
+dual-arm manipulations. Each task is reported as successful trials out of 20.
+
+           Vision+LLM                       Real-world Task                      Average
+ Method
+          BPW                                                 SR
+                              Place screwdriver   Disassemble screwdriver   Screw hand-off
+
+ π0.5             16.0            18/20                  7/20                10/20       58.3%
+ AWQ             3.0             15/20                  5/20                 5/20        41.7%
+ ActQuant        3.0             17/20                  7/20                 8/20       53.3%
+ ActQuant        2.5             17/20                  6/20                 7/20        50.0%
+
+   Table 5: Ablation study of proposed components on OpenVLA-OFT evaluated on LIBERO.
+
+                            Vision+LLM               Success Rate (%)
+   Method                                             ∆   Mem (GB)
+                      BPW       Spatial  Object  Goal  Long  Average
+
+   OpenVLA-OFT
+
+   fp16 (baseline)                      16.0        97.6     98.4    96.8    95.1     96.9      0.00       14.3
+  RTN block quantization               2.6          0.0      17.8     0.0     0.0       4.5    −92.4       2.7
+    + magnitude-weighted scale         2.6         69.4     89.6    19.0    52.6     57.7    −39.2       2.7
+      + Action-Only Fisher             2.6         87.6     98.4    77.2    90.4     88.4    −8.5       2.7
+        + Action-Mixed Fisher         2.6         88.8     98.0    81.2    91.4     89.9    −7.0       2.7
+          + HSIC bit allocation        2.7         92.0     98.4    85.8    92.2     92.1    −4.8       2.7
+
+
+
+Ablation Analysis.  Table 5 isolates each ActQuant component on top of an RTN block-quantization
+baseline at ∼2.6 average bits-per-weight on OpenVLA-OFT. RTN alone collapses to 4.5%, near
+random. Switching the per-block scale objective from unweighted MSE to a magnitude-weighted
+MSE recovers the bulk of the gap (57.7%), confirming that scale choice rather than codebook design
+dominates below four bits. Replacing weight magnitude with the Action-Only Fisher signal raises
+success rate to 88.4%, a 30.7% gain attributable to action-aware sensitivities, and adding the LM-
+head pathway to form the full Action-Mixed Fisher (Eq. (9)) lifts it further to 89.9%. Layering the
+HSIC-based inter-tensor bit allocation on top closes the remaining gap to 92.1%, only 4.8 points
+below the fp16 reference. The two proposed components contribute independently and compose
+additively.
+
+6  Conclusion
+
+We presented ActQuant, an action-guided mixed-precision PTQ framework that pushes VLA models
+below four bits with an HSIC-based inter-tensor bit allocator that scores each weight matrix by its
+action relevance and an intra-tensor scale optimizer weighted by an Action-Mixed Fisher signal that
+focuses dynamic range on weights most influential for control, paired with OmniModel.cpp, an
+agentic pipeline that runs the quantized models in a native C/C++ runtime with efficient low-bit
+kernels. On LIBERO, ActQuant retains 95.0% on OpenVLA-OFT and 94.8% on π0.5 at 3.0 bpw; at
+2.5 bpw it compresses OpenVLA-OFT by 5.3× at 90.1% closed-loop success where QVLA scores
+0.0%, and on π0.5 it is the only evaluated method still functional at 2.0 bpw. On a 6-DoF UR3 arm it
+compresses π0.5 by 2.5× with almost no drop in success rate, and on a bimanual platform it preserves
+long-horizon dual-arm skills that AWQ loses at the same budget.
+
+Acknowledgements
+
+The authors gratefully acknowledge support from the National Science Foundation through grant
+2414652, and from EmbodyX for both financial support and providing the computational resources
+used in this work.
+
+
+                                       10
+
+References
+
+ [1] Kevin Black, Noah Brown, Danny Driess, Adnan Esmail, Michael Equi, Chelsea Finn, Niccolo
+     Fusai, Lachy Groom, Karol Hausman, Brian Ichter, et al. π0: A vision-language-action flow
+    model for general robot control. arXiv preprint arXiv:2410.24164, 2024.
+
+ [2] Weihan Chen, Peisong Wang, and Jian Cheng.  Towards mixed-precision quantization of
+     neural networks via constrained optimization. In Proceedings of the IEEE/CVF International
+     Conference on Computer Vision, pages 5350–5359, 2021.
+
+ [3] Zihan Chen, Bike Xie, Jundong Li, and Cong Shen. Channel-wise mixed-precision quantization
+      for large language models. arXiv preprint arXiv:2410.13056, 2024.
+
+ [4] Tim Dettmers, Artidoro Pagnoni, Ari Holtzman, and Luke Zettlemoyer.  Qlora: Efficient
+     finetuning of quantized llms. Advances in neural information processing systems, 36:10088–
+     10115, 2023.
+
+ [5] Tim Dettmers, Ruslan Svirschevski, Vage Egiazarian, Denis Kuznedelev, Elias Frantar, Saleh
+     Ashkboos, Alexander Borzunov, Torsten Hoefler, and Dan Alistarh. Spqr: A sparse-quantized
+     representation for near-lossless llm weight compression. arXiv preprint arXiv:2306.03078,
+     2023.
+
+ [6] Zhen Dong, Zhewei Yao, Daiyaan Arfeen, Amir Gholami, Michael W Mahoney, and Kurt
+     Keutzer. Hawq-v2: Hessian aware trace-weighted quantization of neural networks. Advances in
+     neural information processing systems, 33:18518–18529, 2020.
+
+ [7] Vage Egiazarian, Andrei Panferov, Denis Kuznedelev, Elias Frantar, Artem Babenko, and Dan
+     Alistarh. Extreme compression of large language models via additive quantization. arXiv
+     preprint arXiv:2401.06118, 2024.
+
+ [8] Hugh Everett III. Generalized Lagrange multiplier method for solving problems of optimum
+     allocation of resources. Operations Research, 11(3):399–417, 1963.
+
+ [9] Elias Frantar, Saleh Ashkboos, Torsten Hoefler, and Dan Alistarh. Gptq: Accurate post-training
+     quantization for generative pre-trained transformers. arXiv preprint arXiv:2210.17323, 2022.
+
+[10] Georgi Gerganov. GGML: Tensor library for machine learning. https://github.com/
+    ggml-org/ggml, 2023. Accessed 2026-05-01.
+
+[11] Georgi Gerganov and llama.cpp contributors. llama.cpp: LLM inference in c/C++. https:
+    //github.com/ggerganov/llama.cpp, 2023. Accessed 2026-05-01.
+
+[12] Arthur Gretton, Olivier Bousquet, Alex Smola, and Bernhard Schölkopf. Measuring statistical
+     dependence with Hilbert-Schmidt norms. In International Conference on Algorithmic Learning
+    Theory (ALT), pages 63–77. Springer, 2005.
+
+[13] Wei Huang, Haotong Qin, Yangdong Liu, Yawei Li, Qinshuo Liu, Xianglong Liu, Luca Benini,
+     Michele Magno, Shiming Zhang, and Xiaojuan Qi. Slim-llm: Salience-driven mixed-precision
+     quantization for large language models. arXiv preprint arXiv:2405.14917, 2024.
+
+[14] Physical Intelligence, Kevin Black, Noah Brown, James Darpinian, Karan Dhabalia, Danny
+     Driess, Adnan Esmail, Michael Equi, Chelsea Finn, Niccolo Fusai, et al.  π0.5: a vision-
+     language-action model with open-world generalization.  arXiv preprint arXiv:2504.16054,
+     2025.
+
+[15] Moo Jin Kim, Chelsea Finn, and Percy Liang. Fine-tuning vision-language-action models:
+     Optimizing speed and success. arXiv preprint arXiv:2502.19645, 2025.
+
+[16] Moo Jin Kim, Karl Pertsch, Siddharth Karamcheti, Ted Xiao, Ashwin Balakrishna, Suraj Nair,
+     Rafael Rafailov, Ethan Foster, Grace Lam, Pannag Sanketi, et al. Openvla: An open-source
+     vision-language-action model. arXiv preprint arXiv:2406.09246, 2024.
+
+[17] Sehoon Kim, Coleman Hooper, Amir Gholami, Zhen Dong, Xiuyu Li, Sheng Shen, Michael W
+    Mahoney, and Kurt Keutzer. Squeezellm: Dense-and-sparse quantization.  arXiv preprint
+     arXiv:2306.07629, 2023.
+
+
+                                       11
+
+[18] Qixiu Li, Yaobo Liang, Zeyu Wang, Lin Luo, Xi Chen, Mozheng Liao, Fangyun Wei, Yu Deng,
+     Sicheng Xu, Yizhong Zhang, et al. Cogact: A foundational vision-language-action model for
+     synergizing cognition and action in robotic manipulation. arXiv preprint arXiv:2411.19650,
+     2024.
+
+[19] Yazhe Li, Roman Pogodin, Danica J Sutherland, and Arthur Gretton. Self-supervised learning
+     with kernel dependence maximization. Advances in Neural Information Processing Systems,
+     34:15543–15556, 2021.
+
+[20]  Ji Lin, Jiaming Tang, Haotian Tang, Shang Yang, Wei-Ming Chen, Wei-Chen Wang, Guangxuan
+     Xiao, Xingyu Dang, Chuang Gan, and Song Han. Awq: Activation-aware weight quantization
+      for on-device llm compression and acceleration. Proceedings of machine learning and systems,
+     6:87–100, 2024.
+
+[21] Bo Liu, Yifeng Zhu, Chongkai Gao, Yihao Feng, Qiang Liu, Yuke Zhu, and Peter Stone. Libero:
+    Benchmarking knowledge transfer for lifelong robot learning. Advances in Neural Information
+     Processing Systems, 36:44776–44791, 2023.
+
+[22] Xiao Liu, Spyridon Thermos, Pedro Sanchez, Alison Q O’Neil, and Sotirios A Tsaftaris. Hsic-
+     infogan: learning unsupervised disentangled representations by maximising approximated
+     mutual information. In MICCAI Workshop on Medical Applications with Disentanglements,
+     pages 15–21. Springer, 2022.
+
+[23] Stuart P. Lloyd. Least squares quantization in PCM. IEEE Transactions on Information Theory,
+     28(2):129–137, 1982.
+
+[24] Wan-Duo Kurt Ma, J. P. Lewis, and W. Bastiaan Kleijn. The HSIC bottleneck: Deep learning
+     without back-propagation. In Proceedings of the AAAI Conference on Artificial Intelligence,
+    volume 34, pages 5085–5092, 2020.
+
+[25] Xiaolong Ma, Sheng Lin, Shaokai Ye, Zhezhi He, Linfeng Zhang, Geng Yuan, Sia Huat Tan,
+    Zhengang Li, Deliang Fan, Xuehai Qian, et al. Non-structured dnn weight pruning—is it
+     beneficial in any platform?  IEEE transactions on neural networks and learning systems,
+     33(9):4930–4944, 2021.
+
+[26] Yuexiao Ma, Taisong Jin, Xiawu Zheng, Yan Wang, Huixia Li, Yongjian Wu, Guannan Jiang,
+    Wei Zhang, and Rongrong Ji. Ompq: Orthogonal mixed precision quantization. In Proceedings
+      of the AAAI conference on artificial intelligence, volume 37, pages 9029–9037, 2023.
+
+[27] James Martens. New insights and perspectives on the natural gradient method. Journal of
+    Machine Learning Research, 21(146):1–76, 2020.
+
+[28] Lukas Miklautz, Chengzhi Shi, Andrii Shkabrii, Theodoros Thirimachos Davarakis, Prudence
+    Lam, Claudia Plant, Jennifer Dy, and Stratis Ioannidis. H-splid: Hsic-based saliency preserving
+      latent information decomposition. arXiv preprint arXiv:2510.20627, 2025.
+
+[29] George L. Nemhauser, Laurence A. Wolsey, and Marshall L. Fisher. An analysis of approxima-
+      tions for maximizing submodular set functions (I). Mathematical Programming, 14(1):265–294,
+     1978.
+
+[30] Maxime Oquab, Timothée Darcet, Théo Moutakanni, Huy Vo, Marc Szafraniec, Vasil Khalidov,
+      Pierre Fernandez, Daniel Haziza, Francisco Massa, Alaaeldin El-Nouby, et al. DINOv2: Learn-
+     ing robust visual features without supervision. Transactions on Machine Learning Research
+    (TMLR), 2024.
+
+[31] Seongmin Park, Hyungmin Kim, Sangwoo Kim, Wonseok Jeong, Juyoung Park, and Jungwook
+     Choi. Quantization-aware imitation-learning for resource-efficient robotic control, 2024.
+
+[32] Adam Paszke, Sam Gross, Francisco Massa, Adam Lerer, James Bradbury, Gregory Chanan,
+     Trevor Killeen, Zeming Lin, Natalia Gimelshein, Luca Antiga, et al. PyTorch: An imperative
+      style, high-performance deep learning library. In Advances in Neural Information Processing
+     Systems (NeurIPS), 2019.
+
+
+                                       12
+
+[33] Hugo Touvron, Louis Martin, Kevin Stone, Peter Albert, Amjad Almahairi, Yasmine Babaei,
+     Nikolay Bashlykov, Soumya Batra, Prajjwal Bhargava, Shruti Bhosale, et al. Llama 2: Open
+     foundation and fine-tuned chat models. arXiv preprint arXiv:2307.09288, 2023.
+
+[34] Albert Tseng, Qingyao Sun, David Hou, and Christopher De. Qtip: Quantization with trellises
+    and incoherence processing. Advances in Neural Information Processing Systems, 37:59597–
+     59620, 2024.
+
+[35] Hongyu Wang, Chuyan Xiong, Ruiping Wang, and Xilin Chen. Bitvla: 1-bit vision-language-
+     action models for robotics manipulation, 2026.
+
+[36] Zifeng Wang, Tong Jian, Aria Masoomi, Stratis Ioannidis, and Jennifer Dy. Revisiting hilbert-
+     schmidt information bottleneck for adversarial robustness. Advances in Neural Information
+     Processing Systems, 34:586–597, 2021.
+
+[37] Zifeng Wang, Zheng Zhan, Yifan Gong, Yucai Shao, Stratis Ioannidis, Yanzhi Wang, and
+     Jennifer Dy. Dualhsic: Hsic-bottleneck and alignment for continual learning. In International
+     Conference on Machine Learning, pages 36578–36592. PMLR, 2023.
+
+[38] Junjie Wen, Yichen Zhu, Jinming Li, Minjie Zhu, Kun Wu, Zhiyuan Xu, Ning Liu, Ran Cheng,
+    Chaomin Shen, Yaxin Peng, et al. TinyVLA: Towards fast, data-efficient vision-language-action
+    models for robotic manipulation. arXiv preprint arXiv:2409.12514, 2024.
+
+[39] Yuhao Xu, Yantai Yang, Zhenyang Fan, Yufan Liu, Yuming Li, Bing Li, and Zhipeng Zhang.
+     Qvla: Not all channels are equal in vision-language-action model’s quantization, 2026.
+
+[40] Yantai Yang, Yuhao Wang, Zichen Wen, Luo Zhongwei, Chang Zou, Zhipeng Zhang, Chuan
+    Wen, and Linfeng Zhang. Efficientvla: Training-free acceleration and compression for vision-
+     language-action models. Advances in Neural Information Processing Systems, 38:40891–40914,
+     2026.
+
+[41] Zhewei Yao, Zhen Dong, Zhangcheng Zheng, Amir Gholami, Jiali Yu, Eric Tan, Leyuan
+    Wang, Qijing Huang, Yida Wang, Michael Mahoney, et al. Hawq-v3: Dyadic neural network
+     quantization. In International Conference on Machine Learning, pages 11875–11886. PMLR,
+     2021.
+
+[42] Xiaohua Zhai, Basil Mustafa, Alexander Kolesnikov, and Lucas Beyer. Sigmoid loss for
+     language image pre-training. In Proceedings of the IEEE/CVF International Conference on
+    Computer Vision (ICCV), 2023.
+
+[43] Jingxuan Zhang, Yunta Hsieh, Zhongwei Wan, Haokun Lin, Xin Wang, Ziqi Wang, Yingtie Lei,
+     and Mi Zhang. Quantvla: Scale-calibrated post-training quantization for vision-language-action
+     models, 2026.
+
+[44] Yifan Zhong, Fengshuo Bai, Shaofei Cai, Xuchuan Huang, Zhang Chen, Xiaowei Zhang,
+     Yuanfei Wang, Shaoyang Guo, Tianrui Guan, Ka Nam Lui, et al. A survey on vision-language-
+     action models: An action tokenization perspective. arXiv preprint arXiv:2507.01925, 2025.
+
+[45] Brianna Zitkovich, Tianhe Yu, Sichun Xu, Peng Xu, Ted Xiao, Fei Xia, Jialin Wu, Paul
+     Wohlhart, Stefan Welker, Ayzaan Wahid, et al. Rt-2: Vision-language-action models transfer
+    web knowledge to robotic control. In Conference on Robot Learning, pages 2165–2183. PMLR,
+     2023.
+
+
+
+
+
+                                       13
+
+A  Hilbert-Schmidt Independence Criterion
+
+This appendix expands on the HSIC definition reviewed in the Background section. For two random
+variables A and B with associated kernel functions kA and kB on their respective domains, the
+population-level Hilbert-Schmidt Independence Criterion is
+               HSIC(A, B) = EA,B,A′,B′[kA(A, A′) kB(B, B′)]
+                 + EA,A′[kA(A, A′)] EB,B′[kB(B, B′)]
+               −2 EA,B[EA′[kA(A, A′)] EB′[kB(B, B′)]] ,               (12)
+where A′, B′ are independent copies of A, B, respectively. HSIC is the squared Hilbert-Schmidt
+norm of the cross-covariance operator between feature maps in the two reproducing kernel Hilbert
+spaces, and under universal kernels (e.g., the Gaussian RBF kernel) HSIC(A, B) = 0 if and only if
+A and B are independent. HSIC therefore acts as a faithful dependence measure that, in contrast to
+mutual information, requires no density estimation.
+
+Empirical estimator.  Given K i.i.d. samples {(ak, bk)}Kk=1, the population HSIC of Eq. (12) is
+estimated by the trace expression of Eq. (2) in the main text, with C = I −1K 11⊤centering the
+kernel matrices in feature space. The estimator has bias O(K−1) and converges at rate O(K−1/2)
+under standard regularity conditions, and its trace form lets it be computed in O(K2) time per pair of
+variables, well within the calibration budget of an action-aware PTQ pipeline.
+
+Use as an information-theoretic surrogate.  HSIC has been used as a tractable substitute for
+mutual information in information-bottleneck objectives [24, 36, 37] and as a feature-selection signal
+in deep models [19, 22, 28]. We use this same property in Section 4.1 to build an per-tensor sensitivity
+score that penalizes redundancy with the model input and rewards alignment with the ground-truth
+actions, without ever differentiating through the action head.
+
+B  Hessian-Weighted Reconstruction and Fisher Approximation
+
+Hessian-weighted reconstruction objective.  We derive the Hessian-weighted objective referenced
+in Eq. (3) of the Background section. Quantizing θ to ˆθ introduces a perturbation δ = ˆθ −θ, and the
+deployment objective is to minimize the resulting change in the action loss,
+                                         ˆθ⋆= arg min L(ˆθ) −L(θ).                             (13)
+                                                                    ˆθ
+A second-order Taylor expansion of L around θ gives
+                            L(ˆθ) −L(θ) ≈ ∇θL ⊤δ + 12 δ⊤H δ,                        (14)
+with H = ∇2θL. The calibration distribution coincides with the fine-tuning distribution, so the
+backbone sits near a local minimum of L and ∇θL ≈0. The first-order term is therefore negligible,
+and the deployment objective reduces to the Hessian-weighted reconstruction in Eq. (3). The diagonal
+entry Hii measures the local curvature of L along θi and is used as a per-element sensitivity in both
+the inter-tensor allocator (Section 4.1) and the intra-tensor scale optimizer (Section 4.2).
+
+Why we replace H by a surrogate.  Materializing the full Hessian is intractable at backbone scale:
+H ∈RP ×P has O(P 2) entries, and forming any one entry requires a Hessian-vector product. For a
+7B-parameter LLM backbone, P ≈7 × 109, so even storing the diagonal {Hii}Pi=1 is feasible only
+via gradient-style estimators. We therefore replace H in Eq. (3) by a tractable surrogate that captures
+its diagonal at a local minimum.
+
+Fisher information and its equivalence to the Hessian at the optimum.  Treating the action loss
+as a negative log-likelihood, L(θ) = −E(x,y)∼D[log pθ(y | x)], the (true) Fisher information matrix
+is
+                F(θ) = E(x,y)∼pθ ∇θ log pθ(y | x) ∇θ log pθ(y | x)⊤  .                (15)
+A standard result in natural-gradient theory [27] establishes that F(θ) = H(θ) when the model
+distribution coincides with the data distribution; for a fine-tuned VLA, θ sits sufficiently close to such
+a fixed point that F ≈H holds throughout calibration.
+
+
+                                       14
+
+Empirical Fisher and diagonal approximation.  In practice the inner expectation is replaced by
+samples drawn from the calibration set D, giving the empirical Fisher matrix of Eq. (4). To make
+scoring tractable per element we further replace the full F by its diagonal,
+                             1      ∂Ld  2
+                         Fii =  X                ,      i = 1, . . . , P,                      (16)
+                               |D|       ∂θi
+                              d∈D
+so that computing {Fii}Pi=1 requires only first-order information: a single backward pass per cal-
+ibration sample, O(P) memory in total, and no Hessian-vector products. We adopt the diagonal
+approximation H ≈diag(F) throughout, which assumes that cross-parameter interactions are negli-
+gible relative to per-parameter curvature. The methodology refines this surrogate further by replacing
+Ld with the Action-Mixed Fisher loss (Section 4.2), so that Fii reflects gradient signal from both the
+action-head and (when available) the categorical pathways.
+
+C  Cross-Pathway Covariance in AMF
+
+This appendix expands on the AMF Fisher diagonal of Eq. (9) when the architecture exposes both an
+action-head loss Lactd  and an LM-head categorical loss Lclsd  (e.g., OpenVLA-OFT). Architectures
+that lack a categorical head reduce to the α = 1 case below and the rest of this section is moot. Let
+                       ∇iLactd  ≡∂Lactd   ,     ∇iLclsd  ≡∂Lclsd  .
+                                     ∂θi                   ∂θi
+By linearity of differentiation and the definition of LAMFd    in Eq. (8),
+                  ∂LAMFd                    = α ∇iLactd  + (1 −α) ∇iLclsd  .
+                            ∂θi
+Substituting into Eq. (9) and expanding the square gives the decomposition
+             FAMFii   = α2 Factii + (1 −α)2 Fclsii + 2α(1 −α) Cii,                 (17)
+where the per-pathway Fisher diagonals and the cross-pathway covariance are
+
+           1                       1                      1
+    Factii = X ∇iLactd   2,   Fclsii = X ∇iLclsd   2,   Cii = X ∇iLactd  ∇iLclsd  .           |D|                        |D|                      |D|
+                  d                            d                          d
+
+The covariance term Cii vanishes identically for either pure single-loss Fisher (α ∈{0, 1}) and is
+therefore unique to the blended formulation. Its sign at parameter θi encodes whether perturbations of
+θi shift the action-head and language-modeling outputs in correlated directions: positive Cii identifies
+parameters jointly load-bearing for both heads (typical of weights that mediate shared task semantics)
+and amplifies their AMF importance, while negative Cii down-weights parameters whose pathways
+pull in opposite directions, which would otherwise be assigned spuriously high importance under a
+single-loss Fisher.
+
+The weighting prefactor 2α(1 −α) in Eq. (17) is maximized at α = 1/2, where the cross-covariance
+contribution to FAMFii     is largest in absolute terms. This motivates our default choice of α = 1/2 for
+OpenVLA-OFT in the experiments of Section 5.
+
+D  OmniModel.cpp: Agentic Pipeline for VLA Deployment
+
+Native C/C++ inference is what actually delivers the on-device benefits of extreme quantization: it
+removes the Python/PyTorch [32] runtime and its dependencies, and gives the model access to hand-
+written kernels for packed sub-4-bit weight formats and to flexible CPU/GPU memory offloading.
+The de facto standard runtime for this on edge hardware is the GGML tensor library [10] together
+with llama.cpp [11], which stores quantized weights in an on-disk binary container called GGUF.
+A GGUF file holds, for every weight tensor, the packed integer codes together with the per-block
+scales, zero points, and the quantization type tag (e.g., Q4_K_M, Q3_K_S) needed to dequantize
+on the fly inside a hand-written GGML kernel. ActQuant’s per-block scale and per-tensor bit-width
+outputs map directly onto this format, so any backbone whose forward graph is expressed in GGML
+can be deployed end-to-end in C/C++.
+
+
+                                       15
+
+            Shared Knowledge Base                                       Model Zoo
+
+                                                                                 Image Generation    SD1.5, SD2.1, SDXL, SD3, Flux2.2
+
+
+                                                                              LLMs           Supported Natively by Llama.cpp
+                                      C++ Initial
+          User Prompt     Source Code      Codebase                                Video Generation
+                                                                                                                Wan2.2, Cosmos
+                                                                    & World Models
+
+                                                                                                        Moxin-VLA, OpenVLA, Qwen-VL, Pi-0.5,
+                                                                    VLM & VLA
+                                                                                                            AntVLA
+
+                                                                                    Speech
+                                                                                                                   Whisper, GPT-SoVITS, Fun-ASR       Converted Models  Checkpoints       Procedural
+                                                         Skills           OmniModel.cpp          Recognition
+
+                                             GGUF                C++ Model
+         Analyzer                   Planner                                                                                Validator
+                                                             Converter                  Design
+
+                        Compilation Errors               Reflector / Debug Loop
+                      Numerical Mismatches               (Iterative Self-correction)
+
+
+Figure 4: OmniModel.cpp pipeline for deploying ActQuant-quantized VLA backbones in native
+C/C++. A shared knowledge base and a library of procedural skills feed a planner-driven loop
+(analyze, plan, convert to GGUF, build the GGML graph, validate); a reflector iterates on compilation
+errors and per-tensor numerical mismatches against the PyTorch reference until parity is reached.
+
+
+The catch is that llama.cpp natively supports only a narrow set of decoder-only LLM architectures,
+with no built-in support for VLA backbones such as OpenVLA-OFT (a SigLIP [42]+DINOv2 [30]
+vision tower over a LLaMA 2 [33] stack with an L1-regression action head) or π0.5 (a vision-language
+stack with a flow-matching action head). Porting a new VLA backbone into the GGML computation
+graph traditionally requires weeks of by-hand engineering: reconstructing the forward graph module
+by module, serializing each parameter tensor into the GGUF container, implementing custom GGML
+kernels for operators without a direct equivalent, and debugging numerical drift between the PyTorch
+reference and the C++ implementation. To solve this issue and be able to deploy various quantized
+models beyond LLMs efficiently on edge, we propose OmniModel.cpp, an agentic conversion
+pipeline used to obtain every C/C++ deployment artifact in this paper.
+
+OmniModel.cpp organizes a code-generation agent into three cooperating layers, illustrated in
+Figure 4. (i) A shared knowledge base stores the PyTorch source and checkpoints, an initial C++
+skeleton, and a repository of previously converted backbones, so that a new conversion can reuse
+validated solutions rather than reasoning from scratch. (ii) A library of dynamic procedural skills
+encodes self-contained, reusable subtasks (serializing a particular submodule to GGUF, registering a
+custom GGML operator, wiring up a Python binding) and is updated whenever a new architecture-
+specific pattern is resolved.  (iii) An automated verification loop runs the agent inside a sandbox
+with file I/O, shell-driven compilation, and semantic codebase search; the agent caches per-module
+intermediate tensors from the PyTorch reference, and after each module is compiled it tests cosine
+similarity against this cache. When similarity falls below τ = 0.99, the reflector isolates the failing
+tensor, diagnoses the root cause, patches the implementation, and rebuilds, iterating until numerical
+parity is achieved. The conversion itself proceeds through a fixed sequence (analyzer, planner, GGUF
+converter, C++ model design, validator), with the GGUF converter serializing the ActQuant per-block
+scales and per-tensor bit-widths produced by our quantization algorithm.
+
+
+E  Additional Information on Calibration Data for LIBERO Simulation
+
+We use the jointly fine-tuned OpenVLA-OFT checkpoint that has been fine-tuned on all four LIBERO
+task suites (Spatial, Object, Goal, and Long), and draw 60 episodes from the LIBERO fine-tuning
+split as our calibration set. Prior work such as QVLA [39] relies on 512 episodes (roughly one third
+of the entire fine-tuning split), which is impractical for post-training quantization. Our focus is on
+preserving action-generation quality after quantization with an adequate, not maximal, calibration
+budget. The 60 episodes are not drawn at random: each LIBERO suite contains 10 task descriptions,
+and we sample one episode per task description from Spatial, Object, and Goal; for LIBERO-Long,
+whose tasks are long-horizon and more complex, we sample three episodes per task description,
+yielding the minimum of 60 episodes total. The episode-level random sampling within each task
+description uses a fixed random seed of 42 for reproducibility.
+
+
+                                       16
+
+The same 60-episode calibration set is reused to compute both the HSIC-based per-tensor sensitivity
+scores (Eq. (5)) and the Action-Mixed Fisher per-element importance metric (Eq. (9)), so the two
+ActQuant signals are derived from a single shared calibration pass.
+
+F  Robustness to the Calibration Set
+
+ActQuant derives both of its signals from a single 60-episode calibration set (Appendix E), which
+raises the question of how much the result depends on that particular draw. We test this along two
+axes, the random seed used to draw the episodes and the size of the set, on the π0.5 backbone at the
+2.5 bpw operating point of Table 1.
+
+Calibration seed. We draw the 60-episode set (10/10/10/30 across Spatial, Object, Goal, and
+Long) under four seeds: the one used throughout the paper and three additional ones. For each seed
+we rerun the entire pipeline independently, computing the AMF Fisher, solving the HSIC allocation,
+and quantizing, and then evaluate closed-loop on all four suites at 20 trials per task (800 rollouts per
+seed). Table 6 reports the outcome.
+
+Table 6: Closed-loop success rate (%) on LIBERO for π0.5 at 2.5 bpw under four independent
+calibration draws. The first row is the entry reported in Table 1.
+
+                   Calibration seed      Spatial   Object   Goal  Long   Avg.
+
+                   Paper seed (Table 1)    96.6      98.4     74.0    73.6    85.7
+                  Seed 43                95.5      96.5     77.0    75.0    86.0
+                  Seed 44                93.0      96.0     78.0    79.0    86.5
+                  Seed 45                93.0      96.5     85.0    81.0    88.9
+
+
+Across the four draws the average success rate is 86.8 ± 1.5 (range 85.7 to 88.9). The spread is small,
+and it is not a degradation: the draw that deviates most, seed 45, does so upward, so no calibration set
+we tried harms the quantized policy relative to the one reported in the main text. The allocation is
+equally stable. Reading the per-tensor quantization types off the four quantized backbones, 95.2% of
+the 126 LLM weight tensors receive an identical type under all four seeds, and each of the six tensors
+that differ moves by at most 0.375 bpw, one or two adjacent steps in the type menu. Calibration
+randomness therefore perturbs neither the bit assignment nor the downstream success rate in a way
+that costs performance.
+
+Calibration set size. We also vary the amount of calibration data, holding the seed fixed and
+rebuilding the full pipeline from a 40-episode set (10/10/10/10) in place of the 60-episode set
+(10/10/10/30).
+
+      Table 7: Effect of calibration set size on π0.5 at 2.5 bpw, with the draw seed held fixed.
+
+                 Calibration set           Spatial   Object   Goal  Long   Avg.
+
+               60 episodes (paper seed)    96.6      98.4     74.0    73.6    85.7
+               40 episodes (same seed)     92.0      96.5     75.5    73.5    84.4
+
+
+Cutting the calibration set by a third costs 1.3 points of average success rate (85.7% to 84.4%). The
+long-horizon suite is essentially unchanged (73.6% to 73.5%) even though the 40-episode set allots
+it only a third as many long-horizon episodes (10 rather than 30). Taken together with the seed
+sweep, this indicates that ActQuant is robust to both the composition and the size of the calibration
+set, which matters because the method is designed for the regime in which calibration data is scarce
+(Appendix L).
+
+G  Hyperparameter Settings and Sensitivity
+
+ActQuant exposes three hyperparameters: the two HSIC balancing weights λred and λact of the
+inter-tensor sensitivity score (Eq. (5)), and the AMF mixing weight α of the intra-tensor objective
+(Eq. (8)). We use λred = λact = 1 throughout, and α = 0.5 for OpenVLA-OFT and α = 1.0 for
+
+
+                                       17
+
+π0.5; the latter follows directly from the architecture, since π0.5 exposes no action-token head and
+AMF therefore reduces to the Action-Only Fisher. This appendix reports how sensitive the method is
+to these choices. All sweeps use OpenVLA-OFT on LIBERO with 2,000 closed-loop rollouts per
+point, under the calibration protocol of Appendix E.
+
+AMF mixing weight.  Table 8 sweeps α from the pure LM-head Fisher (α = 0) to the pure Action-
+Only Fisher (α = 1) at two bit-widths. The method is robust to this choice: the full range spans at
+most one point of average success rate, which is within run-to-run variance (1σ ≈0.5% over 2,000
+episodes). Mixing the two pathways is nonetheless beneficial, most visibly at the tighter budget:
+at 3.0 bpw every mixed setting (α < 1) outperforms the Action-Only Fisher, while at 3.5 bpw the
+settings are statistically indistinguishable. Our default α = 0.5 sits in the top tier at both bit-widths
+and is additionally the value that maximizes the cross-pathway covariance prefactor 2α(1 −α) of
+Eq. (17). The sweep consists of independent re-runs, so the α = 0.5 entry differs from the 95.0%
+reported in Table 1 by less than the run-to-run variance quoted above.
+
+Table 8: Sensitivity of ActQuant to the AMF mixing weight α (Eq. (8)) on OpenVLA-OFT, averaged
+over the four LIBERO suites (2,000 rollouts per entry). α = 0 uses the LM-head Fisher alone and
+α = 1 the Action-Only Fisher.
+
+                                             Average Success Rate (%)
+              AMF α
+                                                     3.0 bpw        3.5 bpw
+
+                        0.0 (LM-head only)         96.0           96.0
+                        0.3                         95.3           95.9
+                        0.4                         95.3           95.9
+                        0.5 (default)                95.4           95.7
+                        0.7                         95.2           96.2
+                        1.0 (Action-Only Fisher)     95.1           96.0
+
+
+HSIC balancing weights.  Table 9 varies λred and λact by a factor of two in each direction around
+the default and re-runs the allocator of Eq. (6) at 3.0 bpw over the 224 block tensors of the OpenVLA-
+OFT backbone. Scaling either weight leaves the bit allocation bit-for-bit identical, and the closed-loop
+success rate therefore unchanged, which confirms λred = λact = 1 as a robust default rather than
+a tuned choice. The invariance arises because the greedy allocator depends only on the induced
+              \ranking of per-layer errors, and on this calibration set the task-relevance term HSIC(Z, Y ) is the
+dominant driver of that ranking, consistent with the action-guided design, with the input-redundancy
+ \term HSIC(X, Z) acting as the second half of the information-bottleneck objective rather than as a
+competing signal.
+
+Table 9:  Sensitivity of the inter-tensor allocation to the HSIC balancing weights (Eq. (5)) on
+OpenVLA-OFT at 3.0 bpw. “Tensors reallocated” counts the block tensors whose assigned bit-
+width changes relative to the default λred = λact = 1.
+
+                     λred   λact   Tensors reallocated   Average SR (%)
+
+                         0.5     1          0/224               95.4
+                      2      1          0/224               95.4
+                      1      0.5         0/224               95.4
+                      1      2          0/224               95.4
+
+
+H  Per-Layer Sensitivity and Bit Allocation
+
+To make the mechanics of Stage 1 concrete, Figure 5 visualizes both the input and the output of the
+inter-tensor allocator across every quantized tensor of the π0.5 language backbone: panel (a) shows
+the per-tensor HSIC action-sensitivity S(Wj(ℓ) ) of Eq. (5), and panel (b) the bit-width the allocator
+subsequently assigns, both laid out as component × layer over the 18 layers and 7 component types
+(126 tensors) of the PaliGemma backbone.
+
+Three observations follow from the two panels.
+
+
+                                       18
+
+Figure 5: Per-tensor HSIC action-sensitivity (a) and the resulting ActQuant bit-width assignment (b)
+across the π0.5 language backbone, arranged by component and layer index.
+
+
+
+Allocated precision tracks sensitivity.  The two panels are visibly aligned, and the agreement is
+quantitative: across the 126 tensors, the per-tensor correlation between HSIC sensitivity and assigned
+bit-width is Pearson r = 0.92 and Spearman ρ = 0.90 (n = 126, p < 10−15). The allocator does not
+scatter precision across the backbone; it concentrates it on the tensors the score flags as action-load-
+bearing. The sensitivity score, rather than the search procedure, is therefore what determines where
+the bits go, consistent with the matched-budget comparison of Appendix I.
+
+
+The allocation is component-driven rather than depth-driven.  Precision separates far more
+sharply across component types than across depth. The key and value projections are raised to the
+top of the menu at nearly every layer (averaging roughly 4.5 and 4.2 bits per weight, with the value
+projections stepping down only in the last few layers), while the query and output projections and
+all three FFN matrices stay near the ∼2.3-bit floor. This is a mechanistically sensible reading of
+PaliGemma’s grouped-query attention, which pairs eight query heads with a single key/value head:
+the KV projections are simultaneously the most action-load-bearing and, being far smaller than the
+query, output, and FFN matrices, the cheapest to protect at high precision under a fixed average-bits
+budget.
+
+
+The action-relevance term drives the score.  Decomposing Eq. (5) into its two terms, the task-
+   \       \relevance term HSIC(Z, Y ) exceeds the input-redundancy term HSIC(X, Z) at nearly every tensor.
+The ranking in panel (a) is thus driven by how strongly a tensor’s output aligns with the ground-
+truth actions, which is what the action-guided design intends, with the redundancy term acting as
+a correction rather than as the dominant signal. This is also consistent with the insensitivity of the
+allocation to the relative weighting of the two terms reported in Appendix G.
+
+
+I  Alternative Inter-Tensor Allocation Designs
+
+
+Section 4.1 allocates bit-widths from an HSIC sensitivity score, but several cheaper or more conven-
+tional allocators could fill the same slot. This appendix isolates that design choice and then examines
+what the resulting allocation actually selects.
+
+
+                                       19
+
+Setup. We run the comparison on the π0.5 backbone at the 2.5 bpw operating point of Table 1,
+a combined vision+LLM budget under which the language backbone averages 2.35 bpw over its
+126 linear layers and the vision tower is held at Q3_K. The AMF per-element importance scores
+of Section 4.2, the budget, and the menu of admissible quantization types are all held fixed, so
+the only variable is the Stage-1 inter-tensor allocation. We compare three allocators: the built-in
+mixed-precision heuristic of llama.cpp, which assigns types per tensor from fixed transformer
+structure; a per-linear action-sensitivity proxy, which ranks tensors by a scalar action-sensitivity score
+derived from the same calibration pass and is a simpler action-aware signal than our criterion; and
+the HSIC allocator of Eq. (6).
+
+Open-loop action error.  An allocation change perturbs the policy only mildly at any single step,
+so we first measure it with the most directly attributable metric available: the mean squared deviation
+of the quantized policy’s action from the fp16 policy’s action on held-out LIBERO calibration frames
+(Table 10). HSIC lowers the per-step action error by 31% relative to the llama.cpp heuristic and by
+21% relative to the per-linear proxy, at an identical budget and with an identical Stage-2 signal.
+
+Table 10: Per-step action deviation from the fp16 policy under three inter-tensor allocators, with the
+Stage-2 AMF signal and the budget held fixed.
+
+                     Allocation @ 2.5 bpw              Action MSE vs. fp16 (↓)
+
+                  llama.cpp built-in mixed heuristic          0.01271
+                       Per-linear action-sensitivity proxy            0.01110
+               HSIC (ours)                              0.00879
+
+
+Closed-loop success.  The same ordering holds end-to-end. Table 11 compares HSIC against
+the built-in heuristic over 800 trials per configuration, where the heuristic reduces to a uniform
+assignment at this budget. HSIC gains 2.9 points on average, and the gain is concentrated on the
+long-horizon suite (74.5% versus 68.0%), exactly where a poor allocation compounds most over
+a rollout (Appendix M); on the near-saturated Spatial and Object suites the two are within a few
+points. Because the closed-loop metric sits near its own ceiling at this budget, it is less sensitive to
+the allocation than the open-loop action error above, which is where the signal separates most cleanly.
+This sweep uses 800 trials per configuration rather than the 2,000 used for Table 1, so the HSIC row
+differs slightly from the corresponding ActQuant entry there.
+
+Table 11: Closed-loop success rate (%) on LIBERO under two inter-tensor allocators, 800 trials per
+configuration.
+
+        Allocation @ 2.5 bpw                        Spatial   Object   Goal  Long   Avg.
+
+       llama.cpp heuristic (uniform at this budget)    93.0      95.5     76.0    68.0    83.1
+      HSIC (ours)                                  96.0      98.0     75.5    74.5    86.0
+
+
+What the HSIC allocation selects.  Beyond success rate, it is informative to ask whether the HSIC
+score recovers any structure known to matter in a transformer. The llama.cpp heuristic is effectively
+a residual-flow rule: its upcasts target the tensors that write directly into the residual stream, namely
+the value and output projections and the FFN down-projection, chosen from fixed architecture rather
+than from the task. The HSIC allocation both agrees and diverges with that expectation. It agrees
+on the value pathway, upcasting all 18 value projections (13 of them to Q4_K) and roughly half the
+output projections, so it recovers the residual-writer structure without being told about it. It diverges
+by additionally driving every key projection to Q4_K and raising the query projections, which do
+not write into the residual stream but form the grouped-query-attention bottleneck the policy attends
+through, and by leaving the entire FFN at the 2-bit base. We read the agreement as a sanity check
+rather than the validation target, since a criterion that merely reproduced the residual-flow rule could
+not improve on allocators built from it; the matched-budget gains in Tables 10 and 11 come from the
+divergence toward the action-load-bearing attention pathway.
+
+Relative contribution of the two stages.  The Stage-2 AMF signal remains the larger of the two
+effects. Table 5 replaces it with a magnitude-weighted proxy, a natural simpler design, and closed-
+loop success drops by 30.7 points at a fixed bit-width (57.7% versus 88.4% for the Action-Only
+
+
+                                       20
+
+Fisher, with the full Action-Mixed Fisher higher still), so the action-guided per-element signal does
+substantial work on its own. The inter-tensor allocator then contributes the remaining few points, and
+because closed-loop errors compound over a rollout (Appendix M), the per-step action gaps measured
+in Table 10 translate into the larger success-rate gaps of Table 1.
+
+J  Evaluation on RoboTwin 2.0
+
+To test whether the results of Section 5.2 are specific to LIBERO, we additionally evaluate on
+RoboTwin 2.0, a simulator that differs from LIBERO in both embodiment and difficulty. RoboTwin
+2.0 uses a bimanual dual-arm ALOHA-AgileX platform with a 14-DoF action space and three
+camera views, and provides 50 manipulation tasks. We run every task under both the clean and the
+domain-randomized setting at 20 trials per task, giving 1,000 closed-loop rollouts per setting.
+
+We quantize the full policy, comprising the SigLIP vision tower and the PaliGemma language
+backbone, and compare against AWQ and GPTQ at matched 3-bit and 2-bit operating points, with
+the vision tower and the language backbone both quantized and the budget measured as the combined
+bits-per-weight over the quantized matmul weights. All three methods are calibrated on the same data,
+two demonstration episodes per task across all 50 tasks (100 episodes in total), so the comparison
+isolates the quantization and allocation method rather than the calibration budget. Table 12 reports
+the outcome.
+
+Table 12: Closed-loop success rate on RoboTwin 2.0 under the clean and domain-randomized settings;
+the final column averages the two.
+
+        Method     BPW   Clean SR (%)  Randomized SR (%)   Average SR (%)
+
+          fp16 (baseline)    16.0        46.9                51.1                 49.0
+
+                              3.0         37.4                37.7                 37.6
+      AWQ
+                              2.0         12.3                 9.5                  10.9
+
+                              3.0         39.5                41.2                 40.4
+       GPTQ
+                              2.0          0.2                  0.5                   0.4
+
+                              3.0         40.0                42.5                 41.3
+        ActQuant
+                              2.0         41.2                41.9                 41.6
+
+
+At 3 bpw ActQuant is the strongest of the three methods under both settings: 42.5% randomized
+against GPTQ’s 41.2% and AWQ’s 37.7%, a paired gain of 4.8 points over AWQ, and 40.0% clean
+against 39.5% and 37.4%. The separation widens sharply at 2 bpw, where both baselines break down,
+AWQ to 9.5% randomized and 12.3% clean and GPTQ to 0.5% and 0.2%, while ActQuant holds near
+41% (41.9% randomized, 41.2% clean), statistically indistinguishable from its own 3-bit operating
+point. Averaged over the two settings, ActQuant scores 41.3% at 3 bpw and 41.6% at 2 bpw, against
+40.4% and 0.4% for GPTQ and 37.6% and 10.9% for AWQ. This mirrors the LIBERO behavior
+reported in Table 1: below three bits the standard PTQ baselines fall to near-zero success while
+action-guided allocation keeps the policy functional, and the effect holds on a different embodiment,
+a larger action space, and under domain randomization.
+
+K  Hardware, Quantization Cost, and End-to-End Memory
+
+All experiments in this paper are run on three NVIDIA GPU classes. The fp16 baselines and the
+LIBERO closed-loop simulation rollouts use NVIDIA L40S GPUs (48 GB GDDR6 VRAM each).
+The real-world UR3 deployment fine-tunes π0.5 on NVIDIA A100 GPUs (80 GB HBM2e) and serves
+the quantized policy at inference time on a single NVIDIA RTX A6000 (48 GB GDDR6). One full
+ActQuant pass (HSIC-based inter-tensor allocation followed by Action-Mixed Fisher intra-tensor
+scale optimization on the 60-episode calibration set) takes approximately two hours of wall-clock
+time per backbone on a single L40S, with peak GPU memory below the on-card 48 GB during both
+stages.
+
+Weight memory versus end-to-end peak VRAM.  The memory figures reported in Table 1 and
+Table 5 are full-model weight memory: they cover the vision encoder, the language backbone, and
+
+
+                                       21
+
+the fp16 projector and action head, the latter two contributing roughly 0.4 GB that is held constant
+across bit-widths because those modules are never quantized. Weight memory is the quantity the
+allocator controls, but deployment on a fixed-VRAM edge device is governed by the peak resident
+footprint of the whole inference process. We therefore also measured peak resident VRAM during
+closed-loop LIBERO inference with OpenVLA-OFT, on a single 48 GB GPU at batch size 1 through
+OmniModel.cpp; Table 13 reports both quantities side by side.
+
+Table 13: Weight memory and end-to-end peak resident VRAM for OpenVLA-OFT during closed-
+loop LIBERO inference (batch size 1, OmniModel.cpp, single 48 GB GPU). Weight memory includes
+the fp16 projector and action head, which are not quantized.
+
+          Configuration     Weight memory (GB)   Peak VRAM (GB)   Overhead (GB)
+
+          fp16                        14.3                   15.3                 1.0
+
+          ActQuant 4.0 bpw             4.2                     5.3                 1.1
+          ActQuant 3.5 bpw             3.4                     4.5                 1.1
+          ActQuant 3.0 bpw             3.2                     4.3                 1.1
+          ActQuant 2.5 bpw             2.7                     3.8                 1.1
+
+
+The overhead beyond weights is small and essentially constant at ∼1.1 GB across every configuration:
+at batch-size-1 closed-loop control the KV cache and intermediate activations are negligible next to
+the weights, which is precisely the regime in which weight-only quantization is the effective lever.
+Consequently the two compression ratios differ only mildly. At 2.5 bpw ActQuant delivers a 5.3×
+reduction in weight memory and a 4.0× reduction in end-to-end peak VRAM (15.3 →3.8 GB), the
+latter being the figure that determines whether the policy fits in the unified memory of an on-board
+accelerator.
+
+L QVLA Reproduction and Calibration-Budget Sensitivity
+
+Our QVLA [39] numbers in Table 1 differ from those reported in the original paper because we run
+all baselines under the same low-data calibration protocol that ActQuant targets. The original QVLA
+paper calibrates on 512 episodes drawn from the LIBERO fine-tuning split (out of roughly 1.7k
+available episodes), which expands to over 80,000 frames; computing the channel-level sensitivity
+scores QVLA needs requires a separate forward pass for each of those frames, at non-trivial GPU cost.
+ActQuant, by contrast, is designed for the extreme-PTQ regime in which calibration data is scarce,
+so we cap every method in our experiments at the same 60 episodes from the LIBERO fine-tuning
+split (Appendix E). We re-ran QVLA from its public implementation under this 60-episode budget
+on both OpenVLA-OFT and π0.5, with all other hyperparameters left at the defaults from the original
+repository; the reported numbers therefore reflect QVLA’s behavior at the same calibration budget as
+ActQuant and the other baselines, not the larger budget used in the original paper.
+
+Calibration-budget sensitivity.  Because a shared low-data protocol could in principle penalize
+baselines whose sensitivity statistics are more data-hungry than ours, we also quantify how much
+QVLA recovers when it is given its original calibration budget. We re-ran QVLA on OpenVLA-OFT
+with 512 episodes (84,915 frames, roughly 30% of the LIBERO fine-tuning corpus), changing only
+the calibration size and holding every other factor identical: the same action-space sensitivity proxy,
+the same 430 target layers, the same greedy per-channel allocator over {2, 4, 8, 16}-bit, and the same
+evaluation harness (4 suites × 10 tasks × 50 trials = 2,000 rollouts per bit-width). Table 14 reports
+the outcome against the 60-episode reproduction and ActQuant, both taken from Table 1.
+
+The W4A16 setting is included for completeness, as it is QVLA’s own near-lossless operating point;
+the regime of interest here is sub-4-bit. With 8.5× more calibration data, QVLA moves by at
+most ∼3 points at any bit-width and still degrades sharply below three bits: 40.1% at 3.0 bpw and
+0.0% at 2.5 bpw, against ActQuant’s 95.0% and 90.1%. The degradation is uniform rather than an
+average masking one weak suite: at 3.0 bpw the per-suite scores are 43.0/58.0/23.0/36.4, every
+suite between 35 and 70 points behind ActQuant, and at 2.5 bpw QVLA records zero successes across
+all 2,000 rollouts on every suite. The cause is structural rather than statistical. The two budgets
+produce near-identical bit assignments, differing on fewer than 0.5% of channels at every target
+bit-width, because below three bits the budget constraint drives QVLA’s per-channel allocation toward
+
+
+                                       22
+
+Table 14: Effect of QVLA’s calibration budget on OpenVLA-OFT, evaluated on LIBERO (2,000
+rollouts per bit-width). “Long” denotes LIBERO-10. The 60-episode QVLA rows and the ActQuant
+rows are reproduced from Table 1; the 512-episode rows re-run QVLA at its original calibration
+budget with all other settings unchanged.
+
+                                                    Success Rate (%)
+          BPW  Method
+                                             Spatial   Object   Goal  Long   Avg.
+
+                QVLA (60 ep)      96.0      98.7     97.4    95.2    96.8
+                   4.0   QVLA (512 ep)    96.6      97.4     98.0    96.0    97.0
+                      ActQuant          96.0      98.2     97.2    95.0    96.6
+
+                QVLA (60 ep)      82.9      97.2     91.4    93.6    91.3
+                   3.5   QVLA (512 ep)    87.2      97.4     92.4    92.6    92.4
+                      ActQuant          95.8      98.4     96.0    95.8    96.5
+
+                QVLA (60 ep)      40.8      56.8     20.2    31.8    37.4
+                   3.0   QVLA (512 ep)    43.0      58.0     23.0    36.4    40.1
+                      ActQuant          92.8      97.4     94.0    95.6    95.0
+
+                QVLA (60 ep)       0.0       0.2      0.0     0.0     0.0
+                   2.5   QVLA (512 ep)     0.0       0.0      0.0     0.0     0.0
+                      ActQuant          86.4      98.2     84.8    91.0    90.1
+
+
+a near-uniform 2-bit assignment regardless of how finely the channel sensitivities are estimated;
+additional calibration data sharpens the sensitivity estimates but cannot relax the budget that forces
+this collapse. For scale, 84,915 frames is roughly 660× a standard LLM PTQ calibration budget
+(∼128 sequences), so the sub-4-bit gap we report is not an artifact of data starvation.
+
+M  Closed-Loop Error Compounding
+
+The inter-tensor and intra-tensor signals of Section 4 are computed open-loop, from ground-truth
+actions on calibration episodes, whereas the quantity we care about is closed-loop task success under
+a policy that visits its own states. Every success rate reported in this paper is measured closed-loop, so
+the open-loop proxies are already validated against the deployed objective end-to-end; Table 5 isolates
+their contribution, where replacing the action-agnostic magnitude-weighted proxy with the action-
+guided Action-Only Fisher at a fixed bit-width gains 30.7 closed-loop points (57.7% →88.4%).
+This appendix additionally measures the compounding mechanism itself.
+
+We run the quantized policy closed-loop on LIBERO-Goal and query the fp16 policy at every state
+the quantized policy visits, recording the RMS deviation between the two action vectors as a function
+of rollout progress over 50 episodes. Table 15 compares ActQuant against RTN block quantization at
+2.5 bpw, where the two differ sharply in success rate (38/50 versus 6/50 on these rollouts).
+
+Table 15: RMS deviation between the quantized and fp16 action vectors, measured on states visited
+by the quantized policy during closed-loop LIBERO-Goal rollouts (50 episodes, 2.5 bpw). Windows
+are indexed by replanning step within the rollout.
+
+                  Rollout window (replans)   ActQuant  RTN  RTN / ActQuant
+
+                0–4 (early)                   0.076     0.086       1.13×
+                10–19 (mid)                  0.102     0.147       1.44×
+             30+ (late)                    0.116     0.131       1.12×
+
+
+Early in a rollout both quantized policies track the fp16 reference closely and are nearly indistinguish-
+able (1.13×). The separation appears mid-rollout, exactly where compounding predicts it: RTN’s
+deviation grows to 1.44× that of ActQuant, while ActQuant’s stays bounded and increases only
+mildly from early to late windows (0.076 →0.116). The late-window ratio narrows to 1.12×, but
+this window is conditioned on episodes that are still running, and most RTN rollouts have already
+failed by that point, so it reflects the surviving minority rather than a recovery. The mid-rollout
+separation is what the success rates record: on these rollouts ActQuant completes 38/50 against
+RTN’s 6/50. The suite-dependent pattern in Table 1 is consistent with the same mechanism, with the
+
+
+                                       23
+
+short-horizon Object suite remaining robust at the lowest bit-widths while the longer-horizon Goal
+and Long suites, which afford more replanning steps for deviations to accumulate, degrade first.
+
+This characterizes compounding within the deployment distribution the calibration set was drawn
+from; how the effect changes when the deployment distribution drifts away from that calibration
+distribution is a separate question that we leave open.
+
+N  Limitations and Future Work
+
+ActQuant focuses on weight-only quantization and leaves activations at half precision; pushing further
+would require pairing the per-tensor allocator with an activation-quantization scheme, which is left
+for future work. Our real-world evaluation serves the quantized policy from a workstation GPU rather
+than from a genuinely memory-constrained onboard robot computer, so it does not yet demonstrate
+a complete closed-loop deployment under the on-board memory budget that motivates sub-4-bit
+quantization. On the systems side, OmniModel.cpp inherits the operator coverage of the underlying
+GGML kernels, so architectures that introduce new primitives (e.g., novel attention variants or
+non-standard normalizations) still trigger the agent’s reflector loop on first conversion; broadening
+the procedural-skill library to cover more architecture families is an obvious next step.
+
+O  Broader Impacts
+
+ActQuant compresses Vision-Language-Action models so they can run on the on-board hardware of
+physical robots. The intended positive impact is to make capable robotic foundation models accessible
+without datacenter-scale GPUs, which lowers the cost of robotics research, supports applications in
+assistive and household settings, and reduces the energy footprint of inference because a quantized
+backbone draws substantially less power than its fp16 counterpart. By keeping the deployment
+self-contained on the robot, ActQuant also removes the privacy concerns associated with streaming
+raw camera data to a remote server. On the negative side, cheaper on-device VLA inference makes
+it easier to deploy autonomous manipulators in settings where operator oversight is weak, and a
+quantized policy can fail in ways that are subtly different from its fp16 reference, especially under
+inputs that drift from the calibration distribution; this matters because closed-loop robotic control
+can cause physical harm when the policy errs. We mitigate the second concern in two ways. First,
+our calibration and evaluation protocols are explicit about the distributions used (Appendix E), so
+deployers can match them to their target environment. Second, we never claim that the quantized
+model is a drop-in replacement for the fp16 model under arbitrary distribution shift, and we report
+real-robot success rates side-by-side with the fp16 baseline so that any drop is visible. Standard
+safeguards for autonomous robots, including supervised operation, geofencing, and emergency-stop
+hardware, remain necessary regardless of the quantization method used.
+
+P LLM Usage
+
+We used large language models in two clearly scoped ways. Throughout the writing of this paper, we
+used a general-purpose assistant for sentence-level editing (clarity, concision, grammar) on prose
+we had already drafted. The assistant did not generate scientific claims, results, or citations; every
+empirical number, figure, and reference in this paper was produced and verified by the authors.
+
+
+
+
+
+                                       24
+
+NeurIPS Paper Checklist
+
+      1. Claims
+
+        Question: Do the main claims made in the abstract and introduction accurately reflect the
+         paper’s contributions and scope?
+
+       Answer: [Yes]
+
+          Justification: the claims accurately reflect the contributions.
+
+         Guidelines:
+
+              • The answer [N/A] means that the abstract and introduction do not include the claims
+          made in the paper.
+              • The abstract and/or introduction should clearly state the claims made, including the
+              contributions made in the paper and important assumptions and limitations. A [No] or
+            [N/A] answer to this question will not be perceived well by the reviewers.
+              • The claims made should match theoretical and experimental results, and reflect how
+          much the results can be expected to generalize to other settings.
+              •  It is fine to include aspirational goals as motivation as long as it is clear that these goals
+              are not attained by the paper.
+
+      2. Limitations
+
+        Question: Does the paper discuss the limitations of the work performed by the authors?
+
+       Answer: [Yes]
+
+          Justification: We dedicated a limited and future works in the appendix
+
+         Guidelines:
+
+              • The answer [N/A] means that the paper has no limitation while the answer [No] means
+               that the paper has limitations, but those are not discussed in the paper.
+              • The authors are encouraged to create a separate “Limitations” section in their paper.
+              • The paper should point out any strong assumptions and how robust the results are to
+              violations of these assumptions (e.g., independence assumptions, noiseless settings,
+           model well-specification, asymptotic approximations only holding locally). The authors
+            should reflect on how these assumptions might be violated in practice and what the
+              implications would be.
+              • The authors should reflect on the scope of the claims made, e.g., if the approach was
+            only tested on a few datasets or with a few runs. In general, empirical results often
+            depend on implicit assumptions, which should be articulated.
+              • The authors should reflect on the factors that influence the performance of the approach.
+            For example, a facial recognition algorithm may perform poorly when image resolution
+                is low or images are taken in low lighting. Or a speech-to-text system might not be
+            used reliably to provide closed captions for online lectures because it fails to handle
+              technical jargon.
+              • The authors should discuss the computational efficiency of the proposed algorithms
+            and how they scale with dataset size.
+              • If applicable, the authors should discuss possible limitations of their approach to
+             address problems of privacy and fairness.
+              • While the authors might fear that complete honesty about limitations might be used by
+             reviewers as grounds for rejection, a worse outcome might be that reviewers discover
+              limitations that aren’t acknowledged in the paper. The authors should use their best
+            judgment and recognize that individual actions in favor of transparency play an impor-
+               tant role in developing norms that preserve the integrity of the community. Reviewers
+              will be specifically instructed to not penalize honesty concerning limitations.
+
+      3. Theory assumptions and proofs
+
+        Question: For each theoretical result, does the paper provide the full set of assumptions and
+        a complete (and correct) proof?
+
+       Answer: [Yes]
+
+
+                                       25
+
+   Justification: We provided the full set of assumptions for all of our proofs.
+   Guidelines:
+       • The answer [N/A] means that the paper does not include theoretical results.
+       • All the theorems, formulas, and proofs in the paper should be numbered and cross-
+        referenced.
+       • All assumptions should be clearly stated or referenced in the statement of any theorems.
+       • The proofs can either appear in the main paper or the supplemental material, but if
+        they appear in the supplemental material, the authors are encouraged to provide a short
+        proof sketch to provide intuition.
+       • Inversely, any informal proof provided in the core of the paper should be complemented
+       by formal proofs provided in appendix or supplemental material.
+       • Theorems and Lemmas that the proof relies upon should be properly referenced.
+4. Experimental result reproducibility
+   Question: Does the paper fully disclose all the information needed to reproduce the main ex-
+   perimental results of the paper to the extent that it affects the main claims and/or conclusions
+   of the paper (regardless of whether the code and data are provided or not)?
+   Answer: [Yes]
+   Justification: The full instruction for result reproducibility were provided with adequate
+   details.
+   Guidelines:
+       • The answer [N/A] means that the paper does not include experiments.
+       •  If the paper includes experiments, a [No] answer to this question will not be perceived
+       well by the reviewers: Making the paper reproducible is important, regardless of
+       whether the code and data are provided or not.
+       •  If the contribution is a dataset and/or model, the authors should describe the steps taken
+        to make their results reproducible or verifiable.
+       • Depending on the contribution, reproducibility can be accomplished in various ways.
+       For example, if the contribution is a novel architecture, describing the architecture fully
+       might suffice, or if the contribution is a specific model and empirical evaluation, it may
+       be necessary to either make it possible for others to replicate the model with the same
+        dataset, or provide access to the model. In general. releasing code and data is often
+       one good way to accomplish this, but reproducibility can also be provided via detailed
+        instructions for how to replicate the results, access to a hosted model (e.g., in the case
+        of a large language model), releasing of a model checkpoint, or other means that are
+        appropriate to the research performed.
+       • While NeurIPS does not require releasing code, the conference does require all submis-
+        sions to provide some reasonable avenue for reproducibility, which may depend on the
+        nature of the contribution. For example
+        (a)  If the contribution is primarily a new algorithm, the paper should make it clear how
+            to reproduce that algorithm.
+        (b)  If the contribution is primarily a new model architecture, the paper should describe
+            the architecture clearly and fully.
+        (c)  If the contribution is a new model (e.g., a large language model), then there should
+             either be a way to access this model for reproducing the results or a way to reproduce
+           the model (e.g., with an open-source dataset or instructions for how to construct
+            the dataset).
+        (d) We recognize that reproducibility may be tricky in some cases, in which case
+            authors are welcome to describe the particular way they provide for reproducibility.
+            In the case of closed-source models, it may be that access to the model is limited in
+         some way (e.g., to registered users), but it should be possible for other researchers
+            to have some path to reproducing or verifying the results.
+5. Open access to data and code
+   Question: Does the paper provide open access to the data and code, with sufficient instruc-
+   tions to faithfully reproduce the main experimental results, as described in supplemental
+   material?
+
+
+                                  26
+
+   Answer: [Yes]
+
+   Justification: The data is publicly available and we provided access to the code for repro-
+   ducibility.
+
+   Guidelines:
+
+       • The answer [N/A] means that paper does not include experiments requiring code.
+       • Please see the NeurIPS code and data submission guidelines (https://neurips.cc/
+      public/guides/CodeSubmissionPolicy) for more details.
+       • While we encourage the release of code and data, we understand that this might not
+       be possible, so [No] is an acceptable answer. Papers cannot be rejected simply for not
+        including code, unless this is central to the contribution (e.g., for a new open-source
+       benchmark).
+       • The instructions should contain the exact command and environment needed to run to
+       reproduce the results. See the NeurIPS code and data submission guidelines (https:
+      //neurips.cc/public/guides/CodeSubmissionPolicy) for more details.
+       • The authors should provide instructions on data access and preparation, including how
+        to access the raw data, preprocessed data, intermediate data, and generated data, etc.
+       • The authors should provide scripts to reproduce all experimental results for the new
+       proposed method and baselines. If only a subset of experiments are reproducible, they
+       should state which ones are omitted from the script and why.
+       • At submission time, to preserve anonymity, the authors should release anonymized
+        versions (if applicable).
+       • Providing as much information as possible in supplemental material (appended to the
+        paper) is recommended, but including URLs to data and code is permitted.
+
+6. Experimental setting/details
+
+   Question: Does the paper specify all the training and test details (e.g., data splits, hyperpa-
+   rameters, how they were chosen, type of optimizer) necessary to understand the results?
+
+   Answer: [Yes]
+
+   Justification: All training details and implementation details are provided in the appendix.
+
+   Guidelines:
+
+       • The answer [N/A] means that the paper does not include experiments.
+       • The experimental setting should be presented in the core of the paper to a level of detail
+         that is necessary to appreciate the results and make sense of them.
+       • The full details can be provided either with the code, in appendix, or as supplemental
+        material.
+
+7. Experiment statistical significance
+
+   Question: Does the paper report error bars suitably and correctly defined or other appropriate
+   information about the statistical significance of the experiments?
+
+   Answer: [Yes]
+
+   Justification: yes the sampling details and the parameters were all mentioned in the Ap-
+   pendix.
+
+   Guidelines:
+
+       • The answer [N/A] means that the paper does not include experiments.
+       • The authors should answer [Yes] if the results are accompanied by error bars, confidence
+         intervals, or statistical significance tests, at least for the experiments that support the
+       main claims of the paper.
+       • The factors of variability that the error bars are capturing should be clearly stated (for
+       example, train/test split, initialization, random drawing of some parameter, or overall
+       run with given experimental conditions).
+       • The method for calculating the error bars should be explained (closed form formula,
+         call to a library function, bootstrap, etc.)
+       • The assumptions made should be given (e.g., Normally distributed errors).
+
+
+                                  27
+
+        •  It should be clear whether the error bar is the standard deviation or the standard error
+         of the mean.
+        •  It is OK to report 1-sigma error bars, but one should state it. The authors should
+         preferably report a 2-sigma error bar than state that they have a 96% CI, if the hypothesis
+         of Normality of errors is not verified.
+        • For asymmetric distributions, the authors should be careful not to show in tables or
+          figures symmetric error bars that would yield results that are out of range (e.g., negative
+          error rates).
+        • If error bars are reported in tables or plots, the authors should explain in the text how
+         they were calculated and reference the corresponding figures or tables in the text.
+
+ 8. Experiments compute resources
+
+    Question: For each experiment, does the paper provide sufficient information on the com-
+    puter resources (type of compute workers, memory, time of execution) needed to reproduce
+    the experiments?
+
+    Answer: [Yes]
+
+     Justification: The full information about computer resources is mentioned in the Appendix.
+
+    Guidelines:
+
+        • The answer [N/A] means that the paper does not include experiments.
+        • The paper should indicate the type of compute workers CPU or GPU, internal cluster,
+         or cloud provider, including relevant memory and storage.
+        • The paper should provide the amount of compute required for each of the individual
+         experimental runs as well as estimate the total compute.
+        • The paper should disclose whether the full research project required more compute
+         than the experiments reported in the paper (e.g., preliminary or failed experiments that
+         didn’t make it into the paper).
+
+ 9. Code of ethics
+
+    Question: Does the research conducted in the paper conform, in every respect, with the
+    NeurIPS Code of Ethics https://neurips.cc/public/EthicsGuidelines?
+
+    Answer: [Yes]
+
+     Justification: we follow the NeurIPS Code of Ethics.
+
+    Guidelines:
+
+        • The answer [N/A] means that the authors have not reviewed the NeurIPS Code of
+          Ethics.
+        •  If the authors answer [No], they should explain the special circumstances that require a
+         deviation from the Code of Ethics.
+        • The authors should make sure to preserve anonymity (e.g., if there is a special consid-
+         eration due to laws or regulations in their jurisdiction).
+
+10. Broader impacts
+
+    Question: Does the paper discuss both potential positive societal impacts and negative
+     societal impacts of the work performed?
+
+    Answer: [Yes]
+
+     Justification: Yes. We discuss the broader impacts of ActQuant in Appendix O, covering
+    both potential positive impacts (lower-cost, lower-power, privacy-preserving on-device VLA
+    inference for robotics) and potential negative impacts (easier deployment of autonomous
+    manipulators with weaker oversight, and quantized-policy failure modes under distribution
+     shift in closed-loop control), together with mitigations.
+
+    Guidelines:
+
+        • The answer [N/A] means that there is no societal impact of the work performed.
+        •  If the authors answer [N/A] or [No], they should explain why their work has no societal
+        impact or why the paper does not address societal impact.
+
+
+                                   28
+
+        • Examples of negative societal impacts include potential malicious or unintended uses
+           (e.g., disinformation, generating fake profiles, surveillance), fairness considerations
+           (e.g., deployment of technologies that could make decisions that unfairly impact specific
+         groups), privacy considerations, and security considerations.
+        • The conference expects that many papers will be foundational research and not tied
+          to particular applications, let alone deployments. However, if there is a direct path to
+        any negative applications, the authors should point it out. For example, it is legitimate
+          to point out that an improvement in the quality of generative models could be used to
+         generate Deepfakes for disinformation. On the other hand, it is not needed to point out
+          that a generic algorithm for optimizing neural networks could enable people to train
+        models that generate Deepfakes faster.
+        • The authors should consider possible harms that could arise when the technology is
+        being used as intended and functioning correctly, harms that could arise when the
+        technology is being used as intended but gives incorrect results, and harms following
+        from (intentional or unintentional) misuse of the technology.
+        •  If there are negative societal impacts, the authors could also discuss possible mitigation
+          strategies (e.g., gated release of models, providing defenses in addition to attacks,
+        mechanisms for monitoring misuse, mechanisms to monitor how a system learns from
+        feedback over time, improving the efficiency and accessibility of ML).
+11. Safeguards
+    Question: Does the paper describe safeguards that have been put in place for responsible
+     release of data or models that have a high risk for misuse (e.g., pre-trained language models,
+    image generators, or scraped datasets)?
+    Answer: [N/A]
+     Justification: The paper poses no such risks.
+    Guidelines:
+        • The answer [N/A] means that the paper poses no such risks.
+        • Released models that have a high risk for misuse or dual-use should be released with
+         necessary safeguards to allow for controlled use of the model, for example by requiring
+          that users adhere to usage guidelines or restrictions to access the model or implementing
+         safety filters.
+        • Datasets that have been scraped from the Internet could pose safety risks. The authors
+        should describe how they avoided releasing unsafe images.
+        • We recognize that providing effective safeguards is challenging, and many papers do
+         not require this, but we encourage authors to take this into account and make a best
+          faith effort.
+12. Licenses for existing assets
+    Question: Are the creators or original owners of assets (e.g., code, data, models), used in
+    the paper, properly credited and are the license and terms of use explicitly mentioned and
+    properly respected?
+    Answer: [Yes]
+     Justification: All codes and models are correctly credited and cited.
+    Guidelines:
+        • The answer [N/A] means that the paper does not use existing assets.
+        • The authors should cite the original paper that produced the code package or dataset.
+        • The authors should state which version of the asset is used and, if possible, include a
+       URL.
+        • The name of the license (e.g., CC-BY 4.0) should be included for each asset.
+        • For scraped data from a particular source (e.g., website), the copyright and terms of
+         service of that source should be provided.
+        • If assets are released, the license, copyright information, and terms of use in the
+        package should be provided. For popular datasets, paperswithcode.com/datasets
+        has curated licenses for some datasets. Their licensing guide can help determine the
+         license of a dataset.
+
+
+                                   29
+
+        • For existing datasets that are re-packaged, both the original license and the license of
+         the derived asset (if it has changed) should be provided.
+        • If this information is not available online, the authors are encouraged to reach out to
+         the asset’s creators.
+13. New assets
+    Question: Are new assets introduced in the paper well documented and is the documentation
+    provided alongside the assets?
+    Answer: [Yes]
+     Justification: Yes. We release the ActQuant codebase and our OmniModel.cpp conversion
+     artifacts at the anonymized link in the abstract (https://anonymous.4open.science/
+   r/ActQuant-7C06/README.md). The repository contains a top-level README that doc-
+    uments installation, the calibration and quantization scripts, the bit-width sweep config-
+    urations used in Table 1, and the C/C++ inference build instructions. We do not release
+    any new datasets; calibration and evaluation use the publicly available LIBERO bench-
+   mark [21], and the quantized model checkpoints we publish are derived from publicly
+    released OpenVLA-OFT [15] and π0.5 [14] weights under their original licenses.
+    Guidelines:
+        • The answer [N/A] means that the paper does not release new assets.
+        • Researchers should communicate the details of the dataset/code/model as part of their
+        submissions via structured templates. This includes details about training, license,
+          limitations, etc.
+        • The paper should discuss whether and how consent was obtained from people whose
+          asset is used.
+        • At submission time, remember to anonymize your assets (if applicable). You can either
+         create an anonymized URL or include an anonymized zip file.
+14. Crowdsourcing and research with human subjects
+    Question: For crowdsourcing experiments and research with human subjects, does the paper
+    include the full text of instructions given to participants and screenshots, if applicable, as
+    well as details about compensation (if any)?
+    Answer: [N/A]
+     Justification: This work does not have any crowdsourcing experiments or research with
+   human subjects.
+    Guidelines:
+        • The answer [N/A] means that the paper does not involve crowdsourcing nor research
+        with human subjects.
+        • Including this information in the supplemental material is fine, but if the main contribu-
+         tion of the paper involves human subjects, then as much detail as possible should be
+         included in the main paper.
+        • According to the NeurIPS Code of Ethics, workers involved in data collection, curation,
+         or other labor should be paid at least the minimum wage in the country of the data
+          collector.
+15. Institutional review board (IRB) approvals or equivalent for research with human
+    subjects
+    Question: Does the paper describe potential risks incurred by study participants, whether
+    such risks were disclosed to the subjects, and whether Institutional Review Board (IRB)
+    approvals (or an equivalent approval/review based on the requirements of your country or
+     institution) were obtained?
+    Answer: [N/A]
+     Justification: This work does not have study participants
+    Guidelines:
+        • The answer [N/A] means that the paper does not involve crowdsourcing nor research
+        with human subjects.
+
+
+                                   30
+
+        • Depending on the country in which research is conducted, IRB approval (or equivalent)
+      may be required for any human subjects research. If you obtained IRB approval, you
+        should clearly state this in the paper.
+        • We recognize that the procedures for this may vary significantly between institutions
+        and locations, and we expect authors to adhere to the NeurIPS Code of Ethics and the
+         guidelines for their institution.
+        • For initial submissions, do not include any information that would break anonymity (if
+          applicable), such as the institution conducting the review.
+16. Declaration of LLM usage
+    Question: Does the paper describe the usage of LLMs if it is an important, original, or
+    non-standard component of the core methods in this research? Note that if the LLM is used
+    only for writing, editing, or formatting purposes and does not impact the core methodology,
+     scientific rigor, or originality of the research, declaration is not required.
+    Answer: [Yes]
+     Justification: we dedicated a section to LLM usage in the appendix.
+    Guidelines:
+        • The answer [N/A] means that the core method development in this research does not
+         involve LLMs as any important, original, or non-standard components.
+        • Please refer to our LLM policy in the NeurIPS handbook for what should or should not
+        be described.
+
+
+
+
+
+                                   31

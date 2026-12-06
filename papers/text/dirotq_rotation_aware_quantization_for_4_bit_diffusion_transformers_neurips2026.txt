@@ -1,0 +1,1882 @@
+            DiRotQ: Rotation-Aware Quantization for 4-bit
+                          Diffusion Transformers
+
+
+
+                         Sayeh Sharify∗          Mahsa Salmani          Hesham Mostafa
+                               d-Matrix                    d-Matrix                    d-Matrix
+                         Santa Clara, CA 95054       Santa Clara, CA 95054       Santa Clara, CA 95054
+                        sayeh@google.com         msalmani@d-matrix.ai        hmostafa@d-matrix.ai
+2026                                           Abstract
+
+                             Diffusion Transformers achieve state-of-the-art image generation quality but incur
+                              substantial memory and computational costs at inference.  While aggressiveNov                        Post-Training Quantization (PTQ) to 4-bit precision offers significant efficiency
+6                         gains, it often causes severe quality degradation. Existing approaches, including
+                          smoothing, mixed-precision, rotation, and low-rank residual methods, mitigate
+                                 this degradation but still leave a noticeable gap to FP16/BF16 performance. We
+                            introduce DiRotQ, a W4A4 PTQ framework that addresses this gap through
+                            rotation-aware activation quantization. DiRotQ identifies a low-rank subspace
+                             capturing dominant activation variance via Principal Component Analysis (PCA),
+                            preserving this subspace at higher precision while quantizing the remaining[cs.CV]                     components to 4-bit. At inference, activations are rotated into the PCA basis using
+                              calibration-derived orthogonal transformations, with the inverse rotation fused
+                              into the layer weights offline. Combined with GPTQ-based weight quantization,
+                      DiRotQ achieves an FID (↓) of 15.9 and PSNR (↑) of 19.1 dB on PixArt-Σ over
+                     MJHQ-30K, outperforming SVDQuant (FID 18.9, PSNR 17.6) under the same
+                     INT W4A4 setting. We further adopt a VLM-as-a-Judge evaluation protocol
+                              for diffusion model quantization, providing a holistic assessment of perceptual
+                              quality and prompt alignment under aggressive compression. On the systems side,
+                          our Triton-based custom kernel enables efficient end-to-end inference, reducing
+                     memory usage of the 12B FLUX.1-dev model by 2.1× and achieving a 2.3×
+                         speedup over BF16 on an RTX 4090. On the RTX PRO 6000 with Blackwell
+                               architecture, DiRotQ achieves a 2.0× speedup and 2.0× memory reduction over
+                      BF16 using NVFP4. Our codebase is available here.
+
+
+              1  IntroductionarXiv:2605.16732v2
+                    Diffusion models [69] have become the dominant generative framework for visual, audio, and mul-
+                   timodal generation, achieving state-of-the-art performance in text-to-image [58, 61, 3], text-driven
+                 image editing [2], image synthesis [16, 56], and audio generation [33]. Despite their strong perfor-
+                 mance, diffusion models are computationally and memory intensive, requiring iterative denoising
+                   over many timesteps, with each step incurring additional cost from the quadratic complexity of
+                       self-attention over image patch tokens. Post-Training Quantization (PTQ) reduces memory footprint
+                  and inference latency without retraining [66, 24, 39]. As shown in prior work [39], diffusion models
+                  remain compute-bound even at small batch sizes, making weight-only quantization insufficient for
+                   speedup. Both weights and activations must use the same precision; otherwise, weights are upcast
+                   during computation, negating any performance gains. While prior work has explored low-bit quanti-
+                      zation, a gap to full-precision baselines persists under aggressive settings. This work focuses on joint
+                     quantization of activations and weights to enable efficient low-bit inference while narrowing this gap.
+
+                     ∗Work done while at d-Matrix.
+
+
+                      Accepted to the 40th Conference on Neural Information Processing Systems (NeurIPS 2026).
+
+                   |Activation|                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |Activation|
+
+
+
+
+
+                                              Timestep                                                                                      Timestep
+                                                  (a) Temporal variance for channel 239 (left) and channel 364 (right)
+
+
+
+
+
+             (b) Original                     (c) PCA (all)             (d) PCA (4-bit zoomed)          (e) PCA+Rot. (all)       (f) PCA+Rot. (4-bit zoomed)
+
+Figure 1: PixArt-Σ [7] Block 2, self-attention input activation distributions across 20 denoising
+timesteps. (a) Temporal variance for channels 239 and 364. (b) Original activations show severe
+channel-wise variance with large outliers (max/median = 83×). (c, d) PCA isolates outliers in a 16-bit
+subspace (red), reducing the max-to-median ratio in the remaining 4-bit channels (blue) to 16×.
+(e, f) Rotation further equalizes the 4-bit subspace (green), bringing this ratio down to 2×.
+
+
+We propose DiRotQ, a PCA-based rotation-aware quantization framework that aligns the quan-
+tization basis with the activation distribution to enable accurate W4A4 inference. As shown in
+Figure 1, raw Diffusion Transformer (DiT) activations exhibit pronounced timestep- (Figure 1a) and
+channel-dependent (Figure 1b) outliers, making low-bit quantization highly error-prone. With only
+16 quantization levels available at 4-bit precision, the shared scale for each group is determined
+by its largest-magnitude values. Consequently, a few outlier channels can dominate the scaling,
+leaving fewer effective quantization levels for the remaining values and increasing quantization error.
+SVDQuant [39] addresses this by shifting activation outliers into the weights and applying low-rank
+Singular Value Decomposition (SVD); however, because it operates in weight space, SVDQuant only
+partially captures activation statistics. In contrast, DiRotQ operates directly in activation space by
+rotating activations into their PCA basis, concentrating outlier energy within a small high-variance
+subspace that is retained at high precision. This transformation makes the remaining components
+substantially more uniform across channels and timesteps, reducing the max-to-median ratio from
+approximately 83× to 16×. A subsequent orthogonal rotation further equalizes the residual compo-
+nents, reducing the ratio to approximately 2× and enabling efficient 4-bit quantization (Figure 1f).
+This improved conditioning translates into higher quantization fidelity: as shown in Figure 2, for the
+self-attention output projection layer, Activation PCA (the criterion used by DiRotQ) improves acti-
+vation Signal-to-Quantization-Noise Ratio (SQNR) by 4–10 dB over Weight SVD (the criterion used
+by SVDQuant) and by 6–12 dB over Round-to-Nearest (RTN) INT4 quantization across transformer
+blocks and denoising timesteps. Additional layer-wise results are provided in Appendix A, Figure 6.
+
+Although rotation-based quantization has been highly effective for LLMs (e.g., QuaRot [1], ResQ [65],
+SpinQuant [44]), prior work [39] argued it is inapplicable to diffusion models. First, due to adaptive
+normalization layers (e.g., AdaLN [55]), rotation cannot be absorbed into preceding weights, requiring
+explicit handling during inference. Second, diffusion models exhibit strong timestep-dependent
+variation in activation magnitudes, making naive cross-layer sharing of rotation matrices ineffective.
+DiRotQ addresses both challenges with a tailored design: rotations are computed per layer to respect
+layer-specific statistics, and a single time-averaged PCA basis per layer is shared across timesteps,
+with timestep-dependent magnitude shifts absorbed by per-token activation scales and a small high-
+precision tail. This design keeps only the forward rotation online while fusing its inverse into the
+static weights, making rotation-based W4A4 quantization practical and effective for DiTs.
+
+We evaluate DiRotQ on three state-of-the-art DiT models, PixArt-Σ [7], FLUX.1-dev [35], and
+SANA-1.6B [81], across two diverse datasets (MJHQ-30K [38] and sDCI [73]), reporting quality and
+similarity metrics. To better assess the impact of quantization on generation quality, we further adopt
+a Vision-Language Model (VLM)-as-a-Judge evaluation protocol, which has recently emerged as a
+reliable alternative for assessing text-to-image models [12, 23, 6, 36]. Unlike traditional methods,
+VLM-based judges jointly reason about visual quality and prompt alignment, making them well-
+suited for capturing subtle degradation introduced by low-bit quantization. To our knowledge, this
+is the first work to incorporate VLM-based evaluation for diffusion model quantization, enabling a
+
+
+                                       2
+
+Figure 2: Per-block activation SQNR for the self-attention output projection layer across 28 PixArt-Σ
+transformer blocks at five timesteps. Activation PCA outperforms Weight SVD by 4–10 dB and RTN
+by 6–12 dB consistently across blocks and timesteps.
+
+more holistic assessment of generation quality under aggressive compression. We make the following
+contributions:
+
+1. We propose DiRotQ, a W4A4 post-training quantization framework for DiTs that uses PCA-based
+   activation rotation to decompose activations into a high-variance subspace retained in higher
+   precision and a low-variance subspace quantized to 4-bit, substantially reducing quantization error.
+2. We adopt a VLM-as-a-Judge evaluation protocol for diffusion model quantization, validated across
+   multiple independent open- and closed-source judges and complementary scoring axes, to provide
+   a more holistic and robust assessment of perceptual quality and prompt alignment.
+3. We implement a Triton-based [72] custom kernel for efficient rotation and achieve runtime
+   speedups and memory reductions on NVIDIA RTX 4090 [51] and RTX PRO 6000 [53] GPUs
+   with our W4A4 quantized models.
+
+
+2  Related work
+
+Diffusion models  Diffusion models [69, 28] generate samples via iterative denoising and have
+achieved strong performance in text-to-image tasks [3, 58, 56]. Early diffusion models primarily relied
+on UNet-based architectures [59]. More recent work has explored transformer-based designs, leading
+to DiTs [55, 4], which improve scalability and generation quality in models such as PixArt [8, 7],
+FLUX [35], and Stable Diffusion 3 [19]. Existing efforts have explored accelerating diffusion models
+through faster samplers [70, 45, 46], distillation [62, 71, 47, 64, 86], and system-level optimizations,
+including efficient architectures [32, 41], sparsification [76, 87], computation optimization via
+caching and token reduction methods [48, 5], and quantization [66, 24, 39]. In this work, we focus
+on quantization, which provides an effective trade-off between compression and generation quality,
+reducing memory and latency with minimal degradation.
+
+Quantization  PTQ reduces the precision of weights and activations to improve efficiency without
+retraining. In LLMs, methods such as GPTQ [20] and AWQ [42] focus on weight quantization,
+while SmoothQuant [80] and LLM.int8() [15] target both activation and weight quantization and
+address activation outliers via scaling or mixed precision. DualQuant [63] quantizes both weights and
+activations without any calibration data, using per-row and per-column scales learned from weight
+reconstruction error. Rotation-based approaches improve activation quantization by suppressing
+outliers through orthogonal transformations. QuaRot [1] applies fixed Hadamard rotations to enable
+end-to-end 4-bit quantization, while TurboQuant [88] leverages random orthogonal rotations for KV
+cache quantization. ResQ [65] employs PCA-based rotations to decompose weights and activations
+into high- and low-variance subspaces, enabling mixed-precision quantization that preserves salient
+components, and SpinQuant [44] learns rotation matrices to reduce the gap to full precision. Other
+approaches focus on choosing numeric formats that better match the distributions of weights and
+activations. F8Net [31] assigns layer-specific fixed-point formats to weights and activations through
+quantization-aware training, while Sharify et al. [67] demonstrate that block-scaled microscaling
+(MX) formats outperform integer formats at the same bit-width for post-training quantization of
+LLMs. Despite their effectiveness in LLMs, these approaches do not directly extend to diffusion
+models, where the iterative denoising process introduces pronounced timestep-dependent variation in
+activation statistics.
+
+Unlike LLMs with relatively stable distributions, diffusion models exhibit large shifts across timesteps,
+making static quantization ineffective. Early works such as Q-Diffusion [40] and PTQ4DM [66]
+address this via timestep-aware calibration, while PTQD [24] accounts for error accumulation
+
+
+                                       3
+
+across denoising steps.  In addition to timestep-dependent variation, the adoption of DiTs [55]
+introduces further challenges, including token-wise spatial variance, channel-wise outliers, and
+condition-wise variation from Classifier-Free Guidance [29]. Recent methods tackle these issues
+from different angles: PTQ4DiT [79] and DiTAS [17] mitigate outliers via transformation and
+smoothing, ViDiT-Q [92] and DGQ [60] introduce fine-grained dynamic quantization, and Q-DiT [9]
+adapts quantization granularity based on activation statistics. FP4DiT [10] explores floating-point
+quantization (W4A6) on DiTs to better align with non-uniform weight/activation distributions and
+MSFP [91] pursues 4-bit FP quantization through timestep-aware LoRA fine-tuning. Rotation-based
+PTQ methods such as ConvRot [30] and LRQ-DiT [83] use Hadamard and log-rotation transforms to
+suppress activation outliers in DiTs under low-bit settings. More recently, SVDQuant [39] handles
+outliers by separating them into a high-precision low-rank branch while quantizing the residual to
+4-bit precision, enabling end-to-end W4A4 inference.
+
+Despite these advances, a gap to full-precision performance remains under aggressive low-bit settings,
+as existing methods address individual challenges in isolation. For example, SVDQuant [39] at INT4,
+applied to PixArt-Σ [7], exhibits ∼14% higher FID score than the 16-bit floating-point baseline, even
+after nontrivial optimization. In this work, we propose a PCA-based approach that jointly captures
+timestep-, token-, and channel-wise variations for accurate and efficient 4-bit quantization.
+
+3  Quantization preliminaries
+
+Quantization is a model compression technique that reduces the numerical precision of tensor ele-
+ments, typically from 32-bit or 16-bit floating-point (FP32, FP16, BF16) to lower-bit representations
+such as 8-bit (INT8, FP8), or even 4-bit (INT4, NVFP4, MXFP4) formats, enabling more efficient
+computation and storage. Formally, given a full-precision tensor X ∈Rn, b-bit quantization maps X
+to a lower-precision representation ˆX through a quantization function Q(·):
+                         X −z
+                                  ˆX = Q(X) =                · s + z,                                     (1)
+                                                 s
+ where ⌊·⌉denotes a round-and-clip operation mapping values to [qmin, qmax], s is the scale, and z
+is the zero-point. For symmetric integer quantization, z = 0 and s = max(|X|)/qmax with qmax =
+2b−1 −1; for asymmetric quantization, z = min(X) and s = (max(X) −min(X))/(qmax −qmin)
+with qmin = 0 and qmax = 2b −1. For floating-point formats, qmax depends on exponent and
+mantissa bits (e.g., a 4-bit format with 1-bit mantissa and 2-bit exponent yields qmax = 6). Following
+prior work [39], we use symmetric quantization for weights and asymmetric for activations. For
+simplicity, throughout the paper we formulate quantization in the symmetric form (i.e., z = 0); the
+asymmetric case follows analogously with an additional z term. Following prior work [43, 39], we
+denote quantization formats as WbwAba where bw and ba denote the bit widths of weights and
+activations, respectively, and use INT and FP to represent integer and floating-point data types.
+
+4  Method
+
+4.1  Problem formulation
+
+Consider a linear layer Y = XW where X ∈RB×m is the input activation and W ∈Rm×n is
+the weight matrix; B represents the batch size, and m and n denote the input and output channels,
+respectively. We aim to quantize both weights (bw bits) and activations (ba bits) while minimizing the
+output error. Following ViDiT-Q [92], we approximate this objective by minimizing the layer-wise
+quantization error of the weights W and activations X:
+
+                          L
+                  min  X  ∥W(l) −Q(W(l))∥2F + ∥X(l) −Q(X(l))∥2F   ,                 (2)
+                  Q(W(l)), Q(X(l))
+                                                        l    |  weight quantization{z      error }   |activation quantization{z        error}
+
+ where W(l) and X(l) represent the weights and activations of layer l, respectively.
+
+As shown by prior work [80, 42, 92], weights are relatively easy to quantize and methods such as
+GPTQ [20] handle them effectively. In contrast, activation quantization is more challenging, as
+discussed in Section 1, and in this work we focus on mitigating it. Note that Eq. 2 is a layer-wise
+surrogate adopted for clarity; in practice, our weight quantization uses GPTQ [20], which minimizes
+the activation-weighted output error ∥XW −X W∥2ˆ  F .
+
+
+                                       4
+
+4.2  DiRotQ: PCA-guided rotated quantization
+
+To address the challenge of activation quantization, DiRotQ rotates activations X into the PCA basis
+U, where U ∈Rm×m is an orthogonal matrix satisfying U⊤U = I. This transformation decorrelates
+channels and separates high- and low-variance components (see Appendix B for details):
+                       ˆX = XU,  U = [Uh Ul] ,  U ∈Rm×m,                      (3)
+ where Uh ∈Rm×k contains the top-k eigenvectors corresponding to the largest eigenvalues and
+captures the high-variance components, and Ul ∈Rm×(m−k) spans the residual low-variance
+subspace. The top-k high-variance components, ˆXh = XUh, are retained in high precision (e.g.,
+16-bit) to preserve the dominant activation information, while the residual components, ˆXl = XUl,
+are quantized to 4-bit precision. Here, k denotes the rank of the high-precision subspace, controlling
+the number of components assigned higher precision. In practice, we set k = rm, where r is a small
+ratio (e.g., r ≈10%).
+
+Within the low-precision residual subspace, although the variance is small, aggressive 4-bit quantiza-
+tion can still introduce significant error due to the limited number of quantization levels. To mitigate
+this, we apply a random orthogonal rotation R ∈R(m−k)×(m−k), yielding ˜Xl = ˆXlR, which further
+equalizes variance across channels and improves the efficiency of a shared quantization scale. Note
+that since Ul has orthonormal columns and R is orthogonal, their composition UlR also forms an
+orthonormal basis for the (m −k)-dimensional residual subspace (see Appendix C for proof).
+
+Therefore, the combined rotation is V = [Uh UlR] and XW can be approximated as:
+         Y = XW = XVV⊤W = X [Uh UlR] [Uh UlR]⊤W
+                                    U⊤h                       = [XUh XUlR]     W                                              (UlR)⊤                       (4)
+                                  U⊤h W                       = [XUh  ˜Xl]                                     (UlR)⊤W
+
+Since the rotation matrices Ul and R, as well as the weight matrix W, are static, the transpose of the
+combined rotation (UlR)⊤can be absorbed into the weights offline: Wl˜ = (UlR)⊤W. Similarly,
+Uh can be fused into W offline: Wh˜ = U⊤h W, yielding the forward computation:
+                    Wh˜              Wh˜         Y = [XUh  ˜Xl]      ≈[XUh Q(˜Xl)]                                (5)
+                       Wl˜                 Q(Wl)˜
+
+The forward rotation XV remains online because intermediate nonlinearities in DiTs, such as
+adaptive LayerNorm [55], softmax, or GELU [25], prevent fusing it into preceding weights, while
+the transpose rotation is fused into the same layer’s weights at zero inference cost. Note that the PCA
+basis U = [Uh Ul] is computed per linear layer from calibration activations aggregated across all
+denoising timesteps, capturing the principal directions of the time-averaged activations. In contrast,
+R is data-independent: for each distinct residual dimension (m −k) in the network (e.g., attention
+hidden size, FFN intermediate size), we sample a random orthogonal matrix once using a fixed seed,
+and reuse it across all layers of that dimension. Both U and R are fixed across timesteps. Sharing
+U across timesteps is required by offline weight fusion (Eq. 5) as a per-timestep basis would scale
+weight memory by the number of denoising steps, negating low-bit savings. This design preserves
+high-variance components with minimal error while efficiently quantizing low-variance residuals,
+thereby reducing overall activation quantization error and maintaining model accuracy.
+
+5  Experiments
+
+5.1  Setup
+
+Models and Datasets  We evaluate DiRotQ on three text-to-image DiT [55] models: PixArt-Σ [7],
+FLUX.1-dev [35], and SANA [81]. PixArt-Σ is a 600M-parameter DiT optimized for high-resolution
+generation, while FLUX.1-dev is a large 12B-parameter model, and SANA is a 1.6B-parameter model
+designed for improved scalability. We report results in each model’s native precision (FP16 for
+PixArt-Σ, BF16 for FLUX.1-dev and SANA). Following prior work [40, 93, 39, 83], we use 128
+
+
+                                       5
+
+             FP16         Q-DiT W4A8       ViDiT-Q W4A4   SVDQ. INT W4A4 SVDQ. NVFP W4A4  DiRotQ INT W4A4 DiRotQ NVFP W4A4
+
+
+
+
+
+                                            Prompt: Magic mushroom in the forest
+                                                      a) PixArt-Σ
+
+            BF16         Q-DiT W4A8       ViDiT-Q W4A4   SVDQ. INT W4A4 SVDQ. NVFP W4A4  DiRotQ INT W4A4 DiRotQ NVFP W4A4
+
+
+
+
+
+                       Prompt: 3D illustration of a cellphone displaying a movie script written on the screen.
+                                               apple product, product design, 3D
+                                                  b) FLUX.1-dev
+            BF16         Q-DiT W4A8       ViDiT-Q W4A4   SVDQ. INT W4A4 SVDQ. NVFP W4A4  DiRotQ INT W4A4 DiRotQ NVFP W4A4
+
+
+
+
+
+                      Prompt: hummingbird flying near a flower. 4k ultra realistic ray tracing dynamic lighting
+                                                     c) SANA-1.6B
+Figure 3: Visual comparison on MJHQ-30K across three models. DiRotQ consistently outperforms
+prior techniques, surpasses the W4A8 method, and produces results closest to the 16-bit baselines.
+
+prompts from the COCO Captions dataset [11] for calibration. We evaluate generalization on two
+diverse prompt sets: MJHQ-30K [38], which captures diverse artistic styles, and sDCI [73], which
+focuses on realistic and detailed captions. For both datasets, we randomly sample 5K prompts for
+evaluation. See Appendix D for details on models and datasets.
+
+Baselines  We compare DiRotQ with the following PTQ techniques:
+
+• PTQ4DiT [79] enables W4A8 quantization for DiTs by addressing salient channel outliers and tem-
+  poral activation variation via channel-wise calibration. However, we do not apply it to FLUX.1-dev
+  due to its 12B parameter scale, where layer-wise AdaRound [50] calibration becomes prohibitively
+  expensive (over 60 hours per run on an A100 GPU), making iterative tuning impractical.
+• Q-DiT [9] addresses spatial and temporal variance in DiTs by combining automatic quantization
+  granularity allocation across channels with sample-wise dynamic activation quantization across
+  timesteps, improving robustness and accuracy under low-bit settings (e.g., W4A8).
+• ViDiT-Q [92] addresses activation outliers using per-token quantization and smoothing [80],
+  combined with rotation-based transformations [1, 44], achieving lossless W8A8 quantization on
+  PixArt-Σ and strong performance at lower bit-widths (e.g., W4A8).
+• SVDQuant [39] first shifts activation outliers to weights via smoothing [80, 42], then uses
+  SVD-based [18] low-rank decomposition to split tensors into a high-precision branch for out-
+   liers and a low-bit branch for residuals, enabling efficient W4A4 quantization of DiT models.
+
+Metrics  Following prior work [40, 39, 83], we evaluate model performance using quality and
+similarity metrics. For quality, we report Fréchet Inception Distance (FID [27], ↓), which
+measures distributional distance between generated and real images, and Image Reward (IR [82], ↑),
+which reflects alignment with human preferences. For similarity, we use Learned Perceptual
+Image Patch Similarity (LPIPS [90], ↓) and Peak Signal-to-Noise Ratio (PSNR, ↑), mea-
+suring perceptual and pixel-level fidelity, respectively. Since LPIPS and PSNR are computed against
+16-bit reference outputs, they are undefined for reference rows (marked as – in tables).
+
+For holistic evaluation, we further employ a VLM-as-a-Judge protocol inspired by VIEScore [34],
+using a Multimodal Large Language Model (MLLM) [85] to assess Semantic Consistency (SC)
+and Perceptual Quality (PQ) on a 1-10 scale (↑). More details on additional metrics, including
+CLIP IQA [75], CLIP Score [26], and SSIM [78], are provided in Appendix E.
+
+Implementation details  Following SVDQuant [39], we adopt per-token dynamic activation quanti-
+zation and per-channel static weight quantization for 8-bit settings. For 4-bit INT, we apply per-group
+
+
+                                       6
+
+Table 1: Comparison of FID, Image Reward (IR), LPIPS, and PSNR on the MJHQ-30K and sDCI
+datasets across different models. All results are obtained using the official codebases of each method.
+All methods, except PTQ4DiT and ViDiT-Q, employ GPTQ [20] for weight quantization. ↑: higher
+is better, and ↓: lower is better. DiRotQ closely matches or outperforms prior PTQ methods across
+different models and datasets, achieving the best quality–similarity trade-off at 4-bit precision.
+
+
+                                        MJHQ-30K                           sDCI
+
+    Model     Precision     Method         Quality             Similarity            Quality             Similarity
+
+                                  FID (↓)  IR (↑)  LPIPS (↓)  PSNR (↑)  FID (↓)  IR (↑)  LPIPS (↓)  PSNR (↑)
+
+              FP16                  -          16.6     0.952          -               -         24.8     0.963          -               -
+
+             PTQ4DiT    INT W4A8     39.8     0.572     0.531        12.8       47.1     0.560     0.649        11.0
+              Q-DiT      INT W4A8     19.6     0.874     0.500        13.8       26.1     0.945     0.518        13.0
+              DiRotQ     INT W4A8     16.5     0.942     0.222        19.5       24.5     0.956     0.236        18.4
+    PixArt-Σ
+               ViDiT-Q     INT W4A4     21.1     0.896     0.698        10.0       26.5     0.942     0.717         9.3
+   (20 Steps)
+             SVDQuant   INT W4A4     18.9     0.871     0.319        17.6       25.8     0.922     0.352        16.4
+              DiRotQ     INT W4A4     15.9     0.941     0.236        19.1       23.1     0.965     0.251        18.0
+
+             SVDQuant  NVFP W4A4    16.8     0.933     0.264        18.6       23.2     0.964     0.288        17.4
+              DiRotQ    NVFP W4A4    16.0     0.946     0.224        19.6       23.0     0.964     0.241        18.4
+
+             BF16                  -          19.9     0.939          -               -         25.0     1.02           -               -
+
+              Q-DiT      INT W4A8     19.9     0.909     0.213        21.8       25.0     1.00      0.240        20.1
+              DiRotQ     INT W4A8     19.8     0.933     0.132        24.9       24.8     1.02      0.146        23.2
+  FLUX.1-dev
+               ViDiT-Q     INT W4A4     36.3     0.382     0.672        13.6       32.8     0.456     0.671        12.6
+   (25 Steps)
+             SVDQuant   INT W4A4     19.7     0.920     0.241        21.0       24.7     1.01      0.273        19.2
+              DiRotQ     INT W4A4     19.8     0.934     0.139        24.6       24.9     1.01      0.156        22.8
+
+             SVDQuant  NVFP W4A4    19.9     0.930     0.180        22.9       24.8     1.01      0.201        21.2
+              DiRotQ    NVFP W4A4    19.9     0.932     0.144        24.4       25.0     1.01      0.159        22.7
+
+             BF16                  -          16.0     1.10           -               -         22.8     1.07           -               -
+
+             PTQ4DiT    INT W4A8     24.8     0.647     0.668        10.3       27.6     0.716     0.686         9.3
+              Q-DiT      INT W4A8     16.5     1.11      0.247        17.5       22.6     1.06      0.277        15.8
+              DiRotQ     INT W4A8     16.0     1.10      0.078        24.1       22.9     1.06      0.097        21.9
+  SANA-1.6B
+               ViDiT-Q     INT W4A4     16.1     1.07      0.242        17.7       22.7     1.03      0.273        15.9
+   (20 Steps)
+             SVDQuant   INT W4A4     16.1     1.08      0.222        18.1       21.5     1.06      0.235        16.8
+              DiRotQ     INT W4A4     16.0     1.10      0.086        23.5       22.9     1.06      0.104        21.4
+
+             SVDQuant  NVFP W4A4    15.9     1.09      0.162        19.8       22.8     1.06      0.181        18.1
+              DiRotQ    NVFP W4A4    16.0     1.09      0.092        23.2       22.4     1.06      0.108        21.2
+
+
+quantization to both activations and weights (group size 64) with 16-bit scaling factors, using asym-
+metric activation quantization. For 4-bit FP, we use NVFP4 [52], which supports group size 16 with
+FP8 (E4M3) scaling. For VLM-as-a-Judge evaluation, the original VIEScore backbone, GPT-4o [54],
+is proprietary, and running it at our evaluation scale is costly, as our experiments involve scoring
+thousands of images across multiple methods and quantization formats. We therefore adopt two
+open-source judges, Qwen2-VL-7B-Instruct [77] and InternVL2-8B [13], as our primary, fully
+reproducible evaluators. To assess the robustness of our conclusions to the choice of judge, we
+additionally evaluate with Gemini 3.6 Flash [22], a recent closed-source judge from a different
+model family, whose low inference cost makes it practical for large-scale evaluation. We approximate
+the VIEScore protocol by:  (i) prompting each model to generate a step-by-step rationale prior
+to assigning numerical scores [94], (ii) using low-temperature sampling to reduce score variance,
+and (iii) computing the overall score as the geometric mean of SC and PQ. All three judges are
+evaluated under the same protocol. Appendix F provides full details of the quantization scheme and
+VLM-as-a-Judge evaluation protocol, including scoring scheme and judge prompts.
+
+5.2  Results
+
+Visual quality results We present quantitative results in Table 1 across multiple models and
+precision settings, along with visual qualitative comparisons in Figure 3. We exclude PTQ4DiT from
+the qualitative comparisons in the interest of space, as it consistently underperforms relative to the
+other methods. Figure 3 illustrates visual comparisons across three models on the MJHQ-30K dataset.
+We observe that DiRotQ at 4-bit precision consistently outperforms other methods, even surpassing
+the W4A8 technique, achieving closer similarity to the 16-bit models.
+
+Table 1 indicates that DiRotQ closely matches or outperforms prior PTQ methods across all models
+and datasets, with the most significant gains at W4A4 precision. On PixArt-Σ, DiRotQ INT W4A4
+achieves FID 15.9 and IR 0.941 on MJHQ-30K, substantially improving over SVDQuant (FID 18.9,
+IR 0.871), while also delivering higher fidelity (PSNR 19.1 vs. 17.6) and lower perceptual error
+
+
+                                       7
+
+                                         BF16      W-INT4 (Weight-only W4A16)     D-INT4 (DiRotQ INT W4A4)
+       25                                                                                  25                                                                                                                       5000
+                                                                                                        24.8                                                                                                                                  4977                24.3                          600      625        644
+       20                                                                                  20                                                                                                                        2.1x        2.0x     4000                              2.1x        2.1x     500                                                                                        2.3x
+                                            400       15                                                                                  15                                                                                                                       3000                    3.7x        9.2x
+
+                                                                                  10                  12.0        12.1     2000       10                   11.5         11.8     300                                            200                           273
+        5                                   100                                     5                                   1000                1334
+        0                                      0                                     0                                       0                           543
+            BF16    W-INT4    D-INT4          BF16    W-INT4    D-INT4         BF16    W-INT4    D-INT4           BF16    W-INT4    D-INT4
+              a)a)DiTDiTInferenceInferenceMemoryMemory(GB),          b) Single Step Latency (ms),           c)c) DiTDiT InferenceInferenceMemoryMemory(GB),          d) Single Step Latency (ms),
+               (GB),BatchBatchSize:Size:1 1                     Batch Size: 1                  (GB), BatchBatch Size:Size:22                      Batch Size: 2
+Figure 4: Memory usage and one-step latency for FLUX.1-dev across batch sizes 1 and 2. DiRotQ
+(INT W4A4) reduces memory by 2.1× and achieves 2.3× speedup at batch size 1 and 9.2× at batch
+size 2 over BF16; the larger gain at batch size 2 is driven by eliminating CPU offloading.
+
+
+(LPIPS 0.236 vs. 0.319). These improvements extend to sDCI and NVFP4 formats, where DiRotQ
+consistently reduces LPIPS and improves PSNR, indicating better preservation of visual details.
+For larger models such as FLUX.1-dev and SANA-1.6B, DiRotQ maintains comparable or better
+FID while significantly improving similarity metrics, highlighting stronger reconstruction quality
+under aggressive quantization. Notably, DiRotQ at W4A4 substantially closes the gap to BF16 (e.g.,
+FLUX.1-dev on MJHQ-30K, IR 0.934 vs. 0.939), demonstrating that PCA-based rotation effectively
+mitigates activation quantization error and enables high-quality 4-bit inference across diverse DiT
+architectures. Additional quantitative metrics, including CLIP Score, CLIP IQA, and SSIM, and
+visual qualitative comparisons are provided in Appendix G.1 (Table 3, Figures 12, 13, and 14).
+
+Memory saving and speedup  Figure 4 and Figure 7 report the memory savings and inference
+speedups of DiRotQ on FLUX.1-dev. Following SVDQuant [39], we evaluate the INT4 configuration
+on an NVIDIA RTX 4090 desktop GPU [51] and the NVFP4 configuration on an NVIDIA RTX
+PRO 6000 Blackwell GPU [53]. For efficient 4-bit INT matrix multiplication, we use the optimized
+kernel provided by the Nunchaku inference engine [39]. For the rotation operations, we implement
+an efficient Triton [72] kernel. Compared to the BF16 baseline, DiRotQ achieves an overall 2.1×
+reduction in DiT inference memory, after accounting for overhead from high-precision branches,
+rotation matrices, and unquantized normalization layers. The memory savings mainly come from
+quantizing the weights of the linear layers, as activation memory accounts for only about 2% of the
+weight memory. As a result, DiRotQ has nearly the same memory footprint as the INT4 weight-only
+quantization variant (Figure 4a). For latency, when the batch size is 1 and the BF16 model fits on GPU,
+DiRotQ achieves a 2.3× end-to-end speedup per denoising timestep compared to BF16. In contrast,
+the INT4 weight-only baseline provides little to no speedup, since it does not enable low-precision
+compute and introduces additional overhead from upcasting weights to BF16 (Figure 4b). When
+increasing the batch size to 2, the BF16 model no longer fits entirely in GPU memory and requires
+per-layer CPU offloading, while DiRotQ still fits entirely in GPU memory. This avoids offloading
+overhead and results in a 9.2× speedup over BF16 (Figure 4d). The detailed INT4 latency breakdown
+is provided in Appendix G.2. On the RTX PRO 6000 Blackwell [53], the NVFP4 configuration
+delivers similar 2× memory savings and end-to-end speedups over BF16 at both batch sizes 1 and
+2; detailed results are provided in Appendix G.3. Note that the batch-size-2 result on the RTX
+4090 desktop GPU is intended to demonstrate a memory-constrained deployment scenario rather
+than a typical single-image use case. This regime is relevant to throughput-oriented generation,
+CFG-based sampling with joint conditional and unconditional passes [29], multi-image workloads
+such as reference- or condition-guided [84, 89] or multi-view generation [68], and high-resolution
+(e.g., 4K) image generation [7], where the memory savings from 4-bit quantization can translate
+directly into end-to-end speedups.
+
+VLM-as-a-Judge  Figure 5 shows pairwise VLM-as-a-Judge win/tie/loss rates between DiRotQ
+and SVDQuant on PixArt-Σ generations from the MJHQ-30K prompt set, evaluated by the two
+open-source judges, InternVL2-8B and Qwen2-VL-7B-Instruct, across Semantic Consistency (SC),
+Perceptual Quality (PQ), and Overall score. Differences below 0.01 are treated as ties. Under INT4
+quantization (Figure 5a), DiRotQ is consistently preferred across all metrics by both judges. The
+advantage is most pronounced for the Overall score, where InternVL2-8B favors DiRotQ on 48.1% of
+prompts, compared to 39.9% for SVDQuant. Qwen2-VL shows the same trend (23.3% vs. 16.2%),
+albeit with a higher tie rate. Under NVFP4 (Figure 5b), the gap narrows as both methods approach
+full-precision quality and become less distinguishable. Nevertheless, DiRotQ maintains an advantage
+across most settings, outperforming SVDQuant in 5 out of 6 judge–metric combinations. Together
+
+
+                                       8
+
+                                  DiRotQ wins          Tie        SVDQuant wins
+
+                             InternVL2-8B                                             Qwen2-VL-7B-Instruct
+
+    SC         36.1                31.3            32.6               15.4                      72.2                  12.3
+
+
+   PQ           43.9              21.0            35.1                 20.0                     67.1                  12.9
+
+
+ Overall            48.1             12.0          39.9                   23.3                    60.5                 16.2
+
+     0%          25%          50%          75%          100% 0%          25%          50%          75%          100%
+
+                                                (a) INT4 quantization.
+                             InternVL2-8B                                             Qwen2-VL-7B-Instruct
+
+    SC        34.2                 30.8            35.0               13.3                       73.8                  12.8
+
+
+   PQ          39.8               22.5           37.6                15.3                      71.3                  13.4
+
+
+ Overall           44.6              12.0         43.3                   19.0                     63.9                 17.1
+
+     0%          25%          50%          75%          100% 0%          25%          50%          75%          100%
+
+                                            (b) NVFP4 quantization.
+Figure 5: VLM-as-a-Judge pairwise comparison between SVDQuant and DiRotQ on PixArt-Σ
+generations from MJHQ-30K prompt set, judged by InternVL2-8B (left) and Qwen2-VL-7B-Instruct
+(right) along Semantic Consistency (SC), Perceptual Quality (PQ), and the geometric-mean Overall
+score. (a) INT4 quantization. (b) NVFP4 quantization. Dashed line indicates the 50% parity point;
+differences below 0.01 are treated as ties.
+
+Table 2: Quantitative comparison of DiRotQ settings on PixArt-Σ over MJHQ-30K. PCA-based
+rotation isolates outliers into a high-precision subspace, significantly improving quality over vanilla
+RTN 4-bit quantization. The residual orthogonal rotation further equalizes variance in the low-
+precision subspace, and GPTQ on the weight residual brings DiRotQ closer to FP16 quality.
+                Precision    PCA   Rotation  GPTQ  FID (↓)  IR (↑)  LPIPS (↓)  PSNR (↑)
+
+             FP16           –       –        –       16.6     0.952      –          –
+                         ✗      ✗       ✗       40.3     0.512     0.603        13.0
+                   ✓      ✗       ✗       19.7     0.892     0.452        14.6
+            INT W4A4    ✓    ✓       ✗       19.2     0.904     0.438        14.8
+                   ✓    ✓     ✓       15.9     0.941     0.236        19.1
+                         ✗      ✗       ✗       27.7     0.710     0.515        14.7
+                   ✓      ✗       ✗       16.7     0.899     0.335        17.1
+           NVFP W4A4  ✓    ✓       ✗       16.7     0.912     0.324        17.3
+                   ✓    ✓     ✓       16.0     0.946     0.224        19.6
+
+with the INT4 results, these findings suggest that DiRotQ provides more reliable perceptual quality
+and alignment under low-bit quantization.
+
+We further examine whether the advantage of DiRotQ over SVDQuant is robust to the choice of judge.
+Repeating the INT4 PixArt-Σ evaluation with the closed-source Gemini 3.6 Flash under the same
+protocol on a 1K-prompt subset, DiRotQ is again preferred over SVDQuant on the Overall score,
+with a win rate of 58.2% versus 29.9% for SVDQuant (11.9% ties), yielding a wider margin than
+either open-source judge (Figure 9). The consistent preference across two open-source judges and an
+independent closed-source model supports the robustness of our findings to the choice of evaluator.
+Per-axis and per-category breakdowns for Gemini 3.6 Flash, as well as per-category breakdowns for
+the open-source judges, are reported in Appendix G.4 (Figures 8 and 9).
+
+5.3  Ablation study
+
+Component ablation  Table 2 shows the contribution of each DiRotQ component on PixArt-Σ
+over MJHQ-30K. Naive INT W4A4 RTN quantization degrades FID severely from 16.6 (FP16) to
+40.3, confirming that 4-bit quantization is highly error-prone without outlier mitigation. Adding
+PCA-based rotation reduces FID to 19.7 by isolating outlier energy into a high-precision subspace,
+while the residual orthogonal rotation provides further consistent gains across all metrics. GPTQ on
+the weight residual has a synergistic effect with the rotations, bringing DiRotQ to FID 15.9, on par
+with FP16, and PSNR 19.1. The same trend holds for NVFP4, where the full configuration reaches
+FID 16.0 and PSNR 19.6.
+
+
+                                       9
+
+High-precision tail fraction  For PixArt-Σ on MJHQ-30K, we sweep the FP16 tail fraction r from
+5% to 25% across different layers and denoising timesteps. Activation SQNR improves sharply up to
+r=10% and saturates beyond, with gains under 0.5 dB per additional 5% of FP16 allocation. This
+trend is consistent with the variance concentration of the PCA basis: the leading components capture
+a large fraction of the activation variance and dominant outliers. Retaining these components in
+FP16 therefore eliminates most of the quantization error, while the remaining low-variance directions
+can be quantized to 4-bit with limited impact on SQNR. Increasing r beyond 10% thus provides
+diminishing quality gains while increasing the size of the high-precision branch and the associated
+rotation overhead, resulting in higher memory usage and latency. We therefore use r=10% throughout
+the paper, as it recovers most of the achievable quality while maintaining low overhead (Section 5.2).
+Full per-layer and per-timestep results are provided in Appendix G.5.
+
+Sensitivity to calibration data and timestep coverage We evaluate the sensitivity of DiRotQ
+to i) calibration set size, ii) calibration prompt source, and iii) timestep coverage using per-layer
+activation SQNR on PixArt-Σ with the fixed 10% FP16 budget.  Overall, DiRotQ is robust to
+calibration set size and prompt source, while timestep coverage is the dominant source of sensitivity.
+Increasing the calibration set size from 16 to 512 samples changes the mean activation SQNR by only
+0.09 dB, and using COCO versus MJHQ prompts changes it by only 0.04 dB. In contrast, SQNR
+varies by ∼5.8 dB across the denoising trajectory, reflecting changes in activation statistics across
+timesteps. These results motivate collecting calibration activations across the full timestep range
+while using a single shared rotation, providing robustness to practical calibration choices without
+the memory and deployment overhead of per-timestep rotations. Detailed ablation results and the
+per-timestep SQNR breakdown are provided in Appendix G.6.
+
+6  Limitations and broader impacts
+
+DiRotQ takes a step toward enabling efficient deployment of diffusion transformers by significantly
+reducing memory and compute requirements through 4-bit post-training quantization. This can
+improve accessibility and allow broader use of large-scale generative models in resource-constrained
+settings. While our work focuses on text-to-image generation, extending DiRotQ to other modalities
+such as video generation remains an important direction; however, temporal dependencies across
+frames introduce additional challenges that are not addressed in this work. More broadly, although
+our method facilitates wider adoption of generative models, it does not mitigate potential risks of
+misuse, such as generating misleading or harmful content. Addressing these concerns will require
+complementary efforts, including safeguards, responsible deployment practices, and further research
+into robust and trustworthy generative systems. Additionally, our PCA basis is shared across denoising
+timesteps, a design imposed by offline weight fusion. While the high-precision tail and per-token
+activation scales effectively absorb timestep-dependent magnitude variation in our experiments,
+exploring per-timestep-group rotations or adaptive tail sizes, at the cost of additional weight or
+computation overhead, remains an interesting direction for future work.
+
+7  Conclusion
+
+In this work, we introduce DiRotQ, a rotation-aware 4-bit PTQ framework specifically designed
+for diffusion transformers. By leveraging PCA-based transformations to better align activation
+statistics, DiRotQ effectively mitigates quantization errors arising from timestep-dependent variation
+and activation outliers. To provide a comprehensive assessment of generative performance, we further
+integrate a VLM-as-a-Judge evaluation protocol, offering a holistic view of perceptual quality and
+prompt alignment. Our implementation includes an efficient Triton-based rotation kernel within the
+inference pipeline, significantly reducing memory footprint while improving runtime performance.
+Extensive experiments demonstrate that DiRotQ consistently preserves high generation quality across
+diverse benchmarks. Notably, under the stringent W4A4 setting, DiRotQ achieves a PSNR of 24.6
+on the MJHQ-30K dataset using the FLUX.1-dev architecture. Furthermore, we demonstrate the
+practical scalability of our approach by reducing the memory usage of the 12B FLUX.1-dev model
+by 2.1× and achieving a 2.3× speedup over the BF16 baseline on a consumer-grade RTX 4090 GPU
+when quantized to INT4, and delivering comparable 2.0× memory and speedup gains on an RTX
+PRO 6000 Blackwell GPU when quantized to NVFP4. These results highlight DiRotQ’s ability
+to narrow the gap to full-precision performance while enabling efficient deployment of large-scale
+diffusion models on resource-constrained hardware.
+
+
+                                       10
+
+Acknowledgments and Disclosure of Funding
+
+This work was fully funded by d-Matrix, which also provided all computational resources used in this
+study, including GPUs for calibration, quantization, image generation, and latency measurements. No
+external funding, grants, or in-kind contributions were received. The authors declare no competing
+interests other than the funding and computational support provided by d-Matrix.
+
+References
+
+ [1] Saleh Ashkboos, Amirkeivan Mohtashami, Maximilian Croci, Bo Li, Pashmina Cameron,
+     Martin Jaggi, Dan Alistarh, Torsten Hoefler, and James Hensman. QuaRot: Outlier-Free 4-bit
+     Inference in Rotated LLMs. In Advances in Neural Information Processing Systems, 2024.
+
+ [2] Omri Avrahami, Dani Lischinski, and Ohad Fried. Blended Diffusion for Text-driven Editing of
+     Natural Images. In Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern
+     Recognition, pages 18208–18218, 2022.
+
+ [3] Yogesh Balaji, Seungjun Nah, Xun Huang, Arash Vahdat, Jiaming Song, Qinsheng Zhang,
+     Karsten Kreis, Miika Aittala, Timo Aila, Samuli Laine, et al. eDiff-I: Text-to-Image Diffusion
+    Models with an Ensemble of Expert Denoisers. arXiv preprint arXiv:2211.01324, 2022.
+
+ [4] Fan Bao, Shen Nie, Kaiwen Xue, Yue Cao, Chongxuan Li, Hang Su, and Jun Zhu. All are Worth
+    Words: A ViT Backbone for Diffusion Models. In Proceedings of the IEEE/CVF Conference
+    on Computer Vision and Pattern Recognition, pages 22669–22679, 2023.
+
+ [5] Daniel Bolya and Judy Hoffman. Token Merging for Fast Stable Diffusion. In IEEE/CVF
+     Conference on Computer Vision and Pattern Recognition Workshops (CVPRW), pages 4599–
+     4603. IEEE, 2023.
+
+ [6] Dongping Chen, Ruoxi Chen, Shilin Zhang, Yaochen Wang, Yinuo Liu, Huichi Zhou, Qihui
+     Zhang, Yao Wan, Pan Zhou, and Lichao Sun. MLLM-as-a-Judge: Assessing Multimodal
+     LLM-as-a-Judge with Vision-Language Benchmark. In Proceedings of the 41st International
+     Conference on Machine Learning, 2024.
+
+ [7] Junsong Chen, Chongjian Ge, Enze Xie, Yue Wu, Lewei Yao, Xiaozhe Ren, Zhongdao Wang,
+     Ping Luo, Huchuan Lu, and Zhenguo Li. PixArt-Σ: Weak-to-Strong Training of Diffusion
+     Transformer for 4k Text-to-Image Generation. In European Conference on Computer Vision.
+     Springer, 2024.
+
+ [8] Junsong Chen, Jincheng Yu, Chongjian Ge, Lewei Yao, Enze Xie, Zhongdao Wang, James Kwok,
+     Ping Luo, Huchuan Lu, and Zhenguo Li. PixArt-α: Fast Training of Diffusion Transformer for
+      Photorealistic Text-to-Image Synthesis. In Proceedings of the 12th International Conference on
+     Learning Representations, 2024.
+
+ [9] Lei Chen, Yuan Meng, Chen Tang, Xinzhu Ma, Jingyan Jiang, Xin Wang, Zhi Wang, and
+   Wenwu Zhu. Q-DiT: Accurate Post-Training Quantization for Diffusion Transformers. In
+     Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition, pages
+     28306–28315, 2025.
+
+[10] Ruichen Chen, Keith G. Mills, and Di Niu. FP4DiT: Towards Effective Floating Point Quan-
+      tization for Diffusion Transformers. Transactions on Machine Learning Research (TMLR),
+     2025.
+
+[11] Xinlei Chen, Hao Fang, Tsung-Yi Lin, Ramakrishna Vedantam, Saurabh Gupta, Piotr Dollár,
+     and C Lawrence Zitnick. Microsoft COCO Captions: Data Collection and Evaluation Server.
+     arXiv preprint arXiv:1504.00325, 2015.
+
+[12] Zhaorun Chen, Yichao Du, Zichen Wen, Yiyang Zhou, Chenhang Cui, Zhenzhen Weng, Hao-
+     qin Tu, Chaoqi Wang, Zhengwei Tong, Qinglan Huang, et al. MJ-Bench: Is Your Multi-
+    modal Reward Model Really a Good Judge for Text-to-Image Generation?  arXiv preprint
+     arXiv:2407.04842, 2024.
+
+
+                                       11
+
+[13] Zhe Chen, Weiyun Wang, Yue Cao, Yangzhou Liu, Zhangwei Gao, Erfei Cui, Jinguo Zhu, Shen-
+     glong Ye, Hao Tian, Zhaoyang Liu, et al. Expanding Performance Boundaries of Open-Source
+     Multimodal Models with Model, Data, and Test-Time Scaling. arXiv preprint arXiv:2412.05271,
+     2024.
+
+[14] Mostafa Dehghani, Josip Djolonga, Basil Mustafa, Piotr Padlewski, Jonathan Heek, Justin
+     Gilmer, Andreas Peter Steiner, Mathilde Caron, Robert Geirhos, Ibrahim Alabdulmohsin, et al.
+     Scaling Vision Transformers to 22 Billion Parameters. In Proceedings of the 40th International
+     Conference on Machine Learning, pages 7480–7512, 2023.
+
+[15] Tim Dettmers, Mike Lewis, Younes Belkada, and Luke Zettlemoyer. LLM.int8(): 8-bit Matrix
+     Multiplication for Transformers at Scale. Advances in Neural Information Processing Systems,
+     35:30318–30332, 2022.
+
+[16] Prafulla Dhariwal and Alexander Nichol. Diffusion Models Beat GANs on Image Synthesis.
+    Advances in Neural Information Processing Systems, 34:8780–8794, 2021.
+
+[17] Zhenyuan Dong and Sai Qian Zhang. DiTAS: Quantizing Diffusion Transformers via Enhanced
+     Activation Smoothing. In 2025 IEEE/CVF Winter Conference on Applications of Computer
+     Vision (WACV), pages 4606–4615. IEEE, 2025.
+
+[18] Carl Eckart and Gale Young. The Approximation of One Matrix by Another of Lower Rank.
+     Psychometrika, 1(3):211–218, 1936.
+
+[19] Patrick Esser, Sumith Kulal, Andreas Blattmann, Rahim Entezari, Jonas Müller, Harry Saini,
+   Yam Levi, Dominik Lorenz, Axel Sauer, Frederic Boesel, et al. Scaling Rectified Flow Trans-
+     formers for High-Resolution Image Synthesis. In Proceedings of the 41st International Confer-
+     ence on Machine Learning, 2024.
+
+[20] Elias Frantar, Saleh Ashkboos, Torsten Hoefler, and Dan Alistarh. OPTQ: Accurate Post-
+     Training Quantization for Generative Pre-Trained Transformers. In Proceedings of the 11th
+     International Conference on Learning Representations, 2023.
+
+[21] Allen Gersho and Robert M Gray. Vector Quantization and Signal Compression, volume 159.
+     Springer Science & Business Media, 2012.
+
+[22] Google.  Introducing Gemini 3.6 Flash, 3.5 Flash-Lite, and 3.5 Flash Cyber.  https:
+    //blog.google/innovation-and-ai/models-and-research/gemini-models/
+    gemini-3-6-flash-3-5-flash-lite-3-5-flash-cyber/, 2026.   Released July 21,
+     2026. Accessed: 2026-09-09.
+
+[23] Kevin David Hayes, Micah Goldblum, Vikash Sehwag, Gowthami Somepalli, Ashwinee Panda,
+    and Tom Goldstein. FineGRAIN: Evaluating Failure Modes of Text-to-Image Models with
+     Vision Language Model Judges.  In Advances in Neural Information Processing Systems
+     Datasets and Benchmarks Track, 2025.
+
+[24] Yefei He, Luping Liu, Jing Liu, Weijia Wu, Hong Zhou, and Bohan Zhuang. PTQD: Accurate
+     Post-training Quantization for Diffusion Models. Advances in Neural Information Processing
+     Systems, 36:13237–13249, 2023.
+
+[25] Dan Hendrycks and Kevin Gimpel. Gaussian error linear units (GELUs).  arXiv preprint
+     arXiv:1606.08415, 2016.
+
+[26] Jack Hessel, Ari Holtzman, Maxwell Forbes, Ronan Le Bras, and Yejin Choi. CLIPScore: A
+     Reference-free Evaluation Metric for Image Captioning. In Proceedings of the 2021 Conference
+    on Empirical Methods in Natural Language Processing, pages 7514–7528, 2021.
+
+[27] Martin Heusel, Hubert Ramsauer, Thomas Unterthiner, Bernhard Nessler, and Sepp Hochreiter.
+   GANs Trained by a Two Time-Scale Update Rule Converge to a Local Nash Equilibrium.
+    Advances in Neural Information Processing Systems, 30, 2017.
+
+[28] Jonathan Ho, Ajay Jain, and Pieter Abbeel. Denoising Diffusion Probabilistic Models. Advances
+      in Neural Information Processing Systems, 33:6840–6851, 2020.
+
+
+                                       12
+
+[29] Jonathan Ho and Tim Salimans.   Classifier-Free Diffusion Guidance.   arXiv preprint
+     arXiv:2207.12598, 2022.
+
+[30] Feice Huang, Zuliang Han, Xing Zhou, Yihuang Chen, Lifei Zhu, and Haoqian Wang. ConvRot:
+     Rotation-Based Plug-and-Play 4-bit Quantization for Diffusion Transformers. arXiv preprint
+     arXiv:2512.03673, 2025.
+
+[31] Qing Jin, Jian Ren, Richard Zhuang, Sumant Hanumante, Zhengang Li, Zhiyu Chen, Yanzhi
+    Wang, Kaiyuan Yang, and Sergey Tulyakov. F8Net: Fixed-point 8-bit Only Multiplication
+     for Network Quantization. In Proceedings of the 10th International Conference on Learning
+     Representations, 2022.
+
+[32] Bo-Kyeong Kim, Hyoung-Kyu Song, Thibault Castells, and Shinkook Choi. BK-SDM: A
+     Lightweight, Fast, and Cheap Version of Stable Diffusion. In European Conference on Computer
+     Vision, pages 381–399. Springer, 2024.
+
+[33] Zhifeng Kong, Wei Ping, Jiaji Huang, Kexin Zhao, and Bryan Catanzaro. DiffWave: A Versatile
+     Diffusion Model for Audio Synthesis. In Proceedings of the 9th International Conference on
+     Learning Representations, 2021.
+
+[34] Max Ku, Dongfu Jiang, Cong Wei, Xiang Yue, and Wenhu Chen. VIEScore: Towards Explain-
+     able Metrics for Conditional Image Synthesis Evaluation. In Proceedings of the 62nd Annual
+     Meeting of the Association for Computational Linguistics, pages 12268–12290, 2024.
+
+[35] Black Forest Labs. FLUX. https://github.com/black-forest-labs/flux, 2024. Ac-
+     cessed: 2026-04-10.
+
+[36] Seongyun Lee, Seungone Kim, Sue Park, Geewook Kim, and Minjoon Seo. Prometheus-Vision:
+     Vision-Language Model as a Judge for Fine-Grained Evaluation. In Findings of the Association
+      for Computational Linguistics: ACL 2024, pages 11286–11315, 2024.
+
+[37] Lhotse Development Team.  Lhotse documentation: lhotse.cut.mixed module. https://
+    lhotse.readthedocs.io/en/v1.24.2/_modules/lhotse/cut/mixed.html, 2024. Ac-
+     cessed: 2026-04-10.
+
+[38] Daiqing Li, Aleks Kamko, Ehsan Akhgari, Ali Sabet, Linmiao Xu, and Suhail Doshi. Playground
+     v2.5: Three Insights Towards Enhancing Aesthetic Quality in Text-to-Image Generation. arXiv
+     preprint arXiv:2402.17245, 2024.
+
+[39] Muyang Li, Yujun Lin, Zhekai Zhang, Tianle Cai, Junxian Guo, Xiuyu Li, Enze Xie, Chenlin
+    Meng, Jun-Yan Zhu, and Song Han. SVDQuant: Absorbing Outliers by Low-Rank Components
+      for 4-Bit Diffusion Models. In Proceedings of the 13th International Conference on Learning
+     Representations, 2025.
+
+[40] Xiuyu Li, Yijiang Liu, Long Lian, Huanrui Yang, Zhen Dong, Daniel Kang, Shanghang Zhang,
+     and Kurt Keutzer. Q-Diffusion: Quantizing Diffusion Models. In Proceedings of the IEEE/CVF
+     International Conference on Computer Vision, pages 17535–17545, 2023.
+
+[41] Yanyu Li, Huan Wang, Qing Jin, Ju Hu, Pavlo Chemerys, Yun Fu, Yanzhi Wang, Sergey
+     Tulyakov, and Jian Ren. SnapFusion: Text-to-Image Diffusion Model on Mobile Devices within
+    Two Seconds. Advances in Neural Information Processing Systems, 36:20662–20678, 2023.
+
+[42]  Ji Lin, Jiaming Tang, Haotian Tang, Shang Yang, Wei-Ming Chen, Wei-Chen Wang, Guangxuan
+     Xiao, Xingyu Dang, Chuang Gan, and Song Han. AWQ: Activation-aware Weight Quantization
+     for On-Device LLM Compression and Acceleration. Proceedings of Machine Learning and
+     Systems, 6, 2024.
+
+[43] Yujun Lin, Haotian Tang, Shang Yang, Zhekai Zhang, Guangxuan Xiao, Chuang Gan, and
+    Song Han. QServe: W4A8KV4 Quantization and System Co-design for Efficient LLM serving.
+     Proceedings of Machine Learning and Systems, 7, 2025.
+
+[44] Zechun Liu, Changsheng Zhao, Igor Fedorov, Bilge Soran, Dhruv Choudhary, Raghuraman
+     Krishnamoorthi, Vikas Chandra, Yuandong Tian, and Tijmen Blankevoort. SpinQuant: LLM
+     Quantization with Learned Rotations. In Proceedings of the 13th International Conference on
+     Learning Representations, 2025.
+
+
+                                       13
+
+[45] Cheng Lu, Yuhao Zhou, Fan Bao, Jianfei Chen, Chongxuan Li, and Jun Zhu. DPM-Solver: A
+     Fast ODE Solver for Diffusion Probabilistic Model Sampling in Around 10 Steps. Advances in
+     Neural Information Processing Systems, 35:5775–5787, 2022.
+
+[46] Cheng Lu, Yuhao Zhou, Fan Bao, Jianfei Chen, Chongxuan Li, and Jun Zhu. DPM-Solver++:
+     Fast Solver for Guided Sampling of Diffusion Probabilistic Models. Machine Intelligence
+     Research, 22(4):730–751, 2025.
+
+[47] Simian Luo, Yiqin Tan, Longbo Huang, Jian Li, and Hang Zhao.  Latent Consistency
+     Models: Synthesizing High-Resolution Images with Few-Step Inference.  arXiv preprint
+     arXiv:2310.04378, 2023.
+
+[48] Xinyin Ma, Gongfan Fang, and Xinchao Wang. DeepCache: Accelerating Diffusion Models for
+     Free. In Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition,
+     pages 15762–15772, 2024.
+
+[49] Midjourney, Inc. Midjourney: Text-to-image generation model. https://www.midjourney.
+     com, 2022. Accessed: 2026-04-10.
+
+[50] Markus Nagel, Rana Ali Amjad, Mart van Baalen, Christos Louizos, and Tijmen Blankevoort.
+    Up or Down? Adaptive Rounding for Post-Training Quantization. In Proceedings of the 37th
+     International Conference on Machine Learning, 2020.
+
+[51] NVIDIA Corporation. NVIDIA GeForce RTX 4090. https://www.nvidia.com/en-us/
+    geforce/graphics-cards/40-series/rtx-4090/, 2022. Accessed: 2026-04-28.
+
+[52] NVIDIA Corporation. NVIDIA Blackwell Architecture. https://resources.nvidia.com/
+    en-us-blackwell-architecture, 2024. Accessed: 2026-04-11.
+
+[53] NVIDIA  Corporation.    NVIDIA RTX PRO  6000  Blackwell  Series.    https:
+    //www.nvidia.com/en-us/products/workstations/professional-desktop-gpus/
+    rtx-pro-6000-family/, 2025. Accessed: 2026-09-09.
+
+[54] OpenAI. GPT-4o System Card. arXiv preprint arXiv:2410.21276, 2024.
+
+[55] William Peebles and Saining Xie. Scalable Diffusion Models with Transformers. In Proceedings
+      of the IEEE/CVF International Conference on Computer Vision, pages 4195–4205, 2023.
+
+[56] Dustin Podell, Zion English, Kyle Lacey, Andreas Blattmann, Tim Dockhorn, Jonas Müller, Joe
+     Penna, and Robin Rombach. SDXL: Improving Latent Diffusion Models for High-Resolution
+    Image Synthesis. In Proceedings of the 12th International Conference on Learning Representa-
+      tions, 2024.
+
+[57] Alec Radford, Jong Wook Kim, Chris Hallacy, Aditya Ramesh, Gabriel Goh, Sandhini Agarwal,
+     Girish Sastry, Amanda Askell, Pamela Mishkin, Jack Clark, et al.  Learning Transferable
+     Visual Models from Natural Language Supervision. In Proceedings of the 38th International
+     Conference on Machine Learning, pages 8748–8763, 2021.
+
+[58] Robin Rombach, Andreas Blattmann, Dominik Lorenz, Patrick Esser, and Björn Ommer. High-
+     Resolution Image Synthesis with Latent Diffusion Models. In Proceedings of the IEEE/CVF
+     Conference on Computer Vision and Pattern Recognition, 2022.
+
+[59] Olaf Ronneberger, Philipp Fischer, and Thomas Brox. U-Net: Convolutional Networks for
+     Biomedical Image Segmentation. In International Conference on Medical Image Computing
+    and Computer-Assisted Intervention, pages 234–241. Springer, 2015.
+
+[60] Hyogon Ryu, NaHyeon Park, and Hyunjung Shim. DGQ: Distribution-Aware Group Quantiza-
+      tion for Text-to-Image Diffusion Models. In Proceedings of the 13th International Conference
+    on Learning Representations, 2025.
+
+[61] Chitwan Saharia, William Chan, Saurabh Saxena, Lala Li, Jay Whang, Emily L Denton, Kamyar
+     Ghasemipour, Raphael Gontijo Lopes, Burcu Karagol Ayan, Tim Salimans, et al. Photorealistic
+     Text-to-Image Diffusion Models with Deep Language Understanding. Advances in Neural
+     Information Processing Systems, 35:36479–36494, 2022.
+
+
+                                       14
+
+[62] Tim Salimans and Jonathan Ho. Progressive Distillation for Fast Sampling of Diffusion Models.
+     In Proceedings of the 10th International Conference on Learning Representations, 2022.
+
+[63] Mahsa Salmani, Sayeh Sharify, and Hesham Mostafa. DualQuant: Dual-scale Calibration-free
+     Weight-and-Activation Quantization for LLMs. arXiv preprint arXiv:2610.13767, 2026.
+
+[64] Axel Sauer, Dominik Lorenz, Andreas Blattmann, and Robin Rombach. Adversarial Diffusion
+      Distillation. In European Conference on Computer Vision, pages 87–103. Springer, 2024.
+
+[65] Utkarsh Saxena, Sayeh Sharify, Kaushik Roy, and Xin Wang. ResQ: Mixed-Precision Quan-
+      tization of Large Language Models with Low-Rank Residuals. In Proceedings of the 42nd
+     International Conference on Machine Learning, 2025.
+
+[66] Yuzhang Shang, Zhihang Yuan, Bin Xie, Bingzhe Wu, and Yan Yan. Post-Training Quantization
+    on Diffusion Models. In Proceedings of the IEEE/CVF Conference on Computer Vision and
+     Pattern Recognition, pages 1972–1981, 2023.
+
+[67] Sayeh Sharify, Utkarsh Saxena, Zifei Xu, Wanzin Yazar, Ilya Soloveychik, and Xin Wang. Post-
+     Training Quantization of Large Language Models with Microscaling Formats. In Proceedings
+      of The 4th NeurIPS Efficient Natural Language and Speech Processing Workshop, volume 262
+     of Proceedings of Machine Learning Research. PMLR, 2024.
+
+[68] Yichun Shi, Peng Wang, Jianglong Ye, Long Mai, Kejie Li, and Xiao Yang. MVDream: Multi-
+    view Diffusion for 3D Generation. In Proceedings of the 12th International Conference on
+     Learning Representations, 2024.
+
+[69] Jascha Sohl-Dickstein, Eric Weiss, Niru Maheswaranathan, and Surya Ganguli. Deep Un-
+     supervised Learning Using Nonequilibrium Thermodynamics. In Proceedings of the 32nd
+     International Conference on Machine Learning, pages 2256–2265, 2015.
+
+[70] Jiaming Song, Chenlin Meng, and Stefano Ermon. Denoising Diffusion Implicit Models. arXiv
+     preprint arXiv:2010.02502, 2020.
+
+[71] Yang Song and Prafulla Dhariwal. Improved Techniques for Training Consistency Models. In
+     Proceedings of the 12th International Conference on Learning Representations, 2024.
+
+[72] Philippe Tillet, Hsiang-Tsung Kung, and David Cox. Triton: An Intermediate Language and
+     Compiler for Tiled Neural Network Computations. In Proceedings of the 3rd ACM SIGPLAN
+     International Workshop on Machine Learning and Programming Languages, pages 10–19,
+     2019.
+
+[73] Jack Urbanek, Florian Bordes, Pietro Astolfi, Mary Williamson, Vasu Sharma, and Adriana
+     Romero-Soriano. A Picture is Worth More Than 77 Text Tokens: Evaluating CLIP-Style Models
+    on Dense Captions. In Proceedings of the IEEE/CVF Conference on Computer Vision and
+     Pattern Recognition, pages 26700–26709, 2024.
+
+[74] Patrick von Platen, Suraj Patil, Anton Lozhkov, Pedro Cuenca, Nathan Lambert, Kashif Rasul,
+     Mishig Davaadorj, Dhruv Nair, Sayak Paul, William Berman, Yiyi Xu, Steven Liu, and Thomas
+     Wolf. Diffusers: State-of-the-art Diffusion Models. https://github.com/huggingface/
+    diffusers, 2022. Accessed: 2026-04-10.
+
+[75] Jianyi Wang, Kelvin CK Chan, and Chen Change Loy. Exploring CLIP for Assessing the
+    Look and Feel of Images. In Proceedings of the AAAI Conference on Artificial Intelligence,
+    volume 37, pages 2555–2563, 2023.
+
+[76] Kafeng Wang, Jianfei Chen, He Li, Zhenpeng Mi, and Jun Zhu. SparseDM: Toward Sparse
+      Efficient Diffusion Models. In 2025 IEEE International Conference on Multimedia and Expo
+    (ICME), pages 1–7. IEEE, 2025.
+
+[77] Peng Wang, Shuai Bai, Sinan Tan, Shijie Wang, Zhihao Fan, Jinze Bai, Keqin Chen, Xuejing Liu,
+      Jialin Wang, Wenbin Ge, et al. Qwen2-VL: Enhancing Vision-Language Model’s Perception of
+     the World at Any Resolution. arXiv preprint arXiv:2409.12191, 2024.
+
+
+                                       15
+
+[78] Zhou Wang, Alan C Bovik, Hamid R Sheikh, and Eero P Simoncelli. Image Quality Assess-
+     ment: From Error Visibility to Structural Similarity. IEEE Transactions on Image Processing,
+     13(4):600–612, 2004.
+
+[79] Junyi Wu, Haoxuan Wang, Yuzhang Shang, Mubarak Shah, and Yan Yan. PTQ4DiT: Post-
+     Training Quantization for Diffusion Transformers. Advances in Neural Information Processing
+     Systems, 37:62732–62755, 2024.
+
+[80] Guangxuan Xiao,  Ji Lin, Mickael Seznec, Hao Wu, Julien Demouth, and Song Han.
+    SmoothQuant: Accurate and Efficient Post-Training Quantization for Large Language Models.
+     In Proceedings of the 40th International Conference on Machine Learning, 2023.
+
+[81] Enze Xie, Junsong Chen, Junyu Chen, Han Cai, Haotian Tang, Yujun Lin, Zhekai Zhang,
+    Muyang Li, Ligeng Zhu, Yao Lu, and Song Han. SANA: Efficient High-Resolution Text-to-
+    Image Synthesis with Linear Diffusion Transformers. In Proceedings of the 13th International
+     Conference on Learning Representations, 2025.
+
+[82] Jiazheng Xu, Xiao Liu, Yuchen Wu, Yuxuan Tong, Qinkai Li, Ming Ding, Jie Tang, and
+    Yuxiao Dong. ImageReward: Learning and Evaluating Human Preferences for Text-to-Image
+     Generation. Advances in Neural Information Processing Systems, 36:15903–15935, 2023.
+
+[83] Lianwei Yang, Haokun Lin, Tianchen Zhao, Yichen Wu, Hongyu Zhu, Ruiqi Xie, Zhenan Sun,
+    Yu Wang, and Qingyi Gu. LRQ-DiT: Log-Rotation Post-Training Quantization of Diffusion
+     Transformers for Image and Video Generation. arXiv preprint arXiv:2508.03485, 2025.
+
+[84] Hu Ye, Jun Zhang, Sibo Liu, Xiao Han, and Wei Yang. IP-Adapter: Text Compatible Image
+    Prompt Adapter for Text-to-Image Diffusion Models. arXiv preprint arXiv:2308.06721, 2023.
+
+[85] Shukang Yin, Chaoyou Fu, Sirui Zhao, Ke Li, Xing Sun, Tong Xu, and Enhong Chen. A Survey
+    on Multimodal Large Language Models. National Science Review, 11(12):nwae403, 2024.
+
+[86] Tianwei Yin, Michaël Gharbi, Richard Zhang, Eli Shechtman, Fredo Durand, William T
+     Freeman, and Taesung Park. One-step Diffusion with Distribution Matching Distillation. In
+     Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition, pages
+     6613–6623, 2024.
+
+[87] Zhihang Yuan, Hanling Zhang, Pu Lu, Xuefei Ning, Linfeng Zhang, Tianchen Zhao, Shengen
+     Yan, Guohao Dai, and Yu Wang. DiTFastAttn: Attention Compression for Diffusion Transformer
+     Models. Advances in Neural Information Processing Systems, 37:1196–1219, 2024.
+
+[88] Amir Zandieh, Insu Han, Majid Daliri, and Amin Karbasi. TurboQuant: Online Vector Quanti-
+     zation with Near-Optimal Distortion Rate. In Proceedings of the 14th International Conference
+    on Learning Representations, 2026.
+
+[89] Lvmin Zhang, Anyi Rao, and Maneesh Agrawala. Adding Conditional Control to Text-to-Image
+     Diffusion Models. In Proceedings of the IEEE/CVF International Conference on Computer
+     Vision, pages 3813–3824, 2023.
+
+[90] Richard Zhang, Phillip Isola, Alexei A Efros, Eli Shechtman, and Oliver Wang. The Unreason-
+     able Effectiveness of Deep Features as a Perceptual Metric. In Proceedings of the IEEE/CVF
+     Conference on Computer Vision and Pattern Recognition, pages 586–595, 2018.
+
+[91] Maosen Zhao, Pengtao Chen, Chong Yu, Yan Wen, Xudong Tan, and Tao Chen. Pioneering
+     4-Bit FP Quantization for Diffusion Models: Mixup-Sign Quantization and Timestep-Aware
+     Fine-Tuning. In Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern
+     Recognition, pages 18134–18143, 2025.
+
+[92] Tianchen Zhao, Tongcheng Fang, Haofeng Huang, Rui Wan, Widyadewi Soedarmadji, Enshu
+     Liu, Shiyao Li, Zinan Lin, Guohao Dai, Shengen Yan, Huazhong Yang, Xuefei Ning, and
+    Yu Wang. ViDiT-Q: Efficient and Accurate Quantization of Diffusion Transformers for Image
+    and Video Generation.  In Proceedings of the 13th International Conference on Learning
+     Representations, 2025.
+
+
+                                       16
+
+[93] Tianchen Zhao, Xuefei Ning, Tongcheng Fang, Enshu Liu, Guyue Huang, Zinan Lin, Shengen
+     Yan, Guohao Dai, and Yu Wang. MixDQ: Memory-Efficient Few-Step Text-to-Image Diffusion
+    Models with Metric-Decoupled Mixed Precision Quantization. In European Conference on
+    Computer Vision, pages 285–302. Springer, 2024.
+
+[94] Lianmin Zheng, Wei-Lin Chiang, Ying Sheng, Siyuan Zhuang, Zhanghao Wu, Yonghao Zhuang,
+     Zi Lin, Zhuohan Li, Dacheng Li, Eric Xing, et al. Judging LLM-as-a-Judge with MT-Bench and
+     Chatbot Arena. Advances in Neural Information Processing Systems, 36:46595–46623, 2023.
+
+
+
+
+
+                                       17
+
+A  Activation SQNR analysis across transformer layers
+
+
+
+
+
+                                        (a) Cross-attention query projection
+
+
+
+
+
+                                      (b) Self-attention Q/K/V projections
+
+
+
+
+
+                                        (c) Cross-attention output projection
+
+
+
+
+
+                                              (d) FFN up projection
+
+
+
+
+
+                                              (e) FFN down projection
+Figure 6: Per-block activation SQNR (dB) for RTN, Weight SVD, and Activation PCA across the 28
+transformer blocks of PixArt-Σ, at five denoising timesteps.
+
+Figure 6 shows per-block activation SQNR across all 28 transformer blocks of PixArt-Σ for the
+following layers: a) cross-attention query projection, b) self-attention Q/K/V projections, c) cross-
+attention output projection, and d-e) FFN up/down projections. We compare two subspace-selection
+criteria for the high-precision branch: Weight SVD (top singular vectors of W, the criterion used by
+SVDQuant), and Activation PCA (top eigenvectors of E[xx⊤], the criterion used by DiRotQ), against
+the RTN floor, which uses plain group-wise INT4 with no rotation and no high-precision branch.
+Activation PCA outperforms RTN across all layer types and timesteps, and outperforms Weight SVD
+
+
+                                       18
+
+on all layer types except the cross-attention output projection, where the two perform comparably.
+The largest gains appear in the cross-attention query projection, exceeding 20 dB in early blocks.
+Weight SVD offers a modest but consistent improvement over RTN, yet falls substantially short of
+Activation PCA across all other layer types.
+
+B  PCA-Based activation quantization and quantization error analysis
+
+Using a calibration set of 128 samples from COCO Captions [11] and running PixArt-Σ [7] for 20
+denoising timesteps per sample, we estimate the empirical second-moment matrix of the activations
+X and perform its eigendecomposition:
+                1
+       Σ =  X⊤X = UΛU⊤, Λ = diag(λ1, . . . , λm),  λ1 ≥· · · ≥λm            (6)
+          N
+Here Σ is the uncentered second-moment matrix, which equals the true covariance under zero-mean
+activations. This approximately holds for post-LayerNorm activations in DiTs.
+Rotating activations into the PCA basis, ˆX = XU, yields decorrelated channels with variance
+Var(ˆXj) = λj, effectively ordering components by importance. Then, we partition the rotated
+channels into a high-precision subspace (first k channels, capturing the largest eigenvalues) and a
+low-precision subspace (remaining m −k channels):
+                              ˆX = [    ˆX1:k      ˆXk+1:m   ]                               (7)
+                                                     high-prec|{z}(bh-bit) low-prec|  {z(bl-bit)}
+
+The expected squared quantization error per token decomposes per channel as:
+                                                k        m
+                   1
+                E h ∥ˆX −Q( ˆX)∥2F i = X ϵj(bh) + X  ϵj(bl),                     (8)
+            N
+                                           j=1        j=k+1
+where ϵj(b) = N1 PNi=1 E (ˆXij −Q(ˆXij))2  is the expected squared quantization error per token
+for the jth channel under b-bit uniform quantization, and N is the number of calibration tokens. For
+a channel with variance λj, this error is proportional to λj/4b [21], reflecting that higher-variance
+channels incur more absolute error, and increasing the bit width b exponentially reduces the error. In
+practice, for k high-variance channels we set bh = 16 and for the remaining channels we use bl = 4.
+
+C  Proof of orthonormality of UlR
+
+Lemma C.1. Let Ul ∈Rm×(m−k) have orthonormal columns and R ∈R(m−k)×(m−k) be an
+orthogonal matrix. Then the columns of the product UlR are orthonormal.
+
+Proof. By definition, Ul has orthonormal columns:
+                       U⊤l Ul = I.
+Since R is orthogonal, we have:
+                      R⊤R = I.
+
+Consider the product UlR. Its column orthonormality is verified as:
+               (UlR)⊤(UlR) = R⊤U⊤l UlR = R⊤IR = R⊤R = I.
+
+Hence, the columns of UlR are orthonormal.
+
+D  Additional details on models, image generation settings, and datasets
+
+Models  PixArt-Σ [7] is a compact DiT (600M parameters) optimized for high-resolution (up
+to 4K) generation. It employs stacked transformer blocks with self-attention, cross-attention, and
+feed-forward layers, along with a key-value token compression mechanism to improve efficiency.
+FLUX.1-dev [35] is a guidance-distilled variant comprising 19 joint attention blocks [19] and 38
+parallel attention blocks [14], totaling 12B parameters. SANA [81] is a 1.6B-parameter DiT that
+reduces token complexity via a 32× compressed latent space and replaces softmax attention with
+linear attention for improved scalability. Licenses for all models are listed in Appendix H.
+
+
+                                       19
+
+Image generation settings  For all models, we generate images at a resolution of 1024 × 1024
+and use the hash_str_to_int utility from Lhotse [37] to derive deterministic per-prompt seeds for
+reproducibility. We employ the following model-specific generation settings:
+
+• PixArt-Σ [7]. We apply Classifier-Free Guidance (CFG) [29] with a guidance scale of 4.5,
+  balancing image fidelity and text alignment by strengthening the conditional signal relative to the
+  unconditional branch [29], and run 20 inference steps.
+• FLUX.1-dev [35]. We use a distilled guidance scale of 3.5 and perform all generations with
+  25 sampling steps using the FluxPipeline from the Hugging Face Diffusers library [74]. We
+  evaluate on the dev variant, which employs single-branch guidance (i.e., not dual-branch CFG),
+  with a maximum sequence length of 512.
+• SANA [81]. We use 20 sampling steps with a CFG scale of 4.5. Sampling is performed using the
+  Flow-DPM scheduler [45], which enables efficient and stable diffusion sampling.
+
+Datasets  MJHQ-30K [38] contains 30K prompts sourced from Midjourney [49], spanning 10
+categories (3K samples each) with diverse artistic styles. DCI [73] contains approximately 8K images
+with densely annotated captions, often spanning thousands of words; we use its summarized variant
+(sDCI), where captions are reduced to 77 tokens using large language models to align with diffusion
+model input constraints. The corresponding licenses for all datasets are provided in Appendix H.
+
+E  Additional evaluation metrics
+
+We provide three additional evaluation metrics to further assess semantic alignment and perceptual
+image quality:
+
+• CLIP Score [26]. Measures semantic alignment between a generated image and its text prompt
+  using cosine similarity in the CLIP [57] embedding space. Higher scores indicate better text-image
+  alignment.
+• CLIP IQA [75].  Evaluates perceptual image quality using CLIP [57] by comparing images
+  against quality-related textual prompts. It captures artifacts such as blur and noise, with higher
+  scores indicating better visual quality.
+• SSIM [78]. Measures structural similarity between images by comparing luminance, contrast,
+  and structure. Higher values indicate greater similarity.
+
+F  Additional implementation details
+F.1  Quantization details
+
+Following SVDQuant [39], we quantize both weights and activations of all linear layers to 4-bit
+precision, except for the key and value projections in cross-attention, as they account for less than 5%
+of total runtime. Additionally, input activations to adaptive normalization layers in the FLUX.1-dev
+model, and the down-projection layers in PixArt-Σ, are kept in higher precision (W4A16).
+
+We target a high-precision fraction of r≈10%. Since the number of retained components, k=rm, is
+rounded to the nearest multiple of 64 for hardware efficiency, the realized fraction varies between
+8–12% across layers. We retain the top-k high-variance activation components identified by PCA
+in high precision, while quantizing the remaining 88–92% as residuals. The residual rotation R is
+sampled once per residual dimension via QR decomposition of a Gaussian random matrix with a
+fixed seed of 42. The residual weights are quantized using GPTQ [20], for which we use a damping
+factor of 0.01, following the original work, and a block size of 128; the former stabilizes the
+Hessian inversion, while the latter controls the granularity of column-wise quantization, balancing
+accuracy and efficiency. To compute the PCA projection matrices and perform GPTQ calibration, we
+use 128 randomly selected samples from COCO Captions [11]. The entire pipeline is executed on a
+single NVIDIA A100 GPU.
+
+F.2  VLM-as-a-Judge evaluation details
+
+Standard metrics (e.g., FID, LPIPS, CLIP Score) capture only isolated aspects of image quality and
+fail to jointly reflect visual coherence and prompt fidelity, particularly under quantization where
+degradations may appear as subtle artifacts or semantic drift. To address this, VLM-as-a-Judge
+evaluation has gained traction as a more holistic alternative [12, 23], with recent work showing
+that multimodal language models provide reliable, fine-grained assessments aligned with human
+judgments [6, 36].
+
+
+                                       20
+
+In this work, we adopt a VLM-as-a-Judge evaluation protocol inspired by VIEScore [34], which
+uses MLLMs as instruction-guided evaluators for conditional image generation. VIEScore re-
+ports that GPT-4o [54] judgments achieve a Spearman correlation of ρ=0.4 with human judgments,
+approaching human-to-human agreement of ρ=0.45 [34]. It evaluates images along two comple-
+mentary axes: Semantic Consistency (SC), measuring prompt faithfulness, and Perceptual Qual-
+ity (PQ), assessing visual coherence, sharpness, and artifacts, with the overall score computed
+as their geometric mean. Since GPT-4o is proprietary and costly to run at the scale our evalua-
+tion requires, we follow this two-axis structure using three independent judges: two open-source
+models, Qwen2-VL-7B-Instruct [77] and InternVL2-8B [13], and one closed-source model,
+Gemini 3.6 Flash [22], reporting results from all three. Qwen2-VL provides holistic image-level
+assessment, while InternVL2’s dynamic tiling enables fine-grained local inspection, offering comple-
+mentary coverage of global and local generation quality; the closed-source Gemini 3.6 Flash, from a
+different model family, further verifies that our conclusions are robust to the choice of the judge.
+
+Evaluation setup  For each method (DiRotQ and SVDQuant) and quantization format (INT4 and
+NVFP4), we evaluate 5K images generated by PixArt-Σ on MJHQ-30K, spanning all 10 prompt
+categories. Each image is scored three times with low-temperature sampling (do_sample=True,
+temperature=0.3), and the numeric scores are averaged across runs to reduce stochastic variance.
+Each image is scored via an independent query using the prompt below. As the judge evaluates one
+image at a time and never sees outputs from other methods in the same context, position bias across
+methods does not arise. Following VIEScore, the judge produces a step-by-step rationale before
+assigning scores [94], improving alignment with human judgments. The enforced overall score is
+computed as Overall=√SC × PQ, ensuring that failure on either dimension cannot be masked by
+the other. Differences below 0.01 are treated as ties.
+
+Judge prompt  The judge receives the text prompt and the generated image. The prompt instructs
+the model to return a JSON object with the rationale key first (think step-by-step before scoring),
+followed by Semantic_Consistency, Perceptual_Quality, and Overall on a 1-10 scale, with
+rubric anchors at every even level. The overall score is explicitly instructed to weight both dimensions
+equally by taking their geometric mean.
+
+
+  A text-to-image model generated this image from the prompt:  {prompt}
+  Evaluate this image and return ONLY a JSON object with "rationale" key FIRST (reason step-by-step
+  before scoring), then:
+ {"rationale":  "<describe what you see, prompt alignment, artifacts>",
+  "Semantic_Consistency":  <1-10>,
+  "Perceptual_Quality":  <1-10>,
+  "Overall":  <1-10>}
+  SC: 10=all details match, 8=minor omissions, 6=key details wrong, 4=loosely related, 2=no relation,
+  1=incomprehensible.
+  PQ: 10=photorealistic/no artifacts, 8=minor artifacts, 6=noticeable distortion, 4=significant artifacts,
+  2=severe, 1=broken.
+  Overall:  weight both terms equally by taking their geometric mean.
+
+
+G  Additional results
+
+G.1  Visual quality results
+
+Table 3 reports additional perceptual and semantic metrics, including CLIP Score, CLIP IQA,
+and SSIM. Since SSIM is computed against 16-bit reference outputs, it is undefined for reference
+rows and is marked as “–” in Table 3. On the MJHQ-30K dataset, DiRotQ substantially improves
+both perceptual quality and similarity: for PixArt-Σ at INT W4A4, it improves SSIM from 0.656
+(SVDQuant) to 0.727 and CLIP IQA from 0.928 to 0.944, while maintaining the same CLIP Score
+(26.7). Similar trends hold for NVFP4, where SSIM increases from 0.699 to 0.736. For FLUX.1-dev,
+DiRotQ achieves substantial gains in SSIM (0.865 vs. 0.789 for INT W4A4) while maintaining
+or slightly improving CLIP-based metrics. For SANA-1.6B, the improvements are even more
+pronounced, with SSIM increasing from 0.671 to 0.854 (INT W4A4) and from 0.744 to 0.846
+(NVFP4). On the sDCI dataset, DiRotQ shows consistent improvements in SSIM and maintains
+competitive CLIP IQA and CLIP Score across models, further confirming its effectiveness under
+4-bit quantization. Figures 12, 13, and 14 visualize more qualitative comparisons for PixArt-Σ,
+FLUX.1-dev, and SANA-1.6B, respectively.
+
+
+                                       21
+
+Table 3: Comparison of CLIP IQA, CLIP Score (SCR), and SSIM on the MJHQ-30K and sDCI
+datasets across different models. All results are obtained using the official codebases of each method.
+All methods, except PTQ4DiT and ViDiT-Q, employ GPTQ [20] for weight quantization. ↑indicates
+higher is better. DiRotQ substantially improves both quality and similarity metrics across different
+settings, reinforcing its advantage at low-bit precision.
+
+
+                                          MJHQ-30K                             sDCI
+
+    Model     Precision     Method                Quality              Similarity             Quality              Similarity
+
+                                 CLIP IQA (↑)  CLIP SCR (↑)  SSIM (↑)  CLIP IQA (↑)  CLIP SCR (↑)  SSIM (↑)
+
+              FP16                  -            0.944            26.8                -           0.966            26.1                -
+
+             PTQ4DiT    INT W4A8        0.899            25.9          0.353         0.911            25.5          0.297
+              Q-DiT      INT W4A8        0.948            26.4          0.493         0.967            25.9          0.421
+              DiRotQ     INT W4A8        0.943            26.8          0.754         0.965            26.1          0.701
+    PixArt-Σ
+               ViDiT-Q     INT W4A4        0.914            26.7          0.345         0.945            26.4          0.268
+    (20 Steps)
+              SVDQuant   INT W4A4        0.928            26.7          0.656         0.949            26.0          0.574
+              DiRotQ     INT W4A4        0.944            26.7          0.727         0.963            26.0          0.667
+
+              SVDQuant  NVFP W4A4       0.939            26.7          0.699         0.957            26.1          0.628
+              DiRotQ    NVFP W4A4       0.943            26.7          0.736         0.962            26.0          0.676
+
+              BF16                  -            0.946            26.0                -           0.951            25.5                -
+
+              Q-DiT      INT W4A8        0.942            25.9          0.810         0.946            25.5          0.751
+              DiRotQ     INT W4A8        0.946            26.0          0.870         0.951            25.5          0.833
+  FLUX.1-dev
+               ViDiT-Q     INT W4A4        0.914            22.6          0.470         0.897            25.2          0.427
+    (25 Steps)
+              SVDQuant   INT W4A4        0.946            25.7          0.789         0.948            25.4          0.726
+              DiRotQ     INT W4A4        0.945            25.9          0.865         0.951            25.5          0.824
+
+              SVDQuant  NVFP W4A4       0.947            25.9          0.833         0.951            25.4          0.784
+              DiRotQ    NVFP W4A4       0.947            25.9          0.862         0.951            25.5          0.823
+
+              BF16                  -            0.941            27.3                -           0.967            26.7                -
+
+             PTQ4DiT    INT W4A8        0.876            26.2          0.315         0.932            25.9          0.246
+              Q-DiT      INT W4A8        0.943            27.3          0.666         0.967            26.8          0.594
+              DiRotQ     INT W4A8        0.940            27.3          0.867         0.967            26.7          0.825
+  SANA-1.6B
+               ViDiT-Q     INT W4A4        0.938            27.3          0.669         0.965            26.8          0.598
+    (20 Steps)
+              SVDQuant   INT W4A4        0.932            27.3          0.671         0.961            26.6          0.617
+              DiRotQ     INT W4A4        0.940            27.3          0.854         0.967            26.7          0.813
+
+              SVDQuant  NVFP W4A4       0.939            27.3          0.744         0.965            26.7          0.688
+              DiRotQ    NVFP W4A4       0.941            27.3          0.846         0.967            26.7          0.805
+
+
+   Table 4: FLUX.1-dev forward-pass latency breakdown on RTX 4090 (DiRotQ INT W4A4).
+  Batch   INT4    Online     Norm/      BF16       BF16            Act.
+                                                                               Other
+    size  GEMM   rotation   elementwise  HP branch  softmax attn.  quant/dequant
+
+ B=1    31.7%    19.1%      8.1%        2.8%        35.3%         2.2%       0.8%
+ B=2    29.4%    16.7%      14.0%       1.7%        35.1%         2.3%       0.8%
+
+
+G.2  Inference latency breakdown for DiRotQ INT W4A4
+
+For FLUX.1-dev [35] (11.90B parameters), 419 linear layers, comprising 8.628B parameters (72.5%
+of the model), are quantized to INT4, while 85 layers, accounting for 3.274B parameters (27.5%),
+remain in BF16. The excluded BF16 weights are predominantly in AdaLN modulation layers,
+which account for 98.7% of the excluded parameters. Input embedders and the final proj_out
+layer contribute less than 0.4% of the total parameters. FLUX.1-dev employs a multimodal DiT
+architecture with joint image–text self-attention. Accordingly, all Q/K/V/O projections are quantized
+to INT4, while softmax attention remains in BF16, following SVDQuant [39], as attention scores and
+softmax are more sensitive to low-bit quantization than linear projections. For latency and memory
+measurements, no W4A16 layers are used: all excluded modules, including the AdaLN layers, remain
+entirely in BF16 (W16A16). This is more conservative than the W4A16 setting used for quality
+evaluation (Appendix F.1), since keeping these weights in BF16 increases memory and compute.
+
+Table 4 breaks down forward-pass latency on the RTX 4090 across batch sizes 1 and 2. INT4 GEMMs
+account for ∼30% of runtime and provide the primary performance gain, while the online rotation
+contributes 17-19% and activation quant/dequant remains small at ∼2%. BF16 softmax attention
+dominates the higher-precision runtime (∼35%); the excluded BF16 linear layers contribute only
+1.7-2.8%, since AdaLN modulation is small relative to the main token-processing path. The relative
+cost of the online rotation is nearly constant across batch sizes because both rotation and INT4
+GEMMs scale with the same token dimension, so the rotation is not expected to become a bottleneck
+as batch size or image resolution increases.
+
+
+                                       22
+
+                                     BF16    W-NVFP4 (Weight-only W4A16)    D-NVFP4 (DiRotQ NVFP W4A4)
+   25                                                                           25                                    900
+                                         400                                                                                                      24.8            24.3                                                                                                                       750                                                  391        408                                                                                 20   20                                                                                                                                  797        822                                                                                                                      2.0x        2.0x                          2.0x         2.0x                                         300                                                                                     2.0x                                                                                                                       600                                                                                                                                                                                  2.2x
+   15                                                                           15
+                                                                                                                       450                                         200
+   10                   12.0        12.1                                                                        192       10                   12.4        12.4                                                                                                                       300                            370
+    5                                    100                                      5                                    150
+
+    0                                      0                                      0                                       0
+         BF16   W-NVFP4  D-NVFP4          BF16   W-NVFP4  D-NVFP4          BF16   W-NVFP4  D-NVFP4           BF16   W-NVFP4  D-NVFP4
+         a) DiT Inference Memory (GB),           b) Single Step Latency (ms),           c) DiT Inference Memory (GB),            d) Single Step Latency (ms),
+                Batch Size: 1                        Batch Size: 1                         Batch Size: 2                         Batch Size: 2
+
+Figure 7: Memory usage and one-step latency for FLUX.1-dev under NVFP4 across batch sizes 1
+and 2, on an RTX PRO 6000 Blackwell GPU. DiRotQ achieves a 2.0× speedup and 2.0× memory
+reduction over the BF16 baseline at batch size 1, with comparable gains at batch size 2.
+
+G.3  NVFP4 memory saving and speedup
+
+Figure 7 shows the memory savings and inference speedup of DiRotQ under NVFP4 on FLUX.1-dev,
+evaluated on an RTX PRO 6000 Blackwell GPU. At batch size 1, DiRotQ achieves a 2.0× speedup
+and 2.0× memory reduction over the BF16 baseline, with comparable gains at batch size 2. Unlike
+the RTX 4090 setting, the BF16 baseline does not require CPU offloading even at batch size 2, as
+the GPU’s 96 GB memory is sufficient to accommodate the full model. Thus, the measured speedup
+reflects the compute and memory-bandwidth benefits of 4-bit inference, without the additional gains
+from avoiding CPU offloading.
+
+G.4  VLM-as-a-Judge additional results
+
+Per-category results for open-source judges  Figure 8 breaks down the Overall-score win/tie/loss
+rates per MJHQ-30K category for two open-source judges, InternVL2-8B and Qwen2-VL-7B-Instruct.
+Under INT4 quantization (Figure 8a), DiRotQ is preferred on every one of the 10 categories under
+both judges, with the largest gaps on stylized content such as art (51.8% vs. 38.0% under InternVL2-
+8B) and people (29.9% vs. 19.3% under Qwen2-VL-7B-Instruct). Under NVFP4 (Figure 8b), the
+per-category gaps narrow as both methods approach the FP16 baseline, with DiRotQ still preferred
+on 7 of 10 categories under InternVL2-8B and 6 of 10 under Qwen2-VL-7B-Instruct.
+
+Closed-source judge (Gemini 3.6 Flash) results  We repeat the pairwise evaluation with the closed-
+source Gemini 3.6 Flash [22] for the INT4 PixArt-Σ / MJHQ-30K benchmark on a random subset
+of 1K prompts (100 per category), using the same judge prompt, temperature, three-run averaging,
+and geometric-mean Overall score as the open-source judges. Gemini 3.6 Flash prefers DiRotQ
+over SVDQuant on all three axes: Semantic Consistency 34.5% vs. 24.3% (41.2% ties), Perceptual
+Quality 55.7% vs. 23.2% (21.1% ties), and Overall 58.2% vs. 29.9% (11.9% ties). The margin is
+largest on Perceptual Quality, while Semantic Consistency carries the highest tie rate, indicating that
+prompt faithfulness is typically comparable between the two methods and that DiRotQ separates
+most clearly on perceptual fidelity, consistent with quantization primarily degrading visual quality
+rather than semantic content (Figure 9).
+
+G.5  High-precision tail fraction ablation
+
+A central design choice in DiRotQ is the rank ratio r, which controls the fraction of PCA-rotated
+activation channels kept in FP16, while the remaining 1-r are quantized to 4-bit. Increasing r
+improves fidelity but also increases the memory footprint of the FP16 branch and the cost of online
+rotation, making it important to understand how performance scales with r. We sweep r from 5% to
+25% and report activation SQNR, averaged over 28 transformer blocks of PixArt-Σ on MJHQ-30K,
+for FFN Up, Self-attention QKV, and Cross-attention Q layers. Results across five denoising timesteps
+are shown in Figure 10, with RTN as a reference baseline.
+
+Even with only a 5% FP16 tail, DiRotQ already surpasses RTN by roughly 7-24 dB across all
+layer types and timesteps, demonstrating that the PCA rotation itself, rather than the size of the
+high-precision tail, drives most of the quality improvement. Increasing r to 10% yields a further
+2-3 dB gain, while larger values provide diminishing returns (<0.5 dB per additional 5% in most
+cases). This saturation arises because PCA concentrates most outlier variance into a small set of
+principal components, so even a modest FP16 tail captures the dominant quantization error. The trend
+is consistent across layers and timesteps, suggesting r=10% as a robust default that avoids per-layer
+tuning while recovering most of the gap to the full-precision baseline.
+
+
+                                       23
+
+                                    DiRotQ wins          Tie        SVDQuant wins
+
+                                 InternVL2-8B                                            Qwen2-VL-7B-Instruct
+
+
+      animals           45.7              12.9          41.4                  19.5                     67.4                 13.1
+
+             art             51.8             10.2          38.0                   26.2                   54.7                19.1
+
+       fashion            47.9             12.2          39.9                   26.5                   54.2                19.3
+
+        food           44.8              12.0         43.2                  18.7                     68.9                  12.4
+
+       indoor            48.9             12.6          38.5                 20.8                    61.0                18.2
+
+    landscape            47.9             12.5          39.5                 18.9                     68.2                 12.9
+
+         logo            48.9             12.0          39.1                   27.3                   54.1                18.7
+
+       people            47.3             10.4         42.3                     29.9                  50.8                19.3
+
+        plants            49.5            12.5           38.0                 20.0                     68.9                   11.0
+
+      vehicles            48.2             12.8          39.0                   26.0                   55.5                18.5
+
+
+         0%          25%          50%          75%          100% 0%          25%          50%          75%          100%
+                                                (a) INT4 quantization.
+
+                                 InternVL2-8B                                            Qwen2-VL-7B-Instruct
+
+
+      animals           43.3              14.3         42.5                 17.1                     70.0                 12.9
+
+             art          41.2              12.1         46.7                     25.0                   54.6               20.3
+
+       fashion           45.5              11.8         42.8                  19.4                     60.1               20.5
+
+        food          43.2              13.3         43.4                  16.6                      71.8                  11.6
+
+       indoor           44.4              12.3         43.3                  17.2                     64.1                18.7
+
+    landscape            48.1             11.4          40.4                14.4                      70.7                 14.8
+
+         logo           44.9              9.0          46.2                    21.0                    60.4                18.6
+
+       people            47.3             10.8         41.9                   21.4                    57.5               21.2
+
+        plants           44.0              12.3         43.8                 14.5                      70.8                 14.7
+
+      vehicles           44.8              12.6         42.6                   23.8                    58.0                18.2
+
+
+         0%          25%          50%          75%          100% 0%          25%          50%          75%          100%
+                                            (b) NVFP4 quantization.
+
+Figure 8: Per-category VLM-as-a-Judge pairwise comparison between SVDQuant and DiRotQ on the
+Overall score, for PixArt-Σ generations across 10 MJHQ-30K categories, judged by two open-source
+models, InternVL2-8B (left) and Qwen2-VL-7B-Instruct (right). (a) INT4 quantization. (b) NVFP4
+quantization. Dashed line indicates the 50% parity point; differences below 0.01 are treated as ties.
+
+
+G.6  Calibration data and timestep sensitivity ablation
+
+To measure the sensitivity of the PCA basis to the calibration prompt source, the number of calibration
+examples, and timestep coverage, we report per-layer activation SQNR on PixArt-Σ at a fixed 10%
+FP16 budget. For each configuration, the PCA basis is refit from scratch and evaluated on a common
+held-out MJHQ-30K set.
+
+Sensitivity to calibration prompt source  The PCA basis is insensitive to the source of the
+calibration prompts. Fitting it on COCO-derived captions versus MJHQ captions, two datasets with
+markedly different content and style, at a fixed size of N=128 and evaluating both on the same held-
+out MJHQ set changes the mean activation SQNR by only 0.04 dB (27.17 vs. 27.21 dB). Notably,
+calibrating on the out-of-domain COCO prompts is essentially as effective as calibrating in-domain,
+indicating that the dominant activation directions the basis captures are a property of the model rather
+than of the specific calibration corpus.
+
+
+                                       24
+
+                                                             DiRotQ wins          Tie        SVDQuant wins
+
+                          Semantic Consistency (SC)                                            Perceptual Quality (PQ)                                                     Overall
+
+   animals       28.0                   50.0                22.0                  39.0                24.0           37.0                        45.0              15.0          40.0
+
+         art     24.0                    52.0               24.0                       53.0             24.0              23.0                      50.0             19.0             31.0
+
+   fashion       31.0                  40.0              29.0                         54.0              26.0              20.0                      55.0              12.0          33.0
+
+     food         36.0                 33.0             31.0                       46.0              22.0             32.0                        48.0             14.0           38.0
+
+    indoor          42.0               33.0               25.0                           67.0                 19.0        14.0                        66.0                 12.0       22.0
+
+ landscape       30.0                  57.0                  13.0                         70.0                  15.0      15.0                         71.0                  10.0     19.0
+
+      logo          42.0               31.0              27.0                        55.0              25.0              20.0                       57.0              12.0         31.0
+
+    people         37.0                37.0              26.0                       51.0             13.0           36.0                           57.0               6.0         37.0
+
+     plants        33.0                  49.0                 18.0                     51.0             26.0               23.0                         62.0                10.0       28.0
+
+   vehicles          42.0               30.0              28.0                             71.0                  17.0       12.0                         71.0                   9.0      20.0
+
+
+ TOTAL        34.5                 41.2               24.3                        55.7              21.1            23.2                        58.2               11.9         29.9
+
+       0%          25%          50%          75%          100% 0%          25%          50%          75%          100% 0%          25%          50%          75%          100%
+
+Figure 9: Per-category VLM-as-a-Judge pairwise comparison between DiRotQ and SVDQuant
+on PixArt-Σ generations across 10 MJHQ-30K categories under INT4 quantization, judged by
+Gemini 3.6 Flash along Semantic Consistency (SC), Perceptual Quality (PQ), and the geometric-
+mean Overall score. The dashed line marks the 50% parity point; differences below 0.01 are treated
+as ties. The bottom TOTAL row aggregates over all categories.
+
+
+
+
+
+Figure 10: Activation SQNR (dB) on PixArt-Σ as a function of FP16 tail fraction, averaged across
+all 28 transformer blocks, for FFN up, self-attention QKV, and cross-attention Q layers across five
+denoising timesteps. RTN baselines are shown as horizontal references. SQNR rises sharply up to
+r=10% and saturates beyond, motivating our choice of r=10% throughout the paper.
+
+Table 5: Activation SQNR aggregated across all layers and transformer blocks through denoising
+timesteps.
+
+                         Timestep      0     5    10    15    19
+
+                 SQNR (dB)   33.6   31.2   29.6   28.8   27.8
+
+
+
+Sensitivity to calibration sample size  Figure 11 plots activation SQNR against calibration set
+size (16→512) for the most calibration-sensitive transformer block of each layer type (FFN up,
+self-attention QKV, and cross-attention Q), at every denoising timestep. The DiRotQ curves remain
+essentially flat across the full 32× range and consistently outperform the RTN reference. Increasing
+the calibration set size from 16 to 512 samples changes the mean SQNR by only 0.09 dB, indicating
+that the estimated PCA basis is stable over a wide range of calibration set sizes. This small variation
+is substantially lower than the variation observed across layer types and denoising timesteps.
+
+Sensitivity to calibration timestep coverage  Table 5 reports mean activation SQNR aggregated
+across all layers and transformer blocks at selected points along the denoising trajectory. SQNR
+decreases from 33.6 dB at timestep 0 to 27.8 dB at timestep 19, resulting in a total spread of ap-
+proximately 5.8 dB. This variation indicates that activation statistics change substantially throughout
+denoising, making timestep coverage an important consideration when collecting calibration data
+for the shared PCA basis. Covering the full denoising trajectory allows the calibration set to capture
+these variations rather than fitting the rotation to a limited portion of the trajectory.
+
+
+
+                                       25
+
+Figure 11: Effect of calibration set size. Activation SQNR versus calibration set size (16 →512, log
+scale) for the most calibration-sensitive block of three different layer types: FFN up, self-attention
+QKV, and cross-attention Q, shown across denoising timesteps. DiRotQ (solid) remains nearly
+constant over the 32× range, while the RTN reference (dashed) remains substantially lower.
+
+
+H  Licenses of existing assets
+
+Table 6 lists each pre-trained model, dataset, and code asset used in this work, together with its license.
+Our use is limited to non-commercial academic research (post-training quantization, evaluation, and
+reporting of generated images), which is consistent with all listed licenses. We do not redistribute any
+model weights or datasets.
+
+
+                     Table 6: Licenses of existing assets used in this work.
+
+   Asset                    Type     License
+
+   PixArt-Σ [7]              Model    CreativeML Open RAIL++-M
+  FLUX.1-dev [35]           Model   FLUX.1 [dev] Non-Commercial License
+  SANA-1.6B [81]           Model   NVIDIA NSCL v2-custom; Gemma ToU (text encoder)
+   Qwen2-VL-7B-Instruct [77]   Model   Apache 2.0
+   InternVL2-8B [13]          Model   MIT; Apache 2.0 (LLM component)
+  Gemini 3.6 Flash [22]       Model    Google APIs Terms of Service; Gemini API Additional Terms of Service
+  CLIP [57]                Model   MIT
+
+  COCO Captions [11]          Dataset   CC-BY-4.0 (annotations); Flickr ToS (images)
+  MJHQ-30K [38]              Dataset   Research benchmark; Midjourney ToS (images)
+  sDCI [73]                    Dataset  CC-BY-NC 4.0
+
+   Diffusers [74]             Code    Apache 2.0
+   Triton [72]                Code    MIT
+  Nunchaku [39]             Code    Apache 2.0
+  GPTQ [20]               Code    Apache 2.0
+   Baselines [79, 9, 92, 39]      Code    Apache 2.0 / MIT
+
+
+
+
+
+                                       26
+
+        FP16         Q-DiT W4A8       ViDiT-Q W4A4   SVDQ. INT W4A4 SVDQ. NVFP W4A4  DiRotQ INT W4A4 DiRotQ NVFP W4A4
+
+
+
+
+
+                                       Prompt: a Turkish old man patting a kitten
+
+        FP16         Q-DiT W4A8       ViDiT-Q W4A4   SVDQ. INT W4A4 SVDQ. NVFP W4A4  DiRotQ INT W4A4 DiRotQ NVFP W4A4
+
+
+
+
+
+                     Prompt: highly detailed product photography photoshoot of dark chocolate bar
+                               surrounded by nut and flower pieces on white background
+
+        FP16         Q-DiT W4A8       ViDiT-Q W4A4   SVDQ. INT W4A4 SVDQ. NVFP W4A4  DiRotQ INT W4A4 DiRotQ NVFP W4A4
+
+
+
+
+
+       Prompt: a chubby baby sitting in a feeding chair, next to the window, holding a cooking book and has a cooking
+              hat, The baby is interested in the book and ready for breakfast, the sun is shining through the window
+
+        FP16         Q-DiT W4A8       ViDiT-Q W4A4   SVDQ. INT W4A4 SVDQ. NVFP W4A4  DiRotQ INT W4A4 DiRotQ NVFP W4A4
+
+
+
+
+
+           Prompt: a large plane is displayed inside an indoor hangar, in the style of japenese renaissance, white and
+                       magenta, maroon and green, hallyu, made of rubber, transportcore, cleanlined
+                             (a) Qualitative visual results of PixArt-Σ on MJHQ-30K.
+
+        FP16         Q-DiT W4A8       ViDiT-Q W4A4   SVDQ. INT W4A4 SVDQ. NVFP W4A4  DiRotQ INT W4A4 DiRotQ NVFP W4A4
+
+
+
+
+
+               Prompt: This is a statue near a handrail overlooking a city with colorful buildings near the sea
+
+        FP16         Q-DiT W4A8       ViDiT-Q W4A4   SVDQ. INT W4A4 SVDQ. NVFP W4A4  DiRotQ INT W4A4 DiRotQ NVFP W4A4
+
+
+
+
+
+                                 Prompt: It shows the front of a curving yellow chair
+
+        FP16         Q-DiT W4A8       ViDiT-Q W4A4   SVDQ. INT W4A4 SVDQ. NVFP W4A4  DiRotQ INT W4A4 DiRotQ NVFP W4A4
+
+
+
+
+
+                           Prompt: A vibrant, and vintage-style clown dispenser with bouncy balls
+
+                               (b) Qualitative visual results of PixArt-Σ on sDCI.
+
+Figure 12: Qualitative visual results of PixArt-Σ on the MJHQ-30K and sDCI datasets. Prompts are
+reproduced verbatim.
+
+
+
+
+                                       27
+
+       BF16         Q-DiT W4A8       ViDiT-Q W4A4   SVDQ. INT W4A4 SVDQ. NVFP W4A4  DiRotQ INT W4A4 DiRotQ NVFP W4A4
+
+
+
+
+
+                 Prompt: botanical illustration, Coreopsis, white background, style of PierreJoseph Redoute
+
+       BF16         Q-DiT W4A8       ViDiT-Q W4A4   SVDQ. INT W4A4 SVDQ. NVFP W4A4  DiRotQ INT W4A4 DiRotQ NVFP W4A4
+
+
+
+
+
+                  Prompt: life on mars, nature, red planet, martian spacefog, red nebula and stars in the
+                        sky as background, intense neon red coloring, field of depth, 8k, ultra realistic
+
+       BF16         Q-DiT W4A8       ViDiT-Q W4A4   SVDQ. INT W4A4 SVDQ. NVFP W4A4  DiRotQ INT W4A4 DiRotQ NVFP W4A4
+
+
+
+
+
+                                Prompt: farm countryside with 3 pigs, high realism, 4k
+
+       BF16         Q-DiT W4A8       ViDiT-Q W4A4   SVDQ. INT W4A4 SVDQ. NVFP W4A4  DiRotQ INT W4A4 DiRotQ NVFP W4A4
+
+
+
+
+
+        Prompt: A brilliant scientist working for NASA, surrounded by screens and complex equipment, analyzing data
+         from a recent space mission with a focused expression, the room dimly lit with the only light source being the
+                          screens, Photography, portrait mode on a fullframe camera with a 50mm lens
+
+                           (a) Qualitative visual results of FLUX.1-dev on MJHQ-30K.
+
+       BF16         Q-DiT W4A8       ViDiT-Q W4A4   SVDQ. INT W4A4 SVDQ. NVFP W4A4  DiRotQ INT W4A4 DiRotQ NVFP W4A4
+
+
+
+
+
+                                  Prompt: Barbeque plates are prepared for take out
+
+       BF16         Q-DiT W4A8       ViDiT-Q W4A4   SVDQ. INT W4A4 SVDQ. NVFP W4A4  DiRotQ INT W4A4 DiRotQ NVFP W4A4
+
+
+
+
+
+                   Prompt: There is a design of a bull in the side of the plane. It is bordered in white and
+                       shows him with two horns charging. His tail and legs and face are visible
+
+       BF16         Q-DiT W4A8       ViDiT-Q W4A4   SVDQ. INT W4A4 SVDQ. NVFP W4A4  DiRotQ INT W4A4 DiRotQ NVFP W4A4
+
+
+
+
+
+            Prompt: A car driving on a road with trees to the right side. There is a person hiding behind a large tree
+
+                             (b) Qualitative visual results of FLUX.1-dev on sDCI.
+
+Figure 13: Qualitative visual results of FLUX.1-dev on the MJHQ-30K and sDCI datasets. Prompts
+are reproduced verbatim.
+
+
+                                       28
+
+       BF16         Q-DiT W4A8       ViDiT-Q W4A4   SVDQ. INT W4A4 SVDQ. NVFP W4A4  DiRotQ INT W4A4 DiRotQ NVFP W4A4
+
+
+
+
+
+                         Prompt: circular hat logo with black outline, comic book art, cool hues,
+                               honey badger wearing a hat, no backgraund, vector, 8k
+
+       BF16         Q-DiT W4A8       ViDiT-Q W4A4   SVDQ. INT W4A4 SVDQ. NVFP W4A4  DiRotQ INT W4A4 DiRotQ NVFP W4A4
+
+
+
+
+
+   Prompt: latin girl with her husky finding a magical crystal in grass at the park in miami suburbs , disney princess 3d style
+
+       BF16         Q-DiT W4A8       ViDiT-Q W4A4   SVDQ. INT W4A4 SVDQ. NVFP W4A4  DiRotQ INT W4A4 DiRotQ NVFP W4A4
+
+
+
+
+
+                          Prompt: um bebê leão, no colo de um homem, sendo entrevistado por
+                      um repórter, que coloca um microfone na frente do bebê leão
+
+       BF16         Q-DiT W4A8       ViDiT-Q W4A4   SVDQ. INT W4A4 SVDQ. NVFP W4A4  DiRotQ INT W4A4 DiRotQ NVFP W4A4
+
+
+
+
+
+                                     Prompt: Hungary, Great Plains, Hortobágy
+
+                           (a) Qualitative visual results of SANA-1.6B on MJHQ-30K.
+
+       BF16         Q-DiT W4A8       ViDiT-Q W4A4   SVDQ. INT W4A4 SVDQ. NVFP W4A4  DiRotQ INT W4A4 DiRotQ NVFP W4A4
+
+
+
+
+
+                       Prompt: The image shows a government building. The picture is taken at dusk.
+
+       BF16         Q-DiT W4A8       ViDiT-Q W4A4   SVDQ. INT W4A4 SVDQ. NVFP W4A4  DiRotQ INT W4A4 DiRotQ NVFP W4A4
+
+
+
+
+
+           Prompt: A slice of shore and a sandy beach that sits below a cloudy sky and embraced by a mountain.
+
+       BF16         Q-DiT W4A8       ViDiT-Q W4A4   SVDQ. INT W4A4 SVDQ. NVFP W4A4  DiRotQ INT W4A4 DiRotQ NVFP W4A4
+
+
+
+
+
+                  Prompt: Two people are standing close to each other. They are both looking at a phone.
+
+                             (b) Qualitative visual results of SANA-1.6B on sDCI.
+
+Figure 14: Qualitative visual results of SANA-1.6B on the MJHQ-30K and sDCI datasets. Prompts
+are reproduced verbatim.
+
+
+
+                                       29

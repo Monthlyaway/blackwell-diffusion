@@ -1,0 +1,1317 @@
+Outlier-Aware Post-Training Quantization for Discrete Graph Diffusion Models
+
+
+
+                                  Zheng Gong 1 Ying Sun* 1
+
+
+                 Abstract                           𝐺𝑇         𝐺𝑇−1           𝑞(𝐺1|𝐺)  𝐺
+
+                                                                    (a)            …
+
+     Discrete Graph Diffusion Models (DGDMs) mark
+                                                                                    𝑝𝜃(𝐺𝑇−1|𝐺𝑇)
+     a pivotal advancement in graph generation, effec-
+                                                                               sampling noise         recursive denoising     tively preserving sparsity and structural integrity,
+     thereby enhancing the learning of graph data dis-
+     tributions for diverse generative applications. De-
+     spite their potential, DGDMs are computationally
+     intensive due to the numerous low-parameter yet
+     high-computation operations, thereby increasing
+                                                                (b)     the need of inference acceleration. A promis-
+     ing solution to mitigate this issue is model quan-
+      tization.  However, existing quantization tech-
+     niques for Image Diffusion Models (IDMs) face
+     limitations in DGDMs due to differing diffusion
+     processes, while Large Language Model (LLM)
+     quantization focuses on reducing memory ac-                                                                 Figure 1. (a) An illustration of DGDM in the generation of a graph.
+     cess latency of loading large parameters, unlike           (b) A comparison of the representative models widely used in
+   DGDMs, where inference bottlenecks are compu-      DGDMs, IDMs, and LLMs, including Digress (Vignac et al.,
+     tations due to smaller model sizes. To ﬁll this          2023), SD1.4 (Rombach et al., 2022) and Gemma2-2b (Team
+     gap, we introduce Bit-DGDM, a post-training           et al., 2024), in terms of parameter sizes, computation time, and
+     quantization framework for DGDMs which in-          inference time. The LLM is evaluated with 512 context tokens and
+     corporates two novel ideas: (i) sparse-dense ac-        256 output tokens, while DGDM and IDM are assessed over 50
+     tivation quantization sparsely modeling the acti-          diffusion steps.
+     vation outliers through adaptively selected, data-
+     free thresholds in full-precision and quantizing        1. Introduction
+     the remaining to low-bit, and (ii) ill-conditioned
+     low-rank decomposition decomposing the weights        Graph generation plays a pivotal role in graph learning (Li
+     into low-rank component enable faster inference          et al., 2024a; Liu et al., 2023c; Gong et al., 2023), with
+    and an α-sparsity matrix that models outliers. Ex-         applications spanning drug design (Wu et al., 2018), code
+     tensive experiments demonstrate that Bit-DGDM         completion (Brockschmidt et al., 2018), and social network
+     not only reducing the memory usage from the          analysis (Newman, 2006). Recently, diffusion models (Rom-
+    FP32 baseline by up to 2.8× and achieve up to        bach et al., 2022; Podell et al., 2024) have emerged as a
+    2.5× speedup, but also achieve comparable per-         cutting-edge and effective approach for generative tasks,
+    formance to ultra-low precision of up to 4-bit.           with signiﬁcant attention being directed toward graph diffu-
+                                                              sion models (Jo et al., 2022; Vignac et al., 2023). A notable
+                                                     development is the emergence of Discrete Graph Diffu-
+                                                            sion Models (DGDMs) (Yi et al., 2023; Liu et al., 2024),
+   1Artiﬁcial Intelligence Thrust, Hong Kong University of Sci-   which employ discretized diffusion processes, as illustrated
+ence and Technology (Guangzhou), Guangzhou, China. Corre-    in Fig. 1(a). These approaches exhibit particular capability
+spondence to: Ying Sun <yings@hkust-gz.edu.cn>.                                                                in preserving sparsity and structural integrity of the gener-
+                    nd                                      ated graphs. However, DGDMs face computational chal-Proceedings of the 42    International Conference on Machine
+Learning, Vancouver, Canada. PMLR 267, 2025. Copyright 2025    lenges due to their reliance on a recursive denoising process,
+by the author(s).                                             thereby necessitating dedicated acceleration techniques.
+
+                                                1
+
+                      Outlier-Aware Post-Training Quantization for Discrete Graph Diffusion Models
+
+Quantization (Jacob et al., 2018; Wang et al., 2020) rises as     sight that the inference efﬁciency of DGDMs is primarily
+a crucial direction for model acceleration, wherein ﬂoating-    constrained by computation and the observation that out-
+point numbers are converted into integers, thereby enhanc-     liers are prominently present in both weights and activa-
+ing computational efﬁciency from a hardware perspective.    tions, Bit-DGDM introduces a novel approach combining
+However, existing quantization methods primarily focus    sparse-dense activation quantization with ill-conditioned
+on IDMs and LLMs. For IDMs, quantization approaches    low-rank weight decomposition to effectively mitigates the
+are centered on calibrating errors between the Gaussian de-    impact of outliers. Moreover, we implement equidistributed
+noising processes of full-precision and quantized models,  & adaptive sparse-dense kernels tailored for the decomposed
+such as time step-aware calibration (Li et al., 2023) and    matrix multiplication. These techniques achieve high efﬁ-
+Gaussian noise correction (He et al., 2024b). Moreover,    ciency at precisions as low as 4 bits, minimizing memory
+given huge model sizes, LLMs’ inference latency is domi-    usage and speeding up inference without sacriﬁcing model
+nated by weight loading, prompting LLM-oriented quanti-    performance or the quality of generated graphs. To the
+zation methods to emphasize memory access optimization    best of our knowledge, we are among the ﬁrst to propose a
+through vector quantization (Egiazarian et al., 2024) and    quantization framework for DGDMs.
+non-uniform quantization (Kim et al., 2024). However, ex-
+                                                 The detailed contributions of our work are as follows:
+isting quantization methods are inadequate to address the
+                                                                         • Sparse-Dense Activation Quantization: Recognizing
+unique challenges of DGDMs:
+                                                                     that activations in DGDMs contain signiﬁcant outliers,
+(1) The inference efﬁciency of DGDMs is bounded by      our sparse-dense activation quantization method utilizes
+computations instead of memory access. The functioning      a sparse matrix modeling outliers and a dense matrix
+of DGDMs relies on substantial low-parameter yet high-      modeling remaining values based on adaptively selected,
+computation operations (e.g., FiLM network (Perez et al.,       data-free thresholds (Sec. 4.2).
+2018)), which render DGDMs computationally intensive
+                                                                         • Ill-Conditioned Low-Rank Weight Decomposition: To
+and result in longer runtime compared to basic Image Diffu-
+                                                               address the outliers in weights and enhance computational
+sion Models (IDMs) and Large Language Models (LLMs),
+                                                                  efﬁciency, we decompose the weights into low-rank com-
+as depicted in Fig. 1(b). However, due to the inherent dif-
+                                                          ponents and an α-sparsity matrix that models outliers,
+ferences between the discrete diffusion process in DGDMs
+                                                             ensuring guaranteed recovery (Sec. 4.3).
+and the Gaussian denoising process in IDMs, most quantiza-
+tion methods designed for IDMs face signiﬁcant limitations      • Equidistributed & Adaptive Sparse-Dense Kernels:
+when applied to DGDMs. Moreover, since DGDMs have     To optimize inference speed and precision, we quantize
+substantially smaller parameter sizes compared to LLMs       the dense part of the product of decomposed weights
+(0.07B versus 2B, as shown in Fig. 1(b)), the quantization      and activations into low-bit representations and design
+methods designed to reduce the latency of LLM weight       equidistributed, adaptive sparse-dense kernels for efﬁ-
+loading may be inefﬁcient for the quantization of DGDMs.       cient sparse-dense matrix multiplications (Sec. 4.4).
+(2) Considerable outliers in DGDMs are observed in      • Evaluation: We conduct extensively experiments across
+both weights and activations. The outliers, referring to       multiple DGDMs and diverse datasets to demonstrate
+entries with magnitudes signiﬁcantly larger than others, can        that Bit-DGDM can effectively quantize DGDMs and ob-
+substantially impact quantization precision by amplifying        tain the superior performance compared with other SOTA
+magnitudes and compressing the distinctions of remaining       quantization baselines.  Notably, Bit-DGDM achieves
+                                                   2.5× inference speed while reducing the memory foot-values. In text and image tasks, where outliers primarily oc-
+cur in activations rather than weights, existing quantization       print by up to 2.8× (Sec. 5.2 and Sec. 5.3).
+methods like smoothing (Li et al., 2024b; Xiao et al., 2023)
+attempt to transfer these outliers from activations to weights.    2. Related Work
+However, in graph generation tasks, outliers are signiﬁcantly
+                                                  The related work of this paper falls in two categories: Graph
+present in both activations and weights (Sec. 4.1), render-                                                        Generation Models and Model Quantization. Detailed re-
+ing both aspects highly susceptible to outlier effects. This                                                              cent advancements of Quantization for LLMs and Outlier-
+dual vulnerability diminishes the effectiveness of smoothing                                              Aware Quantization can be found in Appendix A.
+methods in mitigating outliers (Sec. 5.2). Consequently, se-
+lecting an appropriate quantization approach to mitigate the     2.1. Graph Generative Models
+inﬂuence of outliers in both activations and weights is cru-                                                   With the widespread prevalence of graph data (Sun et al.,
+cial for maintaining the performance of quantized DGDMs.                                                       2024; Ji et al., 2025; Gong & Sun, 2024b;a; Huang et al.,
+In this paper, we propose a post-training quantization frame-    2022; Shi et al., 2024; Han et al., 2024), graph generation
+work for DGDMs, called Bit-DGDM. Grounded in the in-    has found extensive applications, including inverse protein
+                                                            folding (Yi et al., 2023), molecule generation (Wu et al.,
+
+                                                2
+
+                      Outlier-Aware Post-Training Quantization for Discrete Graph Diffusion Models
+
+2018), and program synthesis (Brockschmidt et al., 2018).   |X| and |E|, respectively. For a graph G = (X, E) with
+Early on, there was considerable interest in graph generation    |V| nodes, X ∈R|V|×|X| is the matrix of node categorical
+using RNNs (You et al., 2018), VAEs (Simonovsky & Ko-    attributes, and each row xi ∈R|X| denote the one-hot en-
+modakis, 2018), GANs (De Cao & Kipf, 2018) or normaliz-    coding of node i attributes. E ∈R|V|×|V|×|E| represents
+ing ﬂows (Zang & Wang, 2020). Inspired by the tremendous    the one-hot encoding eij ∈R|E| of each edge, treating the
+success of diffusion models in the image domain, Niu et al.    absence of edge as a particular edge type. Here, we take
+(2020) relied on Gaussian noise and generated adjacency ma-    the 2D graph generation problem as an example, while the
+trices by thresholding continuous values to represent edges,    input for the other application of graph generation will be
+while Jo et al. (2022) extended this approach to incorporate    discussed in detail in Appendix C.
+both node and edge attributes. Given the discrete nature of
+graph structures, Haefeli et al. (2022) were the ﬁrst to de-    3.1. Discrete Graph Diffusion Models
+sign a discrete diffusion model speciﬁcally for unattributed                                                            Discrete graph diffusion models consist of two main com-
+graphs, demonstrating that discrete diffusion can enhance                                                          ponent: a noise process and a recursive denoising process.
+graph generation. Furthermore, Vignac et al. (2023) intro-
+                                                     Noise process.  The noise process q progressively cor-duced the ﬁrst Markovian noise model, Digress, tailored
+                                                              rupts graph G and creates a sequence of increasinglyfor attributed graphs, and Yi et al. (2023) extended Digress
+                                                         noisy graphs (G1, ..., GT ), where Gt =  (Xt, Et).   Itto inverse protein folding task where the node features are
+                                                        has a Markovian  structure, where q(G1, ..., GT |G) =represented as 3D coordinates. In our study, we focus on the
+                                                      q(G1|G) QTt=2 q(Gt|Gt−1). In line with Vignac et al. (2023),quantization of discrete graph diffusion models, as they in-
+herently capture discrete structures and demonstrate greater   we add noises by sampling each node and edge type from a
+efﬁcacy in graph generation.                                   categorical distribution as
+                                                                 q(Gt|Gt−1) = (Xt−1NtX, Et−1NtE),        (1)
+2.2. Model Quantization                                                   where the transition matrix NtX = αtI + βt1am′X, and
+Model quantization aims to save memory costs and speed   NtE = αtI + βt1am′E. m′X and m′E denote the true cat-
+up computations by reducing the precision of weights and    egorical distributions of node and edge attributes as the
+activations.   It can be generally divided into two cate-    prior distributions, respectively. Since (1am′X)2 = 1am′X,
+gories. Quantization-aware training (QAT) (Jacob et al.,                                           t                                           we have the closed-form NX = N1XN2X...NtX = αtI +
+2018; Zhuang et al., 2018) integrates quantization during                                                             t
+                                             β t1am′X, where αt = Qtτ=1 ατ and β = 1 −αt, sat-the training process, enabling high performance at lower                       T
+precision. However, it necessitates signiﬁcant time and    isfying ∀i, limT →∞NX1i = m′X. Thus, it then follows
+                                                                                                                        t
+computational resources. In contrast, post-training quanti-   q(Xt|X0) = Cat(Xt; XN X) and              t−1
+zation (PTQ) (Wei et al., 2022a; Lin et al., 2022) does not                              XtNt⊤X ⊙X0NX
+                                                                  q(Xt−1|Xt, X0) = Cat(Xt−1;             t            ),    (2)
+require ﬁne-tuning and only requires a small amount of unla-                          X0N XXt⊤
+beled data for calibration, offering a faster and less resource-
+                                                     where Cat denotes categorical distribution. The edge transi-
+intensive alternative. Due to the huge computation costs of
+                                                                  tion distribution is deﬁned similarly and omitted for brevity.
+diffusion models, recent quantization approaches (He et al.,
+2024b;a; Li et al., 2024b) for diffusion models focused on    Recursive denoising process.  The denoising process
+PTQ. These approaches have pushed the boundaries of PTQ    pθ(G0:T ) = p(GT ) QTt=1 pθ(Gt−1|Gt) parameterized by θ
+to 4-bit quantization by leveraging new rounding strate-    aims to recover the distribution p(G0) (for brevity, G0 := G).
+gies (Nagel et al., 2020), layer-wise calibration (Wang et al.,   The reversed transition pθ(Gt−1|Gt) is a product of categor-
+2020), second-order statistics (Li et al., 2021), and mixed-    ical distributions over nodes and edges, i.e., pθ(Xt−1|Gt)
+precision schemes (He et al., 2024b). However, these meth-   and pθ(Et−1|Gt). Aligned with the x0-parameterization
+ods primarily focus on continuous diffusion models, partic-    used in continuous diffusion models (Karras et al., 2022;
+ularly in the image domain. To the best of our knowledge,   Ho et al., 2020), pθ(Xt−1|Gt) is modeled as:
+there is a lack of methods addressing PTQ for DGDMs.         pθ(Xt−1|Gt) ≜ X q Xt−1 | Xt, eX0                                                                                                          pθ  eX0 | Gt   ,  (3)
+                                                                  X0∈Xe
+3. Preliminary
+                                                    where pθ(eX0 | Gt) is a neural network predicting posterior
+In this section, we ﬁrst revisit discrete graph diffusion mod-    probability of X0 given a noisy graph Gt. The architec-
+els and then introduce the quantization process. Follow-    tures of neural networks will be illustrated extensively in
+ing Vignac et al. (2023), we focus on graphs with categorical    Appendix C. The reversed process for edges is similar to the
+node and edge attributes, particularly well-suited for diverse    nodes and thus omitted. After training, the new graph sam-
+structured data like chemical compounds (Wu et al., 2018)    ples can be generated by sampling GT from prior distribu-
+and proteins (Ingraham et al., 2019). Let X and E denote     tions m′X and m′E and subsequently sampling pθ(Gt−1|Gt),
+the categorical space of nodes and edges with cardinalities     resulting in a generation trajectory (GT , GT −1, ..., G0).
+
+                                                3
+
+                      Outlier-Aware Post-Training Quantization for Discrete Graph Diffusion Models
+
+Remark 3.1 (DGDMs versus IDMs). In DGDMs, both the      Activation (𝑿) and Weight (𝑾)     Kurtosis (𝜿) of 𝑿and 𝑾
+                                                                               in one layer (Layer Index=3)        across different layers
+noise process and the recursive denoising process model                                       𝜅↑  heavier tails
+the node attributes and graph structures through discrete       0.1% outliers            0.1% outliers        𝜅↓  flatter shape
+sampling from categorical distributions. In contrast, IDMs
+rely on Gaussian noise and denoising processes, where each                Count                                                                                                                          Kurtosis
+step is represented as continuous values. This difference                      𝑿
+renders many IDM-oriented quantization methods, such as                                    …
+Gaussian noise correction (He et al., 2024b; Li et al., 2023),       0.5% outliers     𝑿   0.5% outliers                Layer Index
+difﬁcult to apply to DGDMs.
+                                                                                                                                                                                                                                                                                                                                                                                                                                     Kurtosis3.2. Quantization                                                                                                                                  Count                                                          𝑾
+Quantization is an effective approach to reduce model size
+                                                                         …
+and accelerate computations. Given a tensor X, the quanti-             𝑾                               Layer Index
+zation process is deﬁned as:                                    Figure 2. The left panels illustrate the numerical distributions of
+              X                                         activations and weights for the layer with index 3. On the right, the
+       XQ = clamp(    + zX, 0, 2B −1),          (4)     top and bottom panels show how removing the largest and smallest                     sX
+                                                       0.1% and 0.5% of outliers signiﬁcantly reduces the kurtosis of the
+where XQ  is the low-bit representations of X, sX =    numerical distributions. A lower kurtosis corresponds to a ﬂatter
+max(X)−min(X)                         j min(X) m     distribution, which facilitates quantization.
+     2B−1       is the scaling factor, zX = −    sX
+is the zero point, and 2B −1 denotes the maximum quan-   and weights in one layer of DGDMs, along with the top and
+tized value with respect to the bit width b. The dequantized    bottom 0.1% and 0.5% quantiles marked as outliers. It is ev-
+tensor is formulated as:                                         ident that these outliers substantially increase the magnitude.
+                                                              In the right of Fig. 2, kurtosis (κ) is employed as a statistical
+          ˆX = Q−1(Q(X)) = sX · (XQ −zX).        (5)                                   n Pni=1(xi−¯x)4                                                       measure, deﬁned as κ ({xi}ni=1) =                    2   . A
+                                                                                                         (Pni=1(xi−¯x)2)
+Due to the high computational costs of diffusion model train-    higher kurtosis value indicates heavier tails, while a lower
+ing, we focus on post-training quantizing the parameters    kurtosis corresponds to a smoother distribution (Westfall,
+of well-trained discrete graph diffusion models, i.e., θ in    2014). Removing a small number of the most signiﬁcant
+Eqn. (3), to reduce memory requirements and enhance the     outliers is shown to signiﬁcantly reduce kurtosis, thereby
+efﬁciency of graph generation, e.s.p.molecule synthesis (Wu    improving quantization precision.
+et al., 2018) and protein folding (Ingraham et al., 2019).
+
+                                                                    4.2. Sparse-Dense Activation Quantization
+4. Bit-DGDM: Outlier-Aware PTQ for DGDM
+                                                The analysis of DGDMs in Sec. 4.1 indicates a signiﬁcant
+In this section, we ﬁrst discuss the impact of outliers in the    presence of outliers in the activations.  Additionally, we
+quantization of DGDMs in Sec. 4.1. Then we introduce    observe that the volume of activations is substantially larger
+the our post-training quantization framework Bit-DGDM    than that of the weights (e.g., 105 versus 103 for a single
+comprising sparse-dense activation quantization and ill-    layer, as shown in Fig. 2), highlighting the computational
+conditioned low-rank weight decomposition, detailed in     intensity of DGDMs. Therefore, it is imperative to propose
+Sec. 4.2 and Sec. 4.3, respectively. At last, we introduce    an efﬁcient quantization method for activations that not
+our kernel implementation for efﬁciently inference on the    only ensures quantization precision but also mitigates the
+quantized DGDMs in Sec. 4.4. The overall architecture and    impact of outliers. With this in mind, we introduce a method
+algorithm of our framework are shown in Fig. 3 and Alg. 1.    to ﬁlter out outliers and quantize the activations. We ﬁrst
+                                                       perform a simple yet effective decomposition of activation
+                             X ∈Rb×m into a sparse matrix SX containing the outliers4.1. Outlier Analysis of DGDMs
+                                                     and a remaining dense matrix DX:
+The quantization process based on Eqn. (4) and (5) reveals
+                                       X = DX + SX.                   (6)
+that the presence of outliers signiﬁcantly ampliﬁes the scale
+                                 DX can be effectively quantized into low-bit representa-factor by increasing the maximum value and decreasing the
+                                                                tion ˆDX due to its signiﬁcant reduced value ranges. Theminimum value. Since adjacent ranges of the scale factor are
+                                                                  outliers contained in sparse SX are ﬁltered from X viaquantized into neighboring integers, a larger scale factor im-
+                                       SX = X[x > τmax|x < τmin], where the thresholds τmax/minplies that a wider range of ﬂoating-point numbers is mapped
+                                                                are selected based on the percentile of the value distribution.to the same integer, leading to greater quantization errors
+and ultimately degrading quantization precision. In the left    Data-free Adaptive Threshold Selection.  The selection
+panels of Fig. 2, we visualize the distributions of activations    of thresholds τmax/min typically requires a substantial num-
+
+                                                4
+
+                      Outlier-Aware Post-Training Quantization for Discrete Graph Diffusion Models
+
+
+                                                                     Difficult to quantize                 Easy to quantize
+                             Sparse-Dense
+                                Quantization
+                                   (Sec. 4.2)                                                                                                               Quantization and
+                                    |𝑿|             +                                              Efficient Kernel
+𝑿                                                                                                                       (Sec. 4.4)
+
+                                                  Sparse 𝑺𝑋             Dense 𝑫𝑋     𝑿𝑾= (𝑺𝑋+ 𝑫𝑋)(𝑺𝑊+ 𝑫𝑊)
+                                 Ill-conditioned                                                                      Difficult to quantize                Easy to compute        ≈෡𝑫𝑋෡𝑫𝑊+ 𝑺𝑋𝑳𝑹𝑇+ 𝑿𝑺𝑊
+                            Decomposition
+                                   (Sec. 4.3)                       0.7              16-bit 𝑳                              |𝑾|                                                                                             Sparse-Dense                                                                                       0.9                                                    low-bit𝑾                                                                              0.6   +      rank=32                                            multiplication
+                                                                          0.5                    16-bit 𝑹
+                                              𝛼-Sparsity 𝑺𝑊    Low-Rank 𝑫𝑊= 𝑳𝑹𝑇
+
+Figure 3. Our quantization framework Bit-DGDM consists of three phases. (i) Decomposing the activations into a sparse matrix modeling
+outliers and a dense quantized matrix modeling remaining values (Sec. 4.2). (ii) Utilizing the ill-conditioned low-rank decomposition
+method for decomposing weights into an α-sparsity matrix and a low-rank components (Sec. 4.3). (iii) Quantizing the dense parts to
+low-bit representations and implementing efﬁcient kernel for sparse-dense matrix multiplication (Sec. 4.4).
+
+ber of activation values to ensure accurate percentile estima-    sion reduction robustness for the outlier-existing matrix, we
+tion. A straightforward approach involves inferring activa-    propose an ill-conditioned low-rank weight decomposition
+tion values using a training dataset. However, this necessi-    method. The overall algorithm for weight decomposition is
+tates access to a large raw dataset. Acquiring such datasets     illustrated in Alg. 2. We assume that the weight W ∈Rm×n
+is often challenging due to their size, privacy concerns, and     is a superposition of D⋆W and S⋆W :
+copyright restrictions. Moreover, avoiding the use of raw
+datasets enhances the applicability of post-training quanti-        W = D⋆W + S⋆W ,                  (8)
+zation. With this in mind, we propose a data-free method
+for adaptive threshold selection. Our approach begins by    where S⋆W is a sparse matrix modeling the outliers of weight
+sampling multiple initial graphs {GT } = {(XT , ET )} from  W, and D⋆W is a rank-r matrix modeling the remaining
+uniform distributions of node and edge types:               component.  Herein, ∗denote the ideal or target values,
+                                                          while the following variables without ∗denote the variables    XT ∼U({1, ..., |X|}), ET ∼U({1, ..., |E|}).     (7)
+                                                                to be optimized. We deﬁne the sparsity of SW following
+These graphs are processed through the full-precision    α-sparsity constraint (Yi et al., 2016; Netrapalli et al., 2014):
+DGDM to obtain intermediate activation values in each                                                     Deﬁnition 4.1 (α-sparsity). The sparse matrix S is α-
+steps. Thresholds are then selected based on the activations                                                                sparsity if at most α-fraction of nonzero entries per row
+from all steps within the same layer, using predeﬁned per-                                                     and column for α ∈[0, 1), which we denote as:
+centiles, thereby facilitating effective quantization without
+relying on raw datasets.                                             Sα := {S ∈Rm×n|∀i, j,  ∥Si,:∥0 ≤αn, ∥S:,j∥0 ≤αm}.
+4.3. Ill-conditioned Low-Rank Weight Decomposition
+Our analysis of outliers in activations and weights indicates                                                 To avoid the low-rank constraint on DW , we write DW as
+that, unlike in LLMs where outliers predominantly occur                                                         product of DW = LR⊤with L ∈Rm×r and R ∈Rn×r.
+in activations, DGDMs exhibit signiﬁcant outliers in model                                       We utilize the low-rank matrix LR⊤and the sparse matrix
+weights as well. This characteristic may render quantization                                    SW to reconstruct the raw weight matrix W through the
+methods via smoothing inefﬁcient (Xiao et al., 2023), as                                                           following optimization objective:
+reducing the magnitude of activations comes at the cost of
+amplifying the magnitude of weights, thereby exacerbat-
+                                                                                         F ,    (9)                                                            min    ∈Sα∥LR⊤+ SW −W∥2ing the impact of outliers on weight quantization. More-       L∈Rm×r,R∈Rn×r,SW
+over, quantization approaches that mitigate outlier effects
+through SVD decomposition (Li et al., 2024b) may also    where ∥· ∥F denotes Frobenius Norm. To enable gradi-
+be compromised, as outliers can substantially inﬂuence the    ent descent on efﬁciently optimizing L and R, we denote
+magnitude of singular values and the direction of singular    the loss function in k-th iteration Lk := L(Lk, Rk) :=
+vectors. Inspired by robust principal component analysis   ∥LkR⊤k + SW,k −W∥2F . To enforce the α-sparsity con-
+(RPCA) (Cand`es et al., 2011) for enhancing the dimen-     straint of SW in Def. 4.1, we employs a sparsiﬁcation oper-
+
+                                                5
+
+                      Outlier-Aware Post-Training Quantization for Discrete Graph Diffusion Models
+
+ator Tα(·) for any matrix M ∈Rm×n:                    Assumption 4.3 (α-Sparsity of Outliers). Let SW ∈Rm×n
+                                                     be an α-sparsity matrix representing the outliers. Specif-
+                     if |[M]i,j| ≥|[M](αn)i,:   |            ically, we impose the condition α ≲O(1/(µr3/2κ)) to
+        [M]i,j,
+   [Tα(M)]i,j =          and |[M]i,j| ≥|[M](αm):,j    |,       ensure guaranteed recovery.
+        0,       otherwise,                  Remark 4.4. Our assumption aligns with the most com-
+                                                    (10)   mon RPCA models, which address ill-conditioned low-rank
+where [·](a)i,:  and [·](a):,j  denote the entry with a-th largest    compositions under a sparsity assumption. Notably, this
+magnitude in the i-th row and j-th column, respectively. In    assumption is based on the observation that the number of
+the (k + 1)-th optimization iteration, the sparse matrix SW     outliers in the weights is inherently limited, whereas their
+is updated as:                                          magnitude has a more signiﬁcant impact on quantization.
+            SW,k+1 = Tα(W −LkR⊤k ).          (11)    Based on the rank-sparsity uncertainty principle, a ma-
+                                                                        trix cannot simultaneously exhibit incoherence and spar-
+After updating SW,k+1, the gradients w.r.p Lk and Rk can
+                                                                     sity (Chandrasekaran et al., 2011). The two assumptions
+be exactly computed as:
+                                                              outlined above ensure the uniqueness of our weight decom-
+      ∇LkLk = LkR⊤k + SW,k+1 −W Rk,             position solution. We now present our main theorem:
+                                                    (12)
+      ∇RkLk = LkR⊤k + SW,k+1 −W Lk.         Theorem 4.5 (Guaranteed Recovery). Let D⋆W be a rank-
+                                                        r matrix with µ-incoherence, and let S⋆W be an α-sparsityHowever, the vanilla gradient descent optimization suffers                                                           matrix with α ≲O(1/(µr3/2κ)). The iterative optimization
+from the ill-conditioned matrix, and thus we incorporate the
+                  −1           −1                      at step k satisﬁes
+scaled terms R⊤k Rk    and L⊤k Lk     to overcome the
+impacts of outliers following (Tong et al., 2021). We update        |LkR⊤k −D⋆W |F ≤0.03(1 −0.6η)kσr(D⋆W ),
+the low-rank components:
+                                   −1                   dist(Lk, Rk; L⋆, R⋆) ≤0.02(1 −0.6η)kσr(D⋆W ),     Lk+1 = Lk −ηk+1∇LkLk · R⊤k Rk      ,
+                                                    (13)
+    Rk+1 = Rk −ηk+1∇RkLk · L⊤k Lk −1 ,            where the step size η ∈[0.1, 2/3].
+
+where ηk+1 denote the step size at the (k + 1)-th iteration.     Proof. The proof is detailed in Appendix B.
+
+                                                                    4.4. Quantization and Kernel Implementation
+Initialization.  We introduce an initialization of low-rank
+                                                To efﬁciently handle matrix multiplication between activa-components L0 and R0 as well as the sparse matrix SW,0
+                                                                  tions and weights in the presence of outliers, two conditionsfor reducing the effects of outliers in the weight decompo-
+                                                   must be satisﬁed: (1) outliers should be computed withsition. We ﬁrst assign the sparse matrix SW,0 = Tα(W) to
+                                                        high precision, and (2) the quantized matrices should beremove the obvious outliers with largest magnitude. Then
+                             1                                               1                  computed using the same bit-widths. With these consider-                             2                 2we initialize L0 = U0Σ0 , R0 = V⊤0 Σ0 , where U0Σ0V0                                                                  ations, we proceed as follows: (i) We ﬁrst decompose the
+is the best rank-r approximation of W −SW,0.                                                                  activations and weights using Eqn. (6) and (8). (ii) We then
+                                                      perform quantization on the dense components DX and
+Theoretical Guarantee. We present the recovery guar-
+                               DW to the same bit-width, ensuring the removal of outliers.
+antee of our proposed ill-conditioned low-rank weight de-
+                                                       For the multiplication involving activation outliers SX, we
+composition method here. We start with the µ-incoherence
+                                                  decompose DW into a low-rank approximation LR⊤to
+assumption of D⋆W following RPCA works (Cand`es et al.,                                                          maintain precision and efﬁciency. (iii) Finally, we compute
+2011; Chen, 2015):
+                                                             the product of the sparse weight outliers SW with the raw
+Assumption 4.2 (µ-incoherence). D⋆W ∈Rm×n is a rank-r     activation X. This process is formulated as:
+matrix with µ-incoherence, i.e.,
+                          XW = (DX + SX)(DW + SW )                (14)
+           rµr           rµr
+     ∥U⋆∥2,∞≤      and ∥V⋆∥2,∞≤                                     (i)           m               n            = DXDW + SXDW + DXSW + SXSW
+
+                                                                                                  (ii)
+for 1 ≤µ ≤max(m, n), where U⋆Σ⋆V⊤⋆is the compact        ≈ˆDX ˆDW + SXLR⊤+ DXSW + SXSW
+                                                        2 .                                (iii)SVD of D⋆W , and ∥M∥2,∞= maxi(Pj M2i,j) 1
+                                      = ˆDX ˆDW + SXLR⊤+ XSW   .
+Herein, U⋆∈Rm×r and V⋆∈Rn×r are composed of r                | low-bit{z  }   Sparse-Dense|      {zMultiplication}
+left and right singular vectors, respectively. Σ⋆∈Rr×r is
+a diagonal matrix consisting of r singular values of D⋆W    Equidistributed and Adaptive Sparse-Dense Kernel.
+organized in a non-increasing order, i.e., σ1(D⋆W ) ≥... ≥   To optimize the computational efﬁciency of step (iii) in
+σr(D⋆W ) > 0. And we deﬁne κ := σ1(D⋆W )/σr(D⋆W ).       Eqn. (14), the sparse-dense matrix multiplication plays a
+
+                                                6
+
+                      Outlier-Aware Post-Training Quantization for Discrete Graph Diffusion Models
+
+
+Table 1. Molecule generation performance of full-precision Digress (Vignac et al., 2023) (i.e., baseline) and quantized Digress with
+different quantization methods on QM9 and MOSES datasets. “WxAy” denotes that the weights (W) and activations (A) are represented
+in x-bit and y-bit precision, respectively. “Mem.” refers to the peak memory usage during the model inference.
+
+       Molecule Generation            QM9                       MOSES
+
+                                Valid   Unique   Speedup  Mem.   Novel   Valid   Unique   Speedup  Mem.
+      Method      Precision
+                              (%)     (%)         (↑)    (GB ↓)    (%)    (%)     (%)         (↑)    (GB ↓)
+
+                   FP32      99.0     96.2     1×        6.4      93.8    82.5     99.8     1×        8.7
+         baseline
+                  BF16      98.8     96.0      1.3×       3.4      93.6    82.5     99.7      1.3×       4.6
+
+      RTN      W4A4     57.6     88.6      2.7×       1.6      84.2    63.8     87.9      2.8×       2.3
+      GPTQ     W4A4     72.4     86.1      2.7×       1.6      85.1    72.0     92.6      2.8×       2.3
+     SVDQuant    W4A4     95.6     92.7      2.2×       2.0      91.6    80.6     96.5      2.2×       3.0
+      DuQuant    W4A4     96.5     94.6      2.1×       2.1      92.8    81.1     98.0      2.1×       3.2
+    SqueezeLLM   W4A16     95.9     94.8      1.1×       2.3      92.5    81.3     98.0      1.1×       3.6
+     Bit-DGDM    W4A4     98.2     95.5      2.5×       2.3      93.1    81.9     98.9      2.5×       3.8
+
+
+critical role. The term XSW , where SW adheres to α-   and MOSES (Polykovskiy et al., 2020), as well as non-
+Sparsity, implies that each row and column contains at most    molecular benchmarks (Martinkus et al., 2022) such as SBM
+an α-fraction of nonzero entries. In other words, the nonzero    and planar graphs. Moreover, we investigate protein inverse
+elements are evenly distributed across each row and column.    folding task, an essential application of graph generation,
+To address this, we design a equidistributed sparse-dense    where node relationships are provided by 3D coordinates
+kernel that assigns each thread a column, ensuring uniform    and assess the model’s ability to recover the correct amino
+workload distribution across threads. For the term SXLR⊤,    acid sequence given protein’s 3D structure. We utilize the
+given that the occurrence of outliers in the activations is ran-   SOTA GRADE-IF (Yi et al., 2023) as the DGDM, based on
+dom, we have developed an adaptive sparse-dense kernel    Equivariant Graph Neural Network (Satorras et al., 2021).
+based on (Flegar & Quintana-Ort´ı, 2017). This approach
+                                                             Baselines. As there is a lack of PTQ baselines for DGDMs,
+assigns an equal number of nonzero entries to each thread.
+                                           we compare Bit-DGDM against various PTQ methods
+Although this necessitates additional synchronization, as
+                                                                for LLMs and IDMs including RTN (round-to-nearest),
+each column of L is processed by multiple threads, it en-
+                                      GPTQ (Frantar et al., 2023), SqueezeLLM (Kim et al.,
+sures a more balanced workload in terms of time. Since
+                                                          2024), SVDQuant (Li et al., 2024b), DuQuant (Lin et al.,
+the computations for XSW and SXLR⊤are independent,
+                                                           2024). Their descriptions are provided in Appendix F.1.
+the equidistributed and adaptive sparse-dense kernels are
+launched in a single call. The detailed descriptions of these    Metrics.  The metrics for evaluating the effectiveness of
+two kernels are demonstrated in Appendix E.                molecular graph generation include Validity, Uniqueness,
+                                                    and Novelty, while the key metrics for assessing 3D pro-
+5. Experiments                                              tein inverse folding are Perplexity and Recovery (detailed
+                                                               descriptions can be found in Appendix F.2). The efﬁciency
+In this section, we conduct empirical experiments to demon-    of model inference after quantization is evaluated using
+strate the efﬁcacy of our Bit-DGDM1. We include quantiza-   Speedup and Peak Memory Usage (Mem.).
+tion cost analysis and other results in Appendix F.
+                                                       Quantization details.  For Bit-DGDM, we ﬁrst determine
+                                                              the thresholds, τmax and τmin, for identifying activation out-
+5.1. Experimental Setup                                                                        liers by selecting the top 0.1% highest and lowest values,
+Models and Datasets.  We conduct a comprehensive eval-    respectively. To obtain the activation values, we randomly
+uation of Bit-DGDM’s effectiveness in the quantization of    generate 32 samples using the full-precision DGDMs. For
+various DGDMs and their applications. For 2D structured    low-rank weight decomposition, we set the rank r to 32, the
+graphs, where node relationships are represented using adja-    α-sparsity parameter α to 1%, and the step size η to 0.1.
+cency matrices, we employ the widely used discrete DGDM,   Latency Proﬁling. We use the Torch CUDA proﬁler to
+Digress (Vignac et al., 2023), which utilize FiLM (Perez    measure the latency and peak memory usage for generating
+et al., 2018) and Graph Transformer (Dwivedi & Bresson,    graphs with a batch size of 16 on a single NVIDIA RTX-
+2020) as backbones. These models are applied to molec-   3090 GPU, complemented by two 2.20GHz Intel Xeon Gold
+ular synthesis datasets, including QM9 (Wu et al., 2018)   5220R CPU, and 512GB of CPU memory. The node size
+                                          n and cardinalities of nodes and edges |X|, |E| is decided   1Our code is publicly available here.
+                                                        based on the dataset settings.
+
+                                                7
+
+                      Outlier-Aware Post-Training Quantization for Discrete Graph Diffusion Models
+
+                                                              Quantization Performance on CATH
+Table 2. Inverse protein folding performance of full-precision
+GRADE-IF (Yi et al., 2023) (i.e., baseline) and quantized GRADE-                     S&D Activation
+                                                                                                                                 Quantization
+IF with different quantization methods on CATH dataset.                                 （Sec 4.2）（i）
+                                                                                                                                                                                                    (i)+ Ill-conditioned
+                                                                                                                                               Weight Decomposition
+    Protein Folding            CATH                                                                      （Sec 4.3）
+                                                                                                                                                                               (i)+ S&D Weight
+                        Perplexity Recovery Speedup Mem.                                                  Quantization
+  Method   Precision
+                              (↓)      (%)       (↑)   (GB ↓)
+
+             FP32       4.4       52.2    1×     12.8
+   baseline
+            BF16       4.4       52.1    1.3×     6.8                                                           RTN           (i)              (ii)    Bit-DGDM  (iii) −𝐒𝑋𝐒𝑊
+   RTN    W4A4      7.6       32.8    3.0×     3.7
+   GPTQ    W4A4      7.1       35.4    3.0×     3.7       Figure 4. Perplexity and speedup on CATH with different ablations
+ SVDQuant  W4A4      6.3       39.5    2.1×     4.6       of Bit-DGDM components. “S&D” denotes sparse-dense.
+  DuQuant   W4A4      5.6       42.7    2.1×     4.7
+SqueezeLLM W4A16     4.7       48.6    1.0×     5.4
+                                                              Quantization Performance on MOSES Bit-DGDM  W4A4      4.5       51.6    2.5×     4.9
+
+
+
+5.2. Graph Generation Results
+                                                                                  Quantile of outliers in 𝑋(%)The graph generation performance of molecules and non-
+molecular benchmarks are shown in Table 1 and Table A2,
+respectively. Overall, Bit-DGDM achieves graph generation
+quality closer to BF16 while delivering higher computa-
+tional speed and signiﬁcantly reduced memory usage com-
+pared to quantization baselines. For instance, on the QM9                𝛼of 𝛼-Sparsity for 𝑊(%)
+dataset, Bit-DGDM surpasses the state-of-the-art quanti-
+zation method DuQuant in graph generation quality, with    Figure 5. Results of valid ratio and speedup on MOSES with dif-
+a 1.7% improvement on the Validity metric and a 0.9%     ferent hyperparameters.
+improvement on the Uniqueness metric. Additionally, it
+achieves higher computational efﬁciency, with a speedup of    Furthermore, compared to BF16, Bit-DGDM signiﬁcantly
+2.5× compared to DuQuant’s 2.1×. These results demon-    reduces memory usage and achieves nearly 2× acceleration
+strate the superiority of Bit-DGDM in quantizing DGDM     in computational speed. This result highlights the general-
+models.  Notably, while SqueezeLLM stores weights as     izability of Bit-DGDM across various DGDM generation
+low-bit values using a lookup table, it still loads them as    models. It demonstrates that Bit-DGDM not only maintains
+BF16 and performs weight-activation multiplications in    high-generation quality but also effectively balances com-
+BF16. SqueezeLLM does not achieve signiﬁcant accel-    putational efﬁciency and resource utilization, making it a
+eration on these datasets, indicating that reducing model     practical choice for real-world applications.
+weight loading contributes only marginally to the acceler-
+ation of DGDMs. This ﬁnding supports the argument that     5.4. Ablation Study
+DGDMs are low-parameter and high-computation models.
+                                                  To validate the effectiveness of our proposed module, FigureMoreover, Bit-DGDM signiﬁcantly outperforms SVDQuant,
+                                                  4 presents a performance comparison between Bit-DGDMwhich mitigates the impact of outliers through smoothing
+                                                      and several variants on CATH dataset. (i) “RTN + S&D acti-and SVD, as well as DuQuant, which addresses outlier ef-
+                                                              vation quantization” represents the RTN baseline integratedfects via rotation, by a large margin. This demonstrates that
+                                                         with our sparse-dense activation quantization (Sec.4.2). (ii)outlier-aware quantization methods designed for LLMs and
+                                                                       “(i) + S&D weight quantization” extends variant (i) by in-IDMs are inefﬁcient when applied to DGDMs.
+                                                            corporating our ill-conditioned low-rank weight decompo-
+                                                                    sition module. (iii) Bit-DGDM−SXSW removes the term5.3. Inverse Protein Folding Results
+                                    SXSW in Eqn.(14). Our ﬁndings reveal that: (1) Sparse-
+Inverse protein folding is a critical application of graph    dense activation quantization signiﬁcantly enhances model
+generation. In Table 2, we validate the effectiveness of Bit-    accuracy (i vs. RTN). (2) Ill-conditioned weight decompo-
+DGDM in quantizing and accelerating DGDM. Bit-DGDM     sition improves efﬁciency while maintaining comparable
+achieves the best performance among all quantization base-    performance (ii vs. Bit-DGDM). (3) Overlapping outliers in
+lines in terms of both Perplexity and Recovery metrics,    weights and activations substantially degrade performance
+remaining very close to the performance of BF16 precision.     (iii vs. Bit-DGDM).
+
+                                                8
+
+                      Outlier-Aware Post-Training Quantization for Discrete Graph Diffusion Models
+
+5.5. Hyperparameter Analysis                      References
+
+In our proposed Bit-DGDMs, the quantile of activations     Bai, H., Zhang, W., Hou, L., Shang, L., Jin, J., Jiang, X., Liu,
+with extreme values is deﬁned as outliers, and the α-Sparsity       Q., Lyu, M., and King, I. Binarybert: Pushing the limit
+conﬁguration for weights serves as two critical hyperpa-      of bert quantization. In Proceedings of the 59th Annual
+rameters that balance the model’s inference efﬁciency and      Meeting of the Association for Computational Linguistics
+predictive performance. Figure 5 depicts our evaluation of      and the 11th International Joint Conference on Natural
+diverse quantile of activation outliers and α-Sparsity conﬁg-     Language Processing (Volume 1: Long Papers), pp. 4334–
+urations on MOSES dataset. Experimental results indicate      4348, 2021.
+that selecting an appropriate number of outliers ensures
+comparable performance without signiﬁcantly reducing in-   Bondarenko, Y., Nagel, M., and Blankevoort, T. Under-
+ference speed.  Excessive outliers slow down inference,      standing and overcoming the challenges of efﬁcient trans-
+while too few compromise performance.                      former quantization. In Proceedings of the 2021 Con-
+                                                                ference on Empirical Methods in Natural Language Pro-
+                                                                  cessing, pp. 7947–7969, 2021.
+6. Conclusion
+
+                                                        Brockschmidt, M., Allamanis, M., Gaunt, A. L., and Polo-This study investigated a crucial research question: post-
+                                                                 zov, O. Generative code modeling with graphs. In Inter-training quantization for DGDMs. The aim is to reduce
+                                                               national Conference on Learning Representations, 2018.the memory usage and enable faster inference of DGDMs
+without compromising model performance or the quality of
+                                                                  Buluc¸, A., Fineman, J. T., Frigo, M., Gilbert, J. R., and
+generated graphs. To tackle this issue, we proposed a novel
+                                                                 Leiserson, C. E. Parallel sparse matrix-vector and matrix-
+quantization framework for DGDMs called Bit-DGDM.
+                                                                transpose-vector multiplication using compressed sparse
+Within this framework, we developed a sparse-dense ac-
+                                                                blocks. In Proceedings of the twenty-ﬁrst annual sympo-
+tivation quantization and an ill-conditioned low-rank weight
+                                                       sium on Parallelism in algorithms and architectures, pp.
+decomposition to mitigate the outlier impacts in the quan-
+                                                        233–244, 2009.
+tization and improve computation efﬁciency. Furthermore,
+we implemented equidistributed and adaptive sparse-dense
+                                                               Cai, H., Liu, J., and Yin, W. Learned robust pca: A scalable
+kernels to accelerate sparse-dense matrix multiplication.
+                                                       deep unfolding approach for high-dimensional outlier
+Our comprehensive experimental results demonstrated the
+                                                                  detection. Advances in Neural Information Processing
+effectiveness of our framework in quantizing DGDMs.
+                                                              Systems, 34:16977–16989, 2021.
+
+Acknowledgement                                        Cand`es, E. J., Li, X., Ma, Y., and Wright, J. Robust principal
+                                                      component analysis? Journal of the ACM (JACM), 58(3):
+This work is partly supported by the National Natural Sci-                                                          1–37, 2011.
+ence Foundation of China (No. 62306255, 92370204), the
+National Key Research and Development Program of China    Chandrasekaran, V., Sanghavi, S., Parrilo, P. A., and Willsky,
+(No. 2023YFF0725000), the Guangdong Basic and Ap-     A. S. Rank-sparsity incoherence for matrix decomposi-
+plied Basic Research Foundation (No. 2024A1515011839),       tion. SIAM Journal on Optimization, 21(2):572–596,
+the Fundamental Research Project of Guangzhou (No.      2011.
+2024A04J4233), and the Education Bureau of Guangzhou
+Municipality.                                         Chen, Y. Incoherence-optimal matrix completion. IEEE
+                                                            Transactions on Information Theory, 61(5):2909–2923,
+Impact Statement                                      2015.
+
+This paper presents a machine learning method that en-   De Cao, N. and Kipf, T. MolGAN: An implicit generative
+hances computational efﬁciency. The technique aims to      model for small molecular graphs. ICML 2018 workshop
+expand the accessibility of machine learning across various      on Theoretical Foundations and Applications of Deep
+sectors, without anticipated negative social impacts. Our      Generative Models, 2018.
+goal is to foster innovation and inclusivity, making advanced
+technologies available to a broader audience of developers.    Dettmers,   T.,  Svirschevski,  R.  A.,  Egiazarian,  V.,
+                                                          Kuznedelev, D., Frantar, E., Ashkboos, S., Borzunov,
+                                                                  A., Hoeﬂer, T., and Alistarh, D. Spqr: A sparse-quantized
+                                                                 representation for near-lossless llm weight compression.
+                                                              In The Twelfth International Conference on Learning
+                                                               Representations, 2024.
+
+                                                9
+
+                     Outlier-Aware Post-Training Quantization for Discrete Graph Diffusion Models
+
+Dwivedi,  V.  P. and Bresson, X.  A  generalization    He, Y., Liu, L., Liu, J., Wu, W., Zhou, H., and Zhuang, B.
+  of transformer networks to graphs.   arXiv preprint       Ptqd: Accurate post-training quantization for diffusion
+  arXiv:2012.09699, 2020.                                 models.  Advances in Neural Information Processing
+                                                              Systems, 36, 2024b.
+Egiazarian, V., Panferov, A., Kuznedelev, D., Frantar, E.,
+  Babenko, A., and Alistarh, D.  Extreme compression    Ho, J., Jain, A., and Abbeel, P. Denoising diffusion proba-
+  of large language models via additive quantization. In        bilistic models. Advances in neural information process-
+  Forty-ﬁrst International Conference on Machine Learn-      ing systems, 33:6840–6851, 2020.
+   ing, 2024.
+                                                     Huang, M., Liu, Y., Ao, X., Li, K., Chi, J., Feng, J., Yang, H.,
+Flegar, G. and Quintana-Ort´ı, E. S. Balanced csr sparse      and He, Q. Auc-oriented graph neural network for fraud
+  matrix-vector product on graphics processors. In Euro-       detection. In Proceedings of the ACM Web Conference
+  Par 2017: Parallel Processing: 23rd International Con-      2022, pp. 1311–1321, 2022.
+  ference on Parallel and Distributed Computing, Santiago
+  de Compostela, Spain, August 28–September 1, 2017,    Ingraham, J., Garg, V., Barzilay, R., and Jaakkola, T. Gener-
+  Proceedings 23, pp. 697–709. Springer, 2017.                  ative models for graph-based protein design. Advances
+                                                                    in neural information processing systems, 32, 2019.
+Frantar, E., Ashkboos, S., Hoeﬂer, T., and Alistarh, D.
+  GPTQ: Accurate post-training compression for generative    Jacob, B., Kligys, S., Chen, B., Zhu, M., Tang, M., Howard,
+  pretrained transformers. In The Eleventh International       A., Adam, H., and Kalenichenko, D.  Quantization
+  Conference on Learning Representations, 2023.             and training of neural networks for efﬁcient integer-
+                                                               arithmetic-only inference. In Proceedings of the IEEE
+Gholami, A., Yao, Z., Kim, S., Hooper, C., Mahoney, M. W.,                                                           conference on computer vision and pattern recognition,
+  and Keutzer, K. Ai and memory wall. IEEE Micro, (01):                                                               pp. 2704–2713, 2018.
+  1–5, 2024.
+                                                              Jeon, Y., Lee, C., Cho, E., and Ro, Y. Mr. biq: Post-training
+Gong, Z. and Sun, Y. An energy-centric framework for
+                                                          non-uniform quantization based on minimizing the recon-
+  category-free out-of-distribution node detection in graphs.
+                                                                    struction error. In Proceedings of the IEEE/CVF Confer-
+  In Proceedings of the 30th ACM SIGKDD Conference
+                                                        ence on Computer Vision and Pattern Recognition, pp.
+  on Knowledge Discovery and Data Mining, pp. 908–919,
+                                                       12329–12338, 2022.
+  2024a.
+
+                                                                                 Ji, Y., Sun, Y., Zhang, Y., Wang, Z., Zhuang, Y., Gong, Z.,Gong, Z. and Sun, Y. Graph reasoning enhanced language
+                                                           Shen, D., Qin, C., Zhu, H., and Xiong, H. A comprehen-  models for text-to-sql.  In Proceedings of the 47th In-
+                                                                  sive survey on self-interpretable neural networks. arXiv  ternational ACM SIGIR Conference on Research and
+                                                                 preprint arXiv:2501.15638, 2025.  Development in Information Retrieval, pp. 2447–2451,
+  2024b.
+                                                                 Jo, J., Lee, S., and Hwang, S. J. Score-based generative
+                                                        modeling of graphs via the system of stochastic differen-Gong, Z., Wang, G., Sun, Y., Liu, Q., Ning, Y., Xiong, H.,
+                                                                                 tial equations. In International conference on machine  and Peng, J. Beyond homophily: Robust graph anomaly
+                                                                 learning, pp. 10362–10383. PMLR, 2022.  detection via neural sparsiﬁcation. In IJCAI, pp. 2104–
+  2113, 2023.
+                                                            Karras, T., Aittala, M., Aila, T., and Laine, S. Elucidating
+Haefeli, K. K., Martinkus, K., Perraudin, N., and Watten-      the design space of diffusion-based generative models.
+   hofer, R. Diffusion models for graphs beneﬁt from dis-     Advances in neural information processing systems, 35:
+   crete state spaces.  In NeurIPS 2022 Workshop: New      26565–26577, 2022.
+  Frontiers in Graph Learning, 2022.
+                                                 Kim, S., Hooper, C. R. C., Gholami, A., Dong, Z., Li, X.,
+Han, X., Cao, M., Xu, D., Feng, X., Liang, Y., Lang, X., and      Shen, S., Mahoney, M. W., and Keutzer, K. Squeezellm:
+  Guan, R. Seoe: an option graph based semantically em-      Dense-and-sparse quantization.  In Forty-ﬁrst Interna-
+  bedding method for prenatal depression detection. Fron-       tional Conference on Machine Learning, 2024.
+   tiers of Computer Science, 18(6):186911, 2024.
+                                                         Lee, W., Lee, J., Seo, J., and Sim, J. {InﬁniGen}: Efﬁ-
+He, Y., Liu, J., Wu, W., Zhou, H., and Zhuang, B.  Ef-       cient generative inference of large language models with
+  ﬁcientdm: Efﬁcient quantization-aware ﬁne-tuning of      dynamic {KV} cache management.  In 18th USENIX
+  low-bit diffusion models. In The Twelfth International      Symposium on Operating Systems Design and Implemen-
+  Conference on Learning Representations, 2024a.               tation (OSDI 24), pp. 155–172, 2024.
+
+                                                10
+
+                     Outlier-Aware Post-Training Quantization for Discrete Graph Diffusion Models
+
+Li, K., Chen, Y., Liu, Y., Wang, J., He, Q., Cheng, M.,    Liu, Y., Du, C., Pang, T., Li, C., Lin, M., and Chen, W.
+  and Ao, X. Boosting the adversarial robustness of graph      Graph diffusion policy optimization.  arXiv preprint
+  neural networks: An ood perspective.  In The Twelfth      arXiv:2402.16302, 2024.
+  International Conference on Learning Representations,
+                                                         Lv, C., Chen, H., Guo, J., Ding, Y., and Liu, X. Ptq4sam:  2024a.
+                                                                  Post-training quantization for segment anything. In Pro-
+Li, M., Lin, Y., Zhang, Z., Cai, T., Li, X., Guo, J., Xie, E.,      ceedings of the IEEE/CVF Conference on Computer Vi-
+  Meng, C., Zhu, J.-Y., and Han, S. Svdqunat: Absorb-      sion and Pattern Recognition, pp. 15941–15951, 2024.
+  ing outliers by low-rank components for 4-bit diffusion
+  models. arXiv preprint arXiv:2411.05007, 2024b.          Martinkus, K., Loukas, A., Perraudin, N., and Wattenhofer,
+                                                         R. Spectre: Spectral conditioning helps to overcome the
+Li, X., Liu, Y., Lian, L., Yang, H., Dong, Z., Kang, D.,                                                                 expressivity limits of one-shot graph generators. In In-
+  Zhang, S., and Keutzer, K. Q-diffusion: Quantizing dif-                                                                  ternational Conference on Machine Learning, pp. 15159–
+  fusion models. In Proceedings of the IEEE/CVF Interna-                                                         15179. PMLR, 2022.
+   tional Conference on Computer Vision, pp. 17535–17545,
+  2023.                                                 Nagel, M., Amjad, R. A., Van Baalen, M., Louizos, C.,
+                                                      and Blankevoort, T. Up or down? adaptive rounding for
+Li, Y., Gong, R., Tan, X., Yang, Y., Hu, P., Zhang, Q., Yu,                                                                  post-training quantization. In International Conference
+   F., Wang, W., and Gu, S. Brecq: Pushing the limit of                                                     on Machine Learning, pp. 7197–7206. PMLR, 2020.
+  post-training quantization by block reconstruction.  In
+  International Conference on Learning Representations,    Netrapalli, P., UN, N., Sanghavi, S., Anandkumar, A., and
+  2021.                                                             Jain, P. Non-convex robust pca.  Advances in neural
+                                                             information processing systems, 27, 2014.
+Liao, R., Li, Y., Song, Y., Wang, S., Hamilton, W., Du-
+  venaud, D. K., Urtasun, R., and Zemel, R.  Efﬁcient                                               Newman, M. E. Modularity and community structure in net-
+  graph generation with graph recurrent attention networks.                                                           works. Proceedings of the national academy of sciences,
+  Advances in neural information processing systems, 32,                                                          103(23):8577–8582, 2006.
+  2019.
+                                                           Niu, C., Song, Y., Song, J., Zhao, S., Grover, A., and Ermon,
+Lin, H., Xu, H., Wu, Y., Cui, J., Zhang, Y., Mou, L., Song,
+                                                                   S. Permutation invariant graph generation via score-based
+   L., Sun, Z., and Wei, Y. Duquant: Distributing outliers
+                                                                generative modeling. In International Conference on Ar-
+  via dual transformation makes stronger quantized llms.
+                                                                         tiﬁcial Intelligence and Statistics, pp. 4474–4484. PMLR,
+  In The Thirty-eighth Annual Conference on Neural Infor-
+                                                          2020.
+  mation Processing Systems, 2024.
+                                                            Perez, E., Strub,  F., De Vries, H., Dumoulin, V., and
+Lin, Y., Zhang, T., Sun, P., Li, Z., and Zhou, S.  Fq-vit:
+                                                                 Courville, A. Film: Visual reasoning with a general con-
+   Post-training quantization for fully quantized vision trans-
+                                                                ditioning layer. In Proceedings of the AAAI conference  former. In Proceedings of the Thirty-First International
+                                                     on artiﬁcial intelligence, volume 32, 2018.  Joint Conference on Artiﬁcial Intelligence, IJCAI-22, pp.
+  1173–1179, 2022.                                                                Podell, D., English, Z., Lacey, K., Blattmann, A., Dockhorn,
+                                                                          T., M¨uller, J., Penna, J., and Rombach, R.  Sdxl: Im-Liu, J., Huang, Z., Ma, Z., Liu, Q., Chen, E., Su, T., and
+                                                             proving latent diffusion models for high-resolution image  Liu, H. Guiding mathematical reasoning via mastering
+                                                                  synthesis. In The Twelfth International Conference on  commonsense formula knowledge. In Proceedings of the
+                                                         Learning Representations, 2024.  29th ACM SIGKDD Conference on Knowledge Discovery
+  and Data Mining, pp. 1477–1488, 2023a.
+                                                            Polykovskiy, D., Zhebrak, A., Sanchez-Lengeling, B., Golo-
+Liu, J., Huang, Z., Zhai, C., and Liu, Q. Learning by ap-      vanov, S., Tatanov, O., Belyaev, S., Kurbanov, R., Arta-
+   plying: A general framework for mathematical reasoning      monov, A., Aladinskiy, V., Veselov, M., et al. Molecular
+  via enhancing explicit knowledge learning. In Proceed-       sets (moses): a benchmarking platform for molecular gen-
+  ings of the AAAI Conference on Artiﬁcial Intelligence,       eration models. Frontiers in pharmacology, 11:565644,
+  volume 37, pp. 4497–4506, 2023b.                         2020.
+
+Liu, Y., Ao, X., Feng, F., Ma, Y., Li, K., Chua, T.-S., and He,   Rombach, R., Blattmann, A., Lorenz, D., Esser, P., and
+  Q. Flood: A ﬂexible invariant learning framework for out-     Ommer, B. High-resolution image synthesis with latent
+   of-distribution generalization on graphs. In Proceedings       diffusion models. In Proceedings of the IEEE/CVF con-
+   of the 29th ACM SIGKDD Conference on Knowledge       ference on computer vision and pattern recognition, pp.
+  Discovery and Data Mining, pp. 1548–1558, 2023c.         10684–10695, 2022.
+
+                                                11
+
+                     Outlier-Aware Post-Training Quantization for Discrete Graph Diffusion Models
+
+Satorras, V. G., Hoogeboom, E., and Welling, M. E (n)   Wang, P., Chen, Q., He, X., and Cheng, J. Towards accurate
+  equivariant graph neural networks. In International con-       post-training network quantization via bit-split and stitch-
+  ference on machine learning, pp. 9323–9332. PMLR,       ing. In International Conference on Machine Learning,
+  2021.                                                       pp. 9847–9856. PMLR, 2020.
+
+                                                      Wei, X., Gong, R., Li, Y., Liu, X., and Yu, F.  Qdrop:Shang, Y., Yuan, Z., Xie, B., Wu, B., and Yan, Y.  Post-
+                                                 Randomly dropping quantization for extremely low-bit   training quantization on diffusion models. In Proceedings
+                                                                  post-training quantization. In International Conference   of the IEEE/CVF conference on computer vision and
+                                                     on Learning Representations, 2022a.  pattern recognition, pp. 1972–1981, 2023.
+
+                                                        Wei, X., Zhang, Y., Zhang, X., Gong, R., Zhang, S., Zhang,
+Shen, D., Song, G., Xue, Z., Wang, F.-Y., and Liu, Y. Re-
+                                                                Q., Yu, F., and Liu, X. Outlier suppression: Pushing the
+  thinking the spatial inconsistency in classiﬁer-free diffu-
+                                                                     limit of low-bit transformer language models. Advances
+  sion guidance. In Proceedings of the IEEE/CVF Confer-
+                                                                  in Neural Information Processing Systems, 35:17402–
+  ence on Computer Vision and Pattern Recognition, pp.
+                                                         17414, 2022b.
+  9370–9379, 2024.
+                                                                  Westfall, P. H. Kurtosis as peakedness, 1905–2014. rip. The
+Shi, C., Chen, J., Liu, J., and Yang, C. Graph foundation      American Statistician, 68(3):191–195, 2014.
+  model.  Frontiers of Computer Science, 18(6):186355,
+  2024.                                       Wu, Z., Ramsundar, B., Feinberg, E. N., Gomes, J., Ge-
+                                                                   niesse, C., Pappu, A. S., Leswing, K., and Pande, V.
+Simonovsky, M. and Komodakis, N. Graphvae: Towards      Moleculenet: a benchmark for molecular machine learn-
+  generation of small graphs using variational autoencoders.       ing. Chemical science, 9(2):513–530, 2018.
+  In Artiﬁcial Neural Networks and Machine Learning–
+                                                           Xiao, G., Lin, J., Seznec, M., Wu, H., Demouth, J., and Han,
+  ICANN 2018: 27th International Conference on Artiﬁcial
+                                                                S. Smoothquant: Accurate and efﬁcient post-training
+  Neural Networks, Rhodes, Greece, October 4-7, 2018,
+                                                                quantization for large language models. In International
+  Proceedings, Part I 27, pp. 412–422. Springer, 2018.
+                                                        Conference on Machine Learning, pp. 38087–38099.
+                                            PMLR, 2023.So, J., Lee, J., Ahn, D., Kim, H., and Park, E. Temporal
+  dynamic quantization for diffusion models. Advances in    Yi, K., Zhou, B., Shen, Y., Li`o, P., and Wang, Y. Graph
+  neural information processing systems, 36:48686–48698,      denoising diffusion for inverse protein folding. Advances
+  2023.                                                           in Neural Information Processing Systems, 36, 2023.
+
+Sun, Y., Zhu, H., Wang, L., Zhang, L., and Xiong, H. Large-    Yi, X., Park, D., Chen, Y., and Caramanis, C. Fast algo-
+  scale online job search behaviors reveal labor market      rithms for robust pca via gradient descent. Advances in
+   shifts amid covid-19. Nature Cities, 1(2):150–163, 2024.      neural information processing systems, 29, 2016.
+
+                                                     You, J., Ying, R., Ren, X., Hamilton, W., and Leskovec,Team, G., Riviere, M., Pathak, S., Sessa, et al. Gemma
+                                                                                  J. Graphrnn: Generating realistic graphs with deep auto-   2: Improving open language models at a practical size.
+                                                                regressive models. In International conference on ma-  arXiv preprint arXiv:2408.00118, 2024.
+                                                             chine learning, pp. 5708–5717. PMLR, 2018.
+Tong, T., Ma, C., and Chi, Y. Accelerating ill-conditioned                                                      Zadeh, A. H., Edo, I., Awad, O. M., and Moshovos, A.
+  low-rank matrix estimation via scaled gradient descent. J.                                                     Gobo: Quantizing attention-based nlp models for low la-
+  Mach. Learn. Res., 22:150:1–150:63, 2021.                                                              tency and energy efﬁcient inference. In 2020 53rd Annual
+                                              IEEE/ACM International Symposium on Microarchitec-
+Tseng, A., Sun, Q., Hou, D., and De Sa, C. Qtip: Quanti-
+                                                                 ture (MICRO), pp. 811–824. IEEE Computer Society,
+  zation with trellises and incoherence processing. arXiv
+                                                          2020.
+  preprint arXiv:2406.11235, 2024.
+                                                        Zang, C. and Wang, F. Moﬂow: an invertible ﬂow model for
+Vignac, C., Krawczuk, I., Siraudin, A., Wang, B., Cevher,                                                               generating molecular graphs. In Proceedings of the 26th
+   V., and Frossard, P. Digress: Discrete denoising diffu-                                     ACM SIGKDD international conference on knowledge
+  sion for graph generation. In The Eleventh International                                                              discovery & data mining, pp. 617–626, 2020.
+  Conference on Learning Representations, 2023.
+                                                       Zhuang, B., Shen, C., Tan, M., Liu, L., and Reid, I. Towards
+Wang, C., Wang, Z., Xu, X., Tang, Y., Zhou, J., and Lu, J.       effective low-bitwidth convolutional neural networks. In
+  Towards accurate post-training quantization for diffusion      Proceedings of the IEEE conference on computer vision
+  models. arXiv preprint arXiv:2305.18723, 2023.            and pattern recognition, pp. 7920–7928, 2018.
+
+                                                12
+
+                      Outlier-Aware Post-Training Quantization for Discrete Graph Diffusion Models
+
+A. Related Work
+
+A.1. Quantization for LLMs
+
+Quantization methods can be categorized into two types based on whether retraining is required. The ﬁrst type, Quantization-
+Aware Training (QAT), necessitates retraining the model after quantizing its parameters to maintain performance comparable
+to the original model (Bai et al., 2021). The second type, Post-Training Quantization (PTQ), directly quantizes model
+parameters without retraining (Kim et al., 2024; Frantar et al., 2023). Although QAT generally achieves superior performance,
+due to the substantial computational cost of training LLMs, most studies adopt PTQ.
+
+Many LLM-speciﬁc quantization studies have identiﬁed that the primary bottleneck in LLM inference (Liu et al., 2023a;b)
+lies in the weight loading process rather than computation speed (Lee et al., 2024; Gholami et al., 2024). Given the vast
+number of model parameters, the time required to transfer weights from GPU/CPU memory to the computation cache often
+exceeds the actual computation time, meaning that merely accelerating computation does not signiﬁcantly enhance inference
+speed. To address this issue, some works have proposed non-uniform quantization methods to accelerate weight loading.
+Unlike uniform quantization (Dettmers et al., 2024; Frantar et al., 2023), which partitions weight values into bins at equal
+intervals and maps each bin to an integer, non-uniform quantization (Zadeh et al., 2020; Kim et al., 2024; Jeon et al., 2022)
+employs clustering techniques such as K-means to group weight values into a limited set of representative values. These
+values are stored in a lookup table, and each weight value is replaced by the index of its closest match in the table. During
+model loading, only the integer indices and a small set of ﬂoating-point values from the lookup table need to be retrieved,
+enabling rapid weight reconstruction.
+
+Furthermore, to mitigate the weight loading issue, some works leverage Multi-Codebook Quantization retrieval methods,
+which quantize LLM weights at the vector level rather than as individual numerical values (Egiazarian et al., 2024; Tseng
+et al., 2024). In these approach, the lookup table stores ﬂoating-point vectors, and model parameters are represented as a
+operation of multiple vectors from the table, e.g., additive quantization (Egiazarian et al., 2024). However, these methods
+often require a small amount of labeled data to ﬁnetune the vectors stored in the codebook. Given that DGDMs have
+signiﬁcantly fewer parameters than LLMs, these memory-oriented quantization techniques are inefﬁcient when applied to
+DGDMs, as discussed in Sec. 5.2.
+
+
+A.2. Quantization for IDMs
+
+Some quantization works (Li et al., 2023; Shang et al., 2023; Wang et al., 2023) for image diffusion models (IDMs) (Shen
+et al., 2024) optimize quantized weights by minimizing the MSE between quantized and full-precision continuous outputs.
+(So et al., 2023) introduces time-step speciﬁc encoding for image diffusion models. (Lv et al., 2024) addresses bimodal
+distributions in post-key-linear layers and post-softmax discrepancies, speciﬁc to Segment Anything Models. However, these
+approaches cannot be directly applied to Discrete Graph Diffusion Models (DGDMs) due to fundamental incompatibilities.
+As shown in Remark 3.1, in DGDMs, the intermediate node attributes and graph structures are obtained through discrete
+sampling from categorical distributions. While IDMs relay on Gaussian noise and continuous denoising processes. Our
+method advances existing method in three innovations. (i) Recognizing the signiﬁcant outliers in model weights, we ﬁrst
+propose an ill-conditioned low-rank weight decomposition. This contrasts with basic SVD approach, allowing our method to
+achieve better numerical stability. (ii) For the residual component derived from the raw weight and low-rank decomposition,
+our method enforces α-sparsity, enabling efﬁcient sparse matrix multiplication during inference. (iii) For activation outliers,
+our approach eliminates the need for calibration data to select thresholds, making it more practical.
+
+
+A.3. Outlier-Aware Quantization
+
+In low-bit model quantization, a critical challenge is the presence of outliers, which can unnecessarily expand the quantization
+range. To address this issue, outlier-aware quantization methods (Bondarenko et al., 2021) have been proposed. Wei et al.
+(2022b) alleviate outlier inﬂuences by transferring outlier factors to later layers without affecting model functionality. Xiao
+et al. (2023) introduce a method that shifts the quantization difﬁculty from activations to weights by applying channel-
+wise scaling to reduce the magnitude of activations while increasing the magnitude of weights. Li et al. (2024b) further
+extend this approach by employing SVD to decompose weights and quantize the residuals of its principal components.
+SqueezeLLM (Kim et al., 2024) improves the robustness of non-uniform quantization by enhancing K-means clustering to
+reduce sensitivity to outliers, proposing a sensitivity-based clustering method. DuQuant (Lin et al., 2024) adopts a block-
+wise rotation strategy to redistribute outliers across adjacent channels. Unlike these approaches, our proposed Bit-DGDM
+
+
+
+                                                13
+
+                      Outlier-Aware Post-Training Quantization for Discrete Graph Diffusion Models
+
+introduces two novel methods: (1) Sparse-Dense quantization, which provides a simple and effective solution for handling
+activations, and (2) Ill-conditioned Low-Rank Decomposition, which decomposes the weight matrix into two components,
+ensuring computational efﬁciency while maintaining precision. These innovations yield substantial improvements over
+existing outlier-aware quantization frameworks.
+
+B. Theoretical Proof
+
+In Sec. 4.3, we have introduced Theorem 4.5 to promise the recovery guarantee of our proposed weight decomposition
+approach with respect to the ideal dense low-rank matrix D∗W . We now illustrate how it can be derived. Note that our
+guaranteed recovery theorem follows the route built in (Tong et al., 2021; Cai et al., 2021). We ﬁrst introduce basic
+deﬁnitions. Let L⋆:= U⋆Σ1/2⋆  and R⋆:= V⋆Σ1/2⋆  where U⋆Σ⋆V⊤⋆is the compact SVD of D⋆W . The error metric for
+decomposed rank- r matrices is deﬁned as:
+
+                                                                           2                            2  1/2
+           dist (L, R; L⋆, R⋆) :=         inf       (LQ −L⋆) Σ1/2⋆   +  RQ−T −R⋆ Σ1/2⋆
+                               Q∈Rr×r,rank(Q)=r                  F                      F
+
+where the optimal alignment matrix Q exists and invertible if L and R are sufﬁciently close to L⋆and R⋆. Particularly, the
+following lemma exists
+Lemma B.1 (Lemma 9 in Tong et al. (2021)). For any L ∈Rn×r and R ∈Rm×r, if
+
+                                            dist (L, R; L⋆, R⋆) < cσr (D⋆W )
+
+
+for some 0 < c < 1, then the optimal alignment matrix Q between [L, R] and [L⋆, R⋆] exists and is invertible.
+
+We then present the theorems of local linear convergence and guaranteed initialization.
+Theorem B.2 (Local Linear Convergence, Theorem 3 in Cai et al. (2021)). Let D⋆W = L⋆R⊤⋆be a rank-r matrix with
+incoherence parameter µ, and let S⋆be an α-sparse matrix where α ≤    1  3 . Deﬁne Qk as the optimal alignment matrix
+                                                                      104µr 2
+between [Lk, Rk] and [L⋆, R⋆]. Assuming the initial guesses satisfy the prescribed conditions, we have the following:
+
+                                          dist (L0, R0; L⋆, R⋆) ≤ε0σr (D⋆W ) ,
+                                               rµr
+                                                   W )                 (L0Q0 −L⋆) Σ1/2⋆  2,∞∨  R0Q−⊤                                                            0 −R⋆ Σ1/2⋆  2,∞≤   n σr (D⋆
+
+with ε0 := 0.02, by using a ﬁxed step size ηk = η where η ∈  0.1, 23  , the iterates of weight decomposition satisfy the
+following conditions:
+
+                                        dist (Lk, Rk; L⋆, R⋆) ≤ε0τ kσr (D⋆W ) ,
+                                              rµr
+                                                    W ) ,               (LkQk −L⋆) Σ1/2⋆  2,∞∨  RkQ−⊤                                                      k −R⋆ Σ1/2⋆  2,∞≤   n τ kσr (D⋆
+
+where the convergence rate τ := 1 −0.6η.
+Theorem B.3 (Guaranteed Initialization, Theorem 4 in Cai et al. (2021)). Suppose D⋆W = L⋆R⊤⋆is a rank-r matrix with
+incoherence parameter µ, and S⋆is an α-sparse matrix such that α ≤   c03   where c0 is a small positive constant with                                                                    µr 2 κ,
+c0 ≤ 35.1  Let Q0 denote the optimal alignment matrix between [L0, R0] and [L⋆, R⋆]. It has the following results:
+
+                                        dist (L0, R0; L⋆, R⋆) ≤10c0σr (D⋆W ) ,
+
+                                              rµr
+                                                   W ) .                 (L0Q0 −L⋆) Σ1/2⋆  2,∞∨  R0Q−⊤                                                           0 −R⋆ Σ1/2⋆  2,∞≤   n σr (D⋆
+
+Besides, we cite a conclusion from Tong et al. (2021) as Lemma B.4:
+
+                                                14
+
+                      Outlier-Aware Post-Training Quantization for Discrete Graph Diffusion Models
+
+Lemma B.4 (Eqn. (48) in Tong et al. (2021)).
+
+                       LkR⊤k −D⋆W F ≤1.5 dist (Lk, Rk; L⋆, R⋆)
+
+.
+
+Given the above lemmas and theorems, we are ready to prove Theorem 4.5:
+
+Proof of Theorem 4.5. The results of Theorem B.3 meet the conditions stipulated in Theorem B.2. By setting c0 = 10−4,
+we obtain the following:
+
+                                   dist(Lk, Rk; L∗, R∗) ≤0.02(1 −0.6η)kσr(D∗W ),
+
+                                           rµr
+                                                      W )            (LkQk −L⋆) Σ1/2⋆  2,∞∨  RkQ−⊤                                                   k −R⋆ Σ1/2⋆  2,∞≤   n (1 −0.6η)kσr (D⋆
+
+for all k ≥0. Based on Lemma B.4, we can proves that
+
+               LkR⊤k −D⋆W F ≤1.5 dist (Lk, Rk; L⋆, R⋆) ≤0.03(1 −0.6η)kσr(D∗W )
+
+                                                                         n σr (D⋆W ). Thus our claim isunder the condition of  (LkQk −L⋆) Σ1/2⋆  2,∞∨  RkQ−⊤                                                          k −R⋆ Σ1/2⋆  2,∞≤ p µr
+proved.
+
+
+
+C. Backbones of Graph Diffusion Models
+
+C.1. 2D Graph Diffusion Model
+
+Regarding the input for the graph generation task, we have already introduced it in Sec. 3 of the main text. We will now
+proceed to describe the model architecture.
+
+Architecture. We employ a typical graph diffusion model, Digress (Vignac et al., 2023), as the target for our model
+quantization acceleration. Digress utilizes the adjacency matrix of nodes to model the structure of graphs and adopts a
+Graph Transformer architecture as its backbone to represent nodes and structural features. The structure is illustrated in
+Figure A1. Notably, FiLM and PNA modules are critical components, and their computational processes are described as:
+
+                    FiLM(M1, M2) = M1W1 + (M1W2) ⊙M2 + M2,
+                                                                                                                 (15)
+                        PNA(X) = [max(X) : min(X) : mean(X) : std(X)]W,
+
+where ⊙denotes the element-wise product and [:] denote the concatenation.
+
+
+C.2. Protein Inverse Folding Diffusion Model
+
+Regarding the protein inverse folding task, we provide detailed descriptions of the input and the model architecture.
+
+Input.  The protein graph G = X, E comprises node feature X and edge features E. The node feature depicts the amino
+acid (AA) position, AA type and the spatial and biochemical properties to reﬂect its physicochemical and topological
+attributes. The local structure of a given node is deﬁned by its spatial neighbors, determined by the k-nearest neighbor
+algorithm following (Yi et al., 2023). The edge attributes illustrate the relationships between connected nodes, such as
+inter-atomic distances, local N-C positions and a sequential position encoding scheme.
+
+Architecture.  For protein-related tasks, modeling the 3D structure between nodes is crucial due to the importance of
+distances, angles, and other spatial properties to protein characteristics. We select GRADE-IF (?) as the DGDM for protein
+tasks. GRADE-IF employs an enhanced Equivariant Graph Convolution (EGC) layer to ensure SO(3) rotation equivariance
+and E(3) translation invariance. At the l-th layer, the EGC layer uses n node representations h(l)i  to describe each node’s
+
+                                                15
+
+                      Outlier-Aware Post-Training Quantization for Discrete Graph Diffusion Models
+
+
+                           𝑬′                  𝑿′
+
+                                          Linear                            Linear       𝑿𝑬
+
+
+                                                                                                Node/Edge-wise                               FiLM                     FiLM
+                                                                      MLP
+
+                   𝒚     Flatten heads       Flatten heads  𝒚
+                                                                                          Graph Transformer
+                                                                                                        Layer
+                                                            Aggregation
+                                …  × 𝑵
+                                                   Softmax       Linear
+
+                                                                                          Graph Transformer
+                    𝑬     FiLM      𝑿                                Layer
+                                                          𝒚
+                                                    Outer product                                   Node/Edge-wise
+                                                                      MLP
+
+                                                  Linear          Linear
+                                 𝑿𝑬         Structural &
+                                                                                                                            Spectral features
+                      𝑿      𝑿
+                               × 𝒏_𝒉𝒆𝒂𝒅
+
+
+                           Figure A1. An illustration of graph transformer architectures used in Digress.
+
+amino acid (AA) type and geometric properties, edge embeddings m(l)ij to connect nodes i and j, and xposi   to describe the
+coordinates of the nodes. The EGC layer updates the node representations as follows:
+
+                                                                          2
+                              m(l+1)ij  = φe   h(l)i  , h(l)j  ,  x(l)i  −x(l)j      , m(l)ij
+
+                                           1
+                                   x(l+1)i  = x(l)i + X  x(l)i  −x(l)j   φx  m(l+1)ij                                   n                                                                      j̸=i                                                         (16)
+                             
+                                  h(l+1)i  = φh h(l)i  , X m(l+1)ij  ,
+                                                                       j̸=i
+
+where φe, φh are the operations of edge and node propagations, respectively, and φx is an operation that projects the edge
+embedding to a scalar.
+
+D. Algorithm and Complexity Analysis
+
+Figure 3 provides a succinct overview of the comprehensive quantization process in Bit-DGDM. To enhance clarity and
+facilitate comprehension, we delineate the systematic protocol for the overall inference process of quantized model in
+Algorithm 1. Besides, we extensively illustrate the procedure of ill-conditioned low-rank decomposition of weights (Sec. 4.3)
+in Algorithm 2. This section presents a complexity analysis of the ill-conditioned low-rank decomposition. First, the
+initializations of the α-Sparsity matrix SW,0 and low-rank component L0R⊤0 requires 2nm + nmr + nr2 + mr2 ﬂops. The
+computational complexity w.r.p the iterative optimizations of these components is O(nmr + mr2 + nr2 + r3) ﬂops. Since
+the rank r is typically much less than the channel sizes n, m of weight W, the overall complexity of the ill-conditioned
+low-rank decomposition requires O(nmr).
+
+
+
+E. Equidistributed and Adaptive Sparse-Dense Kernel Implementation
+
+In this section, we will introduce the core concept of our designed Equidistributed and Adaptive Sparse-Dense kernel. For
+each sparse matrix, we utilize the CSR (Compressed Sparse Row) format (Buluc¸ et al., 2009) to represent it. The CSR
+format is a storage scheme that efﬁciently represents sparse matrices by storing non-zero elements along with their row and
+column indices, thereby reducing memory usage and improving computational efﬁciency.
+
+                                                16
+
+                      Outlier-Aware Post-Training Quantization for Discrete Graph Diffusion Models
+
+Algorithm 1 The inference process of quantized multiplication XW through Bit-DGDM
+  Input: X ∈Rb×m: activations, τmax, τmin: thresholds for ﬁlter activation outliers, ˆDW : quantized dense part of weight
+ W, SW : sparse component of weight W, LR⊤: low rank component of weight W.
+  ▷Filter the activation outliers: SX = X[x > τmax|x < τmin], DX = X[τmin < x < τmax]
+  ▷Quantize the DX to low-bit ˆDX through Eqn. (4)
+  ▷Calculating ˆDX ˆDW through low-bit multiplication
+  ▷Calculating SXLR⊤through adaptive sparse-dense kernel
+  ▷Calculating XSW through equidistributed sparse-dense kernel
+  Output: ˆDX ˆDW + SXLR⊤+ XSW
+
+
+Algorithm 2 Ill-conditioned low-rank decomposition of weight W
+  Input: W ∈Rm×n: weight matrix, r: the rank of underlying low-rank matrix, Tα(·): sparsiﬁcation operator, {ηk}: a set
+  of step size.
+    // Initialization:
+  SW,0 = Tα(W)                                        →nm ﬂops
+  [U0, Σ0, V0] = SVDr(W −SW,0)                                →nmr + nm ﬂops
+                 1                 1
+  L0 = U0Σ02 , R0 = V⊤0 Σ02                                         →nr2 + mr2 ﬂops
+    // Iterative optimization:
+  repeat
+    SW,k+1 = Tα(W −LkR⊤k )                                         →O(nmr) ﬂops
+                                                   −1
+    Lk+1 = Lk −ηk+1 LkR⊤k + SW,k+1 −W Rk R⊤k Rk               →O(nmr + mr2 + r3) ﬂops
+                                                   −1
+    Rk+1 = Rk −ηk+1 LkR⊤k + SW,k+1 −W Lk L⊤k Lk                →O(nmr + nr2 + r3) ﬂops
+   until ∥Lk+1R⊤k+1 + SW,k+1 −W∥2F is convergent
+  Output: α-Sparsity matrix SW := SW,k, r-rank component DW = LR⊤(L := Lk, R := Rk)
+
+
+
+Equidistributed Sparse-Dense Kernel.  For the Equidistributed Kernel, since the sparse matrix SW , which models the
+outliers of weights, satisﬁes the α-Sparsity constraint, we only need to assign one thread per row to handle the computation,
+ensuring load balancing.
+
+
+Adaptive Sparse-Dense Kernel.  The adaptive sparse-dense kernel is designed to optimize workload distribution on GPUs,
+particularly for matrices characterized by irregular row lengths. The core concept involves partitioning the non-zero elements
+into segments allocated to warps, rather than assigning entire rows to warps. The overall algorithm is shown in Algorithm 3.
+
+The pipeline initiates with a preprocessing phase, during which the matrix is analyzed to determine the optimal segmentation
+of non-zero elements. A specialized array, termed srow, is introduced to store the starting row index for each segment.
+This preprocessing step entails constructing a histogram of the rowptr array and executing an exclusive scan operation to
+compute the srow array. This preprocessing is performed once and stored, incurring negligible computational overhead.
+
+During the execution phase, each warp is responsible for processing its designated segment of the val and colidx arrays.
+Each segment comprises a contiguous block of non-zero elements, irrespective of row boundaries. The warp processes
+these elements in ﬁxed-size chunks (e.g., 32 elements at a time, corresponding to the warp size). For each element, the
+corresponding thread multiplies the value by the respective element in the x vector and accumulates the result.
+
+However, since elements from different rows may reside within the same segment, the algorithm must dynamically detect
+row boundaries. This is achieved by examining the rowptr array. When a row boundary is encountered within a chunk,
+the warp employs warp shufﬂe instructions to execute a segmented reduction. This mechanism facilitates the efﬁcient
+combination of partial sums from the same row without the need for shared memory.
+
+Upon processing a chunk, if any thread transitions to a new row, a segmented scan operation is performed to aggregate the
+results for each row. The ﬁrst thread in the warp corresponding to each row then executes an atomic addition to update
+the global y vector. This approach minimizes the number of atomic operations by ensuring that each row is updated only
+once per warp after the accumulation of partial sums. Overall, the pipeline achieves load balancing by evenly distributing
+non-zero elements across warps and handles irregular row lengths through optimized intra-warp communication.
+
+                                                17
+
+                      Outlier-Aware Post-Training Quantization for Discrete Graph Diffusion Models
+
+Algorithm 3 Adaptive Sparse-Dense Kernel on GPUs
+  Input: val, colidx, rowptr: CSR-format sparse matrix, x: input vector, srow: segment starting rows, nz: number
+  of non-zeros
+    // Initialize
+  Divide val and colidx into T warp-level segments
+  Segment k range: [⌊knz/T⌋, ⌊(k + 1)nz/T⌋)
+  Precompute srow array via histogram of rowptr
+    // Execution on GPU
+  for each warp W in parallel do
+     startW ←⌊W · nz/T⌋// Start index of segment
+    endW ←⌊(W + 1) · nz/T⌋// End index
+     current row ←srow[W]
+     local sum ←0
+       // Process chunk of 32 elements (warp size)
+     repeat
+         Initialize i = 0
+       for each thread t in warp do
+        Load val[i + t] and colidx[i + t]
+           partial ←val[i + t] × x[colidx[i + t]]
+             if column index crosses row boundary then
+            Detect row changes using rowptr
+           Perform segmented scan within warp
+          Update current row via warp shufﬂe
+        end if
+        Accumulate partial to local sum
+             if any thread changed row then
+          Warp-wide segmented reduction
+           Reset local sums except ﬁrst thread per row
+          Atomic add completed rows to global y
+        end if
+            i ←i + 32 // Move to next chunk
+      end for
+           // Flush remaining local sums
+      Perform ﬁnal warp reduction and atomic updates to y
+     until current index i ≥endW
+  end for
+  Output:Output vector y
+
+
+F. Additional Experiment Details
+
+F.1. Baseline Description
+
+The detailed descriptions of the baselines used for comparison in this work are as follows:
+
+
+   • RTN (round-to-nearest) quantizes each value of weights and activations to the nearest integer. After performing the
+     multiplication, the values are dequantized back to ﬂoating-point numbers.
+
+   • GPTQ (Frantar et al., 2023) leverages the Hessian matrix of activations for layer-wise error calibration and performs
+     channel-wise quantization. The quantization loss is then propagated to other channels. Additionally, it introduces
+     techniques such as arbitrary order, lazy-batch updates, and Cholesky reformulation, ensuring efﬁcient quantization
+    even with a large number of parameters.
+
+   • SqueezeLLM (Kim et al., 2024) isolates a small number of weight outliers and employs a lookup table to focus all
+    weight values on a few cluster centers in a sensitivity-aware manner. Quantized weights are stored as integers and
+
+                                                18
+
+                      Outlier-Aware Post-Training Quantization for Discrete Graph Diffusion Models
+
+     loaded via the lookup table, signiﬁcantly reducing the LLM weight loading time. Computation is still performed using
+    FP16 weights and activations.
+
+   • SVDQuant (Li et al., 2024b) reduces the quantization difﬁculty of activations by shrinking the activation magnitude
+    and amplifying the weight magnitude. The ampliﬁed weights are decomposed into low-rank components using SVD,
+     while the residual is quantized to low-bit precision.
+
+   • DuQuant (Lin et al., 2024), based on speciﬁc outlier dimensions as prior knowledge, employs rotation and permutation
+     transformations to redistribute outliers to adjacent channels through block-wise rotation, thereby mitigating the impact
+     of outliers.
+
+
+F.2. Metrics
+
+Graph Generation Evaluation.  For the molecules generation tasks, we employ three widely-used metrics to evaluate the
+quanlity of generated graphs: Validity, Uniqueness and Novelty. Speciﬁcally, Validity quantiﬁes the fraction of generated
+molecules that satisfy fundamental chemical valency rules, ensuring their structural feasibility. Uniqueness evaluates the
+diversity of the generated molecules by calculating the proportion of distinct SMILES strings, which indicates the presence
+of non-isomorphic molecular structures. Novelty assesses the extent to which the generated molecules differ from the
+training data by measuring the fraction of molecules that do not appear in the training set, thereby reﬂecting the model’s
+ability to produce chemically novel compounds. Together, these metrics provide a comprehensive evaluation of the chemical
+validity, structural diversity, and innovation of the generated molecular outputs. Following (Vignac et al., 2023), we do not
+include novelty as a reported metric for QM9 in the main table. This decision is based on the fact that QM9 represents an
+exhaustive enumeration of small molecules adhering to a speciﬁc set of constraints. Consequently, generating molecules
+outside this predeﬁned set does not inherently indicate that the model has effectively learned the underlying data distribution.
+Instead, it may reﬂect deviations from the constrained chemical space that QM9 encompasses.
+
+
+Protein Inverse Folding Evaluation.  In our evaluations, we focus on the protein inverse folding as an important
+application for the graph generation. The quality of reconstructed protein sequence is evaluated using two key metrics:
+perplexity and Recovery. Perplexity quantiﬁes the degree to which the model’s predicted amino acid (AA) probabilities align
+with the actual AA at each position in the sequence. A lower perplexity value indicates a stronger agreement between the
+model’s predictions and the observed data, reﬂecting a better ﬁt. On the other hand, the recovery rate measures the model’s
+ability to accurately reconstruct the correct AA sequence based on the protein’s 3D structure. This metric is calculated as
+the percentage of AAs in the predicted sequence that match those in the original sequence. A higher recovery rate signiﬁes
+a superior capability of the model to infer the original sequence from the structural information. Together, these metrics
+provide a comprehensive assessment of the model’s performance in protein inverse folding tasks.
+
+
+F.3. Quantization Cost Analysis
+
+In Table A1, we report the memory and running time required for quantizing DGDMs. Note that we use the Digress model
+from the QM9 dataset as a representative for validating quantized Digress, as the quantization time for Digress on other
+datasets is similar. The quantization overhead is mainly divided into two parts: ﬁrst, determining activation outlier thresholds
+by randomly generating a certain number of graphs (set to 32 in our study); second, the iterative estimation required for
+ill-conditioned weight decomposition, including the sparse matrix and low-rank component. As shown in Table A1, the time
+and memory overhead of quantizing DGDMs is entirely acceptable, especially considering the signiﬁcant improvement in
+inference speed, and does not require high-performance hardware.
+
+
+
+Table A1. Peak memory requirements and running time of Bit-DGDM for quantizing DGDMs. The running time is broken down into (i)
+activation thresholds computation (X comp.) and (ii) ill-conditioned low rank weight decomposition (W deco.).
+
+                     QM9 (Digress)              CATH (GRADE-IF)
+
+            X Comp. W deco.   Peak Memory  X Comp. W deco.   Peak Memory
+                         (min)      (min)       (GB)         (min)      (min)       (GB)
+
+                            2.9        13.6           2.1            5.5        10.1           1.9
+
+
+                                                19
+
+                      Outlier-Aware Post-Training Quantization for Discrete Graph Diffusion Models
+
+
+Table A2. Non-molecule generation performance of full-precision Digress (Vignac et al., 2023) (i.e., baseline) and quantized Digress with
+different quantization methods on Stochastic Block Model (SBM) and Planar datasets.
+
+    Non-Molecule Generation             SBM                                Planar graphs
+
+                               Deg.   Clus.   Orb.   Speedup  Mem.   Deg.   Clus.   Orb.   Speedup  Mem.
+      Method      Precision
+                                      (↓)      (↓)      (↓)        (↑)    (GB ↓)    (↓)      (↓)      (↓)        (↑)    (GB ↓)
+
+                   FP32       1.6     1.5     1.7     1×       12.6     1.4     1.2     1.7     1×       10.4
+        baseline
+                  BF16       1.6     1.6     1.7     1.3×       6.8      1.4     1.2     1.7     1.3×       5.5
+
+      RTN      W4A4     15.6     3.4     2.8     2.9×       3.7     21.6     8.6    2231    2.8×       3.1
+     GPTQ     W4A4      4.6     2.7     3.2     2.9×       3.7      3.8     2.9     2.6     2.8×       3.1
+     SVDQuant    W4A4      1.9     2.1     1.9     2.1×       4.0      1.8     1.7     2.1     2.1×       3.5
+      DuQuant     W4A4      2.3     2.6     2.5     2.0×       4.1      3.8     3.6     2.4     2.0×       3.5
+    SqueezeLLM   W4A16     2.0     1.8     2.0     1×        5.3      1.7     1.5     2.2     1×        5.1
+    Bit-DGDM    W4A4      1.8     1.7     1.9     2.7×       4.5      1.5     1.3     1.9     2.6×       3.9
+
+
+
+F.4. Graph Generation Results on Non-Molecule Graphs
+
+In Table A2, we validate the graph generation performance of our quantization method, Bit-DGDM, compared to other
+quantization approaches on the non-molecule benchmark (Martinkus et al., 2022). The datasets used for evaluation include
+graphs from the Stochastic Block Model (SBM), where the training graphs are sampled from the stochastic block model
+(with up to 200 nodes per graph), and planar graphs, where each graph consists of 64 nodes. Compared to molecule graphs,
+these two datasets contain graphs of larger scales. The evaluation metrics include node degrees (Deg.), clustering coefﬁcient
+(Clus.), and orbit count (Orb.) (Liao et al., 2019). As shown in Table A2, our proposed Bit-DGDM not only achieves
+faster inference speed than most quantization baselines but also generates higher-quality graphs. This demonstrates the
+generalization capability of our method for generating larger-scale graphs.
+
+
+F.5. Kernel Efﬁciency Analysis
+
+The analysis of Table A3 reveals distinct suitability of the Equidistributed and Adaptive kernels for handling the sparse
+components of weights (SW ) and activations (SA). The Equidistributed kernel is particularly effective for processing SW ,
+as the α-sparsity constraint align well with its balanced thread allocation strategy. In contrast, the Adaptive kernel is better
+suited for SA, as its dynamic resource allocation can efﬁciently handle the irregular sparsity typically found in activations.
+The optimal conﬁguration combines the Equidistributed kernel for SW and the Adaptive kernel for SA, leveraging their
+respective strengths to maximize computational efﬁciency.
+
+
+F.6. Rank Selection Effect
+
+The selection of rank is based a systematic trade-off analysis between computational efﬁcacy and precision. Through
+experiments on CATH dataset (as shown in Table A4), we observed that low ranks (rank=8) led to signiﬁcant degradation in
+graph generation quality, and higher ranks (rank=32) provided marginal quality improvements while incurring substantial
+latency overhead.
+
+
+Table A3. A comparative study of MOSES dataset on the Speedup
+                                                                Table A4. The rank selection of effect evaluation on CATH datasets.
+(compared with FP32) of different kernels applied to the sparse
+                                                      The Speedup is compared with the FP32 baseline.
+components of activations and weights, i.e., SA and SW .
+                      SW                                    Perplexity Recovery (%) Speedup Mem. (GB)
+      Speedup
+                           Equidistributed   Adaptive
+                                                      Rank=8      5.1          46.5         2.6         4.7
+        Equidistributed      2.3×        2.0×              Rank=16     4.5          51.6         2.5         4.9
+ SA
+          Adaptive         2.5×        2.2×              Rank=32     4.5          51.8         2.2         5.4
+
+
+
+
+
+                                                20

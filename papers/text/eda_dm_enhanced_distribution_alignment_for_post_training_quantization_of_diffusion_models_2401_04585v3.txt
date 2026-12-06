@@ -1,0 +1,868 @@
+        JOURNAL OF LATEX CLASS FILES, VOL. 14, NO. 8, AUGUST 2021                                                                                       1
+
+      EDA-DM: Enhanced Distribution Alignment for Post-Training
+
+                      Quantization of Diffusion Models
+
+         Xuewen Liu, Zhikai Li, Junrui Xiao, Mengjuan Chen, Jianquan Li, and Qingyi Gu, Senior Member, IEEE
+
+
+
+
+           Abstract—Diffusion models have achieved great success in im-  To  accelerate  diffusion models, previous works [13]–[17]
+         age generation tasks. However, the lengthy denoising process and   have focused on finding shorter and more efficient generation
+        complex neural networks hinder their low-latency applications in                                                                                    trajectories, thus reducing the number of steps in the denoising
+         real-world scenarios. Quantization can effectively reduce model
+                                                                          process. Unfortunately, the complex network they ignored is          complexity, and post-training quantization (PTQ), which does
+         not require fine-tuning, is highly promising for compressing and   also an important factor that consumes high memory and slows
+          accelerating diffusion models. Unfortunately, we find that due  down the model at each denoising step. For instance, even in
+          to the highly dynamic activations, existing PTQ methods suffer   the A6000 GPU, Stable-Diffusion [18] still takes over a second
+        from distribution mismatch issues at both calibration sample level                                                                              to perform one denoising step with 16GB GPU memory.2025  and reconstruction output level, which makes the performance
+                                                                         Quantization techniques not only accelerate network, but          far from satisfactory. In this paper, we propose EDA-DM, a
+         standardized PTQ method that efficiently addresses the above   also reduce the model memory footprint, which are extremelyJun   issues. Specifically, at the calibration sample level, we extract   beneficial for generalizing diffusion models in low-latency
+         information from the density and diversity of latent space feature   applications. Recently, model quantization includes two main
+        maps, which guides the selection of calibration samples to align22                                                               approaches: quantization-aware training (QAT) [19], [20] and         with the overall sample distribution; and at the reconstruction
+                                                                             post-training quantization (PTQ) [21], [22]. While QAT can         output level, we theoretically analyze the reasons for previous
+          reconstruction failures and, based on this insight, optimize block   maintain performance by fine-tuning the whole models,  it
+          reconstruction using the Hessian  loss of  layers, aligning the   requires a significant amount of training data and expensive
+         outputs of quantized model and full-precision model at different   resources. For instance, TDQ [23] retrains DDIM [14] on
+        network granularity. Extensive experiments demonstrate that                                                          CIFAR-10  [24] using a 50K  original  dataset with 200K
+      EDA-DM significantly outperforms the existing PTQ methods
+                                                                                    iterations. EfficientDM [25] utilizes an additional LoRA [26][cs.CV]   across various models and datasets. Our method achieves a 1.83×
+        speedup and 4× compression for the popular Stable-Diffusion on  module to fine-tune DDIM on CIFAR-10 with 12.8K itera-
+       MS-COCO, with only a 0.05 loss in CLIP score. Code is available   tions and 819.2K samples. On the other hand, PTQ exhibits
+          at http://github.com/BienLuky/EDA-DM                           efficiency in terms of both data and time usage, which is more
+           Index Terms—Efficient diffusion model, model quantization,   desired for compressing diffusion models.
+          distribution alignment                              PTQ generally follows a simple pipeline: obtaining cali-
+                                                                           bration samples and then reconstructing the output. However,
+                                                                         as shown in Fig. 1, previous PTQ methods fail in diffusion
+                                        I. INTRODUCTION
+                                                               models because the highly dynamic activations lead to a distri-
+           IFFUSION MODELS  [1]–[3] have  gradually gained   bution mismatch at two levels: 1) At calibration sample level,
+             prominence in image generation tasks. Both considering   since the diffusion models have an iterative denoising process,  D
+         the quality and diversity, they can compare or even outper-   the input samples changed with time steps result in temporal
+        form the SoTA GAN models [4]. Furthermore, the flexible   activations, making  it  difficult to align calibration samples
+         extensions of diffusion models achieve great performance in   with the overall sample distribution. Previous methods [27]–
+       many downstream tasks, such as super-resolution [5], image   [29] select calibration samples based on experiment and obser-arXiv:2401.04585v3   inpainting [6], motion prediction [7], style transfer [8], text-   vation. However, these methods are suboptimal or introduce
+         to-image [9], [10], and text-to-video [11], [12].                computational overhead. 2) At reconstruction output level,
+            Nevertheless, since diffusion models iteratively denoise the   the activations in diffusion models have a wide range, which
+         input using  the same network within a  single  inference,   increases the difficulty of quantization. Using the previous re-
+         the lengthy denoising process and complex neural networks   construction methods results in the outputs mismatch between
+         hinder their low-latency applications in real-world scenarios.   the quantized model and the full-precision model. Specifically,
+                                                                     block-wise reconstruction [30] over-enhances the dependence
+             This work is supported in part by the National Natural Science Foundation   within the block layers resulting in overfitting, while layer-
+           of China under Grant 62276255; in part by the National Key Research and
+          Development Program of China under Grant 2022ZD0119402. (Correspond-   wise reconstruction [31] ignores the connections across layers
+           ing author: Zhikai Li, Qingyi Gu.)                                       resulting in underfitting.
+          Xuewen Liu, Zhikai Li, and Junrui Xiao are with the Institute of Au-    To address the above  issues, we propose a novel PTQ
+           tomation, Chinese Academy of Sciences, Beijing 100190, China, and also
+           with the School of Artificial Intelligence, University of Chinese Academy  method for diffusion models, EDA-DM, which improves the
+           of  Sciences,  Beijing  100049,  China  (e-mail:  liuxuewen2023@ia.ac.cn;   performance of quantization at two levels. At the calibration
+           lizhikai2020@ia.ac.cn; xiaojunrui2020@ia.ac.cn).                      sample level, we extract information from the feature maps
+           Mengjuan Chen, Jianquan Li, and Qingyi Gu are with the Institute of
+          Automation, Chinese Academy of Sciences, Beijing 100190, China (e-mail:   in the latent space for guiding the selection of calibration
+           mengjuan.chen@ia.ac.cn; jianquan.li@ia.ac.cn; qingyi.gu@ia.ac.cn).         samples. Based on the density and variety of feature maps,
+
+JOURNAL OF LATEX CLASS FILES, VOL. 14, NO. 8, AUGUST 2021                                                                                       2
+
+
+                                                                   ing diffusion models. Specifically, we propose TDAC
+                                                                          to address the calibration sample level mismatch, and
+                                         step 100                                                               propose FBR to eliminate the reconstruction output level
+                                                              mismatch.
+                                                                   • Extensive results show that EDA-DM significantly out-                                          step 70
+                                                               performs the existing PTQ methods, especially in low-bit
+                                                                         cases. Additionally, EDA-DM demonstrates robustness
+                                          step 30                                   across various factors, such as model scale, resolution,
+                                                               guidance conditions, sampler, and hyperparameters.
+
+         TSC                             step 1                      TDAC                                   II. RELATED WORK
+                                                                  ours      previous     mismatch     overall samples    alignment                                                              A. Efficient Diffusion Models      calibration                                                                        calibration                                      (a) calibration level
+                  underfit                                                Diffusion models have been proposed  in 2015  [1] and
+loss                                                             applied to image generation in 2020 [2], which consists of two
+                                                                 processes. As shown in Fig. 2, the forward diffusion processlayer2
+                                                               gradually adds noise to real data x0, generating isotropic Gaus-
+                  underfit                                                sian data xT . The denoising process removes the noise from
+loss
+                                          distribution range                           the input xT step by step, generating the target image, where
+layer1                                                               the noise is typically estimated by the UNet [32] network or
+                                                               transformer [33] network. While diffusion models [2], [3] have
+                                                              generated high-quality images, the lengthy iterative denoising
+loss
+                                                              process and complex neural networks hinder their applications
+block                 overfit                                                  in real-world scenarios. Recently, efficient diffusion models
+                                         channel                          have become a key focus of research in the community. To
+             iteration                                                            iteration
+       previous      mismatch                    alignment        ours       shorten the lengthy denoising process, DDPM [13] adjusts                              wide activations
+    reconstruction                                               reconstruction    the variance schedule; DDIM [14] and BPA [15] generalizes                                   (b) reconstruction level
+                                                                   diffusion process  to a non-Markovian process with fewer
+ Fig. 1.  Visualization of the distribution mismatch at two levels for diffusion   denoising steps; PLMS [17] and DPM [16] derive high-order
+ model quantization. (a) The temporal activations result in mismatch between
+                                                                  solvers to approximate diffusion generation; Deepcache [34] the previous calibration and the overall samples. (b) The wide range of
+ activations result in overfitting and underfitting in previous reconstruction.    and ∆-DiT [35] use cache mechanism to reduce the infer-
+                                                          ence path at each step. Distillation-based approaches optimize
+we propose Temporal Distribution Alignment Calibration  from two perspectives to accelerate diffusion models. Some
+(TDAC) that effectively aligns the distribution of the cal-  methods [10], [36] distill the generative capability of multiple
+ ibration samples with  that of the overall samples. At the   denoising steps into fewer steps, while others [37], [38] design
+ reconstruction output level, we propose Fine-grained Block  more lightweight noise estimation networks. On the other
+Reconstruction (FBR), which optimizes the loss of a block   hand, compression-based methods improve inference speed by
+by incorporating the losses of layers within the block. This   simplifying the complex neural networks of diffusion mod-
+approach mitigates over-dependence within the block and    els. For instance, LAPTOP-Diff [39] and Diff-Pruning [40]
+enhances the connections between layers, aligning the outputs   applies structured pruning to the pre-trained network, while
+ of quantized models and full-precision models at different   Q-Diffusion [28] and DilateQuant [41] quantize the network
+network granularity. To the best of our knowledge, existing   to lower bit precision.
+PTQ methods for diffusion models ignore the effect of recon-
+ struction, while this is the first work to analyze and improve   B. Quantization of Diffusion Models
+ the reconstruction method based on the properties of diffusion
+                                                                 Several methods have been proposed for quantization of
+models. Besides, our method does not introduce additional
+                                                                   diffusion models. Based on whether the model weights require
+overhead or rely on a large number of quantization parame-
+                                                                       retraining, these methods are generally fall into two categories:
+ ters, ensuring the deployment efficiency. We also deploy the
+                                                                    (1) Quantization-Aware Training (QAT). TDQ [23] and Di-
+ quantized diffusion models on different hardware platforms
+                                                              lateQuant [41] retrains both the quantization parameters and
+(GPU, CPU, ARM) to visualize the effect of quantization
+                                                               weights. EfficientDM [25] fine-tunes all of the model’s weights
+ techniques on the compression and acceleration for diffusion
+                                                            with an additional LoRA [26] module, while QuEST [42]
+models. Overall, our contributions are summarized as follows:
+                                                                     selectively trains some sensitive layers. Although these meth-
+   • Through thorough analysis, we identify two levels of   ods can maintain the performance of quantized models, they
+     mismatch in diffusion models, including the calibration   require a significant amount of training data and expensive
+     sample level and the reconstruction output level, which   resources. (2) Post-Training Quantization (PTQ). Compared
+      result in the low performance of PTQ.                      to QAT, PTQ exhibits efficiency in terms of data and resource
+   • Based on the above insight, we propose EDA-DM, an   usage, as  it does not require fine-tuning of model weights.
+      efficient PTQ method  for compressing and  accelerat-  PTQ4DM [27] and Q-Diffusion [28] design specific calibration
+
+JOURNAL OF LATEX CLASS FILES, VOL. 14, NO. 8, AUGUST 2021                                                                                       3
+
+
+                                                      where the variance Σθ (xt, t) can be  fixed as a constant
+                                                            schedule σt to make the training stable. And with the repa-
+                                                                rameterization trick [2], the mean µθ (xt, t) can be formulated                               푞(푥￿/푥￿￿￿)                                 as:                                   (a) diffusion process   푥￿                   푥￿￿￿                    푥￿                  푥￿                                                                        1           βt
+                              Network                                 µθ (xt, t) = √αt (xt − √1 −¯αt ϵθ (xt, t))       (3)
+                                   Encoder    Decoder
+                                                      where αt = 1 −βt, ¯αt = Qtk=1αk. Finally, the denoising
+                                                              process generates xt−1 by predicting ϵθ (xt, t) through the                                        process      푥￿￿￿            푥￿   푥￿              푥￿         (b) denoise푝￿(푥￿￿￿/푥￿)                                                               noise estimation network:
+Fig. 2.  Brief illustration of Diffusion Model. In the training, the diffusion                 1           βt
+process (a) gradually adds noise to the real data x0. In the inference, the          xt−1 = √αt (xt − √1 −¯αt ϵθ (xt, t)) + σtz      (4)denoising process (b) iteratively uses the network to denoise noise from
+Gaussian data xT .                                          where z = N (0, I). As can be  seen,  diffusion models
+                                                                        iteratively denoise the input using the same network withinsamples based on observation and empirical evidence. APQ-
+                                                           a single inference. The variation of network input samplesDM [29] obtains calibration samples based on search algo-
+                                                               across time steps results in a highly dynamic distribution ofrithm, which introduces computational overhead. Additionally,
+                                                                      activations.it employs 8× quantization parameters to mitigate the dynamic
+                                                                  2) Model  Quantization:   Quantization  transforms  thenature of  activation. TFMQ-DM [43]  further extends  this
+                                                                    floating-point value x of weights and activations to quantizedapproach by assigning different quantization parameters to
+                                                              value ˆx using the quantization parameters: scale factor s andeach denoising step. PTQD [44] uses statistical methods to
+                                                             zero point z. The uniform quantizer used in our work can beestimate the quantization  error, while TAC-Diffusion [45]
+                                                            formulated as:propose a timestep-aware correction to dynamically corrects
+                                                   jx mthe quantization error. TCAQ-DM [46] employs reparameteri-              ¯x = clip                                              + z, 0, 2b −1   ,  ˆx = s · (¯x −z)    (5)
+zation to reduce the difficulty of quantization. Although these                   s
+methods have achieved remarkable success, they also come  where ⌊·⌉represents rounding opration, the bit-width b de-
+with certain limitations. Some approaches [29], [45], [46]   termines the range of clipping function clip(·), and the ¯x is
+introduce additional computational overhead during inference.   integer value for hardware efficiency.
+Others [23], [25], [29], [41]–[43], [46] set a large number of    To set the appropriate quantization parameters, PTQ typi-
+quantization parameters. These additional operations reduce   cally follows two processes: obtaining the calibration samples
+the efficiency of quantized model deployment. In contrast,  and reconstructing the model output. The calibration samples
+we propose a standardized PTQ method that further enhances   characterize the overall samples to calibrate the quantization
+performance while maintaining hardware-friendly deployment.   parameters. On the other hand, Reconstruction process utilizes
+                                                                          distillation techniques to align the outputs of quantized models
+                                                       and full-precision models. The most widely used block-wise
+                       III. METHODOLOGY                       reconstruction with loss as:
+  We  start by detailing diffusion models and quantization
+                                                               Lb = arg min∥ˆy(x) −y(x)∥2F              (6)techniques in Sec. III-A, then explore the challenges of PTQ
+for diffusion models in Sec. III-B, and finally propose our   has demonstrated success in classification and detection net-
+efficient methods to address these challenges in Sec. III-C and  works [47]–[49], where ˆy(x) and y(x) represent the outputs
+Sec. III-D.                                                     of the quantized model and full-precision model at one block,
+                                                                     respectively, ∥·∥2F denotes Frobenius Norm. However, due to
+A. Preliminary                                                                 the highly dynamic activations caused by the unique temporal
+  1) Diffusion Model: As shown in Fig. 2, in the training,   denoising process, previous PTQ methods suffer from severe
+the forward diffusion process gradually adds Gaussian noise   performance degradation for diffusion models. Existing PTQ
+to real data x0 ∼q (x0) for T  times, which is a Markov  methods introduce additional overhead or a large number of
+process:                                                        quantization parameters to recover accuracy. This results in
+                                                                 the inefficient deployment of the quantized models.         q (xt | xt−1) = N(xt; p 1 −βtxt−1, βtI)       (1)
+
+where βt is the hyperparameter. When T  is sufficiently large                                                             B. Challenges of PTQ for Diffusion Models
+T ∼∞, xT approximates an isotropic Gaussian distribution
+xT ∼N (0, I).                                We  revisit the challenges of PTQ for diffusion models.
+  In the inference, the denoising process removes the noise  Through experiments, we find that the highly dynamic distri-
+from the input xT  to generate high-quality images. Since   bution of activations results in two levels of mismatch, making
+q (xt−1 | xt) relies on q (x0), which is unavailable, diffusion   the quantization worse. Specifically, the temporal nature of
+model approach it by learning a Gaussian distribution:          activations results in calibration sample level mismatch and
+                                                                 the wide range of activations results in reconstruction output
+       pθ (xt−1 | xt) = N (xt−1; µθ (xt, t) , Σθ (xt, t))    (2)   level mismatch.
+
+JOURNAL OF LATEX CLASS FILES, VOL. 14, NO. 8, AUGUST 2021                                                                                       4
+
+         activations
+       temporal
+
+
+
+
+
+      0.14(-0.15)    0.29(-0.18)    0.47(-0.11)    0.58(-0.09)    0.64(-0.05)    0.69(-0.05)    0.74(-0.04)    0.78(-0.04)    0.82(-0.09)    0.91(-0.09)  1.00(-0.00)       푥￿￿￿        푥￿￿        푥￿￿        푥￿￿  input samples푥￿￿   and consine푥￿￿     similarity푥￿￿        푥￿￿        푥￿￿        푥￿￿       푥￿
+
+Fig. 3. An overview of the challenge 1. The cosine similarity is obtained by calculating the cosine distance of feature maps between xt and x1. As observed,
+the cosine similarity decreases at varying rates every 10 time steps, indicating that sample variations are not uniform. Data comes form DDIM on CIFAR-10.
+
+  1) Challenge 1: Calibration Sample Level Mismatch: The   wise reconstruction [30] can balance the cross-layer depen-
+calibration samples are expected to characterize the overall   dency and generalization error, resulting in superior quantiza-
+sample distribution, which helps to reduce quantization errors.   tion performance. However, when applying this approach to
+For diffusion models with the temporal denoising process, at   diffusion models, the performance is far from satisfactory.
+any time step t, the output sample xt is the input of denoising    To explore the reasons thoroughly, we quantize DDIM to
+network at time step t−1 (as shown in Fig. 2). This causes the   4-bits with block-wise reconstruction and examine the recon-
+inputs of the network to change with each time step, resulting   struction performance of blocks and layers within the blocks.
+in activations that exhibit a temporal nature, as shown in Fig. 3.  As shown in Fig. 4, the activations in diffusion models have
+The calibration samples for diffusion models require to align   a wide range, making them hard to quantize. For example, in
+with the overall samples to reduce quantization errors at all   the same Residual Bottleneck Block of UNet networks, the
+time steps.                                                  range of activations in diffusion models is almost 3× larger
+  Existing research [27]–[29] on  calibration  for  diffusion   than that in segmentation model [52]. To align the quantized
+models remains focused at the sample level, where calibra-   block with the full-precision block, block-wise reconstruction
+tion is designed based on variations among input samples.   struggles to decrease the block loss Lb  at the expense of
+PTQ4DM [27], based on empirical observations, constructs the   increasing the losses of the front layers (L(1)m , L(2)m ). As a
+calibration by sampling from different time steps according to   result, the reconstructed block is overfitted, and the front layers
+a skew-normal distribution ratio. Q-Diffusion [28] obtains the   are underfitted. Namely, the output of reconstruction is mis-
+calibration using a uniform time-step sampling strategy (TSC),   matched. To preserve time-step guidance information, TFMQ-
+as shown in Fig. 1. ADP-DM [29] employs an optimization- DM [43] separates the embedding layer from the block
+based approach to obtain the calibration from a single time  and reconstructs it independently. However, this approach only
+step. However, it introduces additional computational overhead   mitigates quantization errors in the embedding layer and
+and an 8× increase in quantization parameters. Considering    fails to address overfitting in block and underfitting in other
+time and resource efficiency, TSC has been adopted by other   layers.
+quantization methods [42], [43]. This sampling strategy  is
+based on a strong assumption: sample variations at different
+                                                          C. Temporal Distribution Alignment Calibration
+time steps remain consistent. To validate  this assumption,
+we characterize sample variations by calculating the cosine    To address the calibration sample level mismatch, we at-
+similarity of the network feature maps, which have been   tempt to extract information from the temporal network to
+demonstrated to effectively represent sample distribution [50],   guide the selection of calibration samples. Feature map is a
+[51]. Unfortunately, our findings reveal that: sample variations  mapping of network inputs into the latent space, encompassing
+are not uniform at  different time steps. More  specifically,   the feature and distribution information of input samples [50],
+sample variation is pronounced in the initial and final time   [51]. In this work, we utilize the output of the middle stage
+steps, while it is significantly reduced during the intermediate   of the network as a feature map because  it contains high-
+time steps. Therefore, at the calibration sample level, previous   dimensional information of the input samples [34]. Since the
+sampling  strategies are not optimal, and an  efficient and   diffusion model runs the network T times in one inference, we
+rational sampling strategy is required.                          obtain feature maps from each time step to form F = {Ft}Tt=1.
+  2) Challenge 2: Reconstruction Output Level Mismatch:    Based on the set F, we propose Density score D = {Dt}Tt=1,
+Reconstruction is a crucial method for enhancing quantization  which effectively quantifies the ability of each time-step input
+performance, especially in low-bit cases. For single time step   samples to represent the overall samples. Furthermore, given
+models, previous works have already demonstrated that block-   that hard samples significantly influence the quantization [53],
+
+JOURNAL OF LATEX CLASS FILES, VOL. 14, NO. 8, AUGUST 2021                                                                                       5
+
+
+           Block-wise Reconstruction                                                                                         underfit
+
+       quant. Block            fp. Block                 푥                                                                                                       ￿                                                                                                                                                                               distribution                                    퐿￿                                                                                                                              underfit                        ￿                퐿￿        Layer￿           Layer￿                        ￿                                                                              ￿        Layer￿    퐿￿    Layer￿             range                                    퐿￿           train loss        overfit
+                                                                                                                                              test loss        Layer￿           Layer￿                                                         activation in Seg         activation in DM                                                                                         퐿￿                    퐿￿
+                                                                                                                                block-wise      ours            푦(푥)                 푦(푥)Fig. 4. An overview of the퐿 challenge 2. The data and losses are obtained from the last Residual Bottleneck Block of the middle stage of the UNet network.
+
+we introduce Variety score V = {Vt}Tt=1, which quantifies the
+diversity of each time-step input samples. The effectiveness of
+the two scores is demonstrated in Sec. IV-C3. For tth time step,                                                                                                                                                                                                                (PTQ4DM)
+the mathematical formulas for Dt and Vt are as follows:
+                                                                                                        NDTC
+        Dt =  {Fi | mse (Ft, Fi) < ε, Fi ∈F}         (7)
+
+               T
+          Vt = X (1 −dist (Ft, Fi))                     (8)
+                i=1where the function mse (·) calculates the MSE distances,                         (Q-Diffusion)
+dist (·) calculates the cosine similarity. The ε represents the      TSC
+distance threshold, which is set as a fixed constant for all
+tasks, and the function  ·  counts the number of set elements.
+Namely, Dt represents the density of the feature maps F with
+respect to Ft, while Vt denotes the dissimilarity between F                                                                                                                                                                                                                (APQ-DM)
+and Ft. We use the Min-Max Scaling to eliminate the effect
+of the magnitudes, obtaining the effective scores Dtˆ and ˆVt:       TSS
+                   Dt −min(D)
+             Dtˆ =                                      (9)
+                max(D) −min(D)
+                         Vt −min(V )                                                             (Ours)                         ˆVt =                                  (10)
+                max(V ) −min(V )                                    TDAC
+  The sum of the two scores St determines the proportion of
+samples extracted from the tth time step to calibration sam-                                                                                                                 Input range
+ples. Finally, the Temporal Distribution Alignment Calibration
+(TDAC) is as follows:                                                      Fig. 5.  Visualization of the different sampling strategies. Here, the x-axis
+                                                                                 represents the distance of the samples from the geometric center of the overall
+                   St = Dtˆ + λ ∗ˆVt                  (11)   samples, and the y-axis represents the number of distributed samples.
+                           St
+               Xt =      ∗N                 (12)
+               PTt=1 St                     Rm×n, activations x ∈Rn×1, and output y = W x,y ∈
+where hyperparameter λ balances these two scores, and N  Rm×1, the quantization error can be expressed as:
+represents the number of calibration samples. Xt denotes
+samples extracted from the tth time step, forming the cal-
+ibration X = {Xt}Tt=1. Consequently, compared to different     E (W , x) = Ex∼Dc h L Wˆ , ˆx −L (W , x)i     (13)
+sampling strategies, TDAC effectively addresses the mismatch
+in calibration sample levels, as shown in Fig. 5. The overall
+pipeline of TDAC is shown in Fig. 6 (a).                                                      where Dc denotes sample sets, Wˆ and ˆx represent the quan-
+                                                                    tized tensor. According to the proof in appendix A, quantized
+D. Fine-grained Block Reconstruction                                                                    activation element ˆx can be expressed as ˆx = x · (1 + u (x)),
+  We begin by analyzing the errors introduced by weight-  where u is affected by bit-width and rounding error. Consider
+activation quantization. For a linear layer with weights W ∈   matrix-vector multiplication, we have the quantized output
+
+JOURNAL OF LATEX CLASS FILES, VOL. 14, NO. 8, AUGUST 2021                                                                                       6
+
+
+
+
+
+Fig. 6. The overall pipeline of our method. TDAC addresses the calibration sample level mismatch by extracting information from the feature maps. FBR
+tackles the reconstruction output level mismatch by optimizing the reconstruction loss.
+
+Algorithm 1 Overall quantization workflow of EDA-DM      by weight-activation quantization can be briefly expressed as:
+Input: Pre-trained full-precision model Wr with T steps.
+                                                      L W˜ , x −L (W , x)i     (16)Parameter: The hyperparameters λ and γ.               E (W , x) = Ex∼Dc h
+Output: Quantized model Wq.
+                                                      where W˜ = Wˆ ⊙(1 + V (x)).
+  1: TDAC:
+                                                               Next, we perform a Taylor expansion on Eq. 16, approxi-
+  2: Inference Wr one time for obtaining the feature maps F =                                                         mating the quantization error as:
+   {Ft}Tt=1 and input samples x = {xt}Tt=1.
+                                                                                1     T  3: for t = 1 to T time steps do                    E (W , x) ≈∆W T ¯g(W) +                                                           H(W)∆W     (17)  4:    Calculate the effective density score Dtˆ  and variety                 2∆W
+      score ˆVt of tth input sample xt by Eq. 9 and Eq. 10.   by setting W˜ = W + ∆W and neglecting the impact of
+  5:    Calculate the sum score St of the xt by Eq. 11.         higher-order terms, where ¯g(W) = E [▽WL] and H(W) =
+  6: end for                                E ▽2WL  are the gradients and the Hessian matrix, ∆W  is
+  7: for xt in input samples x do                               the overall weight perturbation. Given the pretrained model is
+  8:    Calculate the proportion Xt of calibration by Eq. 12.    converged to a minimum, the gradients can be safely thought to
+  9:    Extract the Xt samples from xt, forming the TDAC.    be close to 0. Therefore, the quantization error can be further
+ 10: end for                                                 expressed as:
+ 11: Initialize the quantized model with TDAC.
+                                                                                      T 12: FBR:                                      E (W , x) ≈1    H(W)∆W          (18)                                             2∆W
+ 13: for l = 1 to the end block do
+                                                            Optimizing Eq. 18 by adjusting the quantization parameters 14:    Calculate the block loss Lb and front layers losses Lm
+                                                         can  effectively reduce  quantization  error. This process  is       for the lth block.
+                                                 known as reconstruction. However, optimizing with the large- 15:    Calculate the new loss L by Eq. 24, and update quan-
+                                                                  scale full Hessian is memory-infeasible on many devices as       tizers by gradient descent algorithm.
+                                                                 the  full Hessian requires terabytes of memory space. For- 16: end for
+                                                                      tunately, existing theoretical studies [30], [54] have demon- 17: return Wq
+                                                                     strated that optimizing the second-order error of the output can
+                                                               serve as an approximation for optimizing Eq. 18. Moreover,
+                                                     Adaround [22] further shows that this can be approximated by
+ˆy = Wˆ ˆx = Wˆ ⊙(1 + V (x))  x, given by                minimizing the mean squared error (MSE) loss of the output:
+                                                            arg min∆W T H(W)∆W ≈arg minE h ∆yT H(y)∆y i
+             1 + u1(x)                  W˜             W˜
+                  1 + u2(x) Wˆ ˆx = Wˆ (x ⊙
+                                      . . .                                                                                                       ˜                                                                       (14)                      ≈arg min∥ˆy −y∥2F       (19)                                                     )                              W
+                  1 + un(x)                                                           Then, we discuss reconstruction methods at different gran-
+            1 + u1(x)    . . .  1 + un(x)               ularity. Assuming the network consists of n layers, layer-wise
+                 1 + u1(x)    . . .  1 + un(x)    = (Wˆ ⊙                                                         (15)
+                                    . . .                                                            )x          the kth layer, its reconstruction loss L(k)m  is expressed as:                                                                             reconstruction [31] reconstructs the output layer by layer. For
+                 1 + u1(x)    . . .  1 + un(x)                                                              2
+                                                                           L(k)m = arg min  ˆy(k) −y(k)              (20)
+                                          W˜ (k)             F  As can be seen, by taking Vi,j (x) = uj (x), quantization
+error on the activation vector (1 + u(x)) can be transplanted   here,  the  superscript (k)  denotes  the  tensors  at  the  kth
+into perturbation on weight (1 + v(x)). Thus, the error caused   layer. Layer-wise reconstruction completely ignores inter-layer
+
+JOURNAL OF LATEX CLASS FILES, VOL. 14, NO. 8, AUGUST 2021                                                                                       7
+
+
+dependency. Although  it minimizes quantization errors on                       IV. EXPERIMENTS
+training set,  it suffers from significant generalization errors                                                             A. Implementation Details
+on test set. On the other hand, block-wise reconstruction [30]
+                                                                  1) Models and Datasets: We evaluate EDA-DM on main-reconstructs the output block by block. Formally, if layer k
+                                                           stream diffusion models (DDIM, LDM-4, LDM-8, Stable-to layer ℓ(where 1 ≤k < ℓ≤n) form a block, the weight
+vector is defined as ˜θ = vec[W˜ (k),T , . . . , W˜ (ℓ),T ]T and the   Diffusion) [14], [18] across six benchmark datasets (CIFAR-
+                                                               10, LSUN-Bedroom, LSUN-Church, ImageNet, MS-COCO,optimized Hessian is transformed by
+                                                    DrawBench) [9], [24], [55]. All pre-trained models are ob-
+ arg min∆θT H(θ)∆θ ≈arg minE h ∆y(ℓ),T H(y(ℓ))∆y(ℓ)i     tained from their official sources. For Stable-Diffusion, we
+        ˜θ                                      ˜θ                                 quantize its v1.4 version.
+                                                 2           We conduct  all experiments on an RTX A6000 and de-                ≈arg min  ˆy(ℓ) −y(ℓ)           (21)
+                                                ˜θ              F              ploy the quantized models on an RTX 3090 for real-world
+                                                                   evaluation. For the GPU hardware platform, we utilize the
+Its reconstruction loss Lb denotes as:
+                                          CUTLASS toolkit, while the PyTorch toolkit is used for CPU
+                                             2                 and ARM hardware platforms.             Lb = arg min  ˆy(ℓ) −y(ℓ)               (22)
+                                         ˜θ              F                      2) Quantization and Comparison Settings: For a fair quan-
+                                                                      tization experiment, EDA-DM  configures  the models and
+  Block-wise reconstruction ignores the inter-block depen-
+                                                                 reconstruction the same way as Q-Diffusion [28]. we employ
+dency and considers the intra-block dependency. Compared
+                                                            channel-wise quantization for weights and layer-wise quan-
+with layer-wise reconstruction,  it balances quantization and
+                                                                      tization for activations, as  it  is a common  setting. In the
+generalization errors in networks with small-range activations,
+                                                                  reconstruction, we set the calibration samples to 1024 and the
+such as segmentation [22] or  classification networks [30].
+                                                                    training batch to 32 for DDIMs and LDMs experiments. Due to
+However, diffusion models exhibit a wide range of activations,
+                                                           time and memory source constraints, we adjust the reconstruc-
+which leads to significant quantization errors in each layer
+                                                                    tion calibration samples to 256 and the training batch to 2 for
+within the block. The severe quantization noise invalidates
+                                                                 Stable-Diffusion. The notion “WxAy” is employed to represent
+the assumption of complete intra-block dependency, rendering
+                                                                 the bit-widths of weights “W” and activations “A”. For the
+block-wise reconstruction ineffective in balancing quantization
+                                                             experimental comparison, we compare EDA-DM with the PTQ
+and generalization errors. Specifically, the block is overfitted
+                                                       methods for diffusion models, including PTQ4DM [27], Q-
+and the front layers are underfitted, as illustrated in Fig. 4.
+                                                              Diffusion [28], PTQD [44], ADP-DM [29], TFMQ-DM [43],
+Therefore, when applying block-wise reconstruction to diffu-
+                                                         TAC-Diffusion [45], and TCAQ-DM [46].
+sion models, the performance is far from satisfactory.
+                                                                  3) Evaluation Metrics: The evaluation metrics include FID,
+   Finally, since previous reconstruction methods fail in align-
+                                                           sFID, IS, CLIP Score (on ViT-g/14) [56]–[58], and Aesthetic
+ing the output at the reconstruction level, we propose Fine-
+                                                               Score1. Following the common practice [27], [28], the Stable-
+grained Block Reconstruction (FBR). Our method reformu-
+                                                              Diffusion generates 10,000 images, while  all other models
+lates the optimized Hessian as:
+                                                              generate 50,000 images. Most of the existing methods employ
+       "                         ℓ−1               #   hardware-unfriendly operations to improve accuracy, such as
+arg minE  ∆y(ℓ),T H(y(ℓ))∆y(ℓ) + γ · X ∆y(i),T H(y(i))∆y(i)                                                               introducing additional overhead or a large number of quanti-
+     ˜θ                                i=k
+                                                                 zation parameters. We use the “Friendly” metric to indicate
+          "              2      ℓ−1              2 #          the hardware-friendly nature of the method. Additionally, we
+  ≈arg min    ˆy(ℓ) −y(ℓ)  + γ · X  ˆy(i) −y(i)       (23)                                                                evaluate the model size and runtime before and after quan-
+               ˜θ               F      i=k           F                                                                      tization to visualize the compression and acceleration effects
+The new reconstruction Loss L is expressed as:                of EDA-DM. The speed up ratio is calculated by measuring
+                                   ℓ−1                       the time taken to generate a single image on the RTX 3090.           "              2                         2 #
+  L = arg min    ˆy(ℓ) −y(ℓ)  + γ · X  ˆy(i) −y(i)      We also assess the generation performance of the quantized
+                 ˜θ               F      i=k           F      models by visualizing random samples.
+               ℓ−1
+   = Lb + γ · X L(i)m                                 (24)   B. Main Results
+               i=k
+                                                                  1) Unconditional Image Generation: The quantization re-
+where the hyperparameter γ balances these two parts of the                                                                        sults are reported in Table I and II. We focus on the perfor-
+loss. Obviously, FBR is able to reduce the quantization error                                                   mance of low-bit quantization to highlight the advantages of
+across all layers within the block while preserving the general-                                            EDA-DM. At W4A8 precision, EDA-DM achieves significant
+ization capability of the quantized block. As depicted in Fig. 4,                                                       improvement with a notable 0.56 (4.03 vs. 4.59) FID score and
+ours FBR effectively eliminates overfitting of reconstructed                                                            0.26 (9.43 vs. 9.17) IS score enhancement over TCAQ-DM
+blocks and underfitting of layers within blocks, aligning quan-                                                     on CIFAR-10. It also significantly improves the quantization
+tized models with full-precision models at the reconstruction                                                         performance on LSUN-Bedroom and LSUN-Church, with
+output level. More importantly, it provides an efficient way to                                                     sFID score reductions of 0.96 (6.59 vs. 7.65) and 0.51 (10.95
+address the wide range activations in reconstruction process.
+The overall EDA-DM workflow is presented in Algorithm 1.       1https://github.com/shunk031/simple-aesthetics-predictor
+
+JOURNAL OF LATEX CLASS FILES, VOL. 14, NO. 8, AUGUST 2021                                                                                       8
+
+
+
+
+FP
+
+ PTQ4DM
+ Q-Diffusion
+
+Ours
+
+
+
+Fig. 7. Random samples generated by LDM-4 model on ImageNet dataset at W4A8 precision.
+
+                      TABLE I                                               TABLE II
+         QUANTIZATION RESULTS OF DDIM ON CIFAR-10.                       QUANTIZATION RESULTS OF LDM ON LSUN.
+
+    Task        Method      Bit-width  Friendly  FID↓  IS↑         Task        Method      Bit-width  Fridndly FID↓sFID↓
+                FP      W32A32       -      4.26  9.03                    FP      W32A32       -      3.02   7.21
+           PTQ4DM⋆    W8A8    ✓     4.39  9.25               PTQ4DM⋆    W8A8    ✓     4.18   9.59
+                Q-Diffusion†   W8A8    ✓     4.06  9.38                     Q-Diffusion†   W8A8    ✓     4.40   8.17
+             TDQ†     W8A8     ✗      5.99  8.85                                                LSUN      PTQD†     W8A8    ✓     3.75   9.89                                  ✗            ADP-DM†                     W8A8                                                    4.24                                                          9.07                                                                                     ✗                                                                                                                      3.14                                                                                                                             7.26                                                         TFMQ-DM†                                                                 W8A8                                                         Bedroom  CIFAR-10                                  ✗           TFMQ-DM†                     W8A8                                                    4.24                                                          9.07                                                                                     ✗                                                          TCAQ-DM†                                                                 W8A8                                                                                                                      3.21                                                                                                                             7.59                                                            256                                        × 256  32 × 32                                  ✗                                                    3.68                                                          9.49              TAC-Diffusion†                     W8A8                                                        EDA-DM                                                                 W8A8    ✓                                                                                                                      3.46                                                                                                                             7.50
+           TCAQ-DM†                     W8A8                                  ✗      4.09                                                          9.08                                                  LDM-4  DDIM                                                          PTQ4DM⋆                                                                 W4A8                                                                ✓     4.25                                                                                                                         14.22                          ✓           EDA-DM    W8A8                                                    3.73                                                          9.40       steps                                                         = 200 steps     = 100                                                                ✓                                                                                   Q-Diffusion†                                                                 W4A8                                                                                                                      5.32                                                                                                                         16.82
+           PTQ4DM⋆    W4A8    ✓     5.31  9.24         eta = 1.0     PTQD†     W4A8    ✓     5.94  15.16
+                Q-Diffusion†   W4A8    ✓     4.93  9.12              TFMQ-DM†   W4A8     ✗     3.68   7.65
+           TFMQ-DM†   W4A8     ✗      4.78  9.13                  TAC-Diffusion†  W4A8     ✗     4.94      -
+              TAC-Diffusion†  W4A8     ✗      4.89  9.15               TCAQ-DM†   W4A8     ✗     3.70   7.69
+           TCAQ-DM†   W4A8     ✗      4.59  9.17               EDA-DM    W4A8    ✓     3.63   6.59
+           EDA-DM    W4A8    ✓     4.03  9.43
+                                                                     FP         32/32         -      4.06  10.89
+    ⋆denotes our implementation according to open-source codes.
+    † represents results directly obtained by papers or re-running open-source codes.              PTQ4DM⋆    W8A8    ✓     3.98  13.48
+                                                                                   Q-Diffusion†   W8A8    ✓     3.65  12.23
+                                                LSUN      PTQD⋆     W8A8    ✓     4.13  13.89vs. 11.46) compared to TFMQ-DM, respectively. Although
+                                                               Church    TFMQ-DM†   W8A8     ✗     4.01  10.98TAC-Diffusion and TFMQ-DM achieve better performance
+                                                            256 × 256   TCAQ-DM†   W8A8     ✗     4.05  10.82
+on CIFAR-10 and LSUN-Bedroom at W8A8 precision, the                                                        EDA-DM    W8A8    ✓     3.83  10.75
+introduction of hardware-unfriendly operations significantly     LDM-8
+                                                          PTQ4DM⋆    W4A8    ✓     4.20  14.87reduce  their  acceleration performance. We  further discuss     steps = 500
+                                                                              eta = 0.0     Q-Diffusion†   W4A8    ✓     4.12  13.94this impact in the ablation study. In contrast, EDA-DM not                                                             PTQD⋆     W4A8    ✓     4.33  15.67
+only maintains the hardware-friendly configuration, but it also                                                         TFMQ-DM†   W4A8     ✗     4.14  11.46
+outperforms even the full-precision models on CIFAR-10 and             TCAQ-DM†   W4A8     ✗     4.13  11.57
+LSUN-Church at W4A8 precision.                                EDA-DM    W4A8    ✓     4.01  10.95
+  2) Class-Conditional Image Generation: We conduct ex-
+periments on the ImageNet 256×256 dataset, and the results
+are reported in Table  III. Compared to the state-of-the-art     3) Text-Conditional Image Generation: In this experiment,
+TCAQ-DM, our method improves the FID score by 0.13 and  we sample high-resolution images of 512×512 pixels with
+the sFID score by 1.90 at W4A8 precision. Besides, under   Stable-Diffusion, which helps validate the robustness of our
+hardware-friendly conditions, EDA-DM significantly improves  method for high-resolution and large models. Compared to
+the FID score by 0.56 (9.84 vs. 10.40) and the sFID score by   existing methods, EDA-DM achieves state-of-the-art perfor-
+6.91 (5.77 vs. 12.68) compared to PTQD. As shown in Fig. 7,  mance at both W8A8 and W4A8 precision, as reported in
+our method achieves superior generation quality compared to   Table II. Especially at W4A8 precision, EDA-DM narrows the
+existing approaches and even outperforms the full-precision  CLIP score gap between quantized model and full-precision
+model.                                               model to 0.17 and improves the FID score to 20.58. This
+
+JOURNAL OF LATEX CLASS FILES, VOL. 14, NO. 8, AUGUST 2021                                                                                       9
+
+
+
+
+
+             Full-Precision                 PTQ4DM                         Q-Diffusion                EDA-DM (ours)
+
+Fig. 8. Random samples generated by Stable-Diffusion on COCO dataset at W4A8 precision.
+
+
+                      TABLE III                                              TABLE VI
+   QUANTIZATION RESULTS OF CLASS-GUIDED IMAGE GENERATION.        THE EFFECT OF DIFFERENT COMPONENTS PROPOSED IN THE PAPER.
+
+    Task       Method     Bit-width  Friendly  FID↓  sFID↓   IS↑             Method     Bit-width  FID ↓  sFID ↓   IS ↑
+
+               FP        32/32         -     11.69   7.67   364.73                baseline    W4A8    16.23    9.78   324.96
+          PTQ4DM⋆   W8A8    ✓     11.57   9.82   350.24          +TDAC    W4A8    10.75    9.45   337.81
+              Q-Diffusion⋆  W8A8    ✓     11.59   9.87   347.43           +FBR     W4A8    10.55    6.35   354.16  ImageNet
+            PTQD†    W8A8    ✓     11.94   8.03   350.26        +TDAC+FBR  W4A8     9.84     5.77   348.75 256   × 256
+          TFMQ-DM†  W8A8     ✗     10.50   7.96       -
+  LDM-4   TCAQ-DM†  W8A8     ✗     10.58   7.54       -
+  steps = 20   EDA-DM   W8A8    ✓     11.10   6.95   353.02     ble V, the quantized model with our method enable to generate
+   eta = 0.0   PTQ4DM⋆   W4A8    ✓     13.57  16.06  323.17     images that are more aesthetically pleasing to humans. We
+  scale = 3.0  Q-Diffusion⋆  W4A8    ✓     12.40  14.85  336.80     use the convincing DrawBench benchmark to evaluate the
+            PTQD†    W4A8    ✓     10.40  12.68  344.72     quantized Stable-Diffusion. As shown in Fig. 9, due to the low-
+          TFMQ-DM†  W4A8     ✗     10.29   7.35       -                                                                           bit quantization, the quantized model cannot generate images
+          TCAQ-DM†  W4A8     ✗      9.97   7.67       -
+                                                                exactly the same as the full-precision model. However, when          EDA-DM   W4A8    ✓     9.84   5.77   348.75
+                                                      compared to other methods, EDA-DM significantly preserves
+                      TABLE IV                             the semantic information and generation quality.
+    QUANTIZATION RESULTS OF TEXT-GUIDED IMAGE GENERATION.
+
+    Task       Method     Bit-width  Friendly  FID↓  sFID↓  CLIP↑     C. Analysis
+               FP     W32A32       -     21.96  33.86   26.88        1) Ablation Study: We conduct experiments for LDM-4
+ MS-COCO  PTQ4DM⋆   W8A8    ✓     20.48  33.08   26.79     on ImageNet to showcase the effect of different components
+ 300 × 300  Q-Diffusion⋆  W8A8    ✓     20.47  32.97   26.78
+                                                               of our method. As shown in Table VI, the baseline employs    Stable-   TFMQ-DM⋆  W8A8     ✗     20.17  32.57   26.78
+  Diffusion   EDA-DM   W8A8    ✓     19.97  32.22   26.83     random sampling calibration combined with block-wise recon-
+  steps = 50          PTQ4DM⋆   W4A8    ✓     22.48  34.32   26.00      struction. By introducing TDAC and FBR, the FID score is   eta = 0.0
+              Q-Diffusion⋆  W4A8    ✓     21.96  33.81   26.29     improved to 10.75 and 10.55, respectively. Furthermore, using  scale = 7.5
+          TFMQ-DM⋆  W4A8     ✗     21.94  32.84   26.56                                                                 the two components of our method, the FID score can be
+          EDA-DM   W4A8    ✓     20.58  33.08   26.71
+                                                                     significantly improved to 9.84.
+                      TABLE V                         To demonstrate  the advantages  of TDAC and FBR  in
+   AESTHETIC SCORE OF QUANTIZED MODELS AT W4A8 PRECISION.       detail, we replaced the sampling strategy and reconstruction
+                                                     method of the DDIM baseline on CIFAR-10 with different
+    Method   LSUN-Bedroom  LSUN-Church  DrawBench
+                                                             approaches. As reported in Table VII, TDAC outperforms
+      FP            5.91            5.88          5.80          the compared sampling strategies across different numbers of
+   Q-Diffusion        5.82            5.75          5.60           calibration samples, demonstrating its robustness to the size of
+  TFMQ-DM        5.83            5.77          5.60          the calibration. Besides, FBR effectively addresses the issues
+   EDA-DM         5.87            5.80          5.66                                                               of overfitting and underfitting in reconstruction, surpassing
+                                                                   existing reconstruction methods.
+demonstrates that our method significantly preserves the se-     2) Robustness of Hyperparameter: Our method involves
+mantic information and generation quality for text-to-image  two hyperparameters: λ balancing the two scores for TDAC,
+models. We also visualize the generation quality of the quan-  and γ coordinating the losses of block and layers for FBR. We
+tized models in Fig. 8.                                      use the quantized DDIM on CIFAR-10 to generate 10,000 im-
+  4) Human Preference Evaluation: Considering that auto-   ages for evaluation. As shown in Fig. 10, the results obtained
+mated metrics do not fully represent the quality of generation,   with a wide range of λ and γ outperform the works PTQ4DM
+we further evaluate human preferences by assessing Aesthetic  (FID 6.91) and Q-Diffusion (FID 6.54). This demonstrates that
+Score ↑and visualizing random samples. As reported in Ta-   our method is robust to hyperparameters and easily migrates
+
+JOURNAL OF LATEX CLASS FILES, VOL. 14, NO. 8, AUGUST 2021                                                                                      10
+
+
+     An organ of soft nervous                   A red book                           An emoji of        A white car         A sign
+        tissue contained in the      A red                and a           A cube             a baby panda             and a               that says
+          skull of vertebrates.       colored car.            yellow vase.        made of brick.       wearing a red hat.        red sheep.      'Google Brain Toronto'.
+
+        (W32A32)  Full-Precision
+
+      (W4A8)  Q-Diffusion
+
+ EDA-DM(W4A8)
+
+
+
+Fig. 9. Human performance evaluation for Stable-Diffusion.
+
+
+                     TABLE VII                                             TABLE VIII
+  ADVANTAGES OF OUR METHODS. HERE, DNTC, TSC, AND TSS ARE               HYPERPARAMETERS FOR ALL EXPERIMENTS.
+  SAMPLING STRATEGIES IN PTQ4DM, Q-DIFFUSION, AND APQ-DM,
+RESPECTIVELY. TIAR IS THE RECONSTRUCTION METHOD IN TFMQ-DM.                Experiments           Calibration   λ    γ
+
+                                                  DDIM on CIFAR-10        1024      1.2   0.8                                     Calibration
+                                                    LDM-4 on LSUN-Bedroom     1024      1.0   1.0
+        Method          1024           5120                 LDM-8 on LSUN-Church      1024      1.0   1.0
+                                                       LDM-4 on ImageNet        1024      1.2   0.8                    FID↓    IS↑    FID↓    IS↑
+                                                                              Stable-Diffusion on COCO      256       5.0   0.8
+          FP          4.26     9.03     4.26     9.03
+
+       NDTC        5.31     9.24     6.48     9.10                                                       matched the density distribution and hard samples are both
+        TSC         4.55     9.36     4.93     9.12
+                                                             important for quantization. So we demonstrate their effective-         TSS         5.76     9.16     6.07     9.11
+     TDAC (ours)     4.42     9.38     4.40     9.45           ness through the existing arguments and intuitive experiment.
+                                                As shown in Fig. 11, the D score is consistent with the NDTC        Layer-wise      4.70     9.36     5.04     9.43
+        Block-wise      4.55     9.36     4.93     9.12           curve [27], which is designed through extensive experiments
+        TIAR        4.40     9.40     4.56     9.24            to fit the overall samples. This shows that D can reasonably
+      FBR (ours)      4.21     9.48     4.29     9.47            represent the distribution of the overall sample. The V score
+                                                                               is consistent with the quantization Loss curve, which demon-
+to other quantization tasks. The hyperparameters for other   strates that V can effectively find hard samples through the
+tasks are reported in Table VIII. Given the small size of the   diversity of feature maps.
+calibration for Stable-Diffusion, the λ is set to 5.0.
+  3) Effectiveness of Two Scores:  It  is likely not feasible
+                                                                                                         curve                                                   curve
+to demonstrate the effectiveness of the two scores separately                  score                                                      score                                                                   푁퐷푇퐶                                               퐿표푠푠through the performance of quantized models, since samples                                                               퐷                                        푉
+                                                                                                                               score
+
+
+
+                                                                                          time steps                         time steps
+FID↓                                                                                                                   (a)                                       (b)                                                                                   Fig. 11.  Effectiveness of two scores. Here, Loss curve is the MSE error of
+                                                                                 the network output before and after quantization at different time steps. Data
+                                                                    from DDIM on CIFAR-10 at W4A8 precision.
+
+                                                                  4) Robustness of Samplers and Steps: We perform ablation
+                                                            experiments to check the robustness of EDA-DM to samplers
+                                                       and steps. As reported in Table IX, EDA-DM outperforms
+Fig. 10. The performance w.r.t. different hyperparameters λ and γ.          existing methods across different samplers and steps.                             훾
+
+JOURNAL OF LATEX CLASS FILES, VOL. 14, NO. 8, AUGUST 2021                                                                                      11
+
+
+
+                      TABLE IX
+ THE PERFORMANCE OF EDA-DM ON DIFFERENT SAMPLERS AND STEPS.
+
+        Task         Method     Bit-width  FID↓  sFID↓    IS↑          (MB)
+                    FP     W32A32   11.69   7.67   364.73
+                                                                                               size
+                     Q-Diffusion   W8A8    11.59   9.87   347.43
+     LDM-4      PTQD    W8A8    11.94   8.03   350.26   DDIM [14]        Ours     W8A8    11.10   6.95   353.02           model
+   time steps = 20
+                     Q-Diffusion   W4A8    12.40   14.85   336.80
+                PTQD    W4A8    10.40   12.68   344.72
+                      Ours     W4A8    9.84    5.77   348.75
+                                                                                   Fig. 12. Model sizes of quantized diffusion models.
+                    FP        32/32    11.71   6.08   379.19
+
+                     Q-Diffusion   W8A8    11.25   7.75   360.49
+     LDM-4      PTQD    W8A8    11.05   7.42   361.13
+   PLMS [17]        Ours     W8A8    10.91   7.61   363.53
+   time steps = 20
+                     Q-Diffusion   W4A8    11.27   5.74   358.13                PTQD    W4A8    10.84   5.96   357.66              (times)
+                      Ours     W4A8    10.74   5.68   359.60    up
+                    FP                                   32/32                                             11.44   6.85                                                           373.12
+
+                     Q-Diffusion                        W8A8                                             10.78                                                      7.15                                                           342.64          speed
+     LDM-4      PTQD    W8A8    10.66   6.73   348.22
+  DPM-Solver [16]     Ours     W8A8    10.58   6.55   352.51
+   time steps = 20
+                     Q-Diffusion   W4A8    9.36    6.86   351.00        Fig. 13. Speedup ratio on various hardware platforms.
+                PTQD    W4A8    8.88    6.73   354.94
+                      Ours     W4A8    8.52    6.45   360.85
+                                                                          TABLE XI
+                    FP        32/32     3.37    5.14   204.56            REAL-WORLD EVALUATION OF LDM-4 ON IMAGENET.
+
+     LDM-4       Q-Diffusion   W8A8    5.21    6.15   175.31
+                                                                 Method  Bit-width  Model Size  Runtime  Memory(GPU)  Speedup   DDIM [14]        Ours     W8A8    4.13    5.37   186.78
+   time steps = 250                                          LDM-4  W32A32  1824.6 MB  360 ms    10320 MB    1.00×
+                     Q-Diffusion   W4A8    6.36    6.89   170.21
+                                                                       Ours   W8A8    457.1 MB   191 ms    6903 MB     1.88×                      Ours     W4A8    4.79    5.68   176.43
+
+                      TABLE X                                     V. CONCLUSION AND FUTURE WORKS
+    DEPLOYMENT EFFICIENCY OF DIFFERENT METHODS AT 8-BIT.
+                                                             A. Conclusion
+      Method    Bops   Speedup  Model Size  Hardware  FID↓
+                                                                  In  this  paper, we  identify  the  challenges  of PTQ  for
+    PTQ4DM  402 G   2.22×     35.9 MB    1×      4.39
+                                                                  diffusion models as the two levels of mismatch. Based on    APQ-DM  436 G   1.76×     42.7 MB    8×      4.24
+    EDA-DM  402 G   2.22×     35.9 MB    1×      3.73         the insight, we propose EDA-DM, a novel PTQ method to
+                                                              address these issues. Specifically, at the calibration sample
+                                                                          level, TDAC select samples based on feature maps in the
+  5) Impact of Hardware-Unfriendly Settings: Some meth-
+                                                           temporal network to align the calibration samples with overall
+ods improve model accuracy by introducing the hardware-
+                                                            samples; at the reconstruction output level, FBR optimizes the
+unfriendly quantization settings. For instance, APQ-DM intro-
+                                                                    loss of block-wise reconstruction with the losses of layers,
+duces 8× quantization parameters and additional computation
+                                                                aligning the quantized models and full-precision models at
+overhead to dynamically calculate the quantized values. As
+                                                                      different network granularity. Extensive experiments show that
+reported in Table X, compared to standard quantization method
+                                        EDA-DM significantly outperforms existing methods across
+(PTQ4DM), the additional computations make APQ-DM re-
+                                                               various models and different datasets. Our method maintains
+quire more bit operations (Bops), leading to a reduced speedup
+                                                        deployment efficiency through the hardware-friendly settings,
+ratio. In addition, the increased quantization parameters reduce
+                                                       and we deploy the quantized models across different hardware
+the model’s compression efficiency. More importantly,  it re-
+                                                                 platforms. Furthermore, sufficient ablation studies demonstrate
+quires 8× the hardware resources for support. As a result,
+                                                                      that EDA-DM  is robust  to samplers,  steps, and hyperpa-
+these hardware-unfriendly settings compromise deployment
+                                                                rameters. This work provides a standardized and  efficient
+efficiency.  In  contrast, EDA-DM maintains  the hardware-
+                                                                quantization method to facilitate the real-world applications
+friendly settings and significantly improves performance.
+                                                               of diffusion models.
+  6) Deployment of Quantized Diffusion Models: We deploy
+the 8-bit quantized models across various hardware platforms
+                                                             B. Limitation and Future Works(GPU, CPU, ARM). As shown in Fig. 12 and 13, EDA-DM
+compresses Stable-Diffusion from 4112.5 MB to 515.9 MB     Although EDA-DM achieves remarkable performance  at
+and achieves a 1.83× speedup on the GPU, significantly fa-  W8A8 and W4A8 precision, it experiences a certain degree of
+cilitating the real-world applications of text-to-image models.   performance degradation at W4A4 precision. Moreover, EDA-
+We also present more intuitive acceleration and compression DM has so far only been applied to diffusion models with
+results in Table XI.                                          a UNet framework, leaving models with other frameworks
+
+JOURNAL OF LATEX CLASS FILES, VOL. 14, NO. 8, AUGUST 2021                                                                                      12
+
+
+unexplored. In the future, we will further refine EDA-DM to    [11] Z. Yang,  J. Teng, W. Zheng, M. Ding, S. Huang,  J. Xu, Y. Yang,
+improve its compatibility with W4A4 precision and extend its       W. Hong, X. Zhang, G. Feng et al., “Cogvideox: Text-to-video diffusion
+                                                                         models with an expert transformer,” arXiv preprint arXiv:2408.06072,
+application to diffusion models with alternative frameworks,        2024.
+such as the DiT [33] framework.                                       [12] L. Khachatryan, A. Movsisyan, V. Tadevosyan, R. Henschel, Z. Wang,
+                                                                                        S. Navasardyan, and H. Shi, “Text2video-zero: Text-to-image diffusion
+                                                                         models are zero-shot video generators,” in Proceedings of the IEEE/CVF
+                   APPENDIX                                         International Conference on Computer Vision, 2023, pp. 15 954–15 964.
+                                                                               [13] A. Q. Nichol and P. Dhariwal, “Improved denoising diffusion probabilis-
+A. Proof of Quantization Error                                                          tic models,” in International Conference on Machine Learning. PMLR,
+                                                                              2021, pp. 8162–8171.
+  Based on the Eq. 5, the quantization-dequantization process    [14]  J. Song, C. Meng, and S. Ermon, “Denoising diffusion implicit models,”
+of a activation element x can be represented as:                        arXiv preprint arXiv:2010.02502, 2020.
+                                                                               [15] C. Xu,  J. Yan, M. Yang, and C. Deng, “Rethinking noise sampling
+                         jx m                                    in class-imbalanced diffusion models,” IEEE Transactions on Image             Quant : ¯x = clip    + z            (25)
+                                  s                                   Processing, vol. 33, pp. 6298–6308, 2024.
+                                                                               [16] C. Lu, Y. Zhou, F. Bao, J. Chen, C. Li, and J. Zhu, “Dpm-solver++:
+          DeQuant : ˆx = s · (¯x −z) ≈x           (26)                                                                                     Fast solver for guided sampling of diffusion probabilistic models,” arXiv
+                                                                                       preprint arXiv:2211.01095, 2022.
+  For the clarity of the derivation in Sec. III-D, we express the    [17] L. Liu, Y. Ren, Z. Lin, and Z. Zhao, “Pseudo numerical methods for
+introduction of quantization error to x as ˆx = x · (1 + u (x)),          diffusion models on manifolds,” arXiv preprint arXiv:2202.09778, 2022.
+where u can be defined as:                                              [18] R. Rombach, A. Blattmann, D. Lorenz, P. Esser, and B. Ommer, “High-                                                                                        resolution image synthesis with latent diffusion models,” in Proceedings
+                                  ˆx                                                          of the IEEE/CVF conference on computer vision and pattern recognition,
+             u =  −1                                             2022, pp. 10 684–10 695.
+                 x                                                [19] R. Gong, X. Liu, S. Jiang, T. Li, P. Hu, J. Lin, F. Yu, and J. Yan, “Dif-
+                                 (¯x −z) · s                                           ferentiable soft quantization: Bridging full-precision and low-bit neural
+           =         −1                               networks,” in Proceedings of the IEEE/CVF international conference on                              (¯x −z + c) · s                                                         (27)        computer vision, 2019, pp. 4852–4861.
+                                     ¯x −z                                         [20] M. Nagel, M. Fournarakis, Y. Bondarenko, and T. Blankevoort, “Over-           =      −1
+                                  ¯x −z + c                                    coming  oscillations in quantization-aware  training,” in International
+                  −c                                            Conference on Machine Learning.  PMLR, 2022, pp. 16 318–16 330.
+           =                                                   [21] Z. Li, J. Xiao, L. Yang, and Q. Gu, “Repq-vit: Scale reparameterization
+                                  ¯x −z + c                                               for post-training quantization of vision transformers,” in Proceedings of
+                                                                                       the IEEE/CVF International Conference on Computer Vision, 2023, pp.
+here, c represents the quantization error, which is affected by                                                                       17 227–17 236.
+bit-width and rounding error.                                           [22] M. Nagel, R. A. Amjad, M. Van Baalen, C. Louizos, and T. Blankevoort,
+                                                                “Up or down? adaptive rounding for post-training quantization,” in
+                                                                                       International Conference on Machine Learning.   PMLR, 2020, pp.
+                 REFERENCES                                  7197–7206.
+                                                                               [23]  J. So,  J. Lee, D. Ahn, H. Kim, and E. Park, “Temporal dynamic
+ [1]  J. Sohl-Dickstein, E. Weiss, N. Maheswaranathan, and S. Ganguli,         quantization for diffusion models,” Advances in Neural Information
+    “Deep unsupervised learning using nonequilibrium thermodynamics,”         Processing Systems, vol. 36, 2024.
+      in International conference on machine learning.  PMLR, 2015, pp.    [24] A. Krizhevsky, G. Hinton et al., “Learning multiple layers of features
+     2256–2265.                                                          from tiny images,” 2009.
+ [2]  J. Ho, A. Jain, and P. Abbeel, “Denoising diffusion probabilistic models,”    [25] Y. He, J. Liu, W. Wu, H. Zhou, and B. Zhuang, “Efficientdm: Effi-
+     Advances in neural information processing systems, vol. 33, pp. 6840–          cient quantization-aware fine-tuning of low-bit diffusion models,” arXiv
+     6851, 2020.                                                                     preprint arXiv:2310.03270, 2023.
+ [3] C. Niu, Y. Song, J. Song, S. Zhao, A. Grover, and S. Ermon, “Permuta-    [26] E. J. Hu, Y. Shen, P. Wallis, Z. Allen-Zhu, Y. Li, S. Wang, L. Wang,
+      tion invariant graph generation via score-based generative modeling,”        and W. Chen, “Lora: Low-rank adaptation of large language models,”
+      in International Conference on  Artificial Intelligence and  Statistics.         arXiv preprint arXiv:2106.09685, 2021.
+    PMLR, 2020, pp. 4474–4484.                                            [27] Y. Shang, Z. Yuan, B. Xie, B. Wu, and Y. Yan, “Post-training quantiza-
+ [4] M. Ozbey, O. Dalmaz, S. U. Dar, H. A. Bedel, S. Ozturk, A. Gungor,          tion on diffusion models,” in Proceedings of the IEEE/CVF Conference
+     and T. Cukur, “Unsupervised medical image translation with adversarial        on Computer Vision and Pattern Recognition, 2023, pp. 1972–1981.
+      diffusion models.” IEEE Transactions on Medical Imaging, 2023.         [28] X. Li, Y. Liu, L. Lian, H. Yang, Z. Dong, D. Kang, S. Zhang, and
+ [5] Y. Xing, L. Qu, S. Zhang, K. Zhang, Y. Zhang, and L. Bruzzone,        K. Keutzer, “Q-diffusion: Quantizing diffusion models,” in Proceedings
+      “Crossdiff: Exploring self-supervisedrepresentation of pansharpening          of the IEEE/CVF International Conference on Computer Vision, 2023,
+      via cross-predictive diffusion model,” IEEE Transactions on Image         pp. 17 535–17 545.
+     Processing, vol. 33, pp. 5496–5509, 2024.                                [29] C. Wang, Z. Wang, X. Xu, Y. Tang,  J. Zhou, and  J. Lu, “Towards
+ [6] A. Lugmayr, M.  Danelljan, A. Romero,  F. Yu, R.  Timofte, and         accurate data-free quantization for diffusion models,” arXiv preprint
+     L. Van Gool, “Repaint: Inpainting using denoising diffusion probabilistic         arXiv:2305.18723, 2023.
+     models,” in Proceedings of the IEEE/CVF Conference on Computer    [30] Y. Li, R. Gong, X. Tan, Y. Yang, P. Hu, Q. Zhang, F. Yu, W. Wang, and
+      Vision and Pattern Recognition, 2022, pp. 11 461–11 471.                       S. Gu, “Brecq: Pushing the limit of post-training quantization by block
+ [7] X. Gao, Y. Yang, Y. Wu, S. Du, and G.-J. Qi, “Multi-condition latent          reconstruction,” arXiv preprint arXiv:2102.05426, 2021.
+      diffusion network for scene-aware neural human motion prediction,”    [31]  I. Hubara, Y. Nahshan, Y. Hanani, R. Banner, and D. Soudry, “Improving
+    IEEE Transactions on Image Processing, vol. 33, pp. 3907–3920, 2024.         post training neural quantization: Layer-wise calibration and integer
+ [8]  S. Welker, H. N. Chapman, and T. Gerkmann, “Driftrec: Adapting        programming,” arXiv preprint arXiv:2006.10518, 2020.
+      diffusion models to blind jpeg restoration,” IEEE Transactions on Image    [32] O. Ronneberger, P. Fischer, and T. Brox, “U-net: Convolutional networks
+     Processing, vol. 33, pp. 2795–2807, 2024.                                        for biomedical image segmentation,”  in Medical Image Computing
+ [9] C. Saharia, W. Chan, S. Saxena, L.  Li,  J. Whang, E. L. Denton,        and Computer-Assisted Intervention–MICCAI 2015: 18th International
+     K. Ghasemipour, R. Gontijo Lopes, B. Karagol Ayan, T. Salimans         Conference, Munich, Germany, October 5-9, 2015, Proceedings, Part III
+      et al., “Photorealistic text-to-image diffusion models with deep language         18.  Springer, 2015, pp. 234–241.
+     understanding,” Advances in neural information processing systems,    [33] W. Peebles and S. Xie, “Scalable diffusion models with transformers,”
+      vol. 35, pp. 36 479–36 494, 2022.                                           arXiv preprint arXiv:2212.09748, 2022.
+[10]  S. Luo, Y. Tan, L. Huang,  J. Li, and H. Zhao, “Latent consistency    [34] X. Ma, G. Fang, and X. Wang, “Deepcache: Accelerating diffusion
+     models: Synthesizing high-resolution images with few-step inference,”        models  for  free,”  in Proceedings  of the IEEE/CVF Conference on
+     arXiv preprint arXiv:2310.04378, 2023.                                 Computer Vision and Pattern Recognition, 2024, pp. 15 762–15 772.
+
+JOURNAL OF LATEX CLASS FILES, VOL. 14, NO. 8, AUGUST 2021                                                                                      13
+
+
+
+[35]  P. Chen, M. Shen, P. Ye, J. Cao, C. Tu, C.-S. Bouganis, Y. Zhao, and                     Xuewen Liu received the B.Sc. degree from China
+      T. Chen, “Delta-dit: A training-free acceleration method tailored for                            University of Geosciences, Wuhan, China, in 2023.
+      diffusion transformers,” arXiv preprint arXiv:2406.01125, 2024.                         He  is  currently pursuing  the Ph.D. degree with
+[36]  T. Salimans and J. Ho, “Progressive distillation for fast sampling of                             the Institute of Automation, Chinese Academy of
+      diffusion models,” arXiv preprint arXiv:2202.00512, 2022.                                         Sciences, Beijing, China, and with the School of Ar-
+[37] C. Lu,  J. Zhang, Y. Chu, Z. Chen,  J. Zhou, F. Wu, H. Chen, and                                     tificial Intelligence, University of Chinese Academy
+     H. Yang, “Knowledge distillation of transformer-based language models                            of Sciences, Beijing, China. His current research
+      revisited,” ArXiv, vol. abs/2206.14366, 2022.                                                             interests include computer vision and efficient deep
+[38] B.-K. Kim, H.-K. Song, T. Castells, and S. Choi, “Bk-sdm: Archi-                              learning.
+      tecturally compressed stable diffusion for efficient text-to-image gen-
+      eration,” in Workshop on Efficient Systems for Foundation Models@
+    ICML2023, 2023.
+[39] D. Zhang, S. Li, C. Chen, Q. Xie, and H. Lu, “Laptop-diff: Layer pruning
+     and normalized distillation for compressing diffusion models,” arXiv                         Zhikai Li received the B.Sc. degree from the Dalian
+      preprint arXiv:2404.11098, 2024.                                                                 University of Technology, Dalian, China, in 2020.
+[40] G. Fang, X. Ma, and X. Wang, “Structural pruning for diffusion models,”                    He  is  currently pursuing  the Ph.D. degree with
+      in Advances in Neural Information Processing Systems, 2023.                                      the Institute of Automation, Chinese Academy of
+[41] X. Liu, Z. Li, and Q. Gu, “Dilatequant: Accurate and efficient diffusion                            Sciences, Beijing, China, and with the School of Ar-
+      quantization via weight  dilation,” arXiv preprint arXiv:2409.14307,                                     tificial Intelligence, University of Chinese Academy
+     2024.                                                                                             of Sciences, Beijing, China. His current research
+[42] H. Wang, Y. Shang, Z. Yuan,  J. Wu, and Y. Yan, “Quest: Low-bit                                interests include computer vision and efficient deep
+      diffusion model quantization via efficient selective finetuning,” arXiv                              learning.
+      preprint arXiv:2402.03666, 2024.
+[43] Y. Huang, R. Gong, J. Liu, T. Chen, and X. Liu, “Tfmq-dm: Temporal
+      feature maintenance quantization for diffusion models,” in Proceedings
+      of the IEEE/CVF Conference on Computer Vision and Pattern Recogni-
+      tion, 2024, pp. 7362–7371.                                                              Junrui Xiao received the B.Sc. degree from Xidian
+[44] Y. He, L. Liu,  J. Liu, W. Wu, H. Zhou, and B. Zhuang, “Ptqd:                              University, Shanxi, China, in 2020. He is currently
+     Accurate post-training quantization for diffusion models,” arXiv preprint                           pursuing  the Ph.D. degree with  the  Institute  of
+     arXiv:2305.10657, 2023.                                                                   Automation, Chinese Academy of Sciences, Beijing,
+[45] Y. Yao, F. Tian, J. Chen, H. Lin, G. Dai, Y. Liu, and J. Wang, “Timestep-                           China, and with the School of Artificial Intelligence,
+     aware correction for quantized diffusion models,” in European Confer-                            University of Chinese Academy of Sciences, Bei-
+     ence on Computer Vision.  Springer, 2024, pp. 215–232.                                                jing, China. His current research interests include
+[46] H. Huang, J. Chen, J. Guo, R. Zhan, and Y. Wang, “Tcaq-dm: Timestep-                         computer vision and model compression.
+     channel adaptive quantization  for diffusion models,” arXiv preprint
+     arXiv:2412.16700, 2024.
+[47]  J. Xiao, Z.  Li, L. Yang, and Q. Gu, “Patch-wise mixed-precision
+      quantization of vision transformer,” arXiv preprint arXiv:2305.06559,
+     2023.
+[48] Z. Li and Q. Gu, “I-vit: Integer-only quantization for efficient vision                      Mengjuan Chen received the B.E. degree in Au-
+     transformer inference,” in Proceedings of the IEEE/CVF International                           tomation from the Beijing University of Chemical
+     Conference on Computer Vision, 2023, pp. 17 065–17 075.                                      Technology, Beijing, China, in 2016 and the M.E
+[49] Z. Li, M. Chen, J. Xiao, and Q. Gu, “Psaq-vit v2: Toward accurate and                           degree in control engineering from the Institute of
+     general data-free quantization for vision transformers,” IEEE Transac-                          Automation, Chinese Academy of Sciences, Beijing,
+      tions on Neural Networks and Learning Systems, 2023.                                         China. She received the Ph.D. degree in Engineer-
+[50] Y. Chen, L. Liu, V. Phonevilay, K. Gu, R. Xia, J. Xie, Q. Zhang, and                               ing, Hiroshima University, Japan, in 2024. She is
+     K. Yang, “Image super-resolution reconstruction based on feature map                             currently an assistant professor in Institute of Au-
+      attention mechanism,” Applied Intelligence, vol. 51, pp. 4367–4380,                            tomation, Chinese Academy of Sciences, China. Her
+     2021.                                                                                             research interests include high-speed image process-
+[51] K. Park and D.-H. Kim, “Accelerating image classification using feature                            ing and 3D reconstruction.
+    map similarity in convolutional neural networks,” Applied Sciences,
+      vol. 9, no. 1, p. 108, 2018.
+[52] D. Wu, Z. Guo, A. Li, C. Yu, C. Gao, and N. Sang, “Conditional
+     boundary loss for semantic segmentation,” IEEE Transactions on Image                        Jianquan Li received the B.E. degree from Central
+     Processing, vol. 32, pp. 3717–3731, 2023.                                                   South University, Changsha, China, in 2015, and
+[53] H. Li, X. Wu, F. Lv, D. Liao, T. H. Li, Y. Zhang, B. Han, and M. Tan,                             the Ph.D. degree from the Institute of Automation,
+     “Hard sample matters a lot in zero-shot quantization,” in Proceedings of                          Chinese Academy of Sciences, Beijing, China, in
+      the IEEE/CVF Conference on Computer Vision and Pattern Recognition,                          2020. He is currently an Assistant Professor with
+     2023, pp. 24 417–24 426.                                                                           the Institute of Automation, Chinese Academy of
+[54] A. Botev, H. Ritter, and D. Barber, “Practical gauss-newton optimisation                            Sciences. His primary research interests include in-
+      for deep learning,” in International Conference on Machine Learning.                               dustrial visual inspection and algorithm acceleration.
+    PMLR, 2017, pp. 557–565.
+[55]  F. Yu, A. Seff, Y. Zhang, S. Song, T. Funkhouser, and J. Xiao, “Lsun:
+     Construction of a large-scale image dataset using deep learning with
+    humans in the loop,” arXiv preprint arXiv:1506.03365, 2015.
+[56] M. Heusel, H. Ramsauer, T. Unterthiner, B. Nessler, and S. Hochreiter,
+                                                                                          Qingyi GU (Senior Member, IEEE) received the     “Gans trained by a two time-scale update rule converge to a local
+     nash equilibrium,” Advances in neural information processing systems,                           B.E. degree in Electronic and Information Engineer-
+                                                                                                      ing from Xi’an Jiaotong University, China, in 2005.      vol. 30, 2017.
+                                                                          He received the M.E. degree, and Ph.D. degree in[57]  J. Hessel, A. Holtzman, M. Forbes, R. L. Bras, and Y. Choi, “Clipscore:
+   A reference-free evaluation metric for image captioning,” arXiv preprint                            Engineering, Hiroshima University, Japan, in 2010,
+     arXiv:2104.08718, 2021.                                                                and 2013 respectively. He is currently a professor
+                                                                                                               in  Institute of Automation, Chinese Academy of[58]  T. Salimans, I. Goodfellow, W. Zaremba, V. Cheung, A. Radford, and
+     X. Chen, “Improved techniques for training gans,” Advances in neural                            Sciences, China. His primary research  interest  is
+     information processing systems, vol. 29, 2016.                                                  high-speed image processing, and applications in
+                                                                                                          industry and biomedicine.

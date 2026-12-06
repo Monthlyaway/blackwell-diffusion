@@ -1,0 +1,1226 @@
+          Qua2SeDiMo: Quantifiable Quantization Sensitivity of Diffusion Models
+
+          Keith G. Mills1,2, Mohammad Salameh2, Ruichen Chen1, Negar Hassanpour2, Wei Lu3, Di Niu1
+                               1Department of Electrical and Computer Engineering, University of Alberta
+                                       2Huawei Technologies, Edmonton, Alberta, Canada
+                                           3Huawei Kirin Solution, Shanghai, China
+                                                    {kgmills, ruichen1, dniu}@ualberta.ca
+                                    {mohammad.salameh, negar.hassanpour2}@huawei.com
+                                                       robin.luwei@hisilicon.com
+
+                               Abstract                              Nvidia’s TensorRT framework (NVIDIA 2024). Addition-
+                                                                                            ally, ViDiT-Q adopt Large Language Model (LLM) quanti-
+              Diffusion Models (DM) have democratized AI image gener-2024                                                                     zation techniques (Xiao et al. 2023) to compress newer Dif-
+               ation through an iterative denoising process. Quantization is
+                                                                          fusion Transformers (DiT) (Peebles and Xie 2023) like the
+             a major technique to alleviate the inference cost and reduce
+                                                                      PixArt models (Chen et al. 2024, 2025). In order to preserve               the size of DM denoiser networks. However, as denoisersDec       evolve from variants of convolutional U-Nets toward newer         generation quality, each of these techniques employs a cali-
+             Transformer architectures, it is of growing importance to un-         bration set to perform gradient-based calibration for weight
+              derstand the quantization sensitivity of different weight lay-         quantization. However, till now existing methods still strug-19                 ers, operations and architecture types to performance. In this         gle to quantize weight precision below 4-bits (W4) in diffu-
+             work, we address this challenge with Qua2SeDiMo, a mixed-         sion models without severely degrading the image genera-
+               precision Post-Training Quantization framework that gener-          tion quality.
+               ates explainable insights on the cost-effectiveness of vari-
+                                                              To achieve low-bit quantization, mixed-precision quanti-             ous model weight quantization methods for different denoiser
+                                                                            zation has recently been explored for LLMs, although not              operation types and block structures. We leverage these in-
+               sights to make high-quality mixed-precision quantization de-          for DMs yet, which aims to differentiate the bit precision[cs.CV]       cisions for a myriad of diffusion models ranging from foun-         applied to different weights. Talaria (Hohman et al. 2024) is
+               dational U-Nets to state-of-the-art Transformers. As a result,        a tool developed by Apple to visualize the impact of differ-
+           Qua2SeDiMo can construct 3.4-bit, 3.9-bit, 3.65-bit and 3.7-         ent compression techniques applied to different model layers
+                 bit weight quantization on PixArt-α, PixArt-Σ, Hunyuan-       on hardware metrics and latency, which however cannot as-
+           DiT and SDXL, respectively. We further pair our weight-         sess the same impact on task performance. OWQ (Lee et al.
+              quantization configurations with 6-bit activation quantization        2024) attempts to identify weight column vectors that can
+            and outperform existing approaches in terms of quantitative                                                                         generate outlier activations in LLMs, while PB-LLM (Yuan,
+              metrics and generative image quality.
+                                                                    Shang, and Dong 2024) measures the salience of individual
+                                                                          weights. Such outlier or salience information is then used
+          Project — https://kgmills.github.io/projects/qua2sedimo/                                                                                to apply different quantization configurations and bit preci-
+                                                                           sions across weights in an LLM. Although these techniques
+                        Introduction                             rely on the Hessian of model weights to identify sensitive
+                                                                          weights, the weight saliency is computed by heuristics and is
+          Diffusion Models (DM) (Sauer et al. 2024) have become the                                                                         not directly derived to associate with task performance. An-
+            state of the art in image synthesis. However, at the core of                                                                           other limitation is that as originally designed for LLMs, the
+          every DM is a large denoiser network, e.g., a U-Net or Diffu-                                                                              granularity adopted is on a fine-grained weight (or weight
+          sion Transformer. The denoiser performs multiple rounds ofarXiv:2412.14628v1                                                           column) level, rather than on an operator (layer) level or
+           inference, thus imposing a significant computational burden                                                                      block level. However, such generalizable per-operator or
+         on the generative process.                                                                    per-model insights are valuable for DMs, which involve a
+          One effective method for reducing this burden is quan-                                                                            diverse range of model types, e.g., various types of U-Nets
+            tization (Du, Gong, and Chu 2024) which reduces the bit                                                                and DiTs, as well as a wider range of operation types than
+           precision of weights and activations. TFMQ-DM (Huang                                                                                in LLMs. These insights, if available, will not only help
+            et al. 2024), a state-of-the-art DM Post-Training Quantiza-                                                                                  differentiating quantization method and configuration selec-
+           tion (PTQ) approach, carefully quantizes weight layers as-                                                                                tion per operation, but also help identify specific operation
+           sociated with time-step inputs to ensure accurate image gen-                                                                               types, e.g., time-step embeddings or skip-connections that
+           eration. Q-Diffusion (Li et al. 2023) split the weight layers                                                                   can greatly affect end-to-end performance when improperly
+           associated with long residual connections to compensate for                                                                           quantized.
+         bimodal activation distributions and has been integrated into
+                                                                             In  this paper, we propose Qua2SeDiMo (pronounced
+           Copyright © 2025, Association for the Advancement of Artificial      kwa-see-dee-mo),  short  for  Quantifiable  Quantization
+            Intelligence (www.aaai.org). All rights reserved.                        Sensitivity of Diffusion Models, a framework for discover-
+
+Figure 1: Example 5122 images generated using PixArt-α. We compare images from the full precision model to those generated
+by a quantized denoiser using different PTQ techniques. Specifically, we compare Q-Diffusion, TFMQ-DM and ViDiT-Q at W4
+precision to three configurations built by Qua2SeDiMo - W4, W3.7 and W3.4 - with and without 6-bit activation quantization.
+
+
+ing PTQ sensitivity of components in various types of DMs       quantization configurations that generate high-fidelity im-
+to user-defined end-to-end objectives, including task perfor-       ages. Specifically, we achieve 3.4, 3.9, 3.65, 3.7 and 3.5-bit
+mance and model complexity. Qua2SeDiMo can identify the    PTQ on PixArt-α, PixArt-Σ, Hunyuan-DiT (Li et al. 2024),
+individual weights, operation types and block structures that    SDXL and DiT-XL/2, respectively, without requiring a cal-
+disproportionately impact end-to-end image generation per-       ibration dataset. Finally, we pair our weight-quantization
+formance when improperly quantized as well as higher-level      with activation quantization, outperforming existing tech-
+insights regarding the preference of model and operation      niques like Q-Diffusion, TFMQ-DM (Huang et al. 2024) and
+types for different quantization schemes and configurations.     ViDiT-Q (Zhao et al. 2024) in terms of visual quality, FID
+Furthermore, we combine the algorithm-discovered insights      and CLIP scores.
+to construct mixed precision, sub 4-bit weight quantization
+configurations that facilitate high-quality image synthesis, as                    Related Work
+illustrated by Figure 1 for PTQ performed over a contempo-
+                                                               Diffusion models (Sohl-Dickstein et al. 2015; Jiang et al.
+rary DiT model, PixArt-α. Our contributions are as follows:
+                                                         2024) are a class of generative models that have been
+   First, unlike previous approaches that use Hessian and                                                                 successfully adopted to generate high-fidelity visual con-
+other proxies to identify sensitive weights, we propose a                                                                       tent (Sauer et  al. 2024). DMs utilize a progressive de-
+method to correlate the quantization method and bit preci-                                                               noising process to achieve state-of-the-art image genera-
+sion of every layer (operation) directly to end-to-end net-                                                                          tion. Mainstream approaches for high-resolution image gen-
+work metrics such as model size or task performance. This                                                                   eration leverage the latent space of a Variational Auto-
+is challenging because denoisers in DMs contain hundreds                                                        Encoder (VAE) (Kingma and Welling 2013) by  plac-
+of layers, resulting in exponentially many quantization con-                                                               ing a large denoiser network between the VAE encoder
+figuration combinations in the whole network. Moreover,                                                       and decoder. Foundational text-to-image (T2I) DMs like
+DMs require costly computation to evaluate even with PTQ.                                                     SDv1.5 and SDXL (Podell et al. 2024) adopt a hierarchi-
+However, our method can learn to assign the optimal con-                                                                     cal U-Net-based denoiser architecture that blends Convo-
+figuration to each layer by evaluating less than 500 sampled                                                                      lutional and Transformer block structures. However, more
+quantization configurations. Qua2SeDiMo achieves this by                                                                 recent DMs like DiT and SD3 (Esser et  al. 2024) use
+representing denoiser architectures as graphs, then leverag-                                                                 non-hierarchical patch-based architectures based on Vision
+ing an optimization-based GNN explanation method to at-                                                            Transformers (Frumkin, Gope, and Marculescu 2023). Our
+tribute graph-level performance to individual layers as well                                                          proposed method, Qua2SeDiMo, is architecture agnostic, so
+as larger block structures like self-attention and temporal                                              we consider both architecture styles in this work.
+embedding layers.                                                     The iterative denoising process makes DMs slow. Such
+  Second, our insights reveal which specific model lay-      a limitation is addressed through model optimization tech-
+ers, blocks and quantization methods make sub 4-bit PTQ       niques, such as quantization (Gholami et al. 2022). Quanti-
+difficult. Specifically, we find that while U-Nets have a       zation reduces the bit precision of neural network weights
+preference for uniform, scale-based quantization (Nahshan      and activation from ě16-bit Floating Point (FP) formats
+et al. 2021), DiT models prefer cluster-based (Han, Mao,       to ď8-bit Integer (INT)/FP (Shen et  al. 2024) formats.
+and Dally 2016) methods. Additionally, we show that the      There are two broad approaches: Post-Training Quantization
+ResNet blocks in U-Nets are more sensitive than DiT Trans-     (PTQ) (Lin et al. 2024; Lee et al. 2024) can be applied to pre-
+former blocks to quantization, requiring higher bit precision       trained model weights, while Quantization-Aware Training
+to maintain end-to-end performance and image quality. We     (QAT) (Sui et al. 2025) trains or fine-tunes weights in an
+also find that the final output layer of DiT models are more      end-to-end manner using Straight-Through Estimators (Huh
+sensitive to quantization than their U-Net counterparts.             et al. 2023) to preserve gradient flow. PTQ is generally com-
+  Third, we construct  efficient, mixed-precision weight       putationally inexpensive relative to QAT, though some ap-
+
+proaches (Nagel et al. 2020; Li et al. 2021) rely on a cali-
+bration dataset of unlabeled sample data. PTQ tends to en-
+counter issues below 4-bit precision (Frumkin, Gope, and
+Marculescu 2023; Krishnamoorthi 2018) while QAT can
+quantize Large Language Models (LLM) (Touvron et al.
+2023) weights to a very low precision of 1.58-bits (Ma et al.
+2024). By contrast, this work achieves sub 4-bit mixed pre-
+cision PTQ for DM weights without requiring a calibration
+set, after which activation quantization can be applied with
+minimal performance loss.
+  Several PTQ (He et  al. 2024; Zhao et  al. 2025) and
+QAT (Wang et al. 2024) approaches exist for DMs. The
+                                                             Figure 2: PixArt-α/Σ images at FP16 precision and quan-
+earliest publications, PTQ4DM (Shang et al. 2023) and Q-
+                                                                     tized  to W4A16 by K-Means, UAQ and Q-Diffusion.
+Diffusion (Li et al. 2023) emphasize the importance of care-
+                                      COCO prompt: ‘A jet with smoke pouring from its wings’.
+fully sampling a calibration dataset to quantize denoiser ac-
+tivations properly. TDQ (So et al. 2024) uses an auxiliary
+model to generate activation quantization parameters for dif-           Quant. Method  α-W4  α-W3  Σ-W4  Σ-W3
+ferent denoising steps while QDiffBench (Tang et al. 2025)         K-Means         32.99   80.65    38.13   133.87
+relaxes activation bit precision at the start and end of the de-       UAQ w/Eq. 3     32.74   77.06   143.25   447.11
+noising process. Most approaches study the impact of quan-           Q-Diffusion      40.04   264.51   43.14   366.45
+tization on the denoising process, while a few study the
+quantization sensitivity of denoiser weight types. For ex-      Table 1: FID score for PixArt-α/Σ generating 10k images
+ample, Q-Diffusion and TFMQ-DM proposed novel tech-      using MS-COCO prompts under different weight quantiza-
+niques to quantize the long residual connections and time-       tion (W{3, 4}A16) configurations. Lower FID is better; FID
+step embedding layers, respectively. However, these insights       of the FP model is 34.05 and 36.94 for α and Σ, respectively.
+are specific to U-Net-based denoisers. By contrast, our work
+extends this discussion by studying the quantization sensi-
+tivity of all weight types and positions while introducing
+                                                                  maxp|WF P |q
+a generalizable method applicable to any denoiser architec-           ∆“      Q´1         .                 (1)ture.                                                               2N  ´ 1
+                                                            Then, tensor quantization is performed by rescaling and
+                                                         clamping WF P as follows,
+              Background
+
+We provide a briefing on several integer-based weight quan-                         P        Q´1         Q´1                                    WQ “ clampptWF   s, ´2N  ` 1, 2N  ´ 1q,    (2)
+tization methods, including how they are performed and im-              ∆
+pact on DM generative performance.                        where t¨s is the rounding operation. Note that for simplic-
+  Given a tensor WF P with precision NF P , we quantize it         ity, we assume WF P is symmetric at 0 (Xiao et al. 2023).
+into WQ with precision NQ, thus reducing the tensor size     The computation is similar when factoring in a zero-point z
+by a factor of NQ{NF P. At inference time, we dequantize       for asymmetric quantization (Jacob et al. 2018). UAQ places
+WQ into WDQ with precision NF P . Although WDQ has       the tensor values into 2N evenly-spaced bins of width ∆.
+the same precision as WF P , quantization introduces an er-    UAQ is performed per output channel cout when performing
+ror ϵ “ ∥WF P ´ WDQ∥p, where p ě 2; we refer interested      weight quantization. UAQ has two key advantages over K-
+readers to Nahshan et al. (2021) for further discussion on p.      Means: First, the FP overhead is smaller as we only need to
+  One method to perform quantization is by applying K-      save ∆(and z, if applicable) as FP scalars. Second, UAQ
+Means clustering (Han, Mao, and Dally 2016) to WF P .      dequantization  is simple multiplication WDQ “ ∆WQ
+Specifically, we can cluster across the entire tensor or each      which is very efficient on modern hardware using kernel fu-
+output channel cout of WF P separately. In either case, WQ       sion (Lin et al. 2024), making it the preferred method for
+                                                                                                                                                                                                            Q                deployment on edge devices.is a matrix of indices corresponding to K “ 2N cluster cen-
+                                                          However, note that Eq. 1 is deterministic and may not betroids of precision NF P . However, as WDQ is created by
+                                                                optimal. One way to address this problem is to reduce ∆,substituting the indices with their corresponding centroids,
+dequantization is slower and not as hardware-friendly as
+                                                            maxp|WF P |q ˆ p1 ´ p0.01αqq
+other methods (Jacob et al. 2018). Additionally, this form of          ∆α “               Q´1                      .        (3)                                                                   2N  ´ 1quantization incurs a high FP overhead as centroids are kept
+in NF P -bit precision. We refer readers to the supplementary      where α P r0, 100q is selected to minimize the Lp loss:
+for computation of the FP overhead.                                                            min                                                      ∥WF P ´ ∆αWQ∥p .               (4)                                                                  α  In contrast to the costly K-Means, another popular PTQ
+method  is Uniform Affine Quantization (UAQ) (Krish-        While  it  is  straightforward  to apply  Eqs. 3 and 4
+namoorthi 2018), which involves computing a scale ∆,            to  individual  operators,  advanced PTQ  methods  like
+
+AdaRound (Nagel et al. 2020) and BRECQ (Li et al. 2021)                      Attention: 4-hop Subgraph              Feedforward:
+                                                                                                                       1-hop Subgraph
+use higher-order loss information to refine ∆. These meth-
+ods are the basis of advanced DM PTQ schemes like Q-
+Diffusion. However, they require a calibration set to func-                                         c/t-input          Linear   3-hop V            1FF  2FFtion, which is not required by K-Means or UAQ when quan-              4-hop                         1-hop                      AdaLN
+tizing weights.                                 K    2-hop          Out                                 Add                                                                                                                                                         Add  As Fig. 2 shows, using any of these methods to quan-                                x-input           AdaLN                                         MatMul       Proj                                                                                                           Weight                                                                                                                            Quantizationtize denoiser weights down to NQ “ 4 produces images                                                                                                                        Method:                                        Q         Softmax
+that are similar in detail and/or structure to ones generated                                            K-Means C, A, or UAQ
+by the FP model. To quantify the performance, we generate                                                                Precision:
+                                                                                                                                                             4-bit or 3-bit
+10k images using MS-COCO (Lin et al. 2014) prompts and
+measure the Fr´echet Inception Distance (FID) (Heusel et al.
+2017) using the validation set. As Table 1 shows, all three      Figure 3: Induced DiT subgraphs. Attention weights (red)
+methods achieve comparable or even lower FID relative to       are captured in a 4-hop subgraph rooted at ‘Proj Out’. The
+the FP16 model (not unheard of for DM PTQ (Shang et al.      feedforward module is a 1-hop subgraph rooted at ‘FF 2’.
+2023; Li et al. 2023; He et al. 2024; Huang et al. 2024))      Yellow box: Each weight layer can be quantized using three
+at 4-bit precision. However, further weight quantization to      methods and two bit-precision levels.
+NQ “ 3 yields a sharp rise in FID. We hypothesize that this
+occurs because PTQ methods quantize every weight to the
+same precision. Thus, we strike a balance by generating 4    We encode the quantization method, bit precision, operation
+and 3-bit mixed precision weight PTQ configurations.            type (e.g., attention ‘query’ linear layer) and positional in-
+                                                             formation like Transformer block index as node features.
+              Methodology                         This encoding allows us to extract quantifiable insights on
+                                                                 the sensitivity of denoiser architectures by identifying the
+In this section, we elaborate on our search space and de-
+                                                                operation types, block structures, positions and quantization
+scribe how to cast a DM denoiser as a graph. We then mea-
+                                                       methods that contribute to high end-to-end performance and
+sure the quantization sensitivity of weight layers and block
+                                                      low average bit precision. To achieve this, we introduce the
+structures by a GNN explanation method that correlated
+                                                              following explanation method for Graph Neural Network
+end-to-end performance with operations and blocks.
+                                               (GNN) (Brody, Alon, and Yahav 2022; Fey and Lenssen
+  We form a search space for each denoiser by varying                                                         2019) regressors:
+the bit precision and quantization method applied to each                                                              Let G be a denoiser graph with specific quantization con-
+weight layer. The yellow box in Fig. 3 enumerates the avail-
+                                                                       figuration, annotated with ground-truth label yG, e.g., nega-
+able choices. Specifically, we consider two bit-precisions                                                                         tive FID yG “ ´FIDG. G contains a node set VG, whose
+NQ “ t3, 4u and three quantization methods: K-Means C,                                                                   features describe the quantization settings for each weight
+K-Means A and UAQ. K-Means C quantizes each applies                                                                        layer, and edge set EG. We can then use a GNN to learn to
+output channel cout separately while K-Means A applies                                                                   predict yG given G. A GNN contains m P r0, Ms layers:
+clustering to the entire tensor for smaller FP overhead. UAQ                                                        an initial embedding layer followed by M message passing
+utilizes an optimal α value, predetermined using a simple                                                                       layers, each of which produces an embedding hmv i  for everygrid search of 10 choices α P r0, 10, ..., 80, 90s per layer.                                                       node vi P VG. Node embeddings from a given GNN layer
+  In sum, this provides us with 6 quantization choices per                                                          can be aggregated to form a vector embedding for the graph,
+weight layer and a total search space size of 6#W where                                                                               e.g., by averaging them,
+#W is the number of quantizable weight layers across the
+entire denoiser architecture. We refer to a denoiser archi-                            1
+                                                      hmG “      hmv .                 (5)tecture where all weight layer nodes have been assigned a                                                                                      |VG|
+specific bit precision and quantization method as a quanti-                                  vPVG                                    ÿ
+zation configuration. We can sample various configurations      We can then apply a simple MLP to the graph embed-
+from the search space, apply them to the original FP DM      ding to make a prediction y1G “ MLPphMG q. A simple GNN
+denoiser network, generate images, and then measure end-      can learn by minimizing a loss, e.g., mean-squared error
+to-end statistics like FID and average bit precision. Next, we       yG ´ y1G  2, which we denote as Lorig. This formulation
+describe how to exploit the properties of graph structures to        is a typical black box model and while it can estimate yG, it
+extract meaningful insights about the denoiser search space.      cannot extract quantifiable insights. Instead, this is accom-
+                                                                 plished by incorporating an additional loss term:
+Operation-Level Sensitivity via Graphs
+We represent denoiser architectures as Directed Acyclic                          1  M
+                                       L “ LorigpyG, y1Gq `           LrankpyG, hmG  1q, (6)Graphs (DAG) (Mills et al. 2023) where nodes represent                                     M ` 1
+weight layers, e.g., nn.Linear or nn.Conv2d, and other                          m“0                                   ÿ
+operations like ‘Add’, while the edges model the forward-      where Lrank is a ranking loss that directly interfaces with
+pass information flow. We provide an example illustration in       the graph embeddings hmG from each GNN layer. The ex-
+Figure 3 where red nodes correspond to quantizable weights.       act choice of Lrank is important. A straight-forward idea
+
+is to choose the differentiable spearman ρ loss that Blondel         Denoiser    FID  #W   #Configs    FID Range
+et al. (2020) provide, in order to maximize the Spearman                                                                PixArt-α    99.67   287     372      [92.29, 507.87]
+Rank Correlation Coefficient (SRCC). However, SRCC as-         PixArt-Σ   102.67   287     402      [98.08, 662.62]
+signs equal importance to the predicted rank of every en-        Hunyuan   93.31   487     340      [99.68, 416.45]
+try considered, weighing entries that minimize and maximize       SDXL      112.44   803     447      [101.57, 704.89]
+the ground-truth equally. In contrast, depending on how we         SDv1.5      88.17   294     378      [92.90, 584.56]
+compute yG, our goal is to extract insights from the graphs         DiT-XL/2   85.02   201     356      [64.70, 498.65]
+that explicitly maximize yG. Therefore, one alternative is
+to maximize the Normalized Discounted Cumulative Gain      Table 2: Denoiser search space statistics: number of sampled
+(NDCG), an Information Retrieval metric that prioritizes the       configurations, number of quantizable layers #W and FID
+correct ranking of high-relevance (i.e., high yG) samples, by       range. FID is the performance of the W16A16 model.
+implementing the LambdaRank (Burges 2010) loss.
+  Regardless of the choice of Lrank, the intuition behind
+our approach is to compress hmG into its scalar L1 norm and       bitrary node vi P VG, a single GNN layer will propagate
+associate it with the ground-truth yG. Then, because hmG  is       latent embeddings hv j from all nodes in the immediate 1-
+computed by averaging all node embeddings per Eq. 5, the     hop neighborhood Npviq “ tvj P VG|pvj, viq P EGu into
+GNN is forced to learn which nodes contribute or detract       the embedding of vi, hv i. Applying another GNN layer will
+from yG. As such, we are able to treat the scalar norm of the       further propagate information from all nodes in the 2-hop
+node embedding hmv i  1 as a numerical score where high      neighborhood of vi into hv i.
+ hmv i  1 correspond to higher yG.                      We define the m-hop neighborhood N mpviq Ď VG as
+                                N mpviq “ tvj P VG|xvj, viy ď mu, where xvj, viy is the   Finally, using this setup we can construct highly desirable
+                                                                length of the shortest path between vj and vi. By induction,quantization configurations. Assume we train a predictor us-
+                                                             applying m ą 0 GNN layers will aggregate informationing Eq. 6 where yG “ ´FIDG. We can select the optimal
+                                                       from all nodes in N mpviq into hmv i . As such, we extend thebit precision and quantization method for every weight layer
+                                                      meaning of hmv i from not simply the embedding of node vi,node simply by iterating across all possible combinations
+                                                                but as the embedding of the subgraph containing all nodes in(i.e., 6 per node according to Fig. 3) and selecting the con-
+figuration that produces the highest score  h0v i  1.         N mpviq that is rooted at vi. Likewise, we can now interpret
+                                          hmv i  1 as the quantifiable score of this subgraph.
+Block-level Quantization Sensitivity
+                                                  Experimental Results and Discussion
+While we have shown how Eq. 6 produces sensitivity scores
+for individual weight nodes, it is non-trivial to extend this       In this section we evaluate Qua2SeDiMo on several T2I
+idea to larger denoiser components, e.g., ResNet blocks or     DMs: PixArt-α, PixArt-Σ, Hunyuan and SDXL. Due to
+time-step embedding modules. To do this, we model these      space constraints, additional results on SDv1.5 and DiT-
+structures as subgraphs contained within the overall denoiser     XL/2 can be found in the supplementary. We apply our
+graph. Each subgraph contains a root node corresponding     scheme to find cost-effective quantization configurations
+to a single operation. The root only aggregates information       that minimize both FID and model size while providing
+(e.g., quantization method and precision features) from the     some visual examples. We then compare our found quanti-
+other nodes in its subgraph, allowing us to interpret its score       zation configurations to existing DM PTQ literature. Finally,
+as representative of the entire subgraph block structure.        we share some insights on the quantization sensitivity of de-
+  As a practical example, Figure 3 provides an illustra-       noiser architectures.
+tion where a DiT-XL/2 Transformer block is split into at-
+tention and feedforward subgraphs, rooted at the ‘Proj Out’     Pareto Optimal Mixed-Precision Denoisers
+and ‘FF 2’ weight nodes, respectively. Therefore, we cast     To train Qua2SeDiMo predictors, we sample and evaluate
+ h4P rojOut  1 and  h1F F 2  1 as the sensitivity scores for the      hundreds of randomly selected quantization configurations
+attention and feedforward modules, respectively. Further, we      per denoiser architecture. To evaluate a configuration, we
+can then construct high-quality quantization configuration      generate 1000 images and compute the FID score relative to
+by looping over all quantization method and bit precision      a ground-truth image set. Specifically, for all T2I DMs, we
+choices for each weight layer node in the subgraph and se-      use prompts and images from the COCO 2017 validation
+lecting the option that yields the greatest score.                     set to generate images and compute FID, respectively. For
+  Note that this schema contains several design choices and      DiT-XL/2, we generate one image per ImageNet class and
+details about the block structures we cast as subgraphs and      measure FID against the ImageNet validation set. We gen-
+which weights should be chosen as roots. Generally, we root       erate 10242 images using PixArt-Σ and Hunyuan and set a
+our subgraphs at the last weighted layer of the block struc-       resolution of 5122 for all other DMs. We report additional
+ture, though there are some exceptions and we provide ex-        details, e.g., number of steps, in the supplementary. Table 2
+tensive details in the supplementary.                                      lists statistics for each denoiser search space.
+   Further, it should be noted that we are able to quantify      We focus on maximizing visual quality while minimizing
+the sensitivity of large block structures by exploiting the       the average bit precision Bits of the denoiser. To achieve
+message passing properties of GNNs. Formally, given an ar-        this, we train Qua2SeDiMo to predict y “ ´FID ´  Bits.                    Ę                                      λĘ
+
+            PixArt-α; y = −FID −150̅Bits    PixArt-Σ; y = −FID −150̅Bits   Hunyuan; y = −FID −150̅Bits    SDXL; y = −FID −200̅Bits
+
+
+    300
+
+   FID
+    200
+
+
+    100
+         3.0        3.5           4.0̅   3.0        3.5           4.0̅    3.0        3.5           4.0̅   3.0        3.5          4.0̅
+                        Bits                            Bits                            Bits                            Bits
+
+          SRCC Op-level      SRCC Block-level     NDCG Op-level     NDCG Block-level        Hybrid Op-level        Hybrid Block-level
+
+
+Figure 4: Results on PixArt-α, PixArt-Σ, Hunyuan and SDXL under constrained optimization to minimize FID and Bits.
+Dashed horizonal line denotes the FID of the W16A16 model. Dotted grey line denotes the Pareto frontier constructed from ourcorpus of randomly sampled configurations (yellow dots). For each predictor ensemble, we generate two quantization configu-Ę
+rations: ‘Op-level’ for individual weight layers and ‘Block-level’ for subgraph structures. Purple circles denote configurations
+we later investigate to generate images and draw insights from. Best viewed in color.
+
+
+Specifically, λ re-scales Bits to determine how we weigh        bit configurations that outperform the W16A16 model FID
+model size against performance (FID). As such, λ  is a     on PixArt-α and SDXL as well as a 3.65-bit Hunyuan con-denoiser-dependent coefficient.Ę   Further, we consider three       figuration. Finally, PixArt-Σ proves to be the hardest de-
+ranking losses Lrank: the differentiable spearman ρ from       noiser to optimize as FID of random configurations rises
+Blondel et al. (2020) that maximizes SRCC, LambdaRank      sharply when quantizing below 4-bits, yet Qua2SeDiMo is
+which maximizes NDCG and a ‘Hybrid’ loss that sums both         still able to construct several low-FID, 3.9-bit quantization
+of them to maximize SRCC and NDCG.                          configurations. Next, we compare our mixed-precision con-
+  To leverage our limited training data per Table 2, we fol-       figurations to several prior 4-bit methods.
+low Mills et al. (2024) and train a predictor ensemble to
+generate subgraph scores using different data splits. Specifi-     Comparison with Related Literature
+cally, we split the corpus of quantization configurations into    We quantitatively and qualitatively compare Qua2SeDiMo
+K “ 5 folds, each containing an 80%/20% training/valida-       to several existing DM PTQ methods: Q-Diffusion, TFMQ-
+tion data split with disjoint validation partitions. We mea-   DM and ViDiT-Q. Specifically, we quantize weights down
+sure validation set performance for each predictor in the en-       to 4-bits (W4) or lower, while considering three activation
+semble and use it as a weight to re-scale predictor scores.       precision levels: A16, A8 and A6. Q-Diffusion and TFMQ-
+Detailed predictor hyperparameters and other details can be   DM compute activation scales using a calibration set, while
+found in the supplementary.                               ViDiT-Q and Qua2SeDiMo employ the online, patch-based
+   Finally, we construct two quantization configurations:      technique from Microsoft’s ZeroQuant (Yao et al. 2022).
+Operation and Block-level. Operation-level optimization        For   each   method,  we   sample   10k   unique
+enumerates each weight layer nodes v and selects the quan-     pcaption, imageq  pairs from  the COCO 2014  vali-
+tization method and bit precision that produces the highest       dation set and generate one image per caption and compute
+score  h0v i  1. Block-level optimization enumerates settings     FID using the selected validation  set images. We also
+for all nodes in block subgraphs to maximize the score of      compute the CLIP score (Hessel et  al. 2021) using the
+the subgraph root node.                                     ViT-B/32 backbone and COCO validation captions.
+  Figure 4 reports our findings on PixArt-α, PixArt-Σ, Hun-        Table 3 reports our findings on PixArt-α. We note that
+yuan and SDXL for y “           Bits. Additional results     how that at every activation bit precision level, the W4 con-
+for for y “ ´FID can be found in the supplementary. We       figuration built by Qua2SeDiMo achieves the best FID andobserve that quantization´FID´λĘconfigurations generated using the     CLIP metrics while the W3.7 and W3.4 variants are not far
+subgraph ‘Block-level’ approach with the NDCG and Hy-      behind, especially in terms of CLIP score. The most compet-
+brid losses are consistently superior to those found using        itive method is ViDiT-Q, followed by TFMQ-DM. In con-
+the baseline SRCC loss and the Pareto frontier of randomly        trast, we deliberately re-ran Q-Diffusion using the online
+sampled training configurations. Generally, ‘Op-level’ opti-      ZeroQuant activation quantization (Q-Diffusion OAQ) as its
+mization fails outright or fixates on the low-FID, high Bits       original mechanism catastrophically fails in the W4A8 and
+region in the bottom right corner, but in either case, fails to    W4A6 settings for DiTs.produce configurations that optimize y “ ´FID ´  Bits.Ę         Next, Table 4 provides an analogous comparison for
+  In  terms  of  specific  quantization  configurations, on      PixArt-Σ. This denoiser is harder to quantize than its pre-PixArt-α, we are able to find a remarkable quantizationλĘcon-       decessor, yet despite this we are still able to find a W3.9-bit
+figuration that achieves 3.4-bit precision with comparable       precision quantization configuration that outperforms com-
+FID to the W16A16 model. Impressively, we also find 3.7-       petiting methods across all activation precision levels. Cu-
+
+                Figure 5: PixArt-Σ example images and comparison with related work. Resolution: 10242.
+
+
+
+     Method            Precision  FID Ó  CLIP Ò                Method            Precision  FID Ó  CLIP Ò
+
+       Full Precision     W16A16    34.05    0.3102                       Full Precision     W16A16    36.94    0.3154
+
+       Q-Diffusion      W4A16    41.93    0.2992                     Q-Diffusion      W4A16    38.27    0.3115
+    TFMQ-DM      W4A16    38.67    0.2905              TFMQ-DM      W4A16    39.15    0.3096
+      ViDiT-Q        W4A16    33.98    0.2924                  ViDiT-Q        W4A16    31.21    0.3132
+     Qua2SeDiMo     W4A16    29.02    0.3056                 Qua2SeDiMo     W3.9A16   30.34    0.3154
+     Qua2SeDiMo     W3.7A16   33.06    0.2931                                                                          Q-Diffusion      W4A8    533.49   0.2219
+     Qua2SeDiMo     W3.4A16   35.51    0.2919                                                                          Q-Diffusion OAQ   W4A8     36.89    0.3127
+       Q-Diffusion      W4A8    373.62   0.2126              TFMQ-DM      W4A8     62.98    0.2987
+       Q-Diffusion OAQ   W4A8     52.20    0.2924                  ViDiT-Q        W4A8     37.17    0.3072
+    TFMQ-DM      W4A8     64.73    0.2594                 Qua2SeDiMo      W3.9A8    35.61    0.3136
+      ViDiT-Q        W4A8     39.11    0.2925                                                                          Q-Diffusion      W4A6    533.49   0.2117
+     Qua2SeDiMo     W4A8     38.39    0.3015                                                                          Q-Diffusion OAQ   W4A6     74.83    0.2981
+     Qua2SeDiMo      W3.7A8    51.48    0.2928                                                TFMQ-DM      W4A6    154.13   0.2600
+     Qua2SeDiMo      W3.4A8    53.61    0.2921                  ViDiT-Q        W4A6     87.47    0.2837
+       Q-Diffusion      W4A6    382.59   0.2121                 Qua2SeDiMo      W3.9A6    74.29    0.2999
+       Q-Diffusion OAQ   W4A8     70.96    0.2865
+    TFMQ-DM      W4A6     90.90    0.2545             Table 4: Quantization comparison on PixArt-Σ generating
+      ViDiT-Q        W4A6     56.54    0.2852           10k 10242 images using COCO 2014 prompts. Same exper-
+     Qua2SeDiMo     W4A6     54.59    0.2950                                                              imental setup as Table 3.
+     Qua2SeDiMo      W3.7A6    58.05    0.2906
+     Qua2SeDiMo      W3.4A6    59.75    0.2898
+
+                                                   Qua2SeDiMo, as even the sub 4-bit configurations can gen-Table 3: Quantization comparison on PixArt-α generating
+                                                                     erate acceptable images with low-bit activation quantization.10k 5122 images using COCO 2014 prompts. Q-Diffusion
+OAQ pairs the original method with online activation quan-          Finally, Table 5 provides the results of a human pref-
+tization. Best/second best results in bold/italics.                  erence study qualitatively comparing images produced by
+                                                    Qua2 SeDiMo with other methods. These studies consisted
+                                                                of 20 human participants and 118 images. Each participant
+                                                    was given a prompt and the corresponding generated images
+riously, more traditional PTQ approaches for U-Nets like       for four W4A8 models quantized by different methods and
+Q-Diffusion are more competitive at this level for weight      asked to choose which image was best in terms of visual
+quantization, but must still discard calibration-based activa-       quality and prompt adherence. Users were given a ‘Cannot
+tion quantization in favour of the online approach.               Decide’ option but asked to invoke it sparingly (13 times for
+  In terms of qualitative comparison, recall Fig. 1 which    α & 15 for Σ). The results of this survey show a significant
+shows generated images on PixArt-α, while Figure 5 pro-      preference for the images produced by Qua2SeDiMo com-
+vides images for PixArt-Σ. We note the robustness of      pared to other approaches for both PixArt models.
+
+                              Figure 6: Hunyuan-DiT example images. Resolution: 10242.
+
+
+
+    Model    Method        Precision   #Votes (%) Ò              Method            Precision   FID Ó  CLIP Ò
+
+                Q-Diffusion    W4A8    34 (28.81%)                    Full Precision     W16A16    41.92    0.3089
+           TFMQ-DM    W4A8    10 (8.47%)
+                                                                         Q-Diffusion       W4A16     42.09    0.3095
+     PixArt-α   ViDiT-Q      W4A8    10 (8.47%)                                                TFMQ-DM       W4A16     42.50    0.3066
+             Qua2SeDiMo   W4A8    51 (43.22%)                                                           Qua2SeDiMo      W4A16     40.25    0.3162
+                Q-Diffusion    W4A8    28 (23.73%)               Qua2SeDiMo     W3.65A16   41.97    0.3158
+           TFMQ-DM    W4A8     3 (2.54%)
+                                                                         Q-Diffusion OAQ   W4A8     71.99    0.2974
+     PixArt-Σ  ViDiT-Q      W4A8    28 (23.73%)
+                                                TFMQ-DM       W4A8     72.15    0.2929
+             Qua2SeDiMo   W3.9A8   44 (37.29%)                                                           Qua2SeDiMo      W4A8     51.91   0.3158
+                                                           Qua2SeDiMo      W3.65A8    71.32    0.3078
+Table 5: User preference study between Qua2SeDiMo and                                                                         Q-Diffusion OAQ   W4A6     171.40   0.2395
+baseline methods on PixArt-α/Σ. N “ 118. Best/second         TFMQ-DM       W4A6     175.32   0.2375
+best results in bold/italics.                                      Qua2SeDiMo      W4A6     155.19   0.2438
+                                                           Qua2SeDiMo      W3.65A6   167.67   0.2322
+
+Results on Hunyuan-DiT                                  Table 6: Quantization comparison on Hunyuan-DiT gener-
+Table 6 compares Qua2SeDiMo to other methods on Hun-       ating 10k 10242 images using COCO 2014 prompts. Same
+yuan. We observe better performance in terms of lower FID      experimental setup as Table 4. Best result in bold.
+and higher CLIP at W4 and W3.65-bit precision. However,
+compared to PixArt DiTs, Hunyuan is more difficult to ade-
+quately quantize to A6-bit precision, as all methods experi-
+
+             PixArt-α 3.4-bit Block-level Scores                  PixArt-Σ 3.9-bit Block-level Scores                    SDXL 3.7-bit Block-level
+                                                                                                                                      20
+                                                                       5
+        2
+                                                                                                                                      10                  Distribution                                                                                                                                                                                                                                                                                             Distribution                                                                       0                                                                                                                                                                                                                                                         Distribution        0
+       Score                                                                                                                       Score                                                                                                                                                                                                                                      Score  0
+      t-Embedc-EmbedPatchifySelf-AttnCross-AttnFeedforwardOutProj.                                                 t-Embedc-EmbedPatchifySelf-AttnCross-AttnFeedforwardOutProj.                                                                                              t-EmbedConvInResBlk SA  CA  FF ConvOut
+                     Block Category                                   Block Category                                       Block Category
+
+                Figure 7: Block-level box-plots for sub 4-bit PixArt-α, PixArt-Σ and SDXL configurations.
+
+
+ence a substantial performance degradation at this level.                          PixArt-α 3.4-bit Quantization Setting Distributions
+  This degradation is visualized in Figure 6, which pro-
+vides images generated by Hunyuan when quantized by
+Qua2SeDiMo. Specifically, we examine images at W{4,
+3.65}A{16, 8, 6}-bit precision levels. This comparison vi-
+sually       contrasts the                     effect of                         weight and                                         activation                                                                                              FF1FF2 Out                                                 quantiza-           t-Embedc-EmbedPatchifyAdaLNSA-QSA-KSA-VSA-OutCA-QCA-KCA-VCA-Outtion. Specifically,                weight                         quantization                                       controls                                                higher-level
+aspects of an image, e.g., the child’s hair and clothing, art-                    PixArt-Σ 3.9-bit Quantization Setting Distributions
+style of the boy and girl, shape of the octopus’ head and
+Luffy’s facial expression. In contrast, there is an inverse rela-
+tionship between the activation bit precision and the amount
+of undesirable noise present.
+
+Extracted Insights                                                          t-Embedc-EmbedPatchifyAdaLNSA-QSA-KSA-VSA-OutCA-QCA-KCA-VCA-OutFF1FF2 Out
+We examine some of the quantization sensitivity insights                                                                                Hunyuan 3.65-bit Quantization Setting Distributions
+Qua2SeDiMo provides. Figure 7 plots the sensitivity score
+distributions for different subgraph block types, e.g., Self-
+Attention (SA) or Cross-Attention (CA). We interpret these
+scores as follows: If the score distribution for a block type
+has a large range with high outliers, it means there are quan-
+tization block settings which are crucial to maintaining ef-           t-Embedc-EmbedPatchifyAdaLNSA-QSA-KSA-VSA-OutCA-QCA-KCA-VCA-OutFF1FF2NormOut
+ficient performance. If the distribution mean and range are
+low, the block is not very important.
+  Corroborating Huang et al. (2024), we find that the time
+embedding module (t-Embed) is an important block as the
+score distribution for each denoiser has a large mean, wide
+range, and a number of high-scoring outliers. In the SDXL
+U-Net, the time parameter interfaces with each convolu-
+tional ResNet Block (ResBlk), which carries the highest
+score distribution for that denoiser. In contrast, the condition
+embedding (c-Embed) in PixArt-α/Σ is quite low, indicat-                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     --
+ing that adequate quantization of prompt embedding layers
+is less crucial. Also, note the moderate variance in the in-      Figure 8: Stacked quantization method bar plots for several
+put ‘Patchify’ and ‘Out Proj.’ layers of PixArt DMs, indicat-      sub 4-bit quantization configurations. Best viewed in color.
+ing great importance, especially in contrast to the analogous
+‘Conv In’ and ‘Conv Out’ in SDXL.
+   Finally, Figure 8 shows stacked bar plots illustrating the                     Conclusion
+distribution of quantization methods and bit precisions se-    We propose Qua2SeDiMo, a mixed-precision DM weight
+lected to form the optimal sub 4-bit configurations. That is,    PTQ framework. We cast denoisers as large search spaces
+PixArt-α contains 4 t-Embed linear layers, all kept at 4-bit       characterized by choice of bit precision and quantization
+precision: 3 using UAQ, and one using K-Means C. The     method per weight layer. It extracts quantifiable insights
+model also contains 28 self-attention key (SA-K; one for      about how these choices correlate to end-to-end metrics such
+each transformer block) layers quantized primarily using K-       as FID and average bit precision. We use these insights to
+Means C/A at 3 and 4-bit precisions. It also has a single out-       construct high-quality sub 4-bit weight quantization config-
+put (Out) layer quantized to 3-bits using UAQ. In general,       urations for several popular T2I denoisers such as PixArt-
+these findings show that DiT blocks have a slight preference      α/Σ, Hunyuan and SDXL. We pair this method with low-bit
+for K-Means-based quantization, whereas by contrast, the       activation quantization to outperform existing methods and
+SDXL U-Net strongly prefers UAQ quantization.                generate convincing visual content.
+
+           Acknowledgements                       Quantization and Huffman Coding. In Bengio, Y.; and Le-
+                                                        Cun, Y., eds., 4th International Conference on LearningThis work is partially funded by an Alberta Innovates Grad-
+                                                                Representations, ICLR 2016, San Juan, Puerto Rico, Mayuate Student Scholarship (AIGSS). Alberta Innovates is an
+                                                                   2-4, 2016, Conference Track Proceedings.organization that expands the horizon of possibilites to solve
+today’s challenges anc reate a healthier and more prosperous      He, Y.; Liu, L.; Liu, J.; Wu, W.; Zhou, H.; and Zhuang, B.
+future for Alberta and the world.                              2024.  Ptqd: Accurate post-training quantization for diffu-
+                                                                sion models.  Advances in Neural Information Processing
+                References                            Systems, 36.
+                                                                Hessel, J.; Holtzman, A.; Forbes, M.; Bras, R. L.; and Choi,Blondel, M.; Teboul, O.; Berthet, Q.; and Djolonga, J. 2020.
+                                                               Y. 2021. Clipscore: A reference-free evaluation metric forFast differentiable sorting and ranking.  In International
+                                                       image captioning. arXiv preprint arXiv:2104.08718.Conference on Machine Learning, 950–959. PMLR.
+                                                              Heusel, M.; Ramsauer, H.; Unterthiner, T.; Nessler, B.; andBrody, S.; Alon, U.; and Yahav, E. 2022. How Attentive are
+                                                                 Hochreiter, S. 2017. Gans trained by a two time-scale up-Graph Attention Networks? In International Conference on
+                                                                date rule converge to a local nash equilibrium. Advances inLearning Representations.
+                                                              neural information processing systems, 30.
+Burges, C. J. 2010. From ranknet to lambdarank to lamb-
+                                                   Hohman,  F.; Wang, C.; Lee,  J.; G¨ortler,  J.; Moritz, D.;damart: An overview. Learning, 11(23-581): 81.
+                                                       Bigham, J. P.; Ren, Z.; Foret, C.; Shan, Q.; and Zhang, X.
+Chen, J.; Ge, C.; Xie, E.; Wu, Y.; Yao, L.; Ren, X.; Wang,                                                           2024.  Talaria: Interactively optimizing machine learning
+Z.; Luo, P.; Lu, H.; and Li, Z. 2025.  PixArt-Σ: Weak-to-                                                       models for efficient inference.  In Proceedings of the CHI
+Strong Training of Diffusion Transformer for 4K Text-to-                                                          Conference on Human Factors in Computing Systems, 1–19.
+Image Generation. In Computer Vision – ECCV 2024, 74–
+                                                       Huang, Y.; Gong, R.; Liu, J.; Chen, T.; and Liu, X. 2024.
+91. Springer Nature Switzerland. ISBN 978-3-031-73411-3.
+                                                    Tfmq-dm: Temporal feature maintenance quantization for
+Chen, J.; Yu, J.; Ge, C.; Yao, L.; Xie, E.; Wang, Z.; Kwok,       diffusion models.  In Proceedings of the IEEE/CVF Con-
+J. T.; Luo, P.; Lu, H.; and Li, Z. 2024.  PixArt-α: Fast       ference on Computer Vision and Pattern Recognition, 7362–
+Training of Diffusion Transformer for Photorealistic Text-      7371.
+to-Image Synthesis.  In The Twelfth International Confer-
+                                                      Huh, M.; Cheung, B.; Agrawal,  P.; and Isola,  P. 2023.
+ence on Learning Representations, ICLR 2024, Vienna, Aus-
+                                                                Straightening out the straight-through estimator: Overcom-
+tria, May 7-11, 2024. OpenReview.net.
+                                                               ing optimization challenges in vector quantized networks.
+Deng, J.; Dong, W.; Socher, R.; Li, L.-J.; Li, K.; and Fei-       In International Conference on Machine Learning, 14096–
+Fei, L. 2009.  Imagenet: A large-scale hierarchical image      14113. PMLR.
+database. In 2009 IEEE conference on computer vision and
+                                                               Jacob, B.; Kligys, S.; Chen, B.; Zhu, M.; Tang, M.; Howard,
+pattern recognition, 248–255. Ieee.
+                                                                A.; Adam, H.; and Kalenichenko, D. 2018. Quantization and
+Du, D.; Gong, G.; and Chu, X. 2024.  Model Quantiza-       training of neural networks for efficient integer-arithmetic-
+tion and Hardware Acceleration for Vision Transformers: A      only inference. In Proceedings of the IEEE conference on
+Comprehensive Survey. arXiv preprint arXiv:2405.00314.       computer vision and pattern recognition, 2704–2713.
+Esser, P.; Kulal, S.; Blattmann, A.; Entezari, R.; M¨uller, J.;       Jiang, L.; Hassanpour, N.; Salameh, M.; Singamsetti, M. S.;
+Saini, H.; Levi, Y.; Lorenz, D.; Sauer, A.; Boesel, F.; et al.      Sun, F.; Lu, W.; and Niu, D. 2024.  FRAP: Faithful and
+2024. Scaling rectified flow transformers for high-resolution       Realistic Text-to-Image Generation with Adaptive Prompt
+image synthesis. In Forty-first International Conference on      Weighting. arXiv preprint arXiv:2408.11706.
+Machine Learning.                                                      Kingma, D. P.; and Welling, M. 2013. Auto-encoding varia-
+Fey, M.; and Lenssen, J. E. 2019. Fast Graph Representation       tional bayes. arXiv preprint arXiv:1312.6114.
+Learning with PyTorch Geometric.  In ICLR Workshop on                                                             Krishnamoorthi, R. 2018.  Quantizing deep convolutional
+Representation Learning on Graphs and Manifolds.                                                          networks for  efficient inference: A whitepaper.   arXiv
+Frumkin, N.; Gope, D.; and Marculescu, D. 2023. Jumping       preprint arXiv:1806.08342.
+through local minima: Quantization in the loss landscape of                                                             Lee, C.; Jin,  J.; Kim, T.; Kim, H.; and Park, E. 2024.
+vision transformers. In Proceedings of the IEEE/CVF Inter-                                         OWQ: Outlier-Aware Weight Quantization  for  Efficient
+national Conference on Computer Vision, 16978–16988.                                                           Fine-Tuning and Inference of Large Language Models. In
+Gholami, A.; Kim, S.; Dong, Z.; Yao, Z.; Mahoney, M. W.;      Proceedings of the AAAI Conference on Artificial Intelli-
+and Keutzer, K. 2022. A survey of quantization methods for      gence, volume 38, 13355–13364.
+efficient neural network inference. In Low-Power Computer                                                                      Li, X.; Liu, Y.; Lian, L.; Yang, H.; Dong, Z.; Kang, D.;
+Vision, 291–326. Chapman and Hall/CRC.                                                         Zhang, S.; and Keutzer, K. 2023.  Q-diffusion: Quantizing
+Gromov, A.; Tirumala, K.; Shapourian, H.; Glorioso, P.; and       diffusion models. In Proceedings of the IEEE/CVF Interna-
+Roberts, D. A. 2024. The unreasonable ineffectiveness of       tional Conference on Computer Vision, 17535–17545.
+the deeper layers. arXiv preprint arXiv:2403.17887.                                                                      Li, Y.; Gong, R.; Tan, X.; Yang, Y.; Hu, P.; Zhang, Q.; Yu,
+Han, S.; Mao, H.; and Dally, W. J. 2016. Deep Compression:        F.; Wang, W.; and Gu, S. 2021. BRECQ: Pushing the Limit
+Compressing Deep Neural Network with Pruning, Trained       of Post-Training Quantization by Block Reconstruction. In
+
+9th International Conference on Learning Representations,       accelerates-stable-diffusion-nearly-2x-faster-with-8-bit-
+ICLR 2021, Virtual Event, Austria, May 3-7, 2021. OpenRe-       post-training-quantization/. Accessed: 2024-08-15.
+view.net.                                                        Peebles, W.; and Xie, S. 2023.  Scalable diffusion models
+Li, Z.; Zhang, J.; Lin, Q.; Xiong, J.; Long, Y.; Deng, X.;      with transformers. In Proceedings of the IEEE/CVF Inter-
+Zhang, Y.; Liu, X.; Huang, M.; Xiao, Z.; Chen, D.; He, J.;       national Conference on Computer Vision, 4195–4205.
+Li, J.; Li, W.; Zhang, C.; Quan, R.; Lu, J.; Huang, J.; Yuan,       Perez,  E.; Strub,  F.; De Vries, H.; Dumoulin,  V.; and
+X.; Zheng, X.; Li, Y.; Zhang, J.; Zhang, C.; Chen, M.; Liu, J.;       Courville, A. 2018. Film: Visual reasoning with a general
+Fang, Z.; Wang, W.; Xue, J.; Tao, Y.; Zhu, J.; Liu, K.; Lin, S.;      conditioning layer. In Proceedings of the AAAI conference
+Sun, Y.; Li, Y.; Wang, D.; Chen, M.; Hu, Z.; Xiao, X.; Chen,     on artificial intelligence, volume 32.
+Y.; Liu, Y.; Liu, W.; Wang, D.; Yang, Y.; Jiang, J.; and Lu,                                                                  Podell, D.; English, Z.; Lacey, K.; Blattmann, A.; Dockhorn,
+Q. 2024. Hunyuan-DiT: A Powerful Multi-Resolution Dif-                                                                           T.; M¨uller, J.; Penna, J.; and Rombach, R. 2024. SDXL: Im-
+fusion Transformer with Fine-Grained Chinese Understand-                                                            proving Latent Diffusion Models for High-Resolution Im-
+ing. arXiv:2405.08748.                                                          age Synthesis. In The Twelfth International Conference on
+Lin, J.; Tang, J.; Tang, H.; Yang, S.; Chen, W.-M.; Wang, W.-      Learning Representations, ICLR 2024, Vienna, Austria, May
+C.; Xiao, G.; Dang, X.; Gan, C.; and Han, S. 2024. AWQ:       7-11, 2024. OpenReview.net.
+Activation-aware Weight Quantization for On-Device LLM                                                                Sauer, A.; Boesel, F.; Dockhorn, T.; Blattmann, A.; Esser, P.;
+Compression and Acceleration.  Proceedings of Machine                                                       and Rombach, R. 2024. Fast high-resolution image synthesis
+Learning and Systems, 6: 87–100.                                                            with latent adversarial diffusion distillation. In SIGGRAPH
+Lin, T.-Y.; Maire, M.; Belongie, S.; Bourdev, L.; Girshick,      Asia 2024 Conference Papers, 1–11.
+R.; Hays, J.; Perona, P.; Ramanan, D.; Zitnick, C. L.; and      Shang, Y.; Yuan, Z.; Xie, B.; Wu, B.; and Yan, Y. 2023. Post-
+Doll´ar, P. 2014. Microsoft COCO: Common Objects in Con-       training quantization on diffusion models. In Proceedings of
+text.  In Computer Vision – ECCV 2014, 740–755. Cham:       the IEEE/CVF Conference on Computer Vision and Pattern
+Springer International Publishing.                               Recognition, 1972–1981.
+Loshchilov, I.; and Hutter, F. 2017. SGDR: Stochastic Gra-      Shen, H.; Mellempudi, N.; He, X.; Gao, Q.; Wang, C.; and
+dient Descent with Warm Restarts. In 5th International Con-     Wang, M. 2024. Efficient post-training quantization with fp8
+ference on Learning Representations, ICLR 2017, Toulon,       formats. Proceedings of Machine Learning and Systems, 6:
+France, April 24-26, 2017, Conference Track Proceedings.       483–498.
+Loshchilov, I.; and Hutter, F. 2019. Decoupled Weight De-      So, J.; Lee, J.; Ahn, D.; Kim, H.; and Park, E. 2024. Tempo-
+cay Regularization.   In 7th International Conference on        ral dynamic quantization for diffusion models. Advances in
+Learning Representations, ICLR 2019, New Orleans, LA,      Neural Information Processing Systems, 36.
+USA, May 6-9, 2019. OpenReview.net.                                                                Sohl-Dickstein,  J.; Weiss, E.; Maheswaranathan, N.; and
+Ma, S.; Wang, H.; Ma, L.; Wang, L.; Wang, W.; Huang, S.;      Ganguli,  S. 2015.   Deep unsupervised learning using
+Dong, L.; Wang, R.; Xue, J.; and Wei, F. 2024. The Era of      nonequilibrium thermodynamics.  In International confer-
+1-bit LLMs: All Large Language Models are in 1.58 Bits.      ence on machine learning, 2256–2265. PMLR.
+arXiv preprint arXiv:2402.17764.                                                                   Sui, Y.; Li, Y.; Kag, A.; Idelbayev, Y.; Cao, J.; Hu, J.; Sagar,
+Mills, K. G.; Han, F. X.; Salameh, M.; Lu, S.; Zhou, C.; He,       D.; Yuan, B.; Tulyakov, S.; and Ren, J. 2025.  BitsFusion:
+J.; Sun, F.; and Niu, D. 2024. Building Optimal Neural Ar-      1.99 bits Weight Quantization of Diffusion Model. Advances
+chitectures using Interpretable Knowledge. In Proceedings       in Neural Information Processing Systems, 37.
+of the IEEE/CVF Conference on Computer Vision and Pat-      Tang, S.; Wang, X.; Chen, H.; Guan, C.; Wu, Z.; Tang, Y.;
+tern Recognition (CVPR), 5726–5735.                       and Zhu, W. 2025. Post-training quantization with progres-
+Mills, K. G.; Han, F. X.; Zhang, J.; Chudak, F.; Safari Mam-       sive calibration and activation relaxing for text-to-image dif-
+aghani, A.; Salameh, M.; Lu, W.; Jui, S.; and Niu, D. 2023.       fusion models.  In European Conference on Computer Vi-
+GENNAPE: Towards Generalized Neural Architecture Per-       sion, 404–420. Springer.
+formance Estimators. Proceedings of the AAAI Conference      Touvron, H.; Martin, L.; Stone, K.; Albert, P.; Almahairi, A.;
+on Artificial Intelligence, 37(8): 9190–9199.                     Babaei, Y.; Bashlykov, N.; Batra, S.; Bhargava, P.; Bhosale,
+Nagel, M.; Amjad, R. A.; Van Baalen, M.; Louizos, C.; and       S.; et al. 2023. Llama 2: Open foundation and fine-tuned
+Blankevoort, T. 2020. Up or down? adaptive rounding for       chat models. arXiv preprint arXiv:2307.09288.
+post-training quantization. In International Conference on     von Platen, P.; Patil, S.; Lozhkov, A.; Cuenca, P.; Lambert,
+Machine Learning, 7197–7206. PMLR.                          N.; Rasul, K.; Davaadorj, M.; Nair, D.; Paul, S.; Berman, W.;
+Nahshan, Y.; Chmiel, B.; Baskin, C.; Zheltonozhskii, E.;      Xu, Y.; Liu, S.; and Wolf, T. 2022. Diffusers: State-of-the-art
+Banner, R.; Bronstein, A. M.; and Mendelson, A. 2021.       diffusion models. https://github.com/huggingface/diffusers.
+Loss aware post-training quantization. Machine Learning,     Wang, H.; Shang, Y.; Yuan, Z.; Wu, J.; and Yan, Y. 2024.
+110(11): 3245–3262.                                  QuEST: Low-bit Diffusion Model Quantization via Efficient
+NVIDIA. 2024.   NVIDIA TensorRT Accelerates  Sta-       Selective Finetuning. arXiv preprint arXiv:2402.03666.
+ble Diffusion Nearly 2x Faster with 8-bit Post-Training      Xiao, G.; Lin, J.; Seznec, M.; Wu, H.; Demouth, J.; and Han,
+Quantization.    https://developer.nvidia.com/blog/tensorrt-       S. 2023. Smoothquant: Accurate and efficient post-training
+
+quantization for large language models.  In International
+Conference on Machine Learning, 38087–38099. PMLR.
+Yao, Z.; Yazdani Aminabadi, R.; Zhang, M.; Wu, X.; Li,
+C.; and He, Y. 2022. ZeroQuant: Efficient and Affordable
+Post-Training Quantization for Large-Scale Transformers.
+In Koyejo, S.; Mohamed, S.; Agarwal, A.; Belgrave, D.;
+Cho, K.; and Oh, A., eds., Advances in Neural Information
+Processing Systems, volume 35, 27168–27183. Curran As-
+sociates, Inc.
+Yuan, Z.; Shang, Y.; and Dong, Z. 2024. PB-LLM: Partially
+Binarized Large Language Models. In The Twelfth Interna-
+tional Conference on Learning Representations, ICLR 2024,
+Vienna, Austria, May 7-11, 2024. OpenReview.net.
+Zhao, T.; Fang, T.; Liu, E.; Rui, W.; Soedarmadji, W.; Li,
+S.; Lin, Z.; Dai, G.; Yan, S.; Yang, H.; et al. 2024. ViDiT-
+Q: Efficient and Accurate Quantization of Diffusion Trans-
+formers for Image and Video Generation.  arXiv preprint
+arXiv:2406.02540.
+Zhao, T.; Ning, X.; Fang, T.; Liu, E.; Huang, G.; Lin,
+Z.; Yan,  S.;  Dai,  G.; and Wang,  Y. 2025.   Mixdq:
+Memory-efficient few-step text-to-image diffusion models
+with metric-decoupled mixed precision quantization. In Eu-
+ropean Conference on Computer Vision, 285–302. Springer.
+
+         Supplementary Appendix                    quantization is done once per output channel cout, so the
+First, we provide details of the denoiser subgraphs used for     number of bits bUAQ is given by
+each DM. Then we provide a slew of additional experimen-
+tal results on SDXL, SDv1.5 and DiT-XL/2, including sam-           bUAQ “ sizepWF P qNQ ` NF P coutσz,      (8)
+pled visual results. We also provide numerous insights and      where σz “ 2 is 2 if an asymmetric zero-point is used and 1
+charts quantifying the quantization sensitivity of each DM.       otherwise.
+Finally, we provide additional experimental details, hyper-
+                                                             Single Quantization Method Application.  We considerparameter settings and detail our compute setup.
+                                                      two bit-precision levels t3, 4u and three quantization meth-
+Denoiser Inference Hyperparameters                       ods, K-Means C, K-Means A and UAQ in this paper for
+                                                            a total of six options per weight layer. We generate searchWe build our code base on top of the open-source reposi-
+                                                             spaces from these options and use them to find effectivetory provided by Q-Diffusion, which provides support for
+                                                              mixed-precision weight quantization configurations. How-quantization and inference on SDv1.5. SDv1.5 denoises for
+                                                                      ever, one might be interested to know what kind of perfor-50 timesteps with a Classifier-Free Guidance (CFG) scale of
+                                                   mance is obtainable when applying each of these options7.5 by default. For all other Diffusion Models we rely on
+                                                              uniformly across every weight layer in the DM denoiser net-the open-source implementation and default hyperparame-
+                                                          work. Table 7 reports these findings for each denoiser con-ters provided by HuggingFace Diffusers (von Platen et al.
+                                                                 sidered in this paper. Note how at 4-bit precision, the most2022): PixArt-α and PixArt-Σ denoise for 20 steps each us-
+                                                                      effective method is generally K-Means C. While UAQ caning a CFG scale of 4.5. Hunyuan-DiT denoises over 50 steps
+                                                        sometimes outperform K-Means C, e.g., on DiT-XL/2, therewith a default CFG scale of 5.0. For SDXL we utilize both
+                                                                 are times when it severely underperforms, e.g., on PixArt-the base and refiner U-Nets: Inference takes 40 steps, split
+                                     Σ and SDXL. K-Means A is ineffective than either, but as32/8 between the base and refiner, respectively, with a guid-
+                                                              Figures 8 and 15 show, it can help produce very efficientance scale of 5.0. Note that we only quantize the SDXL base
+                                                                 quantization configurations when reserved for certain, nicheU-Net. DiT images denoise over 250 timesteps with a de-
+                                                           weight layer types.fault CFG scale of 4.0. Finally, We generate 10242 images
+using PixArt-Σ and Hunyuan-DiT and 5122 images using all     Sampling Quantization Configurations.  To sample a
+other DMs.                                                      quantization configuration, we first draw a value p P r0, 1s
+                                                       from a uniform distribution. p is the Bernoulli probability
+Additional Quantization Details                                                                       that a given weight layer will be quantized to 3-bits, i.e., if
+We now enumerate some additional experimental details re-     p “ 1, the entire quantization configuration will be set to 3-
+lated to our quantization implementation, quantifying the        bits. We then enumerate each quantizable weight-layer in the
+floating point overhead of different methods, and how to       denoiser, using p to determine the bit precision. We then ran-
+sample mixed-precision, mixed method quantization config-     domly select the quantization method for each weight layer.
+urations from a denoiser search space. We build our code
+                                                     Encoding  Quantization  Configurations  as  Directedbase on top of Q-Diffusion which applies simulated quan-
+                                                            Acyclic Graphs.  Each search space has a separate, fixedtization to each individual weight layer in a DM denoiser
+                                      DAG structure. All variation in sampled quantization con-architecture by rounding and binning floating point weights
+                                                                     figuration stem from node features. Specifically, we encodeand activations. We extend this code base to provide sup-
+                                                                 the bit precision, quantization method, quantization error ϵ,port for K-Means clustering quantization. We also extend
+                                                       and size ratio sizepWQq{sizepWF P q as node features for everythe implementation to support denoisers beyond SDv1.4/1.5,
+                                                               search space. We also encode denoiser architecture-specificincluding extending the channel-splitting approach for quan-
+                                                                   features such as weight type, e.g., the input conv, outputtizing U-Net long residual connections to support Hunyuan-
+                                                                conv, or time-step embedder ‘t-Embed’ of a U-Net ResNetDiT and SDXL as well as SDv1.5.
+                                                            block and position information, e.g., which ResNet block is
+Quantifying  Quantization  Floating  Point Overhead.       the weight a layer part of. We encode the quantization error
+We provide a formal calculation of the floating point over-       ϵ and size ratio as scalar values, while all other features are
+head imposed by the K-Means and UAQ quantization tech-       categorical.
+niques. For K-Means, each element in WQ is an NQ-bit in-
+
+
+
+
+
+                                                                                                                                        Qdex corresponding to one of 2N cluster centroids, each with     Additional Pareto Frontiers and SDv1.5 Results
+precision NF P . Therefore, the total bits bK required to store      Figure 9 provides     Bits Pareto frontiers for PixArt-α,
+and dequantize a compressed weight tensor is                   PixArt-Σ, Hunyuan and SDXL for Qua2SeDiMo when we                                                             optimize for pure FIDFID-Ęscore, e.g., y “ ´FID (instead of
+        bK “ sizepWF P qNQ ` NF P 2NQσK,        (7)      y “ ´FID ´  Bits per Fig. 4). Note how the best re-
+where size returns the number of elements in a tensor and       sults are generally found either using LambdaRank ‘NDCG’σK can be either cout or 1 depending on if quantization is       or the Hybrid lossλĘfor Lrank instead of the SRCC loss.
+performed channel-wise or across the entire tensor, respec-      Also, unlike the constrained experiments in Fig. 4, gener-
+tively.                                                                 ally both the ‘Op-level’ and ‘Block-level’ optimizations find
+  For UAQ, we only need to store the scale ∆potentially       similar quantization configurations in terms of performance
+an asymmetric zero-point z in NF P precision. This form of      and model size.
+
+          Quant. Method   Full Precision             W4A16                    W3A16
+
+           Denoiser        W16A16    K-Means C  K-Means A  UAQ   K-Means C  K-Means A  UAQ
+
+           PixArt-α             99.67          97.88        353.96      97.45      178.59       430.11     172.51
+          PixArt-Σ            101.67        103.11       346.65     230.77     219.38       414.53     599.78
+         Hunyuan            93.31          96.93        186.44     108.03     130.96       358.15     182.87
+        SDXL               112.44        120.43       243.51     309.25     423.85       423.85     463.74
+          DiT-XL/2            85.02          77.79        420.45      67.48      109.06       429.28     448.92
+          SDv1.5               88.17          86.09        155.76     410.48     369.49       355.87     434.79
+
+Table 7: FID scores for all DM denoiser architectures considered in this paper when all weight layers are uniformly quantized
+to one method and bit precision, e.g., 3-bit UAQ. For each quantization configuration, we generate 1k images either using
+MS-COCO prompts (for all denoisers except DiT-XL/2) or one image per ImageNet class (DiT-XL/2).
+
+
+                PixArt-α; y = −FID               PixArt-Σ; y = −FID           Hunyuan; y = −FID            SDXL; y = −FID
+
+
+   300
+
+ FID
+   200
+
+
+   100
+        3.0        3.5           4.0̅   3.0        3.5           4.0̅   3.0        3.5          4.0̅    3.0        3.5          4.0̅
+                      Bits                            Bits                            Bits                            Bits
+
+         SRCC Op-level      SRCC Block-level     NDCG Op-level     NDCG Block-level        Hybrid Op-level        Hybrid Block-level
+
+
+Figure 9: Results on PixArt-α, PixArt-Σ, Hunyuan and SDXL maximing y “ ´FID for pure performance. Dashed horizonal
+line denotes the FID of the W16A16 model. Dotted grey line denotes the Pareto frontier constructed from our corpus of
+randomly sampled configurations (yellow dots). For each predictor ensemble, we generate two quantization configurations:
+‘Op-level’ for individual weight layers and ‘Block-level’ for subgraph structures. Purple circles denote configurations we later
+investigate to generate images and draw insights from. Best viewed in color.
+                 DiT; y = −FID             DiT; y = −FID −150̅Bits          SDv1.5; y = −FID         SDv1.5; y = −FID −200̅Bits
+
+
+   300
+
+ FID 200
+
+   100
+        3.0       3.5          4.0̅    3.0       3.5          4.0̅     3.0       3.5          4.0̅     3.0        3.5          4.0̅
+                      Bits                            Bits                            Bits                            Bits
+
+         SRCC Op-level      SRCC Block-level     NDCG Op-level     NDCG Block-level        Hybrid Op-level        Hybrid Block-level
+
+
+Figure 10: Results on DiT-XL/2 and SDv1.5 for pure performance y “ ´FID and under constrained optimization to minimize
+FID and Bits.Ę Same setup as Figures 4 and 9. Best viewed in color.
+  Also, note that the PixArt-α ‘NDCG Op-level’ result cir-      consider in this paper. Rather, instead of using prompts, it is
+cled in purple is the 4-bit result used in Figure 1, Table 3       class-conditional for ImageNet (Deng et al. 2009) and co-
+and elsewhere. The same is true for the found quantization       incidentally it is the easiest to quantize as there are many
+configurations for Hunyuan and SDXL that are circled in      randomly sampled quantization configurations that achieve
+purple.                                                     lower FID than the W16A16 baseline that have less than
+                                                                    3.75-bits on average. As a result we are able to find 3.5-
+   Further, Figure 10 illustrates our Pareto frontier results        bit weight quantization configurations using ‘Block-level’
+for DiT-XL/2 and SDv1.5 in both the unconstrained y “      optimization when y “ ´FID, as well as two low-FID
+´FID and constrained optimization y “ ´FID ´  Bits       quantization configurations with fewer than 3.5-bits when
+scenarios. Note that DiT-XL/2 is the only non-T2I model we                 λĘ
+
+       Method        Precision  FID Ó  CLIP Ò                                 Hunyuan 3.65-bit Block-level Scores
+          Full Precision  W16A16   18.32   0.3150                                 2.5         Q-Diffusion    W4A16    18.71   0.3143                                                                                                        Distribution 0.0
+      TFMQ-DM                  W4A16                                   18.38                                           0.3146                                           Score                                   18.28                                           0.3148       Qua2SeDiMo   W4A16                                                                        t-Embedc-EmbedPatchifySelf-AttnCross-Attn SkipFeedforwardOutProj.
+Table 8: Quantization comparison for SDv1.5 generating                                     Block Category
+10k 5122 images using COCO 2014 prompts. Same exper-
+imental setup as Tables 3/4. Specifically, we compare the      Figure 11: Block-level box-plots for the 3.65-bit Hunyuan-
+FID and CLIP of a W4 quantization configuration found by     DiT configuration.
+Qua2SeDiMo at 16-bit precision levels to that of the full pre-
+cision baseline. Best result in bold.
+                                            AdaLN is lower in terms of median value and range, indi-
+                                                                 cating a lesser importance.
+y “ ´FID ´  Bits.                                    The one exception is DiT-XL/2 at 4-bit precision, which
+  In contrast, SDv1.5 is one of the hardest DMs to quan-      has several high-velue outlier scores (represented as circles).
+                                                            This is likely because it handles the class-conditional em-tize below 4-bitsλĘon average. Like PixArt-Σ, the FID of ran-
+domly sampled quantization configurations sharply rises as      bedding in additional to time-steps, whereas the PixArt and
+the average number of bits drops below 4.0, causing the FID     Hunyuan DiT architectures employ cross-attention mech-
+to quickly exceed that of the full precision baseline. Never-      anisms. Additionally, there  is no real consistent pattern
+theless, we are still able to find many low-FID 4-bit quanti-      amongst the four types of DiTs as to which specific at-
+zation configurations.                                             tention and feedforward weight layers are more important:
+   Finally, Table 8 provides results for SDv1.5, comparing      While ‘FF 2’ has higher scores than ‘FF 1’ for PixArt-
+the 4-bit quantization configuration build by Qua2SeDiMo    α and PixArt-Σ, the reverse is true for Hunyuan-DiT and
+to Q-Diffusion and TFMQ-DM. Once again, we note that      DiT-XL/2, on average. Finally, the weights corresponding to
+our method achieves better FID and CLIP performance.      long skip connections in Hunyuan, ‘Res Skip’ possess a high
+Also, note how the FID of full precision W16A16 SDv1.5      score distribution and median, reflecting their relevance.
+model is substantially lower than that of PixArt-α (Tab. 3
+                                                             Diffusion  Transformer  Layer-wise  Sensitivity.  Fig-
+despite using the same set of 10k prompts. The finding
+                                                               ure 13 provides layer-wise scores for both PixArt DMs,
+demonstrates the sensitivity of the FID metric itself to the
+                                                    Hunyuan-DiT and DiT-XL/2 at different weight quantiza-
+choice of prompts and base model in addition to number of
+                                                                     tion bit precision levels. The purpose of these plots is to
+pcaption, imageq pairs.
+                                                                       profile the importance of the sequential, yet mostly iden-
+                                                                             tical transformer blocks across the depth of each denoiser.
+Additional Quantization Sensitivity Insights                                                          Broadly speaking, for each DM and bit precision we ob-
+We now provide a slew of additional quantization insight fig-      serve that score distributions follow a sinusoidal wave pat-
+ures. First, Figure 11 extends Figure 7 for the 3.65-bit Hun-       tern across network depth. This is a curious finding that may
+yuan quantization configuration built by Qua2SeDiMo. Note      be useful in the future, e.g., applying LLM block pruning
+the large range and number of outliers associated with the      techniques (Gromov et al. 2024). Next, note how in every
+‘Skip’ connection weight layers, highlighting that the ‘bi-      case the scores assigned to time-step embedding, i.e., ‘t-
+modal activation distribution’ identified by Q-Diffusion (Li     Emb’ or ‘t’ tend to outweight those for prompt/context em-
+et al. 2023) is not limited to U-Nets. Also, similar to PixArt-      bedding ‘c-Emb’ or ‘c’.
+α and PixArt-Σ, note the high median and variance associ-         Additionally, we note that the scores assigned for the out-
+ated with the ‘Patchify’ and ‘Out Proj.’ blocks. Finally, we      put layers ‘Out Proj.’ have a large variance (the exception
+compare the score distribution for time-step ‘t-Embed’ and      being DiT-XL/2 3.5-bit), indicating the certain methods of
+caption ‘c-Embed’ embeddings, and note the importance of      quantizing those layers can contribute to adequate or inade-
+the former.                                                   quate model performance. Finally, note the lopsided impor-
+                                                               tance of the latter transformer layers (indices 21 and above)
+Diffusion Transformer Op/Block-wise Sensitivity.  We       for the Hunyuan-DiT 3.65-bit quantization configuration.
+provide additional operation-wise and block-wise sensitiv-      These blocks contain linear layers that interface with long
+ity results in Figure 12. Note the uneven distribution of       residual skip-connections similar to what U-Nets have, but
+importance sensitivity scores amongst the different parts      which can be quite sensitive to quantization per Fig. 11 as
+of the Transformer block. One interesting and consistent        this is where the ‘bimodal activation distribution’ problem
+finding is the importance of the initial time-step embed-      discovered by Q-Diffusion (Li et al. 2023) would manifest.
+ding ‘t-Embed’ layers compared to the Adaptive LayerNorm
+(AdaLN) (Perez et al. 2018) it directly feeds into. Generally,     U-Net 4-bit Block-level Sensitivity.  Figure 14 provides
+‘t-Embed’ is one of the most important non-attention weight      block-wise quantization sensitivity score distributions for
+layers alongside the final output projection ‘Out Proj.’ for       the SDXL and SDv1.5 U-Nets quantized to 4-bits. Note the
+all four denoisers. By contrast, the score distributions for      extremely wide score distributions present for the ResNet
+
+                                                                  PixArt-α 4-bit Operation-level Scores
+      20
+
+
+      10          Distribution
+       0
+    Score
+       t-Embed  c-Embed  Patchify  AdaLN   SA-Q    SA-K    SA-V   SA-Out   CA-Q   CA-K   CA-V   CA-Out   FF 1    FF 2    Out
+                                                                    Weight Layer Category
+
+                                                                 PixArt-Σ 4-bit Operation-level Scores
+       10
+
+        5             Distribution  0
+     Score
+        t-Embed  c-Embed  Patchify  AdaLN   SA-Q    SA-K    SA-V   SA-Out   CA-Q   CA-K   CA-V   CA-Out   FF 1    FF 2    Out
+                                                                    Weight Layer Category
+
+                                                          Hunyuan 4-bit Operation-level Scores
+
+
+     10        Distribution
+    Score  0
+      t-Embed c-Embed Patchify AdaLN  SA-Q   SA-K   SA-V  SA-Out  CA-Q   CA-K   CA-V  CA-Out  FF 1   FF 2  Res Skip  Norm   Out
+                                                                    Weight Layer Category
+
+                                  DiT 4-bit Operation-level Scores                                           DiT 3.5-bit Block-level Scores
+       20                                                                                                                              50
+
+
+                                                                                                                                      25              Distribution  0                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       Distribution
+                                                                                                                                                                                                                                        Score  0      Score
+       t-Embed Patchify  AdaLN  SA-Q   SA-K   SA-V   SA-Out  FF 1   FF 2  Out Proj.                                                                                                t-Embed    SA     Feedforward  Out Proj.
+                                         Weight Layer Category                                                            Block Category
+
+Figure 12: Operation-wise score box plots for several DiT models at multiple weight bit-precision levels. Note several acronyms:
+‘SA’, ‘CA’ and ‘FF’ mean ‘Self-Attention’, ‘Cross-Attention’ and ‘Feedforward’, respectively.
+
+
+blocks ‘ResBlk’ category. Even though SDXL contains     DiT-XL/2 and U-Net Visual Examples
+many more Transformer blocks than ResNet blocks (Podell                                                             Figure 16 provides sample images generated by DiT and
+et al. 2024), proper quantization of the former primarily con-                                         SDXL models quantized using Qua2SeDiMo compared to
+trols the efficacy of the model after PTQ. Additionally, we                                                          ones from the FP16 version. Note how most of these im-
+also note that incremental importance of proper quantiza-                                                            ages contain a degree of realistic detail, e.g., the dog and
+tion for the self-attention and cross-attention structures com-                                                                     rabbit generated by DiT. For the tractor image, the 4-bit
+pared to the feedforward component. Finally, the ‘Upsam-                                                     model maintains the color and orientation while the sub
+ple’ layers in SDXL do not seem as important as they are                                                                       3.5-bit model has better details. For SDXL, images main-
+for SDv1.5, likely because the SDv1.5 feature pyramid con-                                                                       tain a fair degree of detail, e.g., the ‘white kitchen’ prompt.
+tains one additional tier compared to SDXL.                                                         Sometimes, content generated by the quantized model are
+                                                    more realistic, e.g., for the ‘beautiful desert’ and ‘empty bus’
+                                                            prompts.
+                                                               Next, Figure 17 provides sample images from one of
+                                                            our SDv1.5 quantization configurations (‘NDCG Op-Level’Additional  Quantization  Setting  Distributions.  Fig-
+                                                 when optimizing y “ ´FID) in contrast to those producedure 15 shows the additional quantization setting distributions
+                                                     by the original FP denoiser. Note how our images maintainfor several DiT and U-Net DMs. Taken alongside Fig. 8, we
+                                                                   similar visual quality, in fact, we are able to catch someobserve that DiT denoisers generally prefer K-Means quan-
+                                                       prompt details not present in the FP image. For example,tization to UAQ when the floating point overhead is not a
+                                                                 the second prompt states ‘The home office seems to be veryconcern. The exception is Hunyuan-DiT which at 4-bit pre-
+                                                                        cluttered’, which better describes the image from the 4-bitcision tends to favor them equally depending on the opera-
+                                                          model, while the final image prompt did not specify a blacktion category, while DiT-XL/2 heavily prefers cluster-based
+                                                       and white picture, yet the FP model produced one regardless.quantization even under a constrained optimization. By con-
+trast, even when maximizing for pure performance SDXL
+                                                      Predictor Training Setup and Performancefeatures a strong preference for UAQ while SDv1.5 tends
+to mix and match quanitzation methods but shows a slight     Qua2SeDiMo predictors consist of an  initial embedding
+preference to channel-wise K-Means.                               layer, 4 message passing  layers, and an output MLP.
+
+                                                                  PixArt-α 3.4-bit Block Index Scores
+
+
+
+      2          Distribution
+    Score 0
+     t-Embc-Emb 0  1  2  3  4  5  6  7  8  9  10  11  12  13  14  15  16  17  18  19  20  21  22  23  24  25  26  27Out Proj.
+                                                     Transformer Block Index (+ t-Embed, c-Embed and Out Proj.)
+
+                                                                   PixArt-α 4-bit Block Index Scores
+      20
+
+      10           Distribution
+       0
+    Score
+      t-Embc-Emb 0  1  2  3  4  5  6  7  8  9  10  11  12  13  14  15  16  17  18  19  20  21  22  23  24  25  26  27Out Proj.
+                                                      Transformer Block Index (+ t-Embed, c-Embed and Out Proj.)
+
+                                                                PixArt-Σ 3.9-bit Block Index Scores
+
+      5          Distribution
+    Score 0
+     t-Embc-Emb 0  1  2  3  4  5  6  7  8  9  10  11  12  13  14  15  16  17  18  19  20  21  22  23  24  25  26  27Out Proj.
+                                                     Transformer Block Index (+ t-Embed, c-Embed and Out Proj.)
+
+                                                         Hunyuan 3.65-bit Block Index Scores
+
+
+
+      2.5      Distribution
+  Score 0.0  t c 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39  Proj.                                                                                                                  Out
+                                                      Transformer Block Index (+ t-Embed, c-Embed and Out Proj.)
+
+                                                          Hunyuan 4-bit Block Index Scores
+
+
+      10         Distribution
+    Score  0  t c 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39  Proj.                                                                                                                 Out
+                                                     Transformer Block Index (+ t-Embed, c-Embed and Out Proj.)
+
+                                                         DiT 3.5-bit Block Index Scores
+      50
+
+
+      25          Distribution
+    Score  0
+      t-Emb 0  1  2  3  4  5  6  7  8  9  10  11  12  13  14  15  16  17  18  19  20  21  22  23  24  25  26  27Out Proj.
+                                                           Transformer Block Index (+ t-Embed and Out Proj.)
+
+                                                          DiT 4-bit Block Index Scores
+      20
+             Distribution  0
+     Score
+      t-Emb 0  1  2  3  4  5  6  7  8  9  10  11  12  13  14  15  16  17  18  19  20  21  22  23  24  25  26  27Out Proj.
+                                                           Transformer Block Index (+ t-Embed and Out Proj.)
+
+            Figure 13: Layer-wise score box plots for several DiT models at multiple weight bit-precision levels.
+
+
+The  initial embedding  layer  applies embedding  layers      forms the 0-hop embedding for each individual node which
+t.nn.Embedding  to  categorical  features  like  quan-        is utilized for Op-level optimization. Message passing GNN
+tization method,  bit  precision, and  position encodings       layers have a hidden size of 64. Each GNN layer con-
+(e.g., block index) before concatenating  all features to-        sists of a PyTorch-Geometric (Fey and Lenssen 2019)
+gether before applying a sequence of t.nn.Linear,     GATv2 (Brody, Alon, and Yahav 2022) module followed by
+t.nn.BatchNorm1d and t.nn.ReLU operations. This      a t.nn.BatchNorm1d operation and t.nn.ReLU acti-
+
+                     SDXL 4-bit Block-level                                             PixArt-α 4-bit Quantization Setting Distributions
+
+
+
+        20                  Distribution
+
+         0
+        Score
+                    SA       t-EmbedConvIn ResBlk                       CA   FF UpsampleConvOut                                                                                    t-Embedc-EmbedPatchifyAdaLNSA-QSA-KSA-VSA-OutCA-QCA-KCA-VCA-OutFF1FF2 Out                               Block                                      Category
+                      SDv1.5 4-bit Block-level Scores                                    Hunyuan 4-bit Quantization Setting Distributions
+
+
+
+        20                  Distribution
+        Score  0
+                                                                                              FF2NormOut       t-EmbedConvDownsampleIn      ResBlk SA  CA  FF Upsample  Out                                                Conv                   t-Embedc-EmbedPatchifyAdaLNSA-QSA-KSA-VSA-OutCA-QCA-KCA-VCA-OutFF1
+                               Block Category
+                                                                      SDXL 4-bit Quantization Setting Distributions
+Figure 14: Box plot block-level score distributions for the
+4-bit SDXL and SDv1.5 quantization configurations.
+
+
+vation.    A          residual                 connection                                links                                    the                                       input to the output.                                                                                                                            Proj                                                                                                            InSA-QSA-KSA-VSA-OutCA-QCA-KCA-VCA-OutFF1FFProj2 OutConvOut                                                                                                 t-EmbedConvInResResIn t-EmbResOutResSkip                         t.nn.LinearFinally,        the       MLP head                       consist of                                four                                                  with
+one t.nn.ReLU in the middle.                                              DiT 3.5-bit Quantization Setting Distributions
+  We apply the K “ 5-fold predictor ensemble scheme
+from Sec.  . Each predictor trains for 10k epochs using a
+batch size of 128. We use the AdamW (Loshchilov and Hut-
+ter 2019) optimizer with initial learning rate of 10´3 and
+L2 weight decay of 10´6. Additionally, we anneal the learn-
+ing rate via cosine scheduler (Loshchilov and Hutter 2017).            t-Embed Patchify AdaLN SA-Q  SA-K  SA-V SA-Out FF1  FF2 OutProj.
+Also, depending on denoiser architecture search space, we
+modify Eq. 6 to only perform for hop-levels that contain                   DiT 4-bit Quantization Setting Distributions
+subgraphs we will use to construct quantization configura-
+tions, see Sec. for further details. We train all predictors in
+the ensemble simultaneously using multi-threading. It takes
+about an hour and 4-10GB of VRAM to train and evaluate
+an ensemble of 5 predictors.                                                         1   2
+  After predictor training, we standardize the scores for            t-Embed Patchify AdaLN SA-Q  SA-K  SA-V SA-Out FF   FF  OutProj.
+each hop-level into a normal distribution Np0, 1q using                        SDv1.5 4-bit Quantization Setting Distributions
+statistics from the training data. We then calculate ensem-
+ble weights using validation set performance (e.g., SRCC,
+NDCG@10, or their product for ‘Hybrid’ Lrank) for each
+hop-level, then enumerate and score all possible subgraphs.
+Specifically, we do two rounds of scoring: First is Op-level,
+where     we          consider                 each                      weight layer                               node                                           individually                                               and
+there are             nodes                      to consider,                                      quantization                                                       settings    #W                            and 6                                                                                                           t-EmbedConvInResResIn t-EmbResOutResSkipProjInSA-QSA-KSA-VSA-OutCA-QCA-KCA-VCA-OutFF1 FF2ProjOutConvOut
+per node, so 6 ˆ #W scores generated. Second, for Block-                                K-MeansK-Means CC 4-bit3-bit         K-MeansK-Means AA 4-bit3-bit       UAQUAQ 4-bit3-bit
+level, we look at the subgraph-level scores. For each sub-
+
+
+
+
+
+                                                                                                                                                                                                                                                                                                     SGgraph, there are 6#W subgraphs to consider where #WSG                                                             Figure 15: Stacked quantization method bar plots for re-
+is the number of weight layer nodes in the subgraph.                                                         maining quantization configurations. Best viewed in color.
+   Finally, Figure 18 illustrates the predictor performance on
+the validation set. Note that the performance metrics here
+correspond to ensemble weights when computing subgraph
+                                                                 the MLP head is not trained using a ranking loss, but as a
+scores. Generally the predictors obtain adequate validation
+                                                                  regressor using mean-squared-error.
+performance above 0.5 SRCC or NDCG@10 per hop-level,
+but they have an easier time maximizing the latter. We ob-
+                                                    Denoiser Subgraphsserve that it is typically harder to achieve high SRCC/NDCG
+when optimizing y “ ´FID ´  Bits, but this is also     Our Block-level profiling scheme using subgraphs presents
+denoiser-dependant. Sometimes the hop-level ranking per-     two design choices: One, since the GNN consists of multipleformance exceeds that of the MLP head,λĘbut this is because       layers and each layer providing an embedding, which ones
+
+                                                                                Close up of a white  A beautiful    An empty bus  A small propeller
+                                                                                           kitchen setup with  desert waiting     has tartan     plane sitting on
+                                                                          a coffee maker and  to be shared      seats, and a    top of an airport
+                                                                                           counter      by two people    wooden floor       tarmac
+  Bits                                            Bits
+
+  16                                  16
+
+
+
+ ~4.0                                    ~4.0
+
+
+
+ >3.5                                    >3.7
+
+
+                (a) DiT 5122 resolution ImageNet images                     (b) SDXL 5122 resolution images w/ COCO prompts
+
+Figure 16: Sample images by Qua2SeDiMo quantized models compared to the original FP16 weights. (a) Generated by DiT-
+XL/2 and quantized either to to 4 (‘NDCG Op-Level’ predictor when y “ ´FID in Fig. 10) or sub 3.5-bits (‘NDCG Block-
+Level’ predictor when y “ ´FID ´  Bits in Fig. 10). (b) Generated by SDXL to 4 or sub 3.7-bits (‘Hybrid Block-Level’
+predictors from FID and constrained optimization from Fig 9 and Fig. 4, respectively).            λĘ
+
+                                A dog sitting  There is a piece   An office with  A woman sitting
+        A Honda     The home office    between its  of cake on a plate   desk computer  on a bench and a     message passing may introduce information from undesired
+       motorcycle parked space seems to   masters feet  with decorations   and chair and  woman standing
+        in a grass driveway be very cluttered   watching TV       on it              laptop       waiting for a bus      nodes depending on the choice of subgraph  root. For
+Bits                                                                instance, looking at Fig. 3,  if we use a 4-hop subgraph
+ 16                                                           rooted at the ‘Add’ node to represent DiT attention, we
+                                                      would include unnecessary information from the nodes
+                                                                       that feed into ‘x-input’ while missing information from the
+                                            AdaLN ‘Linear’ node. This issue does not arise when ‘Proj
+~4.0
+                                                          Out’ is the root.
+                                                  One implication of this approach is that we only require
+                                                            a subset of the embeddings at a given hop level to computeFigure 17: Annotated images generated by SDv1.5 with
+                                                                 the subgraph scores. For example, in Fig. 3, since ‘FF 2’ isFP16 weights and quantized by Qua2SeDiMo to 4-bits (us-
+                                                                 the root for the feedforward module, we compute the scoreing ‘Hybrid Op-Level’ predictors for FID optimization in
+                                                                as  h1F F 2  1, while  h1F F 1  1 is unused. Formally, we defineFig. 10).
+                                      VmG P VG as the subset of nodes corresponding to the sub-
+                                                           graph roots at a given hop-level that we use to construct a
+                                                                 quantization configuration. Further, we augment the graph
+should we extract quantifiable insights from? Two, since the      aggregation Eq. 5 to enumerate over VmG  rather than VG.
+same node can be part of the multiple induced subgraphs      This selectively limits the embeddings involved when cal-
+for the same value of m, which should we use to guide the       culating Lrank, compelling the GNN to focus on accurately
+construction of new quantization configurations? First, we      scoring the subgraphs we draw insights and use to gener-
+consider two approaches for constructing optimal quantiza-       ate optimal quantization configurations. However, these two
+tion configurations. The simpler approach only considers the      design choices necessitate careful design of the Block-level
+m “ 0 embedding for each node and optimizes them in iso-      subgraphs we consider. We now provide extensive details on
+lation. However, this may not be optimal as the weights of        this matter below:
+a neural network do not exist in isolation, necessitating the       To enumerate the selected Block-level subgraphs we use
+need for subgraphs that capture neighborhood information.      when optimizing each denoiser architecture, we mention the
+  Second,   to   facilitate   subgraph-level   optimization,     number of weight layer nodes, hop-level and which node
+Qua2SeDiMo employs a greedy heuristic approach. We       serves as the root. The scripts for all subgraphs are located
+carefully determine the largest appropriate subgraph par-       in the code submission.
+titions that encompass  distinct components like ResNet
+blocks, or attention modules, as shown in Fig. 3. However,      PixArt-α/Σ  each contain a total of 39576 possible sub-
+it  is crucial to plan this partitioning carefully, as GNN      graphs split between 8 categories.
+
+                                                                 PixArt-α
+                 SRCC Loss                          LambdaRank                              Hybrid Loss      1.0                                                              1.0
+
+
+      0.5                                                              0.5                                                                                         NDCG@10 1.00.5  SRCC                            x                                                                                                         NDCG@10
+                               y=-FID          y “ ´FID ´  Bits
+      0.0                                                              0.0                                                                                                                      SRCC 0.0         0-Hop  1-Hop  2-Hop  3-Hop  4-Hop λĚy'                                                          0-Hop  1-Hop  2-Hop  3-Hop  4-Hop      y'                                                                                                           0-Hop  1-Hop  2-Hop  3-Hop  4-Hop      y'
+
+                                                               PixArt-Σ
+                 SRCC Loss                          LambdaRank                              Hybrid Loss      1.0                                                              1.0
+
+
+      0.5                                                              0.5                                                                                         NDCG@10 1.00.5  SRCC                            x                                                                                                         NDCG@10
+      0.0                                                     0.0                                                   SRCC 0.0
+         0-Hop  1-Hop  2-Hop  3-Hop  4-Hop      y'         0-Hop  1-Hop  2-Hop  3-Hop  4-Hop      y'         0-Hop  1-Hop  2-Hop  3-Hop  4-Hop      y'
+
+                                                        Hunyuan
+                 SRCC Loss                          LambdaRank                              Hybrid Loss      1.0                                                              1.0
+
+
+      0.5                                                              0.5                                                                                         NDCG@10 1.00.5  SRCC                            x                                                                                                         NDCG@10
+      0.0                                                     0.0                                                   SRCC 0.0
+         0-Hop  1-Hop  2-Hop  3-Hop  4-Hop      y'         0-Hop  1-Hop  2-Hop  3-Hop  4-Hop      y'         0-Hop  1-Hop  2-Hop  3-Hop  4-Hop      y'
+
+                                                 SDXL
+                 SRCC Loss                          LambdaRank                              Hybrid Loss      1.0                                                              1.0
+
+
+      0.5                                                              0.5                                                                                         NDCG@10 1.00.5  SRCC                            x                                                                                                         NDCG@10
+      0.0                                                     0.0                                                   SRCC 0.0
+         0-Hop  1-Hop  2-Hop  3-Hop  4-Hop      y'         0-Hop  1-Hop  2-Hop  3-Hop  4-Hop      y'         0-Hop  1-Hop  2-Hop  3-Hop  4-Hop      y'
+
+                                                        DiT-XL/2
+                 SRCC Loss                          LambdaRank                              Hybrid Loss      1.0                                                              1.0
+
+
+      0.5                                                              0.5                                                                                         NDCG@10 1.00.5  SRCC                            x                                                                                                         NDCG@10
+      0.0                                                     0.0                                                   SRCC 0.0
+         0-Hop  1-Hop  2-Hop  3-Hop  4-Hop      y'         0-Hop  1-Hop  2-Hop  3-Hop  4-Hop      y'         0-Hop  1-Hop  2-Hop  3-Hop  4-Hop      y'
+
+                                                            SDv1.5
+                 SRCC Loss                          LambdaRank                              Hybrid Loss      1.0                                                              1.0
+
+
+      0.5                                                              0.5                                                                                         NDCG@10 1.00.5  SRCC                            x                                                                                                         NDCG@10
+      0.0                                                     0.0                                                   SRCC 0.0
+         0-Hop  1-Hop  2-Hop  3-Hop  4-Hop      y'         0-Hop  1-Hop  2-Hop  3-Hop  4-Hop      y'         0-Hop  1-Hop  2-Hop  3-Hop  4-Hop      y'
+
+Figure 18: Validation set predictor performance across three types of hop-level losses Lrank and two target equations. X-Axis
+refers to the performance of embedding norms at different hop levels and the MLP regression head. Results averaged across
+K “ 5 folds.
+
+
+1. AdaLN/Time Embedding: 2-hop subgraph covering the        embedding convolution operation weight layer.
+   three time-embedding linear layers.                                                                       4. Self-Attention: 3-hop subgraph containing 7 nodes, 4 of
+2. Caption-Embedding: 1-hop subgraph for the two linear        which are weight layers: Q, K, V and output projection
+   layers and rooted at the second layer.                                layer. Rooted at the output projection layer.
+3. Patchify:  0-hop  subgraph  containing   the  patch-       5. Cross-Attention (1): 1-hop subgraph containing the Q
+
+   and K weight layers and a dummy ‘MatMul’ node for       7. Feedforward: 1-hop subgraph for the two linear layers.
+   the QK product. Rooted at the ‘MatMul’ node.                Root is the second layer.
+6. Cross-Attention (2): 2-hop subgraph containing the V       8. Transformer Projection Out: 0-hop subgraph consisting
+   and output projection weight layers, and rooted at the lat-          of the output projection layer following the feedforward.
+    ter. 1-hop subgraph containing 3-nodes:                         9. Input ResNet Block w/out Skip: 1-hop subgraph con-
+7. Feedforward: 1-hop subgraph for the two linear layers.           sisting of the input, output and time-embedding layers.
+   Root is the second layer.                                   Rooted at the output layer.
+8. Projection Out: 1-hop subgraph containing the  final     10. Input ResNet Block w/skip: 2-hop subgraph consist-
+   ‘norm out’ and ‘proj out’ layers and rooted at the latter.          ing of 5 weight layers: input, output, time-embed, skip-
+                                                                connection and a downsampling  layer. Rooted  at a
+Hunyuan-DiT  contains a total of 317418 possible sub-       dummy ‘Add’ node.
+graphs split between 9 categories.                                                               11. Output ResNet Block: 2-hop subgraph consisting of 5
+1. AdaLN/Time Embedding: 2-hop subgraph for the three         weight layers: input, output, time-embed and two skip-
+   time-step weight layers. Root is the final linear layer.            connection layers following (Li et al. 2023). Rooted at
+                                                           an output dummy ‘Add’ node.2. Caption-Embedding: 1-hop subgraph for the two linear
+   layers and rooted at the second layer.                   DiT  contains a total of 257688 possible subgraphs split be-
+3. Patchify:  0-hop  subgraph  containing   the  patch-      tween 4 categories.
+   embedding convolution operation weight layer.                 1. Time-Embedding: 1-hop subgraph for the two time-step
+4. Self-Attention: 3-hop subgraph containing 7 nodes, 4 of         weight layers. Root is the second linear layer.
+   which are weight layers: Q, K, V and output projection       2. Attention: 4-hop subgraph containing 8 nodes, at least
+    layer. Rooted at the output projection layer.                   5 are weight layers: AdaLN linear layer, Q, K, V and
+5. Cross-Attention (1): 1-hop subgraph containing the Q         output projection layer. Attention of the first DiT block
+   and K weight layers and a dummy ‘MatMul’ node for          contains the ‘Patchify’ convolution. Rooted at the output
+   the QK product. Rooted at the ‘MatMul’ node.                    projection layer.
+6. Cross-Attention (2): 2-hop subgraph containing the V       3. Feedforward: 1-hop subgraph for the two linear layers.
+   and output projection weight layers, and rooted at the lat-        Root is the second layer.
+    ter.                                                                4. Projection Out: 1-hop subgraph for the final two convo-
+7. Feedforward: 1-hop subgraph for the two linear layers.          lution layers in the DiT, after the final Transformer block.
+   Root is the second layer.                                   Root is the second conv layer.
+8. Skip-connection: 1-hop subgraph rooted at an ‘Add’ node     SDv1.5  contains a total of 256488 possible subgraphs split
+   that sums the output of the previous transformer block      between 12 categories.
+   with the input from the long residual skip-connection.          1. Time-Embedding: 1-hop subgraph for the two time-step
+9. Projection Out: 0-hop subgraph containing the  final         weight layers. Root is the second linear layer.
+   ‘proj out’ weight layer in the DiT.                               2. Input Convolution: 0-hop subgraph consisting of the first
+                                                                 convolution in the U-Net.SDXL  contains a total of 343458 possible subgraphs split
+between 11 categories.                                               3. Output Convolution: 0-hop subgraph consisting of the
+                                                                                last convolution in the U-Net.
+1. Time-Embedding: 1-hop subgraph for the two time-step
+                                                                       4. Block 9 Downsampler: 0-hop subgraph consisting of one   weight layers. Root is the second linear layer.
+                                                                   of the downsampling convolutions. The other downsam-
+2. Input Convolution: 0-hop subgraph consisting of the first                                                                    pling convolutions are merged into ResNet block sub-
+   convolution in the U-Net.                                                                   graphs.
+3. Output Convolution: 0-hop subgraph consisting of the       5. Upsampler: 0-hop subgraph consisting of an upsampling
+    last convolution in the U-Net.                                   conv.
+4. Upsampler: 0-hop subgraph consisting of an upsampling       6. Self-Attention: 3-hop subgraph consisting of 5 weight
+   conv.                                                                layers: projection in convolution, Q, K, V and output
+5. Self-Attention: 3-hop subgraph consisting of 5 weight          projection linear layers. Rooted at the output projection
+   layers: projection in convolution, Q, K, V and output           layer.
+   projection linear layers. Rooted at the output projection       7. Cross-Attention: 3-hop subgraph consisting of 4 weight
+    layer.                                                                layers: Q, K, V and output projection linear layers.
+6. Cross-Attention: 3-hop subgraph consisting of 4 weight        Rooted at the output projection layer. Note: Where self-
+   layers: Q, K, V and output projection linear layers.          attention contains an input projection convolution, cross-
+   Rooted at the output projection layer. Note: Where self-          attention contains a dummy ‘Add’ node from the self-
+   attention contains an input projection convolution, cross-          attention that has non-positional features set to 0.
+   attention contains a dummy ‘Add’ node from the self-       8. Feedforward: 1-hop subgraph for the two linear layers.
+   attention that has non-positional features set to 0.              Root is the second layer.
+
+ 9. Transformer Projection Out: 0-hop subgraph consisting
+    of the output projection layer following the feedforward.
+10. Input ResNet Block w/out Skip: 1-hop subgraph con-
+     sisting of the input, output and time-embedding layers.
+    Rooted at the output layer.
+11. Input ResNet Block w/skip: 2-hop subgraph consisting
+    of 4 or 5 weight layers: input, output, time-embed, and
+    skip-connection layers. 5th layer is a downsampling con-
+    volution. Rooted at a dummy ‘Add’ node.
+12. Output ResNet Block: 2-hop subgraph consisting of 5
+    weight layers: input, output, time-embed and two skip-
+    connection layers following (Li et al. 2023). Rooted at
+    an output dummy ‘Add’ node.
+
+ Experimental Hardware and Software Resources
+ All experiments conducted in this paper were performed on
+ a rack server with 8 NVIDIA V100 32GB GPUs, an Intel
+ Xeon Gold 6140 GPU and 756GB RAM. We run our ex-
+ periments in Python 3 using two different anaconda virtual
+ environments and open-source repository forks:
+
+   • All Diffusion Model experiments, e.g., sampling and
+    evaluating quantization configurations, generating im-
+    ages, evaluating FID, etc., stem from a fork of the Q-
+    Diffusion (Li et  al. 2023) repository. We modify the
+     virtual environment to use more up-to-date versions of
+   some packages that support newer Diffusion Models,
+     e.g., Hunyuan-DiT. Please see the README in the code
+    submission for details.
+   • All predictor experiments, e.g., training, generating opti-
+   mal quantization configurations, stem from a fork of the
+    AutoBuild (Mills et al. 2024) repository.

@@ -1,0 +1,1153 @@
+                      Published as a conference paper at ICLR 2026
+
+
+         QVLA: NOT ALL CHANNELS ARE EQUAL IN VISION-
+          LANGUAGE-ACTION MODEL’S QUANTIZATION
+
+
+                   Yuhao Xu1∗  Yantai Yang1,2∗  Zhenyang Fan1   Yufan Liu3,4†
+                   Yuming Li5   Bing Li3†   Zhipeng Zhang1†
+                      1AutoLab, School of Artificial Intelligence, Shanghai Jiao Tong University 2Anyverse Dynamics
+                         3State Key Laboratory of Multimodal Artificial Intelligence Systems,
+                            Institute of Automation, Chinese Academy of Sciences
+                      4School of Artificial Intelligence, University of Chinese Academy of Sciences
+                       5Terminal Technology Department, Alipay, Ant Group
+           § Code: https://github.com/AutoLab-SAI-SJTU/QVLA
+2026                                       ABSTRACT
+
+                          The advent of Vision-Language-Action (VLA) models represents a significantFeb                                leap for embodied intelligence, yet their immense computational demands crit-
+3                             ically hinder deployment on resource-constrained robotic platforms.  Intuitively,
+                                 low-bit quantization is a prevalent and preferred technique for large-scale model
+                              compression. However, we find that a systematic analysis of VLA model’s quanti-
+                                 zation is fundamentally lacking. We argue that naively applying uniform-bit quan-
+                                    tization from Large Language Models (LLMs) to robotics is flawed, as these meth-
+                             ods prioritize passive data fidelity while ignoring how minor action deviations
+                         compound into catastrophic task failures. To bridge this gap, we introduce QVLA,[cs.CV]                                 the first action-centric quantization framework specifically designed for embodied
+                                   control. In a sharp departure from the rigid, uniform-bit quantization of LLM-
+                             based methods, QVLA introduces a highly granular, channel-wise bit allocation
+                                    strategy. Its core mechanism is to directly measure the final action-space sensitiv-
+                                      ity when quantizing each individual channel to various bit-widths. This process
+                                  yields a precise, per-channel importance metric that guides a global optimization,
+                           which elegantly unifies quantization and pruning (0-bit) into a single, cohesive
+                             framework. Extensive evaluations on different baselines demonstrate the superi-
+                                   ority of our approach. In the LIBERO, the quantization version of OpenVLA-OFT
+                              with our method requires only 29.2% of the original model’s VRAM while main-
+                                  taining 98.9% of its original performance and achieving a 1.49× speedup. This
+                                   translates to a 22.6% performance improvement over the LLM-derived method
+                            SmoothQuant. Our work establishes a new, principled foundation for compress-
+                               ing VLA models in robotics, paving the way for deploying powerful, large-scale
+                            models on real-world hardware.arXiv:2602.03782v1
+                1  INTRODUCTION
+
+                   The rapid evolution of foundation models (Touvron et al., 2023a;b) has significantly advanced
+                    embodied intelligence, empowering Vision-Language-Action (VLA) models like OpenVLA (Kim
+                           et al., 2024) to synthesize complex, executable actions from visual inputs and linguistic directives.
+                    These models enhance cross-task generalization and semantic reasoning, elevating the efficacy of
+                        robotic manipulation. However, their immense computational and memory demands, which often
+                     exceed 14 GB in standard half-precision for a 7B model, present a critical barrier to deployment.
+                     For instance, running such a model on a widely-used robotic platform like the NVIDIA Jetson AGX
+                     Orin can result in inference latencies of several hundred milliseconds per action, far too slow for
+                        the fluid, real-time control required in dynamic environments. This performance gap necessitates
+                       aggressive compression methodologies, such as pruning and quantization, to achieve practical infer-
+                     ence speeds while sustaining precise control (Yang et al., 2025; Song et al., 2025b; Wen et al., 2024;
+
+                          ∗Equal contribution. †Corresponding author.  Work performed during a remote internship at SJTU.
+
+
+                                                           1
+
+Published as a conference paper at ICLR 2026
+
+
+
+
+
+Song et al., 2025a). Surprisingly, while low-bit quantization is a well-established technique exten-
+sively studied in Large Language Models (LLMs), we find there has been no systematic analysis of
+its unique impacts and trade-offs when applied specifically to VLA methods.
+
+This gap is not merely an academic oversight but a critical barrier, as naively applying existing
+quantization techniques ignores the fundamental distinctions between VLA models and their LLMs
+or Multimodal Large Language Models (MLLMs) counterparts.  Indeed, as aforementioned, the
+development of quantization techniques has been predominantly driven by the requirements of
+LLMs (Frantar et al., 2022; Li et al., 2021; Nagel et al., 2020) and general-purpose MLLMs (Wang
+et al., 2024). These approaches are optimized to preserve text perplexity or visual feature fidelity,
+often using proxy loss functions. In stark contrast, the output of a VLA model is not passive text or
+a label, but a sequence of continuous action values that directly interface with the physical world.
+In this closed-loop setting, even subtle quantization-induced errors in action outputs, that may be
+imperceptible in standard benchmarks, can be amplified by physical dynamics and contact forces.
+Over a long-horizon task, these errors accumulate autoregressively, leading to catastrophic failures
+such as unstable grasps or significant trajectory deviations (as illustrated in Fig. 3). Consequently,
+directly porting quantization frameworks designed for passive data processing is fundamentally ill-
+suited for the demands of active, embodied control, as it often undermines the requisite stability
+and precision. This naturally raises the question that How should one design a quantization method
+specifically tailored to the unique demands of VLA models?
+
+Before answering this question, we first revisit the predominant paradigms in model quantization.
+Recent scholarly efforts, exemplified by representative works such as SmoothQuant (Xiao et al.,
+2022), have primarily focused on outlier management. These methods employ techniques like ro-
+tations, permutations, or saliency-based protections to mitigate the dominance of extreme values
+in quantization step sizes, thereby enhancing low-bit performance. However, this outlier-centric
+paradigm proves insufficient for VLA models, where cross-modal alignment and action decoding
+interfaces (e.g., projectors and action heads) exhibit acute sensitivity to perturbations, while long-
+horizon tasks amplify even minor initial errors (see analysis in Sec. 3.2 and again Fig. 3). Concur-
+rently, in industrial practice, module-level mixed precision has emerged as a compromise, such as
+quantizing vision encoders to 4-bit while preserving language backbones at 8-bit. Yet, this coarse-
+grained approach lacks the necessary precision. Our analysis, as detailed in Sec. 3.2, reveals signif-
+icant intra-layer channel heterogeneity. Specifically, individual channels contribute variably to the
+final VLA outputs, which is a critical distinction that conventional methodologies fail to address.
+
+Building upon this foundational analysis, we present QVLA, an advanced, action-centric frame-
+work for channel-wise quantization. To our knowledge, this marks the first systematic exploration
+of quantization specifically tailored for VLA architectures. Our method directly anchors the quan-
+tization objective within the action space, rather than the internal representation. Moreover, our
+approach naturally unifies quantization and pruning (0-bit) into a single process, enabling fine-
+grained, per-channel bit allocation. These advancements are achieved in two key steps: (1) Action-
+space sensitivity estimation that measures how much quantizing each channel affects the final
+action output with the proposed sensitivity metrics. For efficiency, we use a fast first-order proxy
+based on Taylor-series approximation to identify the most sensitive channels. (2) Optimal bit allo-
+cation that assigns the final bit-widths in {0, 2, 4, 8, 16} to each channel with the proposed global
+greedy demotion algorithm, starting from full precision and progressively lowering the bit-width
+of the least sensitive ones until the budget is met. Experiments on OpenVLA (Kim et al., 2024)
+and OpenVLA-OFT (Kim et al.) baselines validate the efficacy of QVLA. In the LIBERO environ-
+ment, our method on the OpenVLA-OFT requires only 29.2% of the original model’s VRAM while
+maintaining 98.9% of its original performance and achieving a 1.49× speedup.
+
+Our contributions include: ♠We conduct the first systematic analysis of quantization challenges
+unique to VLA models. Our findings reveal why existing paradigms fail and establish that aligning
+quantization with the action space is a foundational principle for effective compression in embodied
+AI. ♠We propose QVLA, a novel channel-wise framework that uniquely uses action-space sensitiv-
+ity to guide bit allocation, cohesively unifying weight quantization and pruning (0-bit). ♠Through
+extensive evaluations on OpenVLA and OpenVLA-OFT baselines, we demonstrate that QVLA sig-
+nificantly outperforms methods adapted from LLMs and MLLMs. At equivalent average bit-widths,
+our framework achieves substantially lower action errors and higher task success rates, validating its
+efficacy for robotics in resource-constrained environments.
+
+
+
+                                       2
+
+Published as a conference paper at ICLR 2026
+
+
+
+
+2  RELATED WORK
+
+Vision-Language-Action models.  Vision-Language-Action (VLA) models represent a dominant
+paradigm for generalist robotic control, learning direct policies that map high-dimensional visual
+observations and language instructions to low-level motor commands. Methodologies for VLA de-
+velopment have largely bifurcated based on the action decoding strategy. The first, exemplified by
+models like RT-2 (Zitkovich et al., 2023), OpenVLA (Kim et al., 2024), and UniVLA (Bu et al.,
+2025), discretizes the continuous action space, casting control as a sequence-to-sequence problem.
+Conversely, a second line of work prioritizes temporal fidelity and high-frequency control by model-
+ing actions in the continuous domain. This is typically achieved with powerful generative decoders,
+such as the diffusion policies in Octo (Octo Model Team et al., 2024) and RDT-1B (Liu et al.,
+2024b) or the flow-matching network in π0 (Black et al., 2024). Despite their distinct advantages,
+both approaches are encumbered by a substantial computational footprint (Shukor et al., 2025; Yang
+et al., 2025), rendering their large-scale architectures prohibitive for real-time execution on resource-
+constrained robotics hardware. While architectural compression, TinyVLA (Wen et al., 2024), offers
+a partial solution, a more fundamental optimization strategy from the broader deep learning field,
+i.e., low-bit quantization, remains conspicuously under-explored within embodied AI. This work
+aims to fill this critical gap, positing that quantization is not merely an incremental optimization but
+a foundational component required to unlock the practical deployment of generalist VLA models.
+
+Quantization methods.  Model quantization is a cornerstone technique for efficient deep learning
+deployment, reducing memory footprint and computational latency by representing weights and acti-
+vations with low-bit integers. The central challenge lies in minimizing the ensuing accuracy degrada-
+tion. Two primary methodologies dominate the field, i.e., Post-Training Quantization (PTQ) (Frantar
+et al., 2022; Li et al., 2021; Nagel et al., 2020) and Quantization-Aware Training (QAT) (Jacob et al.,
+2018; Esser et al., 2020). PTQ offers a low-cost solution by quantizing a pretrained model with a
+small calibration set and no retraining. In contrast, QAT simulates the effects of quantization during
+training, allowing the model to adapt its parameters to mitigate precision loss. Recent advances have
+focused on mitigating the challenges of quantizing large models, particularly the presence of out-
+liers and activation-induced quantization difficulties. Methods like SmoothQuant (Xiao et al., 2022)
+re-scale weights and activations to create a more favorable quantization landscape, while AWQ (Lin
+et al., 2023) preserves salient weights and OmniQuant (Shao et al., 2024) smooths weight and acti-
+vation outliers. To handle pernicious outliers in weights and activations, another research thrust em-
+ploys learned rotations or permutations to redistribute value distributions, exemplified by methods
+like QuaRot (Ashkboos et al., 2024) and SpinQuant (Liu et al., 2024c), enabling robust 4-bit quanti-
+zation. However, a common limitation across these methods is the assumption of uniform precision,
+where a single bit-width is applied globally or, at best, per layer (e.g., HAWQ (Dong et al., 2019;
+2020)). This coarse-grained approach is fundamentally misaligned with the requirements of embod-
+ied policies. VLA models exhibit heterogeneous sensitivity across their architecture. For instance,
+subtle shifts in action-generation layers can lead to catastrophic failures in control, a fragility not
+typically observed in standard perception or language tasks. Motivated by this critical shortcoming,
+we propose a fine-grained, action-guided, channel-wise quantization framework.
+
+3  METHOD
+
+3.1  PRELIMINARIES
+
+Vision-Language-Action (VLA) models. A VLA model governs the behavior of an embodied
+agent by defining a policy, denoted as Π, that maps high-dimensional sensory inputs and a lan-
+guage directive to a sequence of actions. The model operates within a sequential decision-making
+framework. Formally, at each discrete timestep t, the agent perceives its environment through visual
+observations Vt (e.g., RGB images) and receives a time-invariant language instruction (prompt) p.
+The policy’s role is to predict an action sequence At (e.g., end-effector poses or joint velocities),
+
+                                    Πθ(At|Vt, p).                                         (1)
+
+The parameter set θ typically comprises: ♠vision encoders θvis that processes the high-dimensional
+visual inputs Vt into compact feature representations; ♠a projection layer θproj that maps these
+visual features into the multimodal embedding space shared with the language modality; ♠a Large
+
+
+                                       3
+
+Published as a conference paper at ICLR 2026
+
+
+
+
+
+                                                                                  Vision Encoder    Projector        Language Module                             Action Head
+
+error                                                                                                error
+Action                                                                                                                    Action
+
+
+
+
+
+                                                                             Global channel index (aggregated)
+      (a) Quantization Results Across Modules                          (b) Quantization Results Across Channels
+
+Figure 1: Quantitative analysis of quantization sensitivity in VLA models. (a) Per-module analysis
+shows that the projector and action head are significantly more sensitive to quantization. (b) Per-
+channel analysis demonstrates highly heterogeneous sensitivity within modules.  These findings
+collectively motivate our adaptive precision, channel-level quantization approach.
+
+Language Model (LLM) decoder θllm, which serves as the core reasoning engine, contextualizing
+the visual percepts with the task prompt p; and ♠an action decoder θact that translates the final latent
+representation from the LLM into an executable action sequence At. The learnable parameters θ =
+{θvis, θproj, θllm, θact} of this policy are the subject of our investigation into model compression
+via quantization. A central challenge, which the VLA quantization method is designed to address,
+is the pronounced sensitivity of the policy’s action output, At, to perturbations in its parameters θ.
+
+Model quantization.  Quantization is the process of mapping the continuous, full-precision param-
+eter set θ to a discrete, low-precision set ˆθ by a quantization function ˆθ = Q(θ). The fundamental
+objective of quantization is to find an optimal mapping Q* that minimizes the performance degra-
+dation caused by the reduced precision. In our VLA context, this is equivalent to minimizing the
+divergence between the action distributions of the original policy Πθ and the quantized policy Πˆθ,
+      Q* = arg min  E(Vt,p,Ht)∼D DKL  Πθ(at|Vt, p, Ht) ∥ΠQ(θ)(At|Vt, p, Ht)    ,      (2)
+            Q
+
+where D is the data distribution and DKL denotes the Kullback-Leibler divergence. Conventional
+quantization approaches usually apply a uniform bit-width across all parameters. In such a scheme,
+for a given weight tensor W from a linear transformation Y = XW + b, the quantization process
+involves computing a scaling factor αW for the entire tensor and then mapping the full-precision
+values to a single kw-bit integers, using nearest rounding and a clamping function,
+
+               W
+             Wq = clamp              , −2kw−1, 2kw−1 −1   .                        (3)
+                         αW
+The de-quantized weights Wˆ = Wq · αW are then used to approximate the original computation,
+i.e., Y ≈ˆX W+b,ˆ     where ˆX is the similarly quantized activation tensor. While simple to implement,
+this uniform strategy does not account for the heterogeneous sensitivity of different parameters to
+quantization noise. Therefore, our work is to find a more effective approximation of Q* beyond the
+uniform bit-width that preserves the crucial behavioral characteristics of the agent.
+
+3.2  SENSITIVITY ANALYSIS
+
+Not all modules are equal. As previously delineated, VLA models possess a modular architecture.
+A naive application of uniform bit-width quantization across these diverse modules yields subop-
+timal results. Our empirical investigation, summarized in Fig. 1(a), systematically illustrates this
+disparity by isolating the quantization of each module and measuring the resultant impact on task
+performance. More concretely, the vision encoder (θv) demonstrates considerable robustness than
+other components. This resilience likely stems from the high-dimensional and often redundant na-
+ture of visual input, where feature representations are more tolerant to perturbations. In contrast,
+the language module (θl) proves to be more vulnerable, as has also been noted in prior work (Jiang
+et al., 2025; Park et al., 2024). Quantizing this component to the same bit-width leads to a more
+pronounced performance degradation. Most critically, the cross-modal interfaces, i.e., the projector
+(θp) and the action head (θa), exhibit the most acute sensitivity. Aggressive quantization in these
+modules precipitates a severe, often catastrophic, decline in performance. This is because these
+
+
+                                       4
+
+Published as a conference paper at ICLR 2026
+
+
+
+
+
+components serve as the final nexus for translating multimodal understanding into physical action.
+Any perturbations introduced here propagate directly and without mitigation to the output action
+distribution, leading to significant and often erroneous deviations in the agent’s behavior. These
+findings underscore that an adaptive quantization strategy is not merely beneficial but essential for
+preserving the functional integrity of VLA models at low bit-widths.
+
+Not all channels are equal. Motivated by this module-level disparity, we extend our analysis to
+a finer granularity, revealing a pronounced heterogeneity even among channels within the same
+layer. Here, a “channel” refers to an output channel in a convolutional layer or a row in the weight
+matrix of a linear layer. As illustrated in Fig. 1(b), the impact of quantization on action errors
+is not uniformly distributed across channels. This observation highlights the inherent limitations of
+uniform bit allocation schemes (whether global or per-layer) and strongly motivates a more nuanced,
+per-channel mixed-precision strategy, which could include pruning (i.e., 0-bit quantization) for the
+least sensitive channels to optimize the computational budget.
+
+To effectively identify these salient channels, we propose a novel sensitivity metric grounded directly
+in the action space rather than the intermediate feature space. More specifically, for a given layer
+l and a specific channel c within it, we isolate its impact by quantizing only that channel to a bit-
+width b ∈{0, 2, 4, 8, 16}, while all other parameters remain in full precision. We then define the
+single-step action sensitivity as the expected squared L2 norm of the resulting action deviation,
+
+                                                                    2
+                               s(b)l,c = Ex∼D   A(b)˜l,c (V, l) −A∗(V, l)      ,                          (4)
+                                                                    2
+
+where A(b)˜l,c (x) is the perturbed action generated with the quantized channel, and A∗(x) is the ref-
+erence action from the full-precision model. However, single-step error metrics like s(b)l,c may not
+fully capture the error accumulation that occurs in long-horizon, autoregressive tasks. A small, ini-
+tial error can compound over a sequence of actions. To account for this, we introduce a cumulative
+sensitivity metric, which measures the total deviation over an entire episode:
+
+                         " T                    #
+                          S(b)l,c = E X  A(b)˜l,c (Vt, l) −A∗(Vt, l)      .                         (5)
+                                                                     2
+                                   t=1
+This cumulative metric, S(b)l,c , naturally exhibits a stronger correlation with ultimate task success.
+
+3.3  THE PROPOSED QVLA
+
+Building upon the insights from our multi-granularity sensitivity analysis, we introduce QVLA,
+a quantization framework specifically designed to address the acute sensitivity of VLA outputs
+and ensure robust action generation. Departing from conventional LLMs and MLLMs quantiza-
+tion approaches that focus on reconstructing internal feature representations, the proposed QVLA
+framework emphasizes the preservation of action fidelity, aligning quantization directly with the
+functional objectives of VLA models. To facilitate a hardware-friendly implementation, we adopt
+uniform-bit activations across the model, a pragmatic choice that avoids the runtime branching and
+kernel fragmentation that can degrade computational performance. In contrast, weights receive a
+more fine-grained, per-output-channel integer quantization. To enable this, all operators are first
+standardized as linear maps of the form Y = XW + b, where convolutions are treated as their
+equivalent linear operators. Each output channel can then be assigned a unique bit-width from
+{0, 2, 4, 8, 16}, a formulation that elegantly unifies quantization with structural pruning by treating
+a 0-bit assignment as a channel to be pruned. Finally, performance is evaluated directly within the
+action space to measure true task-level impact. More specifically, single-step accuracy is quantified
+using Action-MSE under a teacher-forcing paradigm, while temporal robustness is assessed through
+short-horizon rollouts by measuring cumulative action and end-effector deviations alongside final
+task success rates. Fig. 2 shows our overall framework.
+
+3.3.1  ESTIMATION OF ACTION-SPACE SENSITIVITY
+
+Our bit allocation strategy is guided by the action-space sensitivity metric defined in Eq. 4 and  5.
+For each channel (l, c), we compute a set of sensitivity scores, s(b)l,c , by evaluating its impact at
+
+
+                                       5
+
+Published as a conference paper at ICLR 2026
+
+
+                                             Step 1 Sensitivity Analysis          target bit b ∈ {0, 2, 4, 8, 16}                                                                                                                              target channel c ∈ {0, 1, …, N}      sensitivity matrix
+                                                   full precision                                                                                                                0bit 2bit 4bit 8bit 16bit
+                                                                                                                        0      Llama 2 7B                  action        VLA          quantized action
+               (full precision)                                                                                                                                       sensitivity          c                                                                                    0                                     action error
+                                                                                                                                                       c+1         Tokenizer      Projector                                                                                                    c           VS                                                                                                                   channels                                   c+1                                                                                                                           (channel c)
+               ViT                                 N                                             (quantized into b bit)    N
+                                                           full precision                 weight matrix            full precision action
+         ”Pick up the                          weight matrix          (channel c quantized into b bit)     from Base VLA                     order by   sensitivity
+          yellow and
+         white mug”
+                             Step 2 Assign Gates            assign                                              sensitivity         language                                                      lower
+        instruction   observation                                          bit
+               Base VLA      Quantized                                                                             PrecisionFull
+                                    VLA
+                                                                                                          16bit  8bit  4bit  2bit  0bit                      VLA                channel number
+       Traverse      Action                                   quantize to assigned bit                                 sensitivity order
+                                                       quantized weight matrix                         full precision weight matrix
+
+Figure 2: The pipeline of our QVLA framework consists of two steps: (i) In Step 1, we conduct a
+fine-grained action sensitivity analysis by systematically measuring and ranking the error induced
+by quantizing each channel to various bit-widths. (ii) In Step 2, an optimal bit-width is assigned to
+each channel using a greedy demotion algorithm, which iteratively prunes or lowers the precision of
+the least sensitive channels until the target bit budget is met.
+
+
+
+different bit-widths b ∈{0, 2, 4, 8, 16} on a calibration set D. A crucial property of these scores is
+their inherent comparability across all network components (modules, layers, and channels), which
+enables them to serve as the primary signal for our global bit allocation algorithm. To ensure this
+single-step metric is also a valid proxy for performance in dynamic control tasks, we introduce a
+cumulative variant, S(b)l,c , designed to capture short-horizon error accumulation. In practice, we find
+that the rankings of channel sensitivities produced by s(b)l,c and S(b)l,c are highly consistent. This crucial
+finding allows us to leverage the computationally cheaper single-step metric s(b)l,c for guiding the bit
+allocation process, while using the more comprehensive cumulative metric S(b)l,c to validate that our
+approach successfully extrapolates to long-horizon performance.
+While the sensitivity metric s(b)l,c provides a robust signal for bit allocation, exhaustively comput-
+ing it for every channel and bit-width is computationally prohibitive. To overcome this challenge,
+we introduce an efficient two-stage strategy that combines a rapid, approximate screening with a
+targeted, precise evaluation. First, we derive a first-order approximation to serve as a proxy for sen-
+sitivity. The core idea is to model the local relationship between a channel’s output, Xl,c, and the
+final action, A, using a linear approximation based on the Taylor expansion. A small perturbation
+∆Xl,c at the channel output will induce a deviation in the action, ∆A, which can be approximated
+as ∆A ≈JA,Xl,c∆Xl,c. To quantify the magnitude of this effect, we consider the vector norms,
+
+                        ∥∆A∥≈∥JA,Xl,c∥· ∥∆Xl,c∥,                                (6)
+
+where JA,Xzul,c is the Jacobian of the action with respect to the channel output. In this formula-
+tion, the matrix norm ∥JA,Xl,c∥serves as a local sensitivity gain, a scalar value that quantifies how
+much a perturbation’s magnitude is amplified as it propagates to the action space. The perturbation
+induced by quantization is modeled as the quantization error, ∆Xl,c ≈(Q(Wl) −Wl)Xl. This
+allows us to compute a rapid importance score, i.e., the product of the Jacobian gain and the esti-
+mated quantization noise, to create a global ranking of all channels. Then, based on this ranking, we
+perform a limited number of full forward passes, selectively targeting the most important channels
+to precisely calibrate their true sensitivity scores. This hybrid approach allows us to focus computa-
+tional effort on preserving sensitive interfaces, such as the projector and action head, while enabling
+aggressive compression of less critical channels.
+
+
+3.3.2  OPTIMAL BIT ALLOCATION UNDER CONSTRAINED BUDGET
+
+With the sensitivity scores for each potential bit-width established, we can now formulate the overall
+bit allocation task as a constrained optimization problem. Specifically, we aim to assign a bit-width
+
+
+                                       6
+
+Published as a conference paper at ICLR 2026
+
+
+
+
+Table 1: Performances under various weight-activation quantization settings. W4A4/W8A8
+refers to the quantization of weights (W) and activations (A) to 4 and 8 bits, respectively. Note that
+since our method assigns bits adaptively on a per-channel basis, we report the average bit-width.
+
+
+    Model      Setting      Method      Spatial   Object   Goal   Long   Avg ↑   ∆    Mem. (GB) ↓  Speedup ↑
+
+            FP Model            -        84.7%   88.4%  79.2%  53.7%  76.5%       -          15.2       1×
+
+                       SmoothQuant   84.2%   87.8%  77.8%  53.2%  75.8%   -0.7%         7.4        1.40×
+           W8A8    OmniQuant   82.6%   86.2%  74.8%  51.7%  73.8%   -2.7%         7.8        1.26×
+  OpenVLA                   QVLA     85.2%   88.0%  77.6%  54.2%  76.3%   -0.2%         7.1        1.42×
+
+                       SmoothQuant   69.2%   73.2%  69.6%  40.9%  63.2%  -13.3%        4.7        1.52×
+           W4A4    OmniQuant   82.2%   85.4%  75.4%  50.3%  73.3%   -3.2%         5.4        1.43×
+                   QVLA     84.4%   87.6%  78.8%  53.0%  76.0%   -0.5%         4.3        1.47×
+
+            FP Model            -        97.6%   98.4%  97.9%  94.5%  97.1%       -          15.4       1×
+
+                       SmoothQuant   96.4%   97.8%  95.4%  94.3%  96.0%   -1.1%         7.7        1.41×
+  OpenVLA   W8A8    OmniQuant   95.4%   96.2%  93.0%  92.6%  94.3%   -2.8%         8.0        1.30×
+    -OFT             QVLA     97.2%   98.2%  95.8%  94.3%  96.4%   -0.7%         7.2        1.36×
+                       SmoothQuant   77.2%   70.0%  77.8%  68.6%  73.4%  -23.7%        4.9        1.53×
+           W4A4    OmniQuant   95.0%   94.4%  94.0%  92.0%  93.9%   -3.2%         5.7        1.37×
+                   QVLA     96.2%   97.6%  96.4%  93.8%  96.0%   -1.1%         4.5        1.49×
+
+
+bl,c ∈{0, 2, 4, 8, 16} to each channel to minimize the action error, subject to an average budget ¯B:
+
+                                           1
+                      min X s(bl,c)l,c       s.t.  X bl,c ≤¯B,                            (7)                                   {bl,c}         N
+                                                   l,c                           l,c
+
+where N is the total number of channels and 0-bit signifies pruning. To solve this NP-hard problem
+efficiently, we propose a greedy demotion algorithm. The procedure begins by initializing all chan-
+nels to the highest precision, 16-bit. It then proceeds in a series of demotion stages (16 →8, 8 →4,
+4 →2, and 2 →0) until the average bit budget ¯B is met. Within each stage, from a higher bit-width
+bhi to a lower one blo, we evaluate the cost-effectiveness of demoting each candidate channel using
+the sensitivity-to-bit ratio ρl,c:
+                                                      s(blo)l,c  −s(bhi)l,c
+                                             ρl,c =                     .                                     (8)
+                                                     bhi −blo
+This ratio represents the marginal increase in error for each bit saved. To make the most efficient bit
+reductions, we prioritize demoting channels that are least sensitive to quantization, i.e., those with
+the lowest ρl,c values. Specifically, in the 16 →8 stage, we sort all channels by their corresponding
+ρl,c in ascending order and sequentially demote them to 8-bit. After each demotion, we check the
+total bit budget. If the budget ¯B is met, the process stops. Otherwise, the algorithm proceeds to the
+8 →4 stage, repeating the sort-and-demote process for all channels currently at 8-bit, and so on
+for the remaining stages. To further refine the final bit assignment, we introduce several heuristics.
+To mitigate over-pruning, the final 2 →0 demotion stage is regularized using dual-threshold and
+L0-style constraints. The computational complexity of this method is dominated by sorting, scaling
+as O(C log C), where C is the total number of channels.
+
+Activations are assigned a uniform bit-width (e.g., 8-bit) using distribution-aware calibration, which
+ensures a branch-free execution path and stable latency. Weights are stored on a per-row basis,
+each with its own scale and zero-point, and are dequantized upon access. This approach avoids
+per-channel runtime branching. The scheme applies to all linear and convolutional layers in both the
+vision and language backbones. See Appendix for more detailed pseudocode.
+
+4  EXPERIMENTS
+
+4.1  EXPERIMENTAL SETTINGS AND DETAILS
+
+To evaluate our method, we adopt the widely used LIBERO benchmark (Liu et al., 2024a), compris-
+ing four distinct task suites for robot manipulation. Our floating-point (FP) baseline employs models
+with weights in the BF16 format, and all experiments were conducted on NVIDIA RTX 4090 GPUs.
+In our quantization strategy, we selectively apply channel-wise weight quantization with gated bit
+
+
+                                       7
+
+Published as a conference paper at ICLR 2026
+
+
+
+
+Table 2: Performances under various weight-only quantization settings. Weight-only quantiza-
+tion primarily targets the reduction of memory, typically offering a marginal improvement in latency.
+
+     Model        Setting   Method  Spatial  Object  Goal   Long  Avg. ↑  ∆   Mem. (GB) ↓
+
+              FP Model    –    84.7%  88.4%  79.2%  53.7%  76.5%    –         15.2
+
+                 AWQ   82.3%  87.2%  74.6%  50.7%  73.7%  -1.8%       7.6
+   OpenVLA    W8A16                   QVLA  86.2%  88.4%  79.4%  53.1%  76.8%  +0.3%       7.2
+
+                 AWQ   80.0%  81.2%  74.6%  47.2%  70.8%  -4.7%       5.0
+             W4A16
+                   QVLA  86.0%  88.6%  78.4%  52.8%  76.5%  +0.0%       4.3
+
+              FP Model    –    97.6%  98.4%  97.9%  94.5%  97.1%    –         15.4
+
+                 AWQ   95.2%  96.8%  95.4%  93.1%  95.1%  -2.0%       8.0
+ OpenVLA-OFT  W8A16                   QVLA  97.4%  98.6%  97.2%  94.6%  97.0%  -0.1%       7.4
+
+                 AWQ   93.0%  92.4%  93.8%  90.7%  92.5%  -4.5%       5.2
+             W4A16
+                   QVLA  97.0%  98.4%  96.8%  94.4%  96.7%  -0.4%       4.5
+
+
+
+allocation to the vision backbone and language module. The projector and action head remain in
+full BF16 precision to preserve control stability. The core of our method is an action-centric sensi-
+tivity analysis, which requires a calibration set sampled from LIBERO training demonstrations and
+augmented with a small instruction-only subset. Using this set, we measure the sensitivity score
+(Eq. 4) for each channel in the target modules by simulating its quantization to various bit-widths
+b ∈{0, 2, 4, 8, 16}. To confirm the validity of this metric, the resulting sensitivity rankings are
+further cross-validated with short environmental rollouts. While our diagnostic analysis spans all
+modules, the final average-bit budget and the effects of pruning (0-bit quantization) are computed
+exclusively over the layers designated for quantization, ensuring a fair comparison.
+
+
+4.2  COMPARISON WITH STATE-OF-THE-ARTS
+
+Results on weight-activation quantization.  Tab. 1 compares the performance of our QVLA with
+SmoothQuant Xiao et al. (2022), OmniQuant Shao et al. (2024), two methods initially designed for
+LLMs/VLLMs, under weight-activation quantization. The results demonstrate that QVLA achieves
+a superior trade-off between high task success rates, low memory footprint, and fast inference speed.
+For instance, under the W4A4 quantization setting for the OpenVLA model, QVLA retains 99.3%
+of the full-precision performance, incurring a minimal accuracy drop of only 0.5%. This is sub-
+stantially smaller than the 13.3% drop from SmoothQuant and the 3.2% from OmniQuant. This
+comprehensive advantage is achieved while requiring only 28.2% of the original model’s memory
+and delivering a 1.47× inference speedup. These results validate the effectiveness of our action-
+centric quantization strategy, establishing QVLA as a compelling choice for balancing performance
+and efficiency in resource-constrained environments.
+
+Results on weight-only quantization.  The performance comparison under weight-only quantiza-
+tion, presented in Tab. 2, reveals the consistent superiority of our QVLA. This advantage is partic-
+ularly pronounced in the most challenging W4A16 setting. Specifically, on the OpenVLA model,
+QVLA incurred zero performance loss, whereas AWQ’s Lin et al. (2023) average success rate
+dropped by 4.7%. Similarly, for the OpenVLA-OFT model, QVLA’s performance degradation was
+minimal at just 0.1% and 0.4%, markedly lower than the 2.0% and 4.5% losses observed with AWQ.
+Collectively, these results robustly demonstrate our QVLA’s superior ability to preserve model ac-
+curacy under aggressive compression.
+
+
+4.3  FURTHER ANALYSIS
+
+The superiority of channel-wise quantization.  We conducted an ablation study with Open-
+VLA Kim et al. (2024) to validate our choice of channel-wise quantization over the conventional
+layer-wise method for the VLA model. As detailed in Tab. 3, our approach demonstrates a dis-
+tinct advantage when benchmarked against the 76.5% success rate of the full-precision baseline
+on LIBERO. At INT4 precision, the channel-wise method perfectly preserves the baseline perfor-
+mance (76.5%), whereas its layer-wise counterpart suffers a notable decline to 74.8%. This superi-
+
+
+                                       8
+
+Published as a conference paper at ICLR 2026
+
+
+
+
+Table 3: Comparison of layer-wise and channel-wise quantization
+methods on various tasks. The baseline is OpenVLA.
+                                                                                                                                MSE    Reduced bit-width
+                  Method                                                                                             increases
+ Weight Type                          Spatial  Object  Goal   Long  Avg. ↑              accumulated error
+               Layer    Channel  FP Model      –        –     84.7%  88.4%  79.2%  53.7%  76.5%                             Cumulative
+         ✓              84.2%  86.8%  77.0%  51.2%  74.8%
+   INT4          ✓     86.0%  88.6%  78.4%  52.8%  76.5%
+                                                                                                                   Timestep
+         ✓              84.0%  87.2%  77.8%  50.6%  74.9%
+   INT8          ✓     86.2%  88.4%  79.4%  53.1%  76.8%   Figure 3:  Quantification of
+                                                               temporal error accumulation.
+
+
+Table 4: The influence of pruning (0-bit quantization) and uniform-bit quantization under an
+overall INT8 budget. The row ④with “prune” and without “uniform-bit” indicates our proposed
+quantization method with the {0, 2, 4, 8, 16} as candidates during assigning bit to each channel.
+
+
+                     Quantization Method
+  #  Weight Type                               Spatial  Object  Goal   Long  Avg. ↑ Memory (GB)
+                    Prune    Uniform Bit
+ ①   FP Model      –          –       84.7%  88.4%  79.2%  53.7%  76.5%       15.2
+ ②                                    86.4%  88.0%  79.0%  53.4%  76.7%        7.5
+ ③                 ✓       83.6%  87.0%  77.4%  50.2%  74.6%        7.6
+ ④    INT8     ✓                  86.2%  88.4%  79.4%  53.1%  76.8%        7.0
+ ⑤          ✓      ✓       84.0%  87.2%  77.0%  50.4%  74.7%        7.1
+
+
+
+ority is even more pronounced at INT8 precision, where our method not only matches but surpasses
+the baseline at 76.8%. In stark contrast, the layer-wise approach again degrades performance, falling
+to 74.9%. This study provides compelling evidence that channel-wise quantization is the superior
+strategy for compressing our VLA model.
+
+
+Mitigating temporal error accumulation.   Fig. 3 illustrates the temporal accumulation of action
+errors. As expected, cumulative error increases over time for all quantization methods, with 4-bit
+quantization showing a significantly faster rate of error growth than 8-bit methods. Crucially, our
+proposed 8-bit method consistently maintains a lower cumulative error than the uniform 8-bit base-
+line. This performance gap widens progressively over the time horizon, highlighting our method’s
+superior ability to mitigate long-horizon error propagation. This sustained reduction in error demon-
+strates the enhanced stability and long-horizon robustness conferred by our approach, an advantage
+that becomes particularly pronounced as dynamic effects accumulate over longer episodes.
+
+
+The impact of prune and uniform bit.  As shown in Tab. 4, channel-wise gating with {2, 4, 8, 16}
+bits as candidates for each channel’s quantization already matches the full-precision (FP) baseline
+performance (②76.7% vs. ①76.5%), confirming the effectiveness of concentrating bits on critical
+channels. When combined with pruning (from ②{2, 4, 8, 16} to ④{0, 2, 4, 8, 16}), this method fur-
+ther reduces memory to 7.0 GB while also slightly boosting the average success rate to 76.8%. In
+contrast, enforcing a uniform bit-width (③only 8-bit) causes a substantial drop in performance to
+74.6%. Subsequent pruning (⑤{0, 8}) is unable to recover this loss, yielding only 74.7%. This indi-
+cates that a uniform quantization strategy is fundamentally ill-suited for the VLA model. Therefore,
+under an overall INT8 budget, the combination of channel-wise gating with pruning (0-bit) proves
+to be the superior strategy, achieving the highest accuracy while minimizing the memory footprint.
+
+
+4.4  PERFORMANCE ON REAL-WORLD TASKS
+
+Real-world Setup.  We construct a bimanual robotic system to perform real-world manipulation
+tasks. Two IMETA-Y1 robotic arms are employed for execution. The system utilizes three Orbbec
+DaBai DCW2 cameras to capture visual observations: two are mounted on the wrists to provide
+egocentric views, and one is fixed externally to capture the global third-person view. The real-world
+robotic system is shown in Fig. 4.
+
+
+                                       9
+
+Published as a conference paper at ICLR 2026
+
+
+
+
+         Third-View Camera
+        (Orbbec Dabai DCW2)                                          Task
+
+
+                            Gripper Cameras                          (Orbbec Dabai DCW2)                            One-Arm
+
+                                                                   Pick potato chips                                    Pick white pen
+                              Robotic Arms                        Task
+                          (IMETA-Y1)
+                                                                                                                                                                        Dual-Arm
+                                                                                         Fold towels
+             (a) Real-world System Setup                                            (b) Real-world Task examples
+
+Figure 4: Real-world system IMETA-Y1 and the task examples. The system consists of two IMETA-
+Y1 robotic arms and three Orbbec DaBai DCW2 cameras.
+
+
+                 Table 5: Real-world success rate comparison with AutoQVLA.
+
+
+                                One-Arm Task          Dual-Arm Task
+        Method      Setting                                                   Average  SpeedUp ↑                               Pick white pen   Pick potato chips    Fold towels
+
+           π0              -         8/10           7/10            4/10       63.3%     1.00×
+     AutoQVLA  W8A16      8/10           6/10            5/10       63.3%     1.28×
+
+
+
+Tasks and Datasets.  Our dataset cover both single-arm and dual-arm tasks, as well as simple and
+complex dexterous tasks. Simple tasks are short-horizon operations, such as placing a white pen into
+a pen holder or grasping and transferring potato chips into a bin. Dexterous tasks require continuous
+and sustained control, such as folding a towel which typically involve fine-grained manipulation
+of deformable objects. We collected fifty trajectories for each single-arm task and one hundred
+trajectories for the dual-arm tasks, all sampled at a frequency of 30Hz.
+
+
+Results.  We use the π0 model as a real-world baseline and performed quantization under the
+W8A16 setting. Tab. 5 presents the results of the real-world experiments. We observe that Auto-
+QVLA performs excellently on both single-arm and dual-arm tasks, with performance essentially on
+par with the original model. This strongly demonstrates the robustness of our quantization method,
+which maintains good performance even in real-world environments. Furthermore, we achieved an
+acceleration ratio of 1.28× under the W8A16 setting. Our model is trained on NVIDIA A100 GPUs
+and deployed for inference on a single NVIDIA 4070 GPU.
+
+For additional technical depth, please refer to the Appendix, including the rigorous theoretical
+derivation of our sensitivity proxy and the complete algorithmic details. The Appendix also presents
+generalization results on the UniVLA architecture and CALVIN benchmark, alongside qualitative
+policy visualizations and ablation studies that further substantiate the robustness and architectural
+transferability of our framework.
+
+
+5  CONCLUSION
+
+
+This paper presents the first systematic analysis of quantization challenges in VLA models. We
+demonstrate that naively migrating quantization strategies from other domains, such as the uniform-
+bit methods common for LLMs/MLLMs, is ill-suited for these action-driven models and leads to
+significant performance degradation. This failure stems from the VLA’s unique sensitivity to noise,
+a critical barrier to their deployment on resource-constrained robots. To address this gap, we propose
+QVLA, an adaptive quantization framework specifically designed for VLAs. Our action-centric ap-
+proach reframes the problem by anchoring optimization objectives in the action space.  It unifies
+quantization and pruning via a per-channel sensitivity metric and a global greedy algorithm. Ex-
+tensive evaluations on OpenVLA and OpenVLA-OFT baselines confirm that QVLA outperforms
+conventional methods, reducing action errors and enhancing task success rates to a level that can
+even surpass the full-precision baseline. Looking ahead, we are going to adapt QVLA to a broader
+spectrum of VLA architectures. This further validate our framework’s generalizability and solidify
+its role as a key enabler for deploying capable foundation models on real-world robotic systems.
+
+
+                                       10
+
+Published as a conference paper at ICLR 2026
+
+
+
+
+REFERENCES
+
+Saleh Ashkboos, Amirkeivan Mohtashami, Maximilian L Croci, Bo Li, Pashmina Cameron, Martin
+   Jaggi, Dan Alistarh, Torsten Hoefler, and James Hensman. Quarot: Outlier-free 4-bit inference in
+   rotated llms. arXiv preprint arXiv:2404.00456, 2024. NeurIPS 2024 (poster).
+
+Kevin Black, Noah Brown, Danny Driess, Adnan Esmail, Michael Equi, Chelsea Finn, Niccolo
+  Fusai, Lachy Groom, Karol Hausman, Brian Ichter, et al.  π0: A vision-language-action flow
+  model for general robot control. arXiv preprint arXiv:2410.24164, 2024.
+
+Qingwen Bu, Yanting Yang, Jisong Cai, Shenyuan Gao, Guanghui Ren, Maoqing Yao, Ping Luo, and
+  Hongyang Li. Univla: Learning to act anywhere with task-centric latent actions. arXiv preprint
+  arXiv:2505.06111, 2025.
+
+Zhen Dong, Zhewei Yao, Amir Gholami, Michael W Mahoney, and Kurt Keutzer. Hawq: Hessian
+  aware quantization of neural networks with mixed-precision. In ICCV, 2019.
+
+Zhen Dong, Zhewei Yao, Yaohui Cai, Daiyaan Arfeen, Amir Gholami, Michael W Mahoney, and
+  Kurt Keutzer.  Hawq-v2: Hessian aware trace-weighted quantization of neural networks.  In
+  NeurIPS, 2020.
+
+Steven K Esser, Jeffrey L McKinstry, Deepika Bablani, Rathinakumar Appuswamy, and Dharmen-
+  dra S Modha. Learned step size quantization. In ICLR, 2020. arXiv:1902.08153.
+
+Elias Frantar, Saleh Ashkboos, Torsten Hoefler, and Dan Alistarh. Gptq: Accurate post-training
+  quantization for generative pre-trained transformers. arXiv preprint arXiv:2210.17323, 2022.
+
+Benoit Jacob, Skirmantas Kligys, Bo Chen, Menglong Zhu, Matthew Tang, Andrew Howard,
+  Hartwig Adam, and Dmitry Kalenichenko.  Quantization and training of neural networks for
+   efficient integer-arithmetic-only inference. In CVPR, 2018.
+
+Feng Jiang, Zihao Zheng, Xiuping Cui, Maoliang Li, JIayu Chen, and Xiang Chen.  Eaqvla:
+  Encoding-aligned quantization for vision-language-action models, 2025.  URL https://
+  arxiv.org/abs/2505.21567.
+
+Moo Jin Kim, Chelsea Finn, and Percy Liang. Fine-tuning vision-language-action models: Opti-
+  mizing speed and success, 2025. URL https://arxiv. org/abs/2502.19645.
+
+Moo Jin Kim, Karl Pertsch, Siddharth Karamcheti, Ted Xiao, Ashwin Balakrishna, Suraj Nair,
+  Rafael Rafailov, Ethan Foster, Grace Lam, Pannag Sanketi, Quan Vuong, Thomas Kollar, Ben-
+  jamin Burchfiel, Russ Tedrake, Dorsa Sadigh, Sergey Levine, Percy Liang, and Chelsea Finn.
+  Openvla: An open-source vision-language-action model. arXiv preprint arXiv:2406.09246, 2024.
+
+Yuhang Li, Ruihao Gong, Xu Tan, Yang Yang, Peng Hu, Qi Zhang, Fengwei Yu, Wei Wang, and
+  Shi Gu. Brecq: Pushing the limit of post-training quantization by block reconstruction. arXiv
+  preprint arXiv:2102.05426, 2021.
+
+Ji Lin, Jiaming Tang, Haotian Tang, Shang Yang, Wei-Ming Chen, Wei-Chen Wang, Guangxuan
+  Xiao, Xingyu Dang, Chuang Gan, and Song Han. Awq: Activation-aware weight quantization for
+  llm compression and acceleration. arXiv preprint arXiv:2306.00978, 2023. MLSys 2024 (best
+  paper), v5 (2024-07).
+
+Bo Liu, Yifeng Zhu, Chongkai Gao, Yihao Feng, Qiang Liu, Yuke Zhu, and Peter Stone. Libero:
+  Benchmarking knowledge transfer for lifelong robot learning. Advances in Neural Information
+  Processing Systems, 36, 2024a.
+
+Songming Liu, Lingxuan Wu, Bangguo Li, Hengkai Tan, Huayu Chen, Zhengyi Wang, Ke Xu, Hang
+  Su, and Jun Zhu. Rdt-1b: a diffusion foundation model for bimanual manipulation. arXiv preprint
+  arXiv:2410.07864, 2024b.
+
+Zechun Liu, Changsheng Zhao, Igor Fedorov, Bilge Soran, Dhruv Choudhary, Raghuraman Krish-
+  namoorthi, Vikas Chandra, Yuandong Tian, and Tijmen Blankevoort. Spinquant: Llm quantiza-
+   tion with learned rotations. arXiv preprint arXiv:2405.16406, 2024c.
+
+
+                                       11
+
+Published as a conference paper at ICLR 2026
+
+
+
+
+
+Markus Nagel, Mart van Baalen, Tijmen Blankevoort, and Max Welling. Up or down? adaptive
+  rounding for post-training quantization. arXiv preprint arXiv:2004.10568, 2020.
+
+Octo Model Team, Dibya Ghosh, Homer Walke, Karl Pertsch, Kevin Black, Oier Mees, Sudeep
+  Dasari, Joey Hejna, Charles Xu, Jianlan Luo, Tobias Kreiman, You Liang Tan, Lawrence Yunliang
+  Chen, Pannag Sanketi, Quan Vuong, Ted Xiao, Dorsa Sadigh, Chelsea Finn, and Sergey Levine.
+  Octo: An open-source generalist robot policy. In Proceedings of Robotics: Science and Systems,
+   Delft, Netherlands, 2024.
+
+Seongmin Park, Hyungmin Kim, Wonseok Jeon, Juyoung Yang, Byeongwook Jeon, Yoonseon Oh,
+  and Jungwook Choi. Quantization-aware imitation-learning for resource-efficient robotic control,
+  2024. URL https://arxiv.org/abs/2412.01034.
+
+Wenqi Shao, Mengzhao Chen, Zhaoyang Zhang, Peng Xu, Lirui Zhao, Zhiqian Li, Kaipeng Zhang,
+  Peng Gao, Yu Qiao, and Ping Luo. Omniquant: Omnidirectionally calibrated quantization for
+   large language models, 2024. URL https://arxiv.org/abs/2308.13137.
+
+Mustafa Shukor, Dana Aubakirova,  Francesco Capuano,  Pepijn Kooijmans,  Steven Palma,
+  Adil Zouitine, Michel Aractingi, Caroline Pascal, Martino Russi, Andres Marafioti,  et  al.
+  Smolvla: A vision-language-action model for affordable and efficient robotics. arXiv preprint
+  arXiv:2506.01844, 2025.
+
+Wenxuan Song, Jiayi Chen, Pengxiang Ding, Yuxin Huang, Han Zhao, Donglin Wang, and Haoang
+   Li. Ceed-vla: Consistency vision-language-action model with early-exit decoding. arXiv preprint
+  arXiv:2506.13725, 2025a.
+
+Wenxuan Song, Jiayi Chen, Pengxiang Ding, Han Zhao, Wei Zhao, Zhide Zhong, Zongyuan Ge, Jun
+  Ma, and Haoang Li. Accelerating vision-language-action model integrated with action chunking
+  via parallel decoding. arXiv preprint arXiv:2503.02310, 2025b.
+
+Hugo Touvron, Thibaut Lavril, Gautier Izacard, Xavier Martinet, Marie-Anne Lachaux, Timoth´ee
+  Lacroix, Baptiste Rozi`ere, Naman Goyal, Eric Hambro, Faisal Azhar, Aurelien Rodriguez, Ar-
+  mand Joulin, Edouard Grave, and Guillaume Lample.  Llama: Open and efficient foundation
+  language models, 2023a. URL https://arxiv.org/abs/2302.13971.
+
+Hugo Touvron, Louis Martin, Kevin Stone, Peter Albert, Amjad Almahairi, Yasmine Babaei, Niko-
+  lay Bashlykov, Soumya Batra, Prajjwal Bhargava, Shruti Bhosale, et al. Llama 2: Open founda-
+   tion and fine-tuned chat models. arXiv preprint arXiv:2307.09288, 2023b.
+
+Changyuan Wang, Ziwei Wang, Xiuwei Xu, Yansong Tang, Jie Zhou, and Jiwen Lu. Q-vlm: Post-
+   training quantization for large vision-language models. Advances in Neural Information Process-
+  ing Systems, 37:114553–114573, 2024.
+
+Junjie Wen, Yichen Zhu, Jinming Li, Minjie Zhu, Kun Wu, Zhiyuan Xu, Ning Liu, Ran Cheng,
+  Chaomin Shen, Yaxin Peng, et al. Tinyvla: Towards fast, data-efficient vision-language-action
+  models for robotic manipulation. arXiv preprint arXiv:2409.12514, 2024.
+
+Guangxuan Xiao, Ji Lin, Micka¨el Seznec, Hao Wu, Julien Demouth, and Song Han. Smoothquant:
+  Accurate and efficient post-training quantization for large language models.  arXiv preprint
+  arXiv:2211.10438, 2022. ICML 2023.
+
+Yantai Yang, Yuhao Wang, Zichen Wen, Luo Zhongwei, Chang Zou, Zhipeng Zhang, Chuan Wen,
+  and Linfeng Zhang. Efficientvla: Training-free acceleration and compression for vision-language-
+  action models. arXiv preprint arXiv:2506.10100, 2025.
+
+Brianna Zitkovich, Tianhe Yu, Sichun Xu, Peng Xu, Ted Xiao, Fei Xia, Jialin Wu, Paul Wohlhart,
+  Stefan Welker, Ayzaan Wahid, et al. Rt-2: Vision-language-action models transfer web knowledge
+   to robotic control. In Conference on Robot Learning, pp. 2165–2183. PMLR, 2023.
+
+
+
+
+
+                                       12
+
+Published as a conference paper at ICLR 2026
+
+
+
+
+A  THE USE OF LARGE LANGUAGE MODELS (LLMS)
+
+The authors utilized LLMs such as Google’s Gemini to refine the language and enhance the read-
+ability of this paper. It is important to state that these models were not used for generating ideas or
+the conceptual framework.
+
+B  ALGORITHM
+
+
+  Algorithm 1: QVLA: Greedy Bit Allocation under an Average Bit Budget
+   Input: Calibration set D; per-channel action-space sensitivities s(b)l,c for b ∈{16, 8, 4, 2, 0};
+            target average bit-width ¯B
+   Output: Assigned bit-widths bl,c ∈{16, 8, 4, 2, 0} for all output channels (l, c)
+  1 Init: For all (l, c), set bl,c ←16; let N ←number of channels; Sinit ←16 · N;
+     Starget ←¯B · N; ∆S ←Sinit −Starget. Create a min-heap H keyed by ρ.;
+  2 Push first-step (16→8): foreach channel (l, c) do
+  3    push  (l, c), (16→8)  into H with key ρl,c(16→8);
+
+  4 while ∆S > 0 and H not empty do
+  5       (l, c), (h→l) ←pop min(H) ;      // smallest loss per saved bit
+  6       if bl,c = h then
+  7           bl,c ←l; ∆S ←∆S −save(h→l);
+        // enqueue the next adjacent step if any:  16→8 then
+         8→4, etc.
+  8           if (l→l′) ∈{8→4, 4→2, 2→0} then
+  9           push  (l, c), (l→l′)  with key ρl,c(l→l′) into H;
+
+ 10 return {bl,c};
+ 11 Remarks: Adjacent-only demotions (16→8→4→2→0). 0-bit means pruning.
+
+
+
+C  IMPACT OF THE GATES RATIO
+
+Impact of the gates ratio.  The gate ratio on model performance while maintaining an overall
+INT8 budget. The results, summarized in Tab. 6, reveal a clear trend that optimal performance
+(76.3% success rate) is achieved when a high proportion of parameters are quantized to 8-bit. Con-
+versely, performance systematically degrades as this ratio is reduced. In future work, we will develop
+an automated algorithm to dynamically determine the optimal gate ratio for any given budget, thus
+eliminating the need for heuristic tuning.
+
+Table 6: Performance results of OpenVLA with different gates ratios under the INT8 budget.
+We compare the performance across various gate ratios based on their success rates.
+
+
+                   Gates Ratio
+ Budget                                LIBERO-Spatial  LIBERO-Object  LIBERO-Goal LIBERO-Long  Average
+                (0bit:2bit:4bit:8bit:16bit)
+
+        1% : 5% : 22% : 56% : 16%        84.6%         88.2%         79.0%        53.2%      76.3%
+       5% : 8% : 27% : 35.5% : 24.5%      84.0%         87.4%         78.0%        53.0%      75.6%
+  INT8
+       8% : 10% : 32% : 18.5% : 31.5%      83.2%         85.8%         77.4%        52.0%      74.6%
+        10% : 12% : 22% : 25% : 31%       82.7%         85.2%         76.0%        52.4%      74.1%
+
+
+
+D  EXPANDED EVALUATION ON UNIVLA
+
+To robustly demonstrate the generalizability and architectural transferability of AutoQVLA, we ex-
+tended our evaluation to the UniVLA-7B model, a VLA architecture notable for its distinct task-
+
+
+                                       13
+
+Published as a conference paper at ICLR 2026
+
+
+
+
+ Table 7: Performance comparison on the UniVLA-7B model under various quantization settings.
+
+
+    Model      Setting     Method      Spatial   Object   Goal   Long    Avg.   Mem. (GB) ↓
+
+              BF16             -        96.5%   96.8%  95.6%  92.0%  95.2%       14.6
+
+                 AWQ      94.4%   95.6%  94.8%  91.0%  94.0%        7.8
+            W8A16
+                    AutoQVLA   97.2%   96.6%  95.8%  91.6%  95.3%        7.4
+  UniVLA-7B         AWQ      92.6%   94.2%  94.0%  89.8%  92.6%        5.2            W4A16
+                    AutoQVLA   96.8%   97.2%  95.0%  91.4%  95.1%        4.7
+
+                       SmoothQuant   96.0%   96.4%  93.2%  91.2%  94.2%        7.2
+           W8A8    OmniQuant   94.0%   94.8%  93.6%  90.4%  93.2%        7.5
+                    AutoQVLA   96.8%   96.6%  94.2%  91.0%  94.7%        6.9
+
+
+Table 8: Performance evaluation on the CALVIN benchmark: Task Success Rate by Sequence
+Length. The compressed models are evaluated under the W8A16 setting.
+
+
+                                 Task completed in a row (%)
+              Method                                        Avg. len ↑
+                              1     2     3     4     5
+
+        OpenVLA-OFT (FP)   96.3   89.1   82.4   75.8   66.5     4.10
+          AWQ          95.7   87.5   76.8   69.5   64.3     3.97
+          AutoQVLA       95.9   88.6   81.4   72.1   63.2     4.03
+
+
+
+centric latent action decoding strategy. The results, summarized in Tab. 7, confirm that the core
+principle of action-centric channel sensitivity effectively generalizes to VLA models with diverse
+internal structures.
+
+As detailed in Tab. 7, our AutoQVLA consistently surpasses leading quantization methods, in-
+cluding GPTQ, AWQ, SmoothQuant, and OmniQuant across various low-bit configurations on the
+LIBERO benchmark. For the aggressively compressed W4A16 setting, for example, our method
+achieved an average success rate of 95.1%, a significant gain over the 92.6% achieved by AWQ.
+Crucially, our approach also produces the most compact models, requiring the lowest memory foot-
+print among all tested quantization methods. The advantages in both performance and memory
+efficiency demonstrates that the core principle of action-centric channel sensitivity generalizes ef-
+fectively to VLA models with diverse internal structures.
+
+
+E  EVALUATION ON THE CALVIN BENCHMARK
+
+
+To validate the robustness of our framework against increased task complexity and dynamic en-
+vironments, we extended our evaluation to the CALVIN benchmark. CALVIN presents more in-
+tricate sequence planning and interaction challenges compared to LIBERO. On this benchmark,
+the OpenVLA-OFT model compressed with our AutoQVLA (W8A16) exhibited negligible perfor-
+mance degradation, successfully preserving long-horizon task success and sequence stability. This
+finding reinforces our core argument that minimizing action-space error through adaptive bit allo-
+cation is essential for maintaining robust policy behavior across diverse and challenging robotics
+applications.
+
+
+F  CALIBRATION SET DETAILS AND SIZE ABLATION
+
+The calibration set D for the LIBERO is curated directly from the official LIBERO training trajec-
+tories. We randomly sampled a total of 512 trajectories from the combined task training data to
+serve as the calibration set for our sensitivity analysis and bit allocation process. This dataset is
+specifically utilized for the action-space sensitivity analysis outlined in Eq. 5.
+
+
+                                       14
+
+Published as a conference paper at ICLR 2026
+
+
+
+
+
+To evaluate the impact of the calibration set size on performance, we conducted an ablation study
+using OpenVLA-OFT (W8A16). As presented in Tab.9, a set size of 512 yields the highest average
+success rate (97.0%). Crucially, the performance remains highly stable with neighboring set sizes:
+using 256 or 1024 trajectories results in only a marginal decrease in performance (96.8% and 96.7%,
+respectively). This demonstrates the robustness of our AutoQVLA.
+
+Table 9: Ablation Study on Calibration Set Size. Evaluation on OpenVLA-OFT (W8A16) across
+LIBERO tasks.
+
+                 Calibration Set Size   Spatial   Object  Goal  Long   Avg.
+
+                     128           97.0     97.8    96.8   94.0   96.4
+                     256           97.2     98.2    97.0   94.6   96.8
+                     512           97.4     98.6    97.2   94.6   97.0
+                    1024           97.0     98.4    97.0   94.4   96.7
+
+
+G  THEORETICAL ANALYSIS OF ACTION-SPACE SENSITIVITY
+   APPROXIMATION
+
+A rigorous theoretical foundation is indeed crucial for justifying our design choices. We have in-
+corporated detailed theoretical analysis into the revised manuscript, providing the derivation for our
+first-order proxy used to efficiently estimate the action-space sensitivity.
+
+The true sensitivity we aim to minimize is the action space Mean Squared Error (MSE) when quan-
+tizing layer l, channel c to bit-width b:
+                   S(b)l,c := E ∥∆A∥2  , ∆A = A(Xl,c + ∆X(b)l,c ) −A(Xl,c),
+where A(·) is the mapping from the channel output to the final action, and ∆X(b)l,c is the quantization
+noise.
+
+Assuming a local linearity for small perturbations, we apply a first-order Taylor expansion to ap-
+proximate the action deviation:
+                   ∆A ≈JA,Xl,c ∆X(b)l,c ,
+where JA,Xl,c is the Jacobian of the action A with respect to the channel output Xl,c. Substituting
+this approximation into S(b)l,c yields:
+             S(b)l,c ≈E ∥JA,Xl,c∆X(b)l,c ∥2 = Eh (∆X(b)l,c )⊤(J⊤A,Xl,cJA,Xl,c) ∆X(b)l,c i .
+                                                     |    =:Hl,c{z     }
+
+We then employ the common uniform quantization noise model, characterized by zero mean and an
+isotropic covariance structure:
+                     E[∆X(b)l,c ] = 0,  Cov(∆X(b)l,c ) = (σ(b)l,c )2I.
+
+Under this assumption, the expected quadratic form simplifies via the matrix trace property
+E[x⊤Hx] = Tr(HCov(x)):
+
+        E (∆X(b)l,c )⊤Hl,c ∆X(b)l,c = Tr Hl,c Cov(∆X(b)l,c ) = (σ(b)l,c )2Tr(Hl,c).
+
+Since Tr(Hl,c) = Tr(J⊤A,Xl,cJA,Xl,c) = ∥JA,Xl,c∥2F (the squared Frobenius norm of the Jacobian),
+we arrive at the final first-order approximation:
+                                  S(b)l,c ≈(σ(b)l,c )2 · ∥JA,Xl,c∥2F .
+
+This theoretical derivation rigorously justifies our efficient proxy, which factors the sensitivity into a
+predictable quantization error term (σ(b)l,c )2) and a task-dependent local sensitivity gain (∥JA,Xl,c∥2F ).
+
+
+                                       15
+
+Published as a conference paper at ICLR 2026
+
+  Model
+ FP
+
+
+ AWQ
+
+  AutoQVLA
+
+
+Figure 5: Rollouts from LIBERO. The task is ”Pick up the black bowl between the plate and the
+small bowl and put it on the plate”.
+
+
+   (a)                                                                                     (b)
+ Model
+FP
+
+  AutoQVLA
+
+
+Figure 6: Rollouts from ALOHA. The task is ”transfer the cube”, (a) and (b) are from different
+seeds.
+
+
+H  QUALITATIVE ANALYSIS OF QUANTIZED POLICY BEHAVIOR
+
+
+To provide critical insight beyond scalar success rates we performed a qualitative analysis by in-
+specting policy rollouts from the LIBERO and ALOHA evaluation benchmarks. This analysis high-
+lights how the action-centric quantization of AutoQVLA affects the policy’s fine-grained control
+compared to full-precision (FP) models and methods derived from uniform LLM quantization.
+
+
+H.1  BEHAVIOR DURING FULL-PRECISION SUCCESS TRIALS
+
+In instances where the full-precision (FP) model achieves task completion, the differentiating factor
+among quantization schemes lies primarily in the precision and stability of the executed actions.
+Conversely, failures in competing quantized models are almost always concentrated during cru-
+cial manipulation phases like initial grasping, establishing stable contact, or final object placement.
+Approaches prioritizing passive fidelity, such as AWQ, frequently show marked inaccuracies during
+these key moments. For example, when attempting to grasp an object, the quantized gripper may sig-
+nificantly overshoot the target (as shown in Fig. 5). Alternatively, during the final goal-conditioned
+placement, the gripper might prematurely release the object, resulting in an evaluated failure even if
+the high-level planning was correct. The superior performance of AutoQVLA stems directly from its
+capability to maintain higher action precision throughout these decisive control steps, a mechanism
+that effectively dampens the accumulation of errors that lead to catastrophic failures in alternative
+quantization methods.
+
+
+                                       16
+
+Published as a conference paper at ICLR 2026
+
+
+
+
+
+H.2  BEHAVIOR DURING FULL-PRECISION FAILURE TRIALS
+
+We also investigated policy behavior in scenarios where the FP model failed the task for example
+due to initial miss or error accumulation. Quantized models generally demonstrate a slightly weaker
+capacity for robust re-localization compared to the FP baseline.  If an initial grasp fails or a dis-
+tant object is missed the FP model typically proceeds with a reasonable fallback motion in contrast,
+certain quantized models, especially when attempting to recover a distant object may exhibit local-
+ized oscillation or jerkiness without initiating a clear effective re-engagement trajectory, as shown
+in Fig. 6 (a). Interestingly in specific complex grasping instances within the ALOHA benchmark,
+the moderate quantization noise introduced by AutoQVLA appeared to have a regularization effect
+on the policy. This occasionally resulted in the quantized policy producing demonstrably cleaner
+and more effective contact configurations for grasping than the full-precision baseline(As shown in
+Fig. 6 (b)).
+
+These qualitative observations affirm that the quantitative superior-
+ity of AutoQVLA stems from its enhanced ability to preserve high-
+fidelity control signals precisely where minor deviations would leadto compounding physical errors.                                                                                                                                                                                                                                                                                                                                     (cumulative)
+                                                                                                                                                                                                         Rank
+I  THE RANKINGS OF CHANNEL SENSITIVITIES
+
+We randomly sample 1,000 channels and compare the rankings pro-                     Rank (single-step)
+duced by the cumulative and single-step sensitivity metrics. Each
+point in the scatter plot corresponds to one channel. when a point  Figure  7:  Rank  scatter  of
+lies on the diagonal, it means that this channel receives the same   single-step  vs.   cumulative
+rank under both metrics. As shown in Fig. 7, roughly 80% of the   sensitivity.
+points cluster closely around the diagonal, indicating that the two
+rankings are highly consistent.
+
+
+
+
+
+                                       17

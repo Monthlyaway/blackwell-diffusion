@@ -1,0 +1,1337 @@
+            PermuQuant: Lowering Per-Group Quantization
+            Error by Reordering Channels for Diffusion Models
+
+
+
+
+                     Yongsen Cheng1∗, Kai Liu1∗, Kaiwen Tao1, Junxian Li1, Zhixin Wang2, Zhikai Chen2,
+                                                 Renjing Pei2, Yulun Zhang1†
+                                       1Shanghai Jiao Tong University, 2Huawei Noah’s Ark Lab
+
+
+
+
+                                  FLUX.1-dev BF16            NF4 (W4A16)             NVFP4 (W4A4)         PermuQuant NVFP4 (W4A4)
+                                           (50 Steps)                   LPIPS: 0.263                  LPIPS: 0.596                  LPIPS: 0.1862026
+                                DiT Mem.: 22.2 GiB      DiT Mem.: 5.6 GiB (4.0× Less)  DiT Mem.: 6.3 GiB (3.5× Less)  DiT Mem.: 6.3 GiB (3.5× Less)
+May                         E2E Lat.: 81.4 s        E2E Lat.: 23.3 s (3.8× Faster)   E2E Lat.: 13.1 s (6.2× Faster)   E2E Lat.: 13.0 s (6.3× Faster)
+31
+
+
+
+
+
+                                          Prompt: A beautiful anime-style girl, upper body, with long light-blue hair and blue eyes, wearing a white and blue
+                                                                                       outfit, holding a huge neon sign that says “Permutation Matters!”
+
+                                  FLUX.1-dev BF16            OmniQuant (W3A3)            ConvRot (W3A3)          PermuQuant INT (W3A3)[cs.CV]
+                                           (50 Steps)                   LPIPS: 0.673                  LPIPS: 0.428                  LPIPS: 0.327
+
+
+
+
+
+                                                  Prompt: A kingfisher swooping to break digitised binary water, captures information in beak
+
+                          Figure 1: PermuQuant is a post-training quantization framework for low-bit diffusion models. In the
+                 W4A4 setting, it achieves 3.5× DiT memory reduction and 6.3× speedup on a single RTX 5090 32GB
+                  GPU by eliminating CPU offloading. In the challenging W3A3 setting, PermuQuant still produces visually
+                            clean results with faithful details, significantly outperforming other baselines.arXiv:2605.09503v2                                            Abstract
+
+                                Large-scale visual generative models have achieved remarkable performance. How-
+                                   ever, their high computational and memory costs make deployment challenging
+                                  in resource-constrained scenarios, such as interactive applications and personal
+                            single-GPU usage. Post-training quantization (PTQ) offers a practical solution
+                          by compressing pretrained models without expensive retraining. However, ex-
+                                   isting PTQ methods still suffer from severe quality degradation under extremely
+                                low-bit settings. In this paper, we identify channel ordering as an important but
+                              underexplored factor in per-group quantization. In this setting, each contiguous
+                            group shares one quantization scale. When channels with very different statistics
+                                are placed in the same group, the scale can be dominated by outliers and cause
+
+                            ∗Equal contribution.
+                             †Corresponding author: Yulun Zhang, yulun100@gmail.com
+
+
+                                Preprint.
+
+         large quantization errors. Based on this observation, we propose PermuQuant, a
+        simple and effective PTQ framework for low-bit diffusion models. PermuQuant
+          sorts channels by a joint second-moment criterion before per-group quantization,
+         placing channels with similar activation and weight statistics into the same group.
+            It further uses a calibration-based acceptance rule to apply reordering only when
+         the selected permutation reduces quantization error on calibration data. The se-
+         lected permutations are absorbed into adjacent modules or applied to weights
+          offline, avoiding explicit runtime permutation operations. Extensive experiments
+       on multiple large diffusion models show that PermuQuant consistently reduces
+         quantization error and outperforms existing PTQ baselines. On FLUX.1-dev with
+        an RTX 5090, PermuQuant achieves up to a 1.7× single step speedup and reduces
+         the DiT memory footprint by 3.5× under W4A4 NVFP4 quantization. Code will
+        be available at https://github.com/yscheng04/PermuQuant.
+
+1  Introduction
+
+Diffusion models have become a dominant paradigm for visual generation. By learning to reverse
+a gradual denoising process, they can generate high-fidelity images with strong diversity [13, 49].
+Recent advances further improve their sampling process, noise schedules, and continuous-time
+formulations [37, 50, 51]. Together with classifier-free guidance and latent diffusion, these methods
+have enabled powerful text-to-image generation systems [12, 40, 43]. Meanwhile, the backbone
+of diffusion models has shifted from convolutional UNets to scalable transformer architectures [4,
+13, 15, 55]. This trend greatly improves generation quality. However, it also increases the memory
+footprint and computational cost of inference. Since diffusion sampling requires repeated network
+evaluations, the cost becomes especially high for large models and high-resolution generation.
+
+Model quantization [36] has emerged as a widely adopted technique to compress floating-point
+parameters and activations into lower-precision formats, thereby reducing memory overhead and
+accelerating inference. The resulting speedup stems from both diminished cache loading costs
+and faster low-bit arithmetic. Existing quantization approaches are broadly categorized into two
+paradigms: post-training quantization (PTQ) and quantization-aware training (QAT). While QAT
+explicitly models quantization effects during training and achieves strong performance at extremely
+low bit-widths [5, 41], it typically requires full or partial model retraining, incurring substantial
+computational and data costs. In contrast, PTQ operates directly on pretrained checkpoints without
+additional training, making it considerably more resource-efficient. Recent advances in PTQ [1,
+18, 23, 54] have demonstrated that competitive accuracy can be preserved even at low bit-widths.
+These methods offer a highly practical pathway for deploying large-scale visual models in resource-
+constrained environments. For example, interactive applications require low-latency inference.
+
+Despite this progress, extremely low-bit weight-activation                 Group 1            Group 2
+quantization remains challenging (see Fig. 1). In particular,
+                                                                                   Token x   0.3  0.7  2.3  9.8    7.5  1.5  0.4  5.8
+3-bit quantization can cause severe degradation in image
+quality and text-image alignment. A common remedy is
+                                                                                          0⏟1.4  Quantization grid of Group 1          9.8per-group quantization, which partitions each token or                                               Outlier
+channel into small contiguous groups of equal size and           Large ErrorGroup 1            Group 2
+assigns each group its own scale. This strategy gives finer-
+grained scaling than per-token or per-channel quantization.   Reordered  0.3  0.7  1.5  0.4    7.5  2.3  9.8  5.8
+
+The key insight of this work is simple: per-group quan-                                                                                          0⏟0.21 Quantization grid of Group 1          1.5
+tization makes channel order important. As illustrated in
+                                                                                Small Error
+Fig. 2, since groups are formed over contiguous channels,
+the order decides which channels share a scale. This mat-  Figure 2: Example of per-group quan-
+ters because each group scale is controlled by the largest-  tization.  Quantization error is greatly
+magnitude values in the group. If statistically mismatched   affected by channel orders.
+channels are grouped together, outlier channels dominate
+the shared scale. The remaining channels are then quantized on an overly coarse grid, which increases
+quantization error. By contrast, placing channels with similar statistics into the same group produces
+more balanced and better matched scales, thereby reducing quantization error.
+
+In this paper, we propose PermuQuant, a simple and effective PTQ framework for low-bit diffusion
+models. PermuQuant exploits the group structure of per-group quantization by reordering channels
+
+
+                                       2
+
+before quantization. It uses channel second moments estimated from calibration data to construct more
+favorable contiguous groups. To formalize this strategy, we show that second-moment based sorting
+minimizes an upper bound of the expected quantization error. We further derive an approximation
+guarantee for the expected error objective under the uniform noise approximation [33]. These results
+provide a theoretical justification for using channel second moments to guide reordering.
+
+To make reordering practical for linear layers, firstly, PermuQuant jointly considers activation and
+weight statistics. This is necessary because preserving the function of a linear layer requires applying
+the same permutation to both sides. We therefore use a joint second-moment criterion to select the
+channel order. Secondly, not all layers benefit equally from reordering. To address this issue, we
+introduce a calibration-based acceptance rule. It applies reordering only when the selected permutation
+sufficiently reduces the quantization error over calibration data. Thirdly, another practical challenge
+is that explicit channel permutation may introduce extra runtime operations. To avoid this cost,
+we apply the permutation to weight matrix offline and absorb the activation-side permutation into
+adjacent modules. This design enables PermuQuant to improve low-bit quantization without explicit
+runtime permutation operations. Extensive experiments on multiple large diffusion models show
+that PermuQuant consistently reduces quantization error and delivers strong performance under
+extremely low-bit settings. We further validate its practical efficiency on Flux.1-dev with an RTX
+5090, where W4A4 NVFP4 quantization achieves a 1.7× single step speedup and reduces the DiT
+memory footprint by 3.5×. Our main contributions are summarized as follows:
+
+        • We are first to identify channel order as an important factor in per-group quantization. We
+       show that channel reordering can be used to reduce low-bit quantization error.
+        • We propose PermuQuant, a simple PTQ framework that makes channel reordering practical
+         for quantized linear layers. It jointly considers activation and weight statistics, and uses a
+         calibration-based rule to apply reordering only when it provides reliable gains.
+        • Extensive experiments on multiple large diffusion models demonstrate the effectiveness of
+       PermuQuant. Our method consistently outperforms existing PTQ baselines under low-bit
+          settings. On Flux-1.dev with an RTX 5090, PermuQuant achieves a 1.7× single step speedup
+        and reduces the DiT memory by 3.5× under W4A4 NVFP4 quantization.
+
+2  Related Work
+
+2.1  Diffusion Model
+Diffusion models have become a dominant family of generative models for high-quality visual
+generation. They generate samples by reversing a gradual noising process, where a neural network
+iteratively denoises corrupted inputs [13, 49]. Recent advances in sampling, noise schedules, and
+conditional generation have enabled powerful text-to-image systems [2, 7, 12, 37, 40, 43, 50, 51].
+Meanwhile, the backbone architecture has gradually shifted from convolutional UNets [13, 44] to
+scalable transformer-based designs [4, 15, 55]. Despite their strong generation quality, diffusion
+models remain expensive at inference time due to sequential denoising steps and increasingly large
+backbones. Existing acceleration methods mainly follow two directions. One direction reduces the
+number of denoising steps through fast samplers or distillation [25, 29, 30, 35, 45, 46, 52, 57–59].
+The other reduces the cost of each step through efficient architectures, sparse inference, distributed
+inference, and quantization [6, 8, 17, 19, 20, 22, 31, 32, 47, 53]. This work focuses on low-bit
+quantization, which reduces memory and computation without changing the sampling schedule.
+
+2.2  Model Quantization
+Model quantization [36] is a widely used technique for compressing model size and accelerating
+model inference. By representing weights and activations with low-bit numerical formats, quantization
+can substantially reduce memory footprint and computational cost. Existing methods mainly include
+quantization-aware training (QAT) and post-training quantization (PTQ). QAT [5, 26, 34, 41, 42]
+simulates low-precision operations during training and performs well in extremely low-bit settings, but
+requires costly retraining. PTQ [24, 28], in contrast, directly quantizes pretrained models without end-
+to-end retraining and is more resource-efficient. Recent PTQ methods have enabled 4-bit quantization
+for LLMs and diffusion models with limited quality degradation [18, 27]. GPTQ [9] uses Hessian-
+based compensation, while SmoothQuant [54], OmniQuant [48], QuaRot [1], and ConvRot [14]
+suppress activation outliers through smoothing or orthogonal transformations. SVDQuant [18]
+absorbs outliers into a low-rank branch. In this work, we focus on per-group quantization and
+demonstrate channel reordering can further reduce quantization error, even under 3-bit quantization.
+
+                                       3
+
+     0.30                                                                                                                 1.0  99%                                               1.0        g=32     99%
+     0.25                                              0.03                                                        0.8                                                       0.8        g=64g=128
+     0.20                                                                      CDF 0.6                     0.750                 CDF 0.6                                             1.145
+     0.15                                              0.02                 =                =Density                                                                         Density                                                             0.4                                                       0.4
+     0.10                                                                                                                    g=32                                                                                                                                                                                                                                                                                                                                                       Empirical                                                       0.01                                                                                                    Empirical
+                                                                                                                                                                                     0.2                                                                                                                           0.2                             g=64     0.05                                                                                                                                                                                                                                                                                           Threshold           g=128                                                                                                          Threshold
+                                                       0.00     0.00
+           5.0      2.5     0.0      2.5      5.0                                                        50     25     0      25     50             0.0   0.25   0.50   0.75   1.00   1.25   1.50           0.0  0.2     0.4     0.6     0.8     1.0     1.2
+        Relative change (%)           Relative change (%)                       (Gk)                            (Gk)
+ (a) Random permutation         (b) Sorting                (c) Activation ratio          (d) Weight ratio
+Figure 3: (a) and (b): Relative change in activation quantization error caused by random channel
+permutations and sorting channels by their second moments on Z-Image-Turbo. (c) and (d): Empirical
+validation of Assumption 3.1. We plot the CDF of the ratio ρ(Gk), which estimates the constant C
+required by each group. For more than 99% of groups in activation and weight, ρ(Gk) < 1.2.
+
+3  Method
+In this section, we first review the basic concept of quantization in Sec. 3.1, with a focus on per-group
+quantization. We then present the channel reordering technique in Sec. 3.2, which aims to reduce per-
+group quantization error. We first motivate why channel order matters, then describe how channels are
+reordered, with theoretical analysis to explain its effectiveness. Finally, we propose PermuQuant in
+Sec. 3.3. We extend channel reordering to practical quantized linear layers with joint second-moment
+channel reordering. We then adopt calibration-based acceptance rule to select effective permutations.
+We also discuss how the selected permutations can be deployed without explicit runtime operations.
+
+3.1  Background
+Quantization reduces the memory cost and inference latency of large models by representing weights
+or activations with low-bit integers. In low-bit settings, a scale factor maps floating-point values to a
+discrete integer grid, so the quantization error strongly depends on the scales. A common practice is to
+use fine-grained scaling, such as per-token activation quantization or per-channel weight quantization,
+since different tokens or channels can have very different value ranges.
+
+In extremely low-bit settings, an even more fine-grained scheme, namely per-group quantization, is
+often adopted. It further partitions the values within each token or channel into contiguous groups of
+equal size. All scalars within the same group share one quantization scale. Let x ∈Rd denote a token-
+wise or channel-wise vector. We divide its entries into K = d/g contiguous groups G1, . . . , GK,
+where each group has size g. For a group Gk, the symmetric quantization scale is computed as
+
+                                   maxi∈Gk |xi|
+                                   sk =                     ,                                      (1)
+                          Q
+
+where Q denotes the largest representable integer. Each element xi is quantized and dequantized as
+
+                                         xi
+                          zi = clip round          , −Q, Q   ,        ˆxi = skzi.                      (2)
+                                       sk
+
+3.2  Lower Quantization Error with Reordering
+For clarity, we present the following analysis using activation quantization as an example. The same
+idea also applies to weight quantization by treating weight channels as the grouped vectors.
+
+Motivation. In per-group quantization, channels are partitioned into contiguous groups, and all
+channels within the same group share one quantization scale. As a result, the quantization error
+depends not only on the underlying value distribution, but also on the channel order. Therefore, even
+when the set of channels remains unchanged, reordering them can lead to substantially different
+quantization errors. We also empirically observe that different random permutations can produce
+noticeably different quantization errors in Fig. 3a. It highlights that the permutation is an important
+factor in per-group quantization. Therefore, the core issue is how to find a good permutation. More
+formally, let π denote a permutation over the d channels, and let {Gk(π)} be the contiguous groups
+induced by π. Our goal is to find a permutation that minimizes the expected quantization error:
+
+                   π⋆= arg min                                  Ex h ∥x −ˆxπ∥22 i ,                                (3)                                      π
+
+where ˆxπ denotes the dequantized tensor obtained under the grouping {Gk(π)}.
+
+
+                                       4
+
+      G1      G2      G3                 Step 1                      Step 2                          Step 3
+                                       Collect Channel Statistics  Joint Second-Moment Reordering      Runtime-free Deployment
+                    Outlier
+                                                                       μa           μw                X
+                                        Activation    Weight
+                                     n × din         dout × din               vi = (μ2a,i)α (μ2w,i)1−α           RMSNorm        RMSNorm
+                                                                                                                      P1                  P3
+    Before    Channels (unordered)                                                     Sort
+                                                                                                                  P1T   WQK       P3T   W1    P4
+               Reorder                                                                 Reordered channels                                                                                                  with vi
+                                                                                                                P1T   WV   P2
+                                                                          Acceptance      G1      G2      G3                  Second         Calibration-based                                      Moment                                                         σ
+                                                                                        Error (Original)     Error (Reorder)
+                                                                                                                            Attention
+                                                                                                                                      P4T   W2
+
+                                                                                                                  P2T  WO
+                                                                                                                                 Output
+                                                                                                          ℰorig − ℰreorder
+     After     Channels (reordered)            μa         μw                   ℰorig   >τ        Accept!
+                                                                                                                         Attention          FFN
+
+
+(a) Reordering reduces outlier channels                                             (b) PermuQuant
+Figure 4: Overview of PermuQuant. (a) Channel reordering places channels with similar statistics
+into the same group. (b) PermuQuant first collects activation and weight statistics from calibration
+data.  It then performs joint second-moment reordering with calibration-based acceptance. The
+accepted permutations are folded into adjacent modules offline for runtime-free deployment.
+
+Intuition. The objective in Eq. (3) is difficult to optimize directly, since the permutation space is
+combinatorial. We therefore seek a simple criterion that can identify low-error group partitions.
+It’s well known that in low-bit quantization, outliers are a major source of error. Under per-group
+quantization, however, the effect of an outlier is determined by its group. A high-magnitude channel
+may dominate the scale when grouped with low-magnitude channels, but becomes less harmful when
+grouped with channels of similar magnitudes. Therefore, a desirable permutation should avoid mixing
+channels with very different value ranges in the same group. Based on this observation, the intuition
+of our method is simple: channels with similar magnitude should be placed into the same group.
+
+Second-moment based reordering. To formalize this intuition, we derive an upper bound on the
+expected quantization error in Eq. (3). We then show how this bound can be reduced through an
+appropriate channel reordering. Consider a random token vector x ∈Rd drawn from the activation
+distribution, and let ˆx be its dequantized version. Denote by e = x −ˆx the quantization error. For a
+fixed grouping {Gk} with group size g, the scale of each group is determined by its largest-magnitude
+entry. Therefore, the expected quantization error is bounded by
+
+                                     g
+                        Ex∥e∥22 ≤  X Ex max |xi|2   ,                             (4)                              4Q2        i∈Gk
+                                              k
+where Q is the maximum quantization level. See Appendix B.1 for the proof.
+
+Equation (4) shows that the expected quantization error depends on the expected squared maximum
+within each group. However, directly optimizing this term is difficult, since it depends on the joint
+distribution of channels assigned to the same group and changes with every candidate permutation.
+To relate this quantity to channel-wise statistics, we propose the following assumption.
+Assumption 3.1 (Extremal control) For each channel i, let E[x2i ] = µ2i . We assume that there
+exists a constant C > 0 such that, for any group Gk of size g,
+
+                  E max |xi|2 ≤C log2(2g) max µ2i .                             (5)
+                              i∈Gk                   i∈Gk
+
+Intuitively, Assumption 3.1 provides a bound on the expected squared maximum within a
+group.  To empirically validate Assumption 3.1, we compute the group-wise ratio ρ(Gk) =
+E[maxi∈Gk |xi|2]/(log2(2g) maxi∈Gk µ2i ), which estimates the smallest constant C required for
+each group. We then plot the empirical CDF of ρ(Gk) over all groups and group sizes. As shown in
+Fig. 3, more than 99% of groups have ρ(Gk) < 1.2, indicating that the extremal-control condition
+holds with a small empirical constant for most groups. Substituting Eq. (5) into Eq. (4), we obtain
+
+                                          log(2g)                         E∥e∥22 ≤Cg               X max µ2i .                              (6)                                 4Q2       i∈Gk
+                                                     k
+
+
+                                       5
+
+Equation (6) shows that the expected quantization error is controlled by the group-wise maxima
+of channel second moments. Therefore, the upper bound can be reduced by placing channels with
+similar second moments into the same group. Actually, we have the following proposition:
+
+Proposition 3.2 (Optimality of second-moment sorting) For a fixed group size g, sorting chan-
+nels in descending order of µ2i and then partitioning them into contiguous groups minimizes
+Pk maxi∈Gk µ2i among all contiguous group partitions induced by channel permutations.
+
+We defer the proof to Appendix B.2. This motivates our second-moment based channel reordering
+strategy, where channels are sorted by their second moments.
+
+Beyond minimizing this upper bound, the second-moment based ordering also provides an approxi-
+mation guarantee for the expected quantization error objective under the uniform-noise approxima-
+tion [33]. The following theorem states the resulting approximation ratio.
+
+Theorem 3.3 (Approximation guarantee) Let E(P) := ExEϵ|x∥ϵ∥22 denote the expected quanti-
+zation error under the uniform-noise approximation [33]. ϵ is the additive quantization noise and
+ϵi | x ∼Unif(−sk/2, sk/2) for i ∈Gk. Let Psort be the partition obtained by sorting channels in
+descending order of µ2i , where E[x2i ] = µ2i . Assume that Assumption 3.1 holds. Then
+                              E(Psort) ≤C log2(2g) · min E(P).                              (7)
+                                              P
+
+Therefore, second-moment based sorting is a C log2(2g)-approximation to the optimal partition with
+respect to expected quantization error. We defer the full proof to Appendix B.3.
+
+3.3  PermuQuant
+
+Joint second-moment channel reordering. The above analysis considers only one side of the linear
+layer. In practice, reordering must preserve the function of the linear layer. This requires applying the
+same permutation to both the activations and the corresponding input channels of the weight matrix.
+Given an activation matrix X, a weight matrix W, and a permutation matrix P, we have
+            Y = XW = XPP⊤W ≈Q(XP)Q(P⊤W),                        (8)
+
+where Q(·) denotes the quantize-then-dequantize operator. Therefore, the final channel order should
+take into account the statistics of both activation and weight sides.
+For each input channel i, let µ2a,i denote the activation second moment and µ2w,i denote the second
+moment of the corresponding weight channel. We define a joint second moment criterion as
+                                        vi = (µ2a,i)α(µ2w,i)1−α,                                    (9)
+
+where α ∈[0, 1] balances the relative importance of activation and weight. We then sort channels
+according to vi. Different layers may be dominated by activation or weight to different extents. To
+account for this, we uniformly enumerate a set of candidate values for α in the interval [0, 1]. We
+then select the value that yields the smallest quantization error on the calibration data.
+
+Calibration-based acceptance rule. However, reordering is not uniformly beneficial for all layers.
+First, activations and weights may prefer different channel orders. Thus, a permutation that reduces
+error on one side can increase the error on the other. Second, some layers may not have a clear
+sortable structure in their channel statistics, or the original channel order already provides an effective
+grouping. In such cases, the overall benefit of reordering can be marginal or even negative. To
+prevent such cases, we propose a calibration-based acceptance rule. Let Eorig and Ereorder denote the
+quantization errors on the calibration set before and after reordering. We accept the permutation if
+                                          Eorig −Ereorder
+                             > τ,                                  (10)
+                                                Eorig
+
+where τ is a predefined threshold. Otherwise, we keep the original channel order. In this way, Per-
+muQuant is applied only to layers where reordering yields a sufficiently large empirical improvement.
+This avoids possible increase in quantization error when reordering is not effective.
+
+Runtime-free deployment. Importantly, the permutation introduces negligible additional runtime
+cost. The permutation on weight matrix can be performed offline. The permutation on activation can
+be absorbed either into the preceding linear modules or into its preceding LayerNorm/RMSNorm.
+
+
+                                       6
+
+Table 1: Quantitative comparison on MJHQ30K and GenEval. For MJHQ30K, we report FID,
+KID×103, and ImageReward (IR); for GenEval, we report the standard scores. The best and second-
+best results among W3A3 methods are highlighted in bold and underline, respectively.
+
+                               MJHQ30K                         GenEval
+  Model       Method       Venue
+                                 FID ↓KID ↓   IR ↑Single ↑Two ↑Count ↑Color ↑Pos. ↑Attr. ↑Overall ↑
+
+              BF16          –       67.6    5.7  1.001     1.00   0.97    0.71    1.00   0.63   0.83      0.86
+
+            RTN          –     250.8  183.0 -1.609     0.69   0.21    0.21    0.47   0.21   0.10      0.32
+  Z-Image  SmoothQuant [54] ICML’23  221.7  136.1 -1.388     0.85   0.55    0.43    0.77   0.18   0.20      0.50
+  -Turbo    OmniQuant [48]  ICLR’24   87.7   18.0  0.575     0.92   0.87    0.71    0.90   0.58   0.65      0.77
+  (8 Steps)   SVDQuant [18]  ICLR’25  186.7   92.9 -0.940     0.85   0.61    0.32    0.83   0.50   0.43      0.59
+            ConvRot [14]   arXiv’25  86.5   14.1  0.587     1.00   0.87    0.71    0.97   0.61   0.70      0.81
+             PermuQuant       –     134.9   49.2 -0.163     0.96   0.87    0.61    0.93   0.55   0.50      0.74
+            PermuQuant-H      –       80.4   12.3  0.715     0.96   0.97    0.64    1.00   0.63   0.75      0.83
+
+              BF16          –       60.6    2.8  0.917      1.0   0.89    0.61    0.93   0.68   0.53      0.77
+
+            RTN          –     131.0   52.4  0.386     0.81   0.45    0.29    0.67   0.32   0.10      0.44
+  FLUX.1  SmoothQuant [54] ICML’23  142.6   59.7  0.149     0.81   0.32    0.29    0.63   0.34   0.13      0.42
+    -dev    OmniQuant [48]  ICLR’24   85.5   16.0  0.798     0.92   0.71    0.46    0.83   0.55   0.38      0.64
+ (50 Steps)  SVDQuant [18]  ICLR’25  103.3   24.7  0.501     0.86   0.29    0.45    0.61   0.47   0.11      0.47
+            ConvRot [14]   arXiv’25  68.6    6.2  0.709     0.92   0.89    0.71    0.90   0.68   0.50      0.77
+             PermuQuant       –       74.9    9.1  0.726     0.96   0.84    0.50    0.97   0.58   0.40      0.71
+            PermuQuant-H      –       64.7    4.6  0.759     1.00   0.92    0.54    0.93   0.74   0.48      0.77
+
+              BF16          –       58.1    1.2  1.075     1.00   0.97    0.79    0.97   0.66   0.55      0.82
+
+            RTN          –     103.6   30.1  0.394     0.96   0.63    0.54    0.83   0.47   0.43      0.64
+ SANA-1.5 SmoothQuant [54] ICML’23  102.6   29.4  0.466     0.88   0.68    0.46    0.87   0.47   0.45      0.64
+    -1.6B    OmniQuant [48]  ICLR’24   96.8   26.0  0.541     0.96   0.76    0.57    0.83   0.47   0.53      0.69
+ (20 Steps)  SVDQuant [18]  ICLR’25   89.7   19.5  0.513     0.96   0.76    0.46    0.93   0.45   0.55      0.69
+            ConvRot [14]   arXiv’25  98.1   24.8  0.440     0.96   0.74    0.46    0.83   0.55   0.55      0.68
+             PermuQuant       –       82.8   14.7  0.700     0.92   0.76    0.61    0.93   0.45   0.60      0.71
+            PermuQuant-H      –       68.0    5.5  0.919     0.96   0.89    0.57    0.97   0.66   0.73      0.80
+
+
+4  Experiments
+
+4.1  Experimental Settings
+
+Data and evaluation. Following prior work [19], we sample calibration prompts from COCO
+Captions [21]. For generation quality, we sample 1K prompts from MJHQ-30K [16] and report
+FID [11, 38], KID [3], and ImageReward [56]. For instruction alignment, we use GenEval [10],
+covering single object, two objects, counting, color, position, and attribute binding. Please refer to
+Appendix E for more implementation details.
+
+4.2  Comparison with State-of-the-art Methods
+
+We compare our method with representative PTQ methods, including RTN [36], SmoothQuant [54],
+OmniQuant [48], SVDQuant [18] and ConvRot [14]. All methods are evaluated under 3-bit symmetric
+per-group quantization on three diffusion models: Z-Image-Turbo [4], FLUX.1-dev [15], and SANA-
+1.5-1.6B [55]. We report two variants of our method, PermuQuant and PermuQuant-H, where the
+latter applies reordering after the Hadamard transformation [1].
+
+Quantitative results. Table 1 reports the quantitative comparison on MJHQ30K and GenEval. Across
+the three evaluated diffusion models, direct 3-bit RTN causes severe degradation, especially on FID
+and KID. Existing PTQ methods alleviate this issue, but their gains vary. Our method consistently
+improves low-bit performance. On Z-Image-Turbo, PermuQuant-H reduces FID from 86.5 to 80.4
+and KID from 14.1 to 12.3 compared with ConvRot, while improving the GenEval overall score from
+0.81 to 0.83. For FLUX.1-dev, PermuQuant-H achieves the best FID and KID among quantized
+methods and matches the best GenEval overall score. On SANA-1.5-1.6B, PermuQuant already
+improves the GenEval overall score from 0.68 to 0.71 over ConvRot. With Hadamard transformation,
+PermuQuant-H further reduces FID from 98.1 to 68.0 and KID from 24.8 to 5.50, while improving
+ImageReward from 0.440 to 0.919. These results show that our reordering strategy is effective across
+different diffusion backbones and can be further strengthened by Hadamard transformation.
+
+Qualitative results. We show qualitative comparisons in Fig. 5. Under W3A3 quantization, existing
+PTQ methods can produce noticeable generation artifacts, such as noisy backgrounds, unstable
+
+
+                                       7
+
+   SANA-1.5-1.6B       OmniQuant        SVDQuant          ConvRot         PermuQuant      PermuQuant-H
+ ImageReward: 1.753   ImageReward: 1.410   ImageReward: 1.676   ImageReward: 1.494   ImageReward: 1.741  ImageReward: 1.792
+
+
+
+
+
+                                                 Prompt: happy white Samoyed
+ ImageReward: 1.576   ImageReward: 1.004   ImageReward: 0.908   ImageReward: 0.562   ImageReward: 1.257  ImageReward: 1.538
+
+
+
+
+
+                     Prompt: a portrait of a blue coua inspired by Ogawa Kazumasa, insanely detailed and intricate
+                                                                 (a) SANA-1.5-1.6B
+    FLUX.1-dev        OmniQuant        SVDQuant          ConvRot         PermuQuant      PermuQuant-H
+ ImageReward: 1.516   ImageReward: 1.683   ImageReward: 0.723   ImageReward: 1.167   ImageReward: 1.436  ImageReward: 1.560
+
+
+
+
+
+                    Prompt: a desktop holographic display showing a cute rabbit in a chewbacca onesie as a jedi with
+                                                  carrot lightsaber in the style of dieter rams
+ ImageReward: 0.997   ImageReward: 0.905   ImageReward: 0.894   ImageReward: 0.755   ImageReward: 0.915  ImageReward: 1.060
+
+
+
+
+
+                    Prompt: A lion God with eyes and a mane of living fire looking over a vast grasslands imagination,
+                       inception style, detailed realistic, Unreal Engine, Cinematic, Color Grading, fullbody Photography...
+                                                               (b) FLUX.1-dev
+Figure 5: Qualitative comparison on SANA-1.5-1.6B and FLUX.1-dev. All methods are evaluated
+under the W3A3 setting. The Image Reward score of each generated image is shown in the figure.
+
+textures, and degraded color consistency. They may also weaken the semantic alignment with the
+prompt, especially for fine-grained details. In contrast, our method generates images that are visually
+closer to the BF16 outputs. It better preserves object structures, colors, and styles across different
+prompts and diffusion backbones. More visual results are provided in Appendix H.2.
+
+4.3  Ablation Study
+We conduct ablation studies on Z-Image-Turbo to analyze the main design choices of our method.
+The first three studies are performed with Hadamard transformation, while the group-size study is
+performed without Hadamard transformation. The results are summarized in Tab. 2.
+
+Reordering criterion. We first compare different criteria for channel reordering. Sorting by the
+second moment achieves the best FID and ImageReward. Compared with variance-based sorting, it
+improves ImageReward from 0.629 to 0.715. Random, absmax, and round-robin ordering are less
+effective. This supports our choice of second moment as the reordering criterion.
+
+Source of statistics. We next study whether the reordering statistics should be computed from
+weights, activations, or both according to our joint sorting strategy. Activation statistics outperform
+weight statistics, and joint second-moment reordering further improves FID and ImageReward. This
+shows the benefit of accounting for both activation and weight quantization difficulty.
+
+Threshold choices. We also evaluate different thresholds for accepting a reordered permutation.
+Without the acceptance threshold, reordering can hurt performance, leading to worse FID and
+ImageReward. Using τ = 0 gives the best ImageReward and achieves strong FID and GenEval
+scores. A moderate threshold, τ = 2.5, gives a similar FID and the same GenEval score. However, a
+larger threshold degrades the results. We therefore use τ = 0 as the default setting.
+
+
+                                       8
+
+Table 2: Ablation studies. We report FID, ImageReward (IR), and GenEval overall score. B and R
+denote the baseline and reordered variants, respectively.
+
+    Metric    Random  Absmax  Round-Robin   Variance  Second Moment      Metric    Weight   Activation   Joint
+
+   FID ↓       89.0      85.3         83.5         83.3          80.4          FID ↓      87.7       83.2      80.4
+    IR ↑       0.608     0.638       0.630        0.629         0.715           IR ↑      0.621     0.647     0.715
+  GenEval ↑     0.83      0.84         0.77         0.82          0.83         GenEval ↑    0.82       0.84      0.83
+
+                              (a) Reordering criterion.                                        (b) Source of statistics.
+
+    Metric    No τ    τ=0     τ=2.5    τ=5       Metric    g=32 B  g=32 R  g=128 B  g=128 R  g=256 B  g=256 R
+
+   FID ↓      85.4     80.4      80.3      82.8      FID ↓      251     135       77.8       74.3       93.9       85.8
+    IR ↑      0.624   0.715    0.679    0.635      IR ↑       -1.61    -0.163     0.814     0.846      0.533     0.563
+  GenEval ↑    0.83     0.83      0.83      0.81     GenEval ↑    0.32      0.74      0.81       0.83       0.82       0.84
+
+            (c) Threshold choices.                                               (d) Group size.
+
+                  BF16      NVFP4 (W4A4)       PermuQuant NVFP4 (W4A4)       PermuQuant-H NVFP4 (W4A4)
+
+ 20    22.2                                        400   449.2                                        80    81.4
+                                                                1.7×      1.7×      1.6×
+                                                                                                          60
+ 15               3.5×      3.5×      3.5×      300                                                                                                               6.2×      6.2×      5.9×
+                                                           257.5     259.0     276.2      40 10                                                 200
+
+  5               6.3       6.3       6.3      100                                                  20
+                                                                                                          13.1      13.2      13.8
+  0                                                   0                                                   0
+       BF16     NVFP4       Ours       Ours-H           BF16     NVFP4       Ours       Ours-H           BF16     NVFP4       Ours       Ours-H
+           (a) DiT Inference Memory (GiB)                     (b) Single Step Latency (ms)                             (c) E2E Latency (s)
+
+Figure 6: Efficiency comparison on FLUX.1-dev using an RTX 5090 Desktop 32GB GPU. Reordering
+introduces almost no extra overhead compared with NVFP4. By eliminating CPU offloading, our
+NVFP4 variants achieve up to a 6.3× E2E latency speedup over the BF16 baseline.
+
+Group size. Finally, we evaluate the effect of reordering under different group sizes. For g = 32,
+we use the 3-bit setting. For g = 128 and g = 256, we use the 4-bit setting. Reordering consistently
+improves the baseline under all group sizes. The gain is especially large for g = 32, where FID
+decreases from 251 to 135 and GenEval improves from 0.32 to 0.74. These results show that our
+method is effective across different quantization granularities.
+
+4.4  Efficiency Comparison
+In Fig. 6, we report the measured DiT inference memory, single-step latency, and end-to-end (E2E)
+latency for FLUX.1-dev on an RTX 5090 Desktop GPU with 32GB memory. Compared with the
+BF16 baseline, NVFP4 reduces the DiT inference memory from 22.2 GiB to 6.3 GiB, corresponding
+to a 3.5× reduction. Our method retains the same memory footprint and introduces almost no extra
+overhead over NVFP4. It also achieves nearly identical single-step latency, with 257.5 ms for NVFP4,
+259.0 ms for PermuQuant, and 276.2 ms for PermuQuant-H. For E2E latency, our NVFP4 variants
+reduce the latency from 81.4 s to less than 14 s, achieving up to a 6.3× speedup over the BF16
+baseline. Here, E2E latency includes text encoding, DiT denoising, and VAE decoding. Notably,
+this large E2E gain is partly because quantization eliminates the CPU offloading required by BF16
+inference, allowing the model to remain entirely in GPU memory.
+
+5  Conclusion
+
+In this paper, we propose PermuQuant, a simple and effective low-bit quantization framework
+for diffusion models based on channel reordering. Our key observation is that, under per-group
+quantization, the channel order determines the induced group partitions and therefore has a substantial
+impact on quantization error. Based on this observation, PermuQuant groups channels with similar
+activation and weight statistics together to reduce within-group range mismatch. We then use a
+calibration-based rule to apply reordering only when it reliably lowers quantization error. Extensive
+experiments across multiple large diffusion models show that PermuQuant consistently preserves
+generation quality even under extremely low-bit quantization. On FLUX.1-dev with an RTX 5090,
+PermuQuant achieves up to a 1.7× single step speedup and reduces the DiT memory footprint by
+3.5× under W4A4 NVFP4 quantization. These results highlight channel reordering as a simple and
+practical direction for low-bit diffusion model compression.
+
+
+                                       9
+
+References
+
+ [1] Saleh Ashkboos, Amirkeivan Mohtashami, Maximilian L Croci, Bo Li, Pashmina Cameron,
+     Martin Jaggi, Dan Alistarh, Torsten Hoefler, and James Hensman. Quarot: Outlier-free 4-bit
+     inference in rotated llms. In NeurIPS, 2024.
+
+ [2] Yogesh Balaji, Seungjun Nah, Xun Huang, Arash Vahdat, Jiaming Song, Qinsheng Zhang,
+     Karsten Kreis, Miika Aittala, Timo Aila, Samuli Laine, et al. ediff-i: Text-to-image diffusion
+    models with an ensemble of expert denoisers. arXiv, 2022.
+
+ [3] Mikołaj Bi´nkowski, Danica J Sutherland, Michael Arbel, and Arthur Gretton. Demystifying
+   mmd gans. arXiv, 2018.
+
+ [4] Huanqia Cai, Sihan Cao, Ruoyi Du, Peng Gao, Steven Hoi, Zhaohui Hou, Shijie Huang,
+    Dengyang Jiang, Xin Jin, Liangchen Li, et al. Z-image: An efficient image generation foundation
+    model with single-stream diffusion transformer. arXiv, 2025.
+
+ [5] Mengzhao Chen, Wenqi Shao, Peng Xu, Jiahao Wang, Peng Gao, Kaipeng Zhang, and Ping
+     Luo. Efficientqat: Efficient quantization-aware training for large language models. In ACL,
+     2025.
+
+ [6] Zigeng Chen, Xinyin Ma, Gongfan Fang, Zhenxiong Tan, and Xinchao Wang. Asyncdiff:
+      Parallelizing diffusion models by asynchronous denoising. In NeurIPS, 2024.
+
+ [7] Prafulla Dhariwal and Alexander Nichol. Diffusion models beat gans on image synthesis. In
+     NeurIPS, 2021.
+
+ [8] Jiarui Fang, Jinzhe Pan, Aoyu Li, Xibo Sun, and Jiannan Wang. Pipefusion: Patch-level pipeline
+     parallelism for diffusion transformers inference. arXiv, 2024.
+
+ [9] Elias Frantar, Saleh Ashkboos, Torsten Hoefler, and Dan Alistarh. Gptq: Accurate post-training
+     quantization for generative pre-trained transformers. arXiv, 2022.
+
+[10] Dhruba Ghosh, Hannaneh Hajishirzi, and Ludwig Schmidt.  Geneval: An object-focused
+    framework for evaluating text-to-image alignment. In NeurIPS, 2023.
+
+[11] Martin Heusel, Hubert Ramsauer, Thomas Unterthiner, Bernhard Nessler, and Sepp Hochreiter.
+    Gans trained by a two time-scale update rule converge to a local nash equilibrium. In NeurIPS,
+     2017.
+
+[12] Jonathan Ho and Tim Salimans. Classifier-free diffusion guidance. arXiv, 2022.
+
+[13] Jonathan Ho, Ajay Jain, and Pieter Abbeel. Denoising diffusion probabilistic models.  In
+     NeurIPS, 2020.
+
+[14] Feice Huang, Zuliang Han, Xing Zhou, Yihuang Chen, Lifei Zhu, and Haoqian Wang. Convrot:
+     Rotation-based plug-and-play 4-bit quantization for diffusion transformers. arXiv, 2025.
+
+[15] Black Forest Labs. Flux. https://github.com/black-forest-labs/flux, 2024.
+
+[16] Daiqing Li, Aleks Kamko, Ehsan Akhgari, Ali Sabet, Linmiao Xu, and Suhail Doshi. Playground
+     v2. 5: Three insights towards enhancing aesthetic quality in text-to-image generation. arXiv,
+     2024.
+
+[17] Muyang Li, Tianle Cai, Jiaxin Cao, Qinsheng Zhang, Han Cai, Junjie Bai, Yangqing Jia, Kai Li,
+     and Song Han. Distrifusion: Distributed parallel inference for high-resolution diffusion models.
+     In CVPR, 2024.
+
+[18] Muyang Li, Yujun Lin, Zhekai Zhang, Tianle Cai, Xiuyu Li, Junxian Guo, Enze Xie, Chenlin
+    Meng, Jun-Yan Zhu, and Song Han. Svdquant: Absorbing outliers by low-rank components for
+      4-bit diffusion models. In ICLR, 2025.
+
+[19] Xiuyu Li, Yijiang Liu, Long Lian, Huanrui Yang, Zhen Dong, Daniel Kang, Shanghang Zhang,
+     and Kurt Keutzer. Q-diffusion: Quantizing diffusion models. In ICCV, 2023.
+
+
+                                       10
+
+[20] Yanyu Li, Huan Wang, Qing Jin, Ju Hu, Pavlo Chemerys, Yun Fu, Yanzhi Wang, Sergey
+     Tulyakov, and Jian Ren. Snapfusion: Text-to-image diffusion model on mobile devices within
+    two seconds. In NeurIPS, 2023.
+
+[21] Tsung-Yi Lin, Michael Maire, Serge Belongie, James Hays, Pietro Perona, Deva Ramanan,
+      Piotr Dollár, and C Lawrence Zitnick. Microsoft coco: Common objects in context. In ECCV,
+     2014.
+
+[22] Jiacheng Liu, Chang Zou, Yuanhuiyi Lyu, Junjie Chen, and Linfeng Zhang. From reusing to
+      forecasting: Accelerating diffusion models with taylorseers. In ICCV, 2025.
+
+[23] Kai Liu, Shaoqiu Zhang, Linghe Kong, and Yulun Zhang. Clq: Cross-layer guided orthogonal-
+     based quantization for diffusion transformers. arXiv, 2025.
+
+[24] Kai Liu, Qian Zheng, Kaiwen Tao, Zhiteng Li, Haotong Qin, Wenbo Li, Yong Guo, Xianglong
+     Liu, Linghe Kong, Guihai Chen, et al. Low-bit model quantization for deep neural networks: A
+     survey. arXiv, 2025.
+
+[25] Luping Liu, Yi Ren, Zhijie Lin, and Zhou Zhao. Pseudo numerical methods for diffusion models
+    on manifolds. arXiv, 2022.
+
+[26] Zechun Liu, Zhiqiang Shen, Marios Savvides, and Kwang-Ting Cheng. Reactnet: Towards
+     precise binary neural network with generalized activation functions. In ECCV, 2020.
+
+[27] Zechun Liu, Changsheng Zhao, Igor Fedorov, Bilge Soran, Dhruv Choudhary, Raghuraman
+     Krishnamoorthi, Vikas Chandra, Yuandong Tian, and Tijmen Blankevoort. Spinquant: Llm
+     quantization with learned rotations. arXiv, 2024.
+
+[28] Zhenhua Liu, Yunhe Wang, Kai Han, Wei Zhang, Siwei Ma, and Wen Gao.  Post-training
+     quantization for vision transformer. In NeurIPS, 2021.
+
+[29] Cheng Lu, Yuhao Zhou, Fan Bao, Jianfei Chen, Chongxuan Li, and Jun Zhu. Dpm-solver: A
+      fast ode solver for diffusion probabilistic model sampling in around 10 steps. In NeurIPS, 2022.
+
+[30] Simian Luo, Yiqin Tan, Longbo Huang, Jian Li, and Hang Zhao. Latent consistency models:
+     Synthesizing high-resolution images with few-step inference. arXiv, 2023.
+
+[31] Zhaoyang Lyu, Xudong Xu, Ceyuan Yang, Dahua Lin, and Bo Dai. Accelerating diffusion
+    models via early stop of the diffusion process. arXiv, 2022.
+
+[32] Xinyin Ma, Gongfan Fang, and Xinchao Wang. Deepcache: Accelerating diffusion models for
+      free. In CVPR, 2024.
+
+[33] Daniel Marco and David L. Neuhoff. The validity of the additive noise model for uniform scalar
+     quantizers. TIT, 2005.
+
+[34] Brais Martinez, Jing Yang, Adrian Bulat, and Georgios Tzimiropoulos. Training binary neural
+     networks with real-to-binary convolutions. In ICLR, 2020.
+
+[35] Chenlin Meng, Robin Rombach, Ruiqi Gao, Diederik Kingma, Stefano Ermon, Jonathan Ho,
+     and Tim Salimans. On distillation of guided diffusion models. In CVPR, 2023.
+
+[36] Markus Nagel, Marios Fournarakis, Rana Ali Amjad, Yelysei Bondarenko, Mart Van Baalen,
+     and Tijmen Blankevoort. A white paper on neural network quantization. arXiv, 2021.
+
+[37] Alexander Quinn Nichol and Prafulla Dhariwal. Improved denoising diffusion probabilistic
+     models. In ICML, 2021.
+
+[38] Gaurav Parmar, Richard Zhang, and Jun-Yan Zhu. On aliased resizing and surprising subtleties
+      in gan evaluation. In CVPR, 2022.
+
+[39] William Peebles and Saining Xie. Scalable diffusion models with transformers. In ICCV, 2023.
+
+[40] Dustin Podell, Zion English, Kyle Lacey, Andreas Blattmann, Tim Dockhorn, Jonas Müller, Joe
+     Penna, and Robin Rombach. Sdxl: Improving latent diffusion models for high-resolution image
+      synthesis. arXiv, 2023.
+
+
+                                       11
+
+[41] Haotong Qin, Ruihao Gong, Xianglong Liu, Mingzhu Shen, Ziran Wei, Fengwei Yu, and
+     Jingkuan Song. Forward and backward information retention for accurate binary neural networks.
+     In CVPR, 2020.
+
+[42] Haotong Qin, Yulun Zhang, Yifu Ding, Yifan liu, Xianglong Liu, Martin Danelljan, and Fisher
+     Yu. Quantsr: Accurate low-bit quantization for efficient image super-resolution. In NeurIPS,
+     2023.
+
+[43] Robin Rombach, Andreas Blattmann, Dominik Lorenz, Patrick Esser, and Björn Ommer.
+     High-resolution image synthesis with latent diffusion models. In CVPR, 2022.
+
+[44] Olaf Ronneberger, Philipp Fischer, and Thomas Brox. U-net: Convolutional networks for
+     biomedical image segmentation. In MICCAI, 2015.
+
+[45] Tim Salimans and Jonathan Ho. Progressive distillation for fast sampling of diffusion models.
+     arXiv, 2022.
+
+[46] Axel Sauer, Dominik Lorenz, Andreas Blattmann, and Robin Rombach. Adversarial diffusion
+      distillation. In ECCV, 2024.
+
+[47] Yuzhang Shang, Zhihang Yuan, Bin Xie, Bingzhe Wu, and Yan Yan. Post-training quantization
+    on diffusion models. In CVPR, 2023.
+
+[48] Wenqi Shao, Mengzhao Chen, Zhaoyang Zhang, Peng Xu, Lirui Zhao, Zhiqian Li, Kaipeng
+     Zhang, Peng Gao, Yu Qiao, and Ping Luo. Omniquant: Omnidirectionally calibrated quantiza-
+      tion for large language models. arXiv, 2023.
+
+[49] Jascha Sohl-Dickstein, Eric Weiss, Niru Maheswaranathan, and Surya Ganguli. Deep unsuper-
+     vised learning using nonequilibrium thermodynamics. In ICML, 2015.
+
+[50] Jiaming Song, Chenlin Meng, and Stefano Ermon. Denoising diffusion implicit models. arXiv,
+     2020.
+
+[51] Yang Song, Jascha Sohl-Dickstein, Diederik P Kingma, Abhishek Kumar, Stefano Ermon, and
+    Ben Poole. Score-based generative modeling through stochastic differential equations. arXiv,
+     2020.
+
+[52] Yang Song, Prafulla Dhariwal, Mark Chen, and Ilya Sutskever. Consistency models. In ICML,
+     2023.
+
+[53] Hasan Unlu. Efficient neural network deployment for microcontroller. arXiv, 2020.
+
+[54] Guangxuan Xiao,  Ji Lin, Mickael Seznec, Hao Wu, Julien Demouth, and Song Han.
+     Smoothquant: Accurate and efficient post-training quantization for large language models.
+     In ICML, 2023.
+
+[55] Enze Xie, Junsong Chen, Yuyang Zhao, Jincheng Yu, Ligeng Zhu, Chengyue Wu, Yujun Lin,
+     Zhekai Zhang, Muyang Li, Junyu Chen, et al. Sana 1.5: Efficient scaling of training-time and
+     inference-time compute in linear diffusion transformer. arXiv, 2025.
+
+[56] Jiazheng Xu, Xiao Liu, Yuchen Wu, Yuxuan Tong, Qinkai Li, Ming Ding, Jie Tang, and Yuxiao
+    Dong. Imagereward: Learning and evaluating human preferences for text-to-image generation.
+     In NeurIPS, 2023.
+
+[57] Tianwei Yin, Michaël Gharbi, Taesung Park, Richard Zhang, Eli Shechtman, Fredo Durand,
+    and William T Freeman. Improved distribution matching distillation for fast image synthesis.
+     In NeurIPS, 2024.
+
+[58] Tianwei Yin, Michaël Gharbi, Richard Zhang, Eli Shechtman, Fredo Durand, William T
+     Freeman, and Taesung Park. One-step diffusion with distribution matching distillation. In
+    CVPR, 2024.
+
+[59] Qinsheng Zhang and Yongxin Chen.  Fast sampling of diffusion models with exponential
+      integrator. arXiv, 2022.
+
+
+                                       12
+
+A  Table of Contents
+
+In the supplementary material, we provide complete proofs, implementation details, analysis, and
+results, including:
+
+        • Sec. B: Proofs of the expected quantization error bound, the optimality of second-moment
+          sorting, and the approximation guarantee.
+        • Sec. C: Additional details for runtime-free deployment.
+        • Sec. D: Discussion of how to combine reordering with the Hadamard transform.
+        • Sec. E: Implementation details.
+        • Sec. F: Limitations of PermuQuant.
+        • Sec. G: Broader impact.
+        • Sec. H: Additional results, including the ablation of Hadamard transformation and additional
+         visual quality comparisons.
+
+B  Proofs
+
+B.1  Proof of Eq. (4)
+
+We prove that
+                                     g
+                        Ex∥e∥22 ≤  X Ex max |xi|2   .                          (11)                              4Q2        i∈Gk
+                                              k
+
+Proof. Let ei = xi −ˆxi denote the quantization error of the i-th element. For each group Gk, the
+quantization scale is
+                                   maxi∈Gk |xi|
+                                   sk =                     .                                  (12)
+                          Q
+Under round-to-nearest quantization, |ei| ≤sk/2 for i ∈Gk. Thus,
+                           ∥e∥22 = X X e2i
+                                        k  i∈Gk
+                                               s2k                    ≤ X X
+                                         4
+                                        k  i∈Gk
+                                                                  2                            (13)
+                                      g  maxi∈Gk |xi|                    = X
+                                     4    Q
+                                        k
+                                    g
+                    =  X max |xi|2.
+                              4Q2    i∈Gk
+                                             k
+
+Taking expectation over x gives
+
+                                     g
+                        Ex∥e∥22 ≤  X Ex max |xi|2   ,                          (14)                              4Q2        i∈Gk
+                                              k
+
+which proves Eq. (4).
+
+B.2  Proof of Prop. 3.2
+
+We prove that sorting channels by µ2i and then partitioning them into contiguous groups minimizes
+            X max µ2i .                                      (15)
+                                          i∈Gk
+                                          k
+
+Proof. Let ai = µ2i and assume, without loss of generality, that
+                                  a1 ≥a2 ≥· · · ≥ad.                                  (16)
+
+
+                                       13
+
+Let the group size be g and K = d/g. Under the sorted partition, the group maxima are
+
+                               a1, ag+1, a2g+1, . . . , a(K−1)g+1.                           (17)
+
+Thus, its objective value is
+                            K
+                                       Ssort = X a(k−1)g+1.                                 (18)
+                                      k=1
+
+For any partition into K groups of size g, consider the first (k −1)g + 1 largest elements
+
+                                       a1, . . . , a(k−1)g+1.                                   (19)
+
+Since each group contains at most g elements, these elements must occupy at least k different groups.
+Therefore, the k-th largest group maximum of any partition is at least
+
+                                         a(k−1)g+1.                                       (20)
+
+Let m1 ≥m2 ≥· · · ≥mK be the group maxima of any partition sorted in descending order. Then
+
+                    mk ≥a(k−1)g+1,  k = 1, . . . , K.                           (21)
+
+It follows that
+                    K     K
+         X mk ≥ X a(k−1)g+1 = Ssort.                           (22)
+                           k=1      k=1
+Thus, the sorted partition minimizes Pk maxi∈Gk µ2i .
+
+B.3  Proof of Theorem 3.3
+
+Theorem 3.3 (Approximation guarantee). Let E(P) := ExEϵ|x∥ϵ∥22 denote the expected quanti-
+zation error under the uniform-noise approximation [33]. ϵ is the additive quantization noise and
+ϵi | x ∼Unif(−sk/2, sk/2) for i ∈Gk, with sk = maxj∈Gk |xj|/Q. Let Psort be the partition ob-
+tained by sorting channels in descending order of µ2i , where E[x2i ] = µ2i . Assume that Assumption 3.1
+holds. Then
+                              E(Psort) ≤C log(2g) · min E(P).                           (23)
+                                             P
+
+Proof. Let P = {G1, . . . , GK} be a partition of the d channels into K = d/g groups, where each
+group has size g. For each group Gk, define
+
+                        Mk := max |xi|.                                    (24)
+                                           i∈Gk
+
+Under online dynamic per-group symmetric quantization, the quantization step size of group Gk is
+
+                             Mk
+                                        sk =       ,                                       (25)
+                          Q
+
+where Q is the largest representable integer magnitude determined by the bit-width.
+
+Under the uniform-noise approximation, the quantization error is modeled as additive noise ϵ.
+Conditioned on the input activation x, for each i ∈Gk, we have
+                                                    sk                                          ϵi | x ∼Unif −sk ,        .                               (26)
+                                            2  2
+
+Therefore,
+                                            s2k
+                                 Eϵ|x  ϵ2i = 12,      i ∈Gk.                              (27)
+It follows that the conditional expected noise energy of group Gk is
+
+                  "                        #                                                          g                                                        s2k                                 =                     Eϵ|x        X ϵ2i                   = X Eϵ|x  ϵ2i = g ·                              M k.2                  (28)                                                 12   12Q2
+                         i∈Gk       i∈Gk
+
+
+                                       14
+
+Taking expectation over the activation distribution and summing over all groups gives
+
+                                   K
+                                             g
+                    E(P) = ExEϵ|x∥ϵ∥22 =                X Ex M k2  .                      (29)                                      12Q2
+                                                k=1
+
+Next, by Assumption 3.1, for every group Gk,
+
+                 Ex M k2 = Ex max |xi|2 ≤C log(2g) · max µ2i ,                   (30)
+                                    i∈Gk                   i∈Gk
+where µ2i = Ex[x2i ] denotes the second moment of channel i. Substituting this bound into Eq. (29),
+we get
+                                 K
+                                          log(2g)                        E(P) ≤Cg  X max µ2i .                            (31)                                 12Q2       i∈Gk
+                                             k=1
+
+We also need a matching lower bound. For any group Gk, let
+                                            i∗k ∈arg max µ2i .                                   (32)
+                                            i∈Gk
+Since
+               M k2 = max |xi|2 ≥|xi∗k|2,                               (33)                                      i∈Gk
+taking expectation over x gives
+                                                                                                  i .                        (34)                    Ex M k2 ≥Ex  |xi∗k|2 = µ2i∗k = i∈Gkmax µ2
+Substituting this into Eq. (29), we obtain
+
+                               K
+                                       g
+                          E(P) ≥  X max µ2i .                              (35)                                 12Q2    i∈Gk
+                                          k=1
+
+Define the proxy objective
+                             K
+                           Φ(P) := X max µ2i .                                 (36)
+                                              i∈Gk
+                                        k=1
+Equations (31) and (35) imply the sandwich bound
+                          g                        Φ(P) ≤E(P) ≤Cg log(2g) Φ(P).                        (37)
+                     12Q2                12Q2
+
+By the optimality of second-moment sorting shown in Appendix B.2, Psort minimizes the proxy
+objective Φ(P). Therefore, for any valid partition P,
+                                     Φ(Psort) ≤Φ(P).                                   (38)
+
+Let
+                         P ∗∈arg min E(P)                                  (39)
+                                        P
+be the optimal partition with respect to E(P). Since Psort minimizes Φ(P), we have
+                                    Φ(Psort) ≤Φ(P ∗).                                  (40)
+Using the upper bound in Eq. (37), we get
+                     E(Psort) ≤Cg log(2g) Φ(Psort) ≤Cg log(2g) Φ(P ∗).                 (41)
+                           12Q2              12Q2
+Using the lower bound in Eq. (37) on P ∗gives
+                          Φ(P ∗) ≤12Q2 E(P ∗).                                 (42)
+                                          g
+Combining the two inequalities yields
+                    E(Psort) ≤C log(2g) · E(P ∗) = C log(2g) · min E(P).                 (43)
+                                                      P
+This proves that second-moment based sorting is a C log(2g)-approximation to the optimal partition
+with respect to the expected quantization error under the uniform-noise approximation.
+
+
+                                       15
+
+C  Additional Detail for Run-time Free Deployment.
+
+As illustrated in Fig. 4(b), the activation-side permutation before each linear layer can be absorbed
+either into its preceding linear layer or into its preceding normalization layer. The weight-side
+permutation can also be pre-applied offline. Therefore, PermuQuant does not require an explicit
+permutation operator during inference. Here, we provide the technical details for the normalization
+case. In particular, we show that channel reordering can be fused into RMSNorm or LayerNorm
+with negligible additional runtime cost. This is possible because both RMSNorm and LayerNorm
+are permutation-equivariant along the normalized channel dimension. Let P ∈{0, 1}d×d denote a
+channel permutation matrix acting on a token vector x ∈Rd, where d is the channel dimension.
+
+RMSNorm. RMSNorm computes
+                                        x
+                   RMSNorm(x; γ) =             ⊙γ,                       (44)
+                    q                                                    1 Pdi=1 x2i + ε                                                  d
+
+where γ ∈Rd is the channel-wise scale. Since a permutation does not change the sum of squares,
+
+                                       d            d
+           X(Px)2i = X x2i ,                                  (45)
+                                     i=1         i=1
+
+the normalization factor is invariant to channel reordering. Therefore,
+
+                 P RMSNorm(x; γ) = RMSNorm(Px; Pγ).                      (46)
+
+LayerNorm. LayerNorm computes
+
+                                                d                      d
+               x −µ(x)             1                  1
+       LN(x) =                    ,    µ(x) = X xi,     σ2(x) = X(xi −µ(x))2.     (47)
+        p σ2(x) + ε           d i=1              d i=1
+
+Both the mean and variance are invariant to channel permutation:
+                      µ(Px) = µ(x),    σ2(Px) = σ2(x).                         (48)
+
+Thus,
+                        P LN(x) = LN(Px).                                 (49)
+If LayerNorm is followed by channel-wise modulation,
+
+                              y = (1 + s) ⊙LN(x) + b,                               (50)
+
+then the same permutation can be applied to the modulation vectors:
+
+                    Py = (1 + Ps) ⊙LN(Px) + Pb.                           (51)
+
+Therefore, for LayerNorm with adaptive scale and shift, channel reordering can be moved before
+normalization as long as the modulation vectors are reordered accordingly.
+
+Why the fusion is nearly zero-cost. A naive implementation first computes normalization and then
+launches a separate gather kernel:
+
+                                 Norm    Reorder
+                          x −−−→y −−−−−→yP .                                (52)
+
+This introduces an additional activation read, an additional activation write, and an extra kernel
+launch. In contrast, our fused implementation performs
+
+                                           indexed load     Norm in registers
+                      x −−−−−−→xP −−−−−−−−−−−→yP                          (53)
+
+within a single normalization kernel.
+
+The key observation is that normalization already needs to read the full input row. We therefore
+replace the original sequential load with an indexed load according to the permutation, while keeping
+the remaining computation unchanged. Specifically, the fused kernel:
+
+      1. loads one activation row as x[π(1)], . . . , x[π(K)] from global memory;
+
+
+                                       16
+
+      2. computes the RMS statistic or the mean and variance on the loaded values;
+
+      3. applies the corresponding channel-wise scale or modulation;
+
+      4. writes the reordered normalized output contiguously.
+
+In this way, the reordering is absorbed into the mandatory input-read stage of normalization. The
+fused kernel avoids a standalone reorder pass over the activation tensor. The only additional work is
+reading the permutation indices and generating indexed memory addresses. This is much cheaper than
+materializing an intermediate tensor and performing an extra global-memory gather and writeback.
+Thus, the activation-side permutation is nearly zero-cost at runtime. For adaptive LayerNorm, which is
+commonly used in DiT Models [39], the same strategy applies to the dynamic modulation parameters.
+During the kernel load stage, the per-channel scale and shift are gathered on the fly using the same
+permutation. This avoids materializing reordered modulation tensors through a separate pass.
+
+Implementation detail. In our Triton implementation, each program processes one row of the
+normalized tensor. When reordering is enabled, the kernel first loads the permutation indices π(j). It
+then directly issues indexed global-memory loads, rather than materializing a reordered tensor:
+
+                                      xj ←x[π(j)].                                     (54)
+
+The subsequent normalization and channel-wise affine or modulation operations are computed on
+these loaded values. The final output is stored contiguously. As a result, channel reordering does not
+appear as a separate operator. It is absorbed into the row load of RMSNorm or LayerNorm.
+
+D  Reordering in the Hadamard-Transformed Basis
+
+In PermuQuant-H, reordering is performed after the Hadamard transformation. This is because
+per-group quantization is applied to the Hadamard-transformed representation. Let H denote the
+Hadamard transform and P denote the permutation matrix.  If reordering is applied before the
+Hadamard transformation, the representation becomes xPH. The Hadamard transform mixes the
+permuted channels again. Thus, the pre-Hadamard order does not directly determine the contiguous
+groups that are quantized. In contrast, applying reordering after the Hadamard transformation gives
+xHP. The permutation then directly determines which transformed channels share a per-group
+quantization scale. Therefore, the reordering is aligned with the actual representation being quantized.
+
+This design does not require explicitly storing the matrix HP. In practice, the Hadamard transform
+is implemented by a fast Hadamard transform rather than by materializing H. The post-Hadamard
+permutation can be fused into the output layout of the Hadamard kernel. Equivalently, the Hadamard
+computation is kept unchanged, and only the order in which transformed channels are written or
+consumed is modified. The additional cost is therefore limited to lightweight index mapping, rather
+than an extra matrix multiplication. When implemented as part of the Hadamard, reordering avoids an
+extra global-memory pass and preserves the runtime-free property up to negligible indexing overhead.
+
+E  Implementation Details
+
+We conduct experiments under the 3-bit setting. We adopt per-group symmetric quantization for
+both activations and weights. For FLUX.1-dev, we use a group size of 64. For Z-Image-Turbo and
+SANA-1.5-1.6B, we use a group size of 32. For joint second-moment reordering, we search α from
+{0, 0.2, 0.4, 0.6, 0.8, 1.0} and select the value with the smallest calibration quantization error. The
+acceptance threshold τ is set to 0 by default. For ConvRot, the group size of grouped rotations is set
+to 64. For SmoothQuant, we compute the smoothing scales following its original formulation. For
+each model, the smoothing strength α is selected by grid search on the calibration set. For SVDQuant,
+we set the rank of the low-rank branch to 32, following the original SVDQuant setting.
+
+F  Limitations
+
+PermuQuant still has several limitations. First, the current reordering strategy is heuristic. Although
+our analysis provides an approximation guarantee under reasonable assumptions, the resulting
+permutation is not guaranteed to be globally optimal. Future work may formulate channel reordering
+
+
+                                       17
+
+as an explicit optimization problem, enabling better permutation search or even optimal permutation
+design under practical constraints.  Second, PermuQuant relies on calibration data to estimate
+channel statistics and decide whether to apply reordering. As in other PTQ methods, the quality
+of these estimates may depend on the representativeness of the calibration set. Finally, our current
+method mainly focuses on linear layers in diffusion transformers. Applying reordering to attention
+quantization remains unexplored. Extending the reordering to these attention-specific quantization
+steps is an interesting and practical direction for future work.
+
+G  Broader Impact
+
+PermuQuant improves the efficiency of large diffusion models by reducing memory usage and
+inference latency under low-bit quantization. This may lower the hardware barrier for deploying
+text-to-image generation models and reduce the energy cost of inference. Therefore, our method can
+benefit researchers and practitioners with limited computational resources.
+
+However, more efficient image generation may also lower the cost of misuse, such as generating
+misleading, harmful, or copyrighted visual content. Our work does not directly address these risks.
+Practical deployment should therefore be accompanied by appropriate safeguards, including content
+filtering, provenance tracking, watermarking, and responsible dataset governance.
+
+
+
+
+
+                                       18
+
+Table 3: Ablation study of reordering and Hadamard transformation on MJHQ30K and GenEval. For
+MJHQ30K, we report FID, KID×103, and ImageReward (IR); for GenEval, we report the standard
+scores. The best results among INT W3A3 variants are highlighted in bold.
+
+
+                                   MJHQ30K                           GenEval
+  Model    Precision Reordering Hadamard
+                                     FID ↓KID ↓  IR ↑   Single ↑Two ↑Count ↑Color ↑Pos. ↑Attr. ↑Overall ↑
+
+           BF16       –         –      67.6    5.7   1.001    1.00    0.97    0.71     1.00    0.63   0.83     0.86
+  Z-Image             ✗        ✗      250.8  183.0  -1.609   0.69    0.21    0.21     0.47    0.21   0.10     0.32
+   -Turbo            INT     ✓        ✗      134.9   49.2  -0.163   0.96    0.87    0.61     0.93    0.55   0.50     0.74
+  (8 Steps)
+         W3A3      ✗      ✓      84.2   12.0   0.608    0.96    0.95    0.71     1.00    0.61   0.78     0.83
+               ✓      ✓      80.4   12.3   0.715    0.96    0.97    0.64     1.00    0.63   0.75     0.83
+
+           BF16       –         –      60.6    2.8   0.917    1.00    0.89    0.61     0.93    0.68   0.53     0.77
+  FLUX.1             ✗        ✗      131.0   52.4   0.386    0.81    0.45    0.29     0.67    0.32   0.10     0.44
+    -dev            INT     ✓        ✗      74.9    9.1   0.726    0.96    0.84    0.50     0.97    0.58   0.40     0.71
+  (50 Steps)
+         W3A3      ✗      ✓      68.4    5.0   0.730    0.96    0.87    0.64     0.90    0.68   0.63     0.78
+               ✓      ✓      64.7    4.6   0.759    1.00    0.92    0.54     0.93    0.74   0.48     0.77
+
+           BF16       –         –      58.1    1.2   1.075    1.00    0.97    0.79     0.97    0.66   0.55     0.82
+ SANA-1.5            ✗        ✗      103.6   30.1   0.394    0.96    0.63    0.54     0.83    0.47   0.43     0.64
+    -1.6B            INT     ✓        ✗      82.8   14.7   0.700    0.92    0.76    0.61     0.93    0.45   0.60     0.71
+  (20 Steps)
+         W3A3      ✗      ✓      72.6    6.0   0.902    1.00    0.82    0.57     0.93    0.50   0.75     0.76
+               ✓      ✓      68.0    5.5   0.919    0.96    0.89    0.57     0.97    0.66   0.73     0.80
+
+H  Additional Results
+
+H.1  Ablation of Hadamard Transform.
+
+Table 3 studies the effect of channel reordering and the Hadamard transform under INT W3A3
+quantization. We compare four variants: the original W3A3 baseline, reordering only, Hadamard
+only, and their combination. Across all three models, both reordering and Hadamard transformation
+consistently improve over the direct W3A3 baseline. For example, on Z-Image-Turbo, reordering
+alone reduces FID from 250.8 to 134.9, while Hadamard alone further reduces it to 84.2. This shows
+that both operations effectively reduce low-bit quantization error.
+
+More importantly, combining reordering with the Hadamard transform gives the best overall perfor-
+mance in most cases. On Z-Image-Turbo, the combined variant achieves the best FID, ImageReward,
+and GenEval overall score among INT W3A3 variants. Similar trends are observed on FLUX.1-dev
+and SANA-1.5-1.6B, where the combined variant obtains the lowest FID and KID, and also gives the
+strongest ImageReward. These results indicate that reordering is complementary to Hadamard-based
+rotation. While Hadamard transformation redistributes channel information globally, our reordering
+further improves the induced per-group partitions after rotation.
+
+The two components also differ in efficiency cost. Reordering introduces almost no additional
+inference overhead, since the permutations can be folded into adjacent modules or pre-applied to
+the weights offline. By contrast, Hadamard transformation cannot always be fully fused in modern
+diffusion architectures. This is because these models commonly use AdaLN-based modulation [39],
+where part of the transformation interacts with input-dependent scaling and shifting operations. As
+a result, some Hadamard matrices must be applied during inference, which increases the end-to-
+end latency by about 8% in our implementation. Thus, Hadamard transformation introduces an
+efficiency–quality trade-off in practice. Reordering alone is preferable when latency is critical, while
+the combined variant provides better quality when a small latency increase is acceptable.
+
+H.2  Visual Quality Results
+
+We provide additional visual comparisons in Figs. 7, 8, and 9. These results complement the
+qualitative examples in the main paper and cover three representative diffusion backbones: SANA-
+1.5-1.6B, FLUX.1-dev, and Z-Image-Turbo. For each model, the dashed line separates the BF16
+reference from the quantized methods. All quantized methods are evaluated under the W3A3 setting.
+
+
+
+
+
+                                       19
+
+      BF16           OmniQuant        SVDQuant          ConvRot         PermuQuant      PermuQuant-H
+
+
+
+
+
+                               Prompt: indiana jones themed cat, wearing hat, happy and adventurous
+
+
+
+
+
+                                 Prompt: red sneakers with lightning bolts on side Photorealistic, 8k
+
+
+
+
+
+                                               Prompt: hamburger roller skating
+
+
+
+
+
+                                                  Prompt: pickup offroad logo
+Figure 7: Qualitative comparison on SANA-1.5-1.6B. The dashed line separates BF16 from the
+quantized methods. All quantized methods are evaluated under the W3A3 setting.
+
+      BF16           OmniQuant        SVDQuant          ConvRot         PermuQuant      PermuQuant-H
+
+
+
+
+
+                         Prompt: realistic, an owl on a tree branch in a meadow surrounded by colorful flowers
+
+
+
+
+
+                    Prompt: strong man black hair beard on ship looks at an island in the distance sunbeams romantic
+
+
+
+
+
+                                          Prompt: spaghetti, photorealistic, very detailed
+
+
+
+
+
+         Prompt: canadian rockies Jasper, colorful, colorful sky, 8k, photorealistic, hyper detailed, intricate details, Shot on DIGITAL
+     CINEMA V RAPTOR XL 8K VV Cinema Camera, Shutter Speed 1 800, raw, super resolution, tone mapping, ray tracing, Megapixels
+Figure 8: Qualitative comparison on FLUX.1-dev. The dashed line separates BF16 from the quantized
+methods. All quantized methods are evaluated under the W3A3 setting.
+
+                                       20
+
+      BF16           OmniQuant        SVDQuant          ConvRot         PermuQuant      PermuQuant-H
+
+
+
+
+
+                         Prompt: a logo of wolf, blue light shadow, ultra realistic, 4k hd, full moon, mountains
+
+
+
+
+
+             Prompt: a big strong goat on the top of the mountain, afternoon time, birds in the background, sun and the blue sky
+
+
+
+
+
+                           Prompt: the most amazing image of a cat walking toward you, backlit warm colors
+
+
+
+
+
+          Prompt: a modern digital advertisement for a brand new never before seen hamburger made from an unknown material at
+                    McDonalds, clean modern design, advertisement, branding and marketing, modern photography
+Figure 9: Qualitative comparison on Z-Image-Turbo. The dashed line separates BF16 from the
+quantized methods. All quantized methods are evaluated under the W3A3 setting.
+
+
+
+
+
+                                       21

@@ -1,0 +1,1452 @@
+             ReQAT: Achieving Full-Precision Reasoning Accuracy with
+                       4-bit Floating-Point Quantization-Aware Training
+
+
+
+           Janghwan Lee 1 Sihwa Lee 1 Jinseok Kim 2 Yongjik Kim 2 Jieun Lim 2 Jinwook Oh 2 Jungwook Choi 1
+
+
+                         Abstract                                          (a)             Math Reasoning  BF16  Full-FT
+                                                                                                                                            Drop               ■GSM8K          PTQ              Large Reasoning Models (LRMs) achieve strong                  PTQ               ■MATH-500
+                                                                                                   ■AIME-120       QAT
+              problem-solving through long chain-of-thought,                             after                                     ReQATTAQ               but their deployment is constrained by the high                                      Accuracy                                                                                                                         W4A4KV4    ReQATTAQ+Q-FIT
+                cost of full-precision inference and growing KV                    Llama-8BQwen-14BQwen-32BLlama-70B        ReQATTAQ+Q-FIT+SEM2026                                                                                                                             (c)              cache footprints. Microscaled FP4 formats en-                  (b)                                                                                             AIME Accuracy
+               able efficient FP4 deployment; however, fully
+                                                                                                                                     NVFP4Jun         quantizing weights, activations, and KV caches                                      Accuracy                                            NVFP4   ReQAT
+           (W4A4KV4) causes severe reasoning degrada-                                                     - - BF16 Baseline          NVFP4PTQ   QAT                                                                                                                                                                                  - - PTQ Baseline             Speedup
+                                                                                                                                                                    Speedup: 3.1×14          tion that existing PTQ and QAT fail to recover.                  AIME                  ●Full-FT
+                                                                                                                                                                    Accuracy:                                                                                                                                           +9.1%
+          We identify that FP4 failures concentrate on                                ●Full-FT+PTQ                                                                                                                                                                                   Storage: -65%                                                                         ●QAT
+                                                                                                                                       BF16      BF16              low-entropy tokens—precise symbolic commit-                                Average            ●QAD                                                                                  ★ReQAT                                    Throughput    (d)Baseline     Full-FT              ments such as digits and operators—where quan-
+                 tization noise inflates sampling errors that cas-                                                                     FT  0M70M140M210M280M350M      560M                       1.1B        AIME Accuracy                                                                                Tokens
+              cade through reasoning traces. Based on this in-[cs.LG]          sight, we propose ReQAT, a reasoning-centric         Figure 1.  (a) NVFP4 W4A4KV4 PTQ accuracy drop across
+            FP4 training framework with three components:         DeepSeek-R1-Distilled models. Accuracy of (b) MXFP4 W4A16
+                    (i) Trace-Aligned QAT (TAQ), which revisits         and (c) NVFP4 W4A4KV4 on R1-Qwen-14B, comparing Full-FT
+                 identical reasoning traces to focus updates on         and QAT. (d) Accuracy–throughput across deployment recipes.
+                  critical low-entropy decisions; (ii) Selective En-
+                tropy Minimization (SEM), which reinforces con-
+                fidence at low-entropy positions; and (iii) Q-FIT,         of-thought (CoT) traces (OpenAI et al., 2024; Guo et al.,
+              a quantization-friendly initialization that jointly        2025; Yang et al., 2025; Guha et al., 2025). These models
+                 calibrates RoPE-consistent KV cache transforma-         rely heavily on inference-time scaling, allocating additional
+                tions to stabilize QAT. Under the same training        compute during sequential decoding to solve increasingly
+               budget, ReQAT not only recovers but surpasses           difficult instances. However, deploying such scaling at the
+           BF16 fine-tuning accuracy, while delivering up         throughput required for modern serving—processing thou-
+                to 3.9× throughput speedup on NVIDIA DGX        sands of concurrent requests—presents a formidable effi-
+              Spark and 3.1× on B200.1                             ciency gap.  This cost grows jointly along three critical
+                                                                        axes:  (i) high memory-bandwidth demands for repeatedarXiv:2606.15682v1                                                          weight loading during autoregressive decoding (Lin et al.,
+          1. Introduction                                      2025; 2024), (ii) massive aggregate floating-point opera-
+                                                                           tions (FLOPs) (Zhao et al., 2024), and (iii) a key-value
+          Large Reasoning Models (LRMs) have emerged as a trans-   (KV) cache footprint that scales linearly with sequence
+          formative paradigm for solving complex multi-step mathe-    length, often exceeding 16K tokens in long-horizon reason-
+           matical and logical problems by generating extensive chain-    ing tasks (Song et al., 2025; Zhang et al., 2025d). Together,
+                                                     memory traffic, compute, and KV storage create a critical
+             1Hanyang University, 2Rebellions Inc., Republic of Korea. Cor-
+                                                                            efficiency gap that limits practical deployment of LRMs.
+           respondence to: Jungwook Choi <choij@hanyang.ac.kr>.
+                                  rd                               To bridge this gap, the industry is transitioning toward mi-
+           Proceedings of the 43   International Conference on Machine
+                                                                       croscaled 4-bit floating-point (FP4) arithmetic, which pairs
+           Learning, Seoul, South Korea. PMLR 306, 2026. Copyright 2026
+          by the author(s).                                              aggressive compression with hardware-native acceleration.
+             1The project repository is available at https://github.c    Formats such as MXFP4 and NVIDIA’s NVFP4 employ
+         om/aiha-lab/ReQAT.                                 an E2M1 layout (2-bit exponent, 1-bit mantissa) to main-
+
+                                                         1
+
+      ReQAT: Achieving Full-Precision Reasoning Accuracy with 4-bit Floating-Point Quantization-Aware Training
+
+tain numerical expressiveness through fine-grained scal-   ReQAT frequently surpasses BF16 full FT accuracy while
+ing (Rouhani et al., 2023; Alvarez et al., 2025; AMD, 2025).    utilizing the same training budget, for instance, achieving
+This transition is catalyzed by native hardware support such   65.94% AIME accuracy under NVFP4 W4A4KV4 com-
+as that in the NVIDIA Blackwell architecture, where B200    pared to 56.83% for BF16 baseline and 65.46% after full
+Tensor Cores deliver up to 9 PFLOPS under FP4 infer-   FT (Fig. 1(c)). Furthermore, our implementation on real-
+ence—approximately 4× higher than FP16—and provide    world NVIDIA Blackwell systems using TensorRT-LLM
+dedicated support for fully quantized NVFP4 W4A4KV4    demonstrates substantial end-to-end serving throughput im-
+(i.e., using FP4 for all weights, activations, and KV caches)    provements, achieving a 3.1× throughput speedup on B200
+inference (Nvidia, 2024). These advancements are not lim-   and 3.9× on DGX Spark relative to BF16 baselines. These
+ited to hyperscale datacenters but extend to compact edge     results establish ReQAT as a practical pathway to efficient,
+systems like NVIDIA DGX Spark (Nvidia, 2025), mak-    high-throughput LRM inference on production hardware.
+ing FP4 the standard for cost-effective reasoning inference
+across diverse deployment scales.                                                        2. Background
+Despite the hardware advances, aggressive quantization to
+                                                                    2.1. Quantization for Efficient Inference
+W4A4KV4 configurations typically results in substantial
+accuracy degradation. Standard post-training quantization    Microscaled FP4 formats. MXFP4 and NVFP4 are widely
+(PTQ) pipelines (NVIDIA, 2026) yield large accuracy drops    used microscaled FP4 formats for efficient LLM infer-
+across distilled reasoning models, as illustrated in Fig. 1(a).    ence, both adopting an E2M1 layout with different scal-
+While quantization-aware training (QAT) is often viewed    ing granularities (detailed comparison is in Table 8 in Ap-
+as a reliable mechanism for recovering PTQ-induced ac-    pendix). Common deployment settings include MXFP4
+curacy loss, existing recipes frequently fail to close the   W4A16 (OpenAI et al., 2025), MXFP4 W4A4 (AMD, 2025;
+gap to the bfloat16 (BF16) baseline, even when scaling the    Rouhani et al., 2023), and NVFP4 W4A4KV4 (Nvidia,
+fine-tuning token budget. As illustrated in Fig. 1(b), both    2024), which additionally quantizes the KV cache. These
+QAT (Liu et al., 2025b) and quantization-aware distilla-    configurations form the primary FP4 inference regimes con-
+tion (QAD) (NVIDIA, 2026) improve over PTQ baselines,    sidered in this work.
+yet remain notably below BF16 full fine-tuning (FT) ac-
+                                                          Post-training quantization.  Several PTQ methods de-
+curacy. The challenge intensifies once the KV cache is
+                                                       veloped for LLMs have been applied to LRMs, including
+quantized, where channel-wise outliers and the rotational
+                                 AWQ (Lin et al., 2024) for W4A16 and QuaRot (Ashkboos
+structure of Rotary Positional Embeddings (RoPE) intro-
+                                                                        et al., 2024) and FlatQuant (Sun et al., 2025) for W4A4KV4
+duce layer-dependent distortions. Existing fixed smoothing
+                                                                    settings. However, prior work reports substantial reason-
+or shifting strategies fail to adapt to these oscillating token
+                                                             ing accuracy degradation under W4A4KV4 quantization for
+statistics (Lin et al., 2025; Baek et al., 2025; Zhang et al.,
+                                        LRMs (Liu et al., 2025a), motivating the need for QAT.
+2025a), leaving a persistent performance gap (Fig. 1(c)).
+                                 KV cache quantization via transformation. KV cache
+In this work, we propose ReQAT, a reasoning-centric
+                                                             quantization has been studied for long-context LLMs (Liu
+training framework motivated by the novel insight that
+                                                                     et al., 2024; Hooper et al., 2024), but remains challenging
+LRM quantization failures concentrate on low-entropy to-
+                                                    due to channel-wise outliers in the key cache (Lin et al.,
+kens.  Our analysis reveals that precise symbolic com-
+                                                            2025). Several methods reduce KV cache quantization error
+mitments—such as digits and operators—are highly sen-
+                                                  by applying transformations that modify the key distribu-
+sitive to quantization noise, whereas high-entropy connec-
+                                                                  tion without changing the functionality of RoPE or attention
+tive phrases remain robust. ReQAT addresses this through
+                                                       computation (Lin et al., 2025; Zhang et al., 2025b). Let
+three key innovations:  (i) Trace-Aligned QAT (TAQ), a
+                                                         Qpre, Kpre ∈Rd denote pre-RoPE queries and keys, where
+two-stage procedure that revisits identical reasoning traces
+                                           RoPE applies a rotation to channel pairs (r, r + d/2). At-
+to focus updates on critical low-entropy decisions rather
+                                                               tention is computed as z = softmax √1 QˆK⊤  ˆV , where
+than trace variability; (ii) Selective Entropy Minimization                                           d
+(SEM), a new auxiliary loss that reinforces model confi-  Q = R(Qpre) and ˆK, ˆV denote quantized KV caches.
+dence specifically at low-entropy positions; and (iii) Q-FIT,   One approach applies paired channel-wise scaling be-
+a quantization-friendly initialization that jointly calibrates    fore RoPE (Lin et al., 2025), using a vector s satisfying
+pre-RoPE scaling and post-RoPE shifting to stabilize the    sr = sr+d/2, resulting in scaled queries and keys that pre-
+KV cache across layer-specific distributions.                  serve the attention computation. Another approach applies
+                                                         channel-wise shifting after RoPE (Zhang et al., 2025b),
+We evaluate ReQAT across multiple LRMs and challeng-    ˜K = R(Kpre) −m, leveraging the shift-invariance of the
+ing benchmarks including AIME-120, MATH-500, and                                                            softmax. These transformations use fixed parameters during
+GSM8K. Our results demonstrate a significant milestone:                                                                inference.
+
+
+                                                2
+
+      ReQAT: Achieving Full-Precision Reasoning Accuracy with 4-bit Floating-Point Quantization-Aware Training
+
+
+        Generated Sentence:  ... 1+x +x^3 =0, then α^3 = -1 -α. Then compute α^7. Let’s ...            Prompt with        Next Token      Token Routing
+                                                                                           Response            Prediction    𝐻! < 𝜏: BF16, 𝐻! ≥𝜏: FP4
+                                       Prob    Baseline Model       Prob   Quantized Model
+                                                                                                                                                                                                                  ... 1+x +x^3 =0, then      BF16       “Then”               “Then”                                                                                                                                      t=i
+                                                                                                         α^3 = -1 -α.              FP4         “Let”     0.82 (≥𝝉)    “Let”
+                                         Low-Entropy
+                                                                                                                                                      “α”                                                                                                                                                           “α”                                                                                                       1+x                                                                                                             +x^3                                                                                                                                    =0, then      BF16                                          𝐻! = 0.39                                                                  𝐻!                                             = 0.61        t=i+1   ...                                                                                                                                                                          0.34 (< 𝝉)                                                   Quant                                                                                                         α^3                                                                                                = -1                                                                                                                                                        -α. Let                                                                                                   (+0.22)                                                                                                                                                      “α”                                                                                                                       FP4                                                                                                                                                                            “α”
+
+                                                                                                                                                          “^”
+                                                                                                                                                                          0.46 (< 𝝉)        Low-Entropy Tokens     Prob  1    x    α     (   alpha  Prob  1    x    α     (   alpha    t=i+2   ...α^31+x= -1+x^3-α. Let=0, αthen      BF16FP4         “+”“^”                                                                                                                                                                        “+”
+                                           High-Entropy                               (c)                                                                         ...
+                                          𝐻! = 0.82                𝐻! = 1.17          𝐻! ≥𝜏      𝐻! < 𝜏                          Final Answer: 24
+                                                                                                    (+0.35)            FP4        FP4
+                                                                                    BF16       FP4
+                                                   Quant                              FP4       BF16
+                                                                                    BF16      BF16
+  (a)    High-Entropy Tokens   (b)  Then  Let  So Maybe Hmm      Then  Let  So Maybe Hmm (d) Token Routing Policy         # Correct Responses
+          R1-Qwen-7B            R1-Qwen-14B             Qwen3-4B              Qwen3-8B
+                                                                                                                            ●Tail Mass Ratio               Top-1                                                                                                                                                                                                                                   Ratio           ●Top-1 Token
+                                                                                                                                                Mismatch Ratio
+          ●High-Entropy Tokens          ●High-Entropy Tokens          ●High-Entropy Tokens          ●High-Entropy Tokens        Accuracy     ●Low-Entropy Tokens         Accuracy     ●Low-Entropy Tokens         Accuracy     ●Low-Entropy Tokens         Accuracy     ●Low-Entropy Tokens      Mass                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             Mismatch
+                                                                                                                                                                                      Tail    AIME                                        AIME                                        AIME                                        AIME                                                                                                                                                                                                                                                                                                          Ratio
+
+  (e)   Noise Scaling Factor 𝜎      Noise Scaling Factor 𝜎      Noise Scaling Factor 𝜎      Noise Scaling Factor 𝜎  (f)        Token Entropy
+
+Figure 2. (a) Visualization of low- and high-entropy tokens. (b) Changes in token probability distributions under FP4 quantization. (c-d)
+Illustration of entropy-aware mixed-precision decoding. (e) Sensitivity of AIME accuracy to logit noise injected at low- vs. high-entropy
+token positions across LRMs. (f) Tail-mass ratio and top-1 mismatch rate across token-entropy bins.
+
+
+2.2. Large Reasoning Models                            mately 20%) have high entropy and mark transition points
+                                                                in the reasoning process (Wang et al., 2025a). In this sec-
+Quantized reasoning models. Quantized reasoning models
+                                                                     tion, we explore how quantization noise affects high- and
+have primarily been developed using PTQ, QAT and QAD.
+                                                        low-entropy tokens during decoding, to better understand
+Several FP4 reasoning models are obtained via PTQ using
+                                                             the causes of FP4 reasoning failures. Additional details
+vendor-supported pipelines (Nvidia, 2025; NVIDIA, 2025c),
+                                                  on visualization, analysis setup, and implementation are
+often combined with QAD (NVIDIA, 2026) or mixed-
+                                                         provided in the Appendix B.1.
+precision strategies to mitigate accuracy loss (NVIDIA,
+2025b). QAT has also been explored by applying super-
+                                                                    3.1. Semantic Grounding of Token Entropy
+vised fine-tuning (SFT) under simulated quantization noise,
+optimizing the standard token-level negative log-likelihood   We group over 1.5M generated tokens by their average pre-
+LSFT(θ) = −E(X,Y ) T1 PTt=1 log Pθ(yt | y<t, X)  . How-    dictive entropy. As shown in Fig. 2(a), low-entropy tokens
+ever, prior work reports instability or limited effectiveness    are dominated by digits and symbolic operators, whereas
+for LRMs under W4A4KV4 settings (Lv et al., 2026).         high-entropy tokens are enriched for discourse markers and
+                                                          connective phrases. Fig. 2(b) further shows that quantiza-Token-level entropy in LRMs. Token-level entropy is de-
+                                                                  tion affects both types of tokens by reducing the probabilityfined as the Shannon entropy of the next-token distribution
+                                                            of the top-1 token while increasing the probability of al-
+pt(·) at decoding step t, Ht = −Pv∈V pt(v) log pt(v). In                                                                 ternative tokens, flattening the predictive distribution andLRMs, token-level entropy has been used as a diagnos-
+                                                            increasing entropy. This observation motivates two fail-tic tool for analyzing the semantic structure of reasoning
+                                                          ure hypotheses. For low-entropy tokens, where the modeltraces (Wang et al., 2025a). Low-entropy tokens typically
+                                                                           is originally confident, quantization increases the chancecorrespond to confident and deterministic predictions (e.g.,
+                                                            of sampling a non-top-1 alternative, potentially introduc-digits or operators), whereas high-entropy tokens mark tran-
+                                                          ing symbolic errors. For high-entropy tokens, where thesition points that influence the subsequent reasoning path
+                                                  model is already uncertain about the next token, quantiza-and have been used as targets for training or analysis.
+                                                                tion can flip the top-1 prediction to a different token. This
+                                                             leads to a key question: is quantization-induced reasoning
+3. Empirical Analysis                                 degradation primarily driven by increased sampling errors
+                                                                     at low-entropy token predictions, or by top-1 instability atIn LRMs, most tokens exhibit low entropy and correspond
+                                                               inherently uncertain high-entropy transitions?to confident predictions, while a small fraction (approxi-
+
+
+                                                3
+
+      ReQAT: Achieving Full-Precision Reasoning Accuracy with 4-bit Floating-Point Quantization-Aware Training
+
+3.2. Quantization Sensitivity via Token Entropy              final answer, despite noticeably altering the surface form of
+                                                              the generated explanation.
+Entropy-aware mixed-precision decoding. We study how
+quantization noise on low- and high-entropy tokens affects
+                                                                    3.3. Low-Entropy Tokens Fail under FP4 Sampling
+reasoning accuracy. As illustrated in Fig. 2(c), we per-
+form entropy-aware mixed-precision decoding, where each    Low-entropy tokens correspond to confident predictions,
+next-token prediction is dynamically routed to either a full-   and their top-1 token is expected to remain stable under
+precision model (BF16) or a quantized model (FP4) based    quantization.  However, FP4 can still lead to reasoning
+on the token’s predictive entropy. At each decoding step,    failures at such tokens.  One hypothesis is that quanti-
+we compute the token entropy from BF16 model and apply    zation increases the probability of sampling a different
+one of four routing strategies: routing low-entropy tokens to    token for these confident predictions.  To quantify this
+BF16 or to FP4 model, and routing high-entropy tokens to     effect, we measure the increase in probability mass as-
+BF16 or to FP4 model. This controlled intervention isolates    signed to non-top-1 tokens under FP4.  Specifically, we
+which token predictions during reasoning are most sensi-    define the tail-mass as M = 1 −P(xtop1), and summarize
+tive to reduced precision. As shown in Fig. 2(d), routing    the quantization-induced inflation using the tail-mass ratio
+low-entropy prediction to BF16 recovers a large fraction of   ρ = (MFP4 + ϵ)/(MBF16 + ϵ), where ρ > 1 indicates an
+the accuracy lost under quantization, whereas routing only    increased chance of sampling a non-top-1 alternative de-
+high-entropy prediction to BF16 yields relatively small im-    spite an unchanged top-1 rank. We additionally report the
+provement. These results indicate that quantization-induced    top-1 mismatch ratio, defined as the fraction of token posi-
+failures are dominated by errors at low-entropy token predic-    tions where the argmax token under FP4 differs from that
+tion, rather than high-entropy token prediction. We observe    under BF16. As shown in Fig. 2(f), in low-entropy tokens
+a similar trend on additional examples (Fig. 8 in Appendix),    the top-1 mismatch ratio remains close to zero, indicating
+where routing high-entropy tokens to the BF16 model does     that the argmax token is typically preserved under FP4;
+not lead to measurable accuracy gains. However, routing-    however, the tail-mass increases substantially, reflecting a
+based mixed-precision decoding is expensive to evaluate    higher probability of sampling non-top-1 alternatives. This
+auto-regressively at scale, as it requires token-level routing    observation is aligned with prior work showing that flat-
+and dual forward passes at each decoding step. Therefore,    tening low-entropy token distributions degrades reasoning
+we perform a more scalable analysis by selectively injecting    accuracy (Wang et al., 2025a).
+noise into high- and low-entropy tokens.
+                                                    These results indicate that existing PTQ and QAT meth-
+Logit-noise sensitivity. To test whether quantization errors   ods—which do not account for quantization-induced in-
+on low-entropy token predictions consistently lead to rea-    creases in non-top-1 sampling probability at low-entropy
+soning failures, we conduct a controlled logit-perturbation    token predictions—may struggle to fully recover reasoning
+experiment and evaluate its impact on reasoning benchmark    accuracy under FP4.
+accuracy (details in Appendix B.2). Instead of switching
+between full-precision and quantized models during decod-
+                                                        4. Methods
+ing, which is time-consuming, we inject noise directly into
+the selected logits as a proxy for quantization error. Let Z    Motivated by the observations in Sec. 3 that quantization-
+denote the pre-softmax logits produced by the model at a    induced errors disproportionately affect low-entropy predic-
+given decoding step, we add element-wise multiplicative     tions, we propose ReQAT, a unified framework for training
+Gaussian noise σZ ⊙η to the logits, where η ∼N(0, I)   FP4 LRMs that explicitly addresses this failure mode.
+and σ controls the noise magnitude. At each batched de-
+                                          ReQAT consists of three complementary components. First,coding step, we inject noise into the logits of either the top
+                                      TAQ (Trace-Aligned Quantization-Aware Training) is a two-25% highest-entropy token predictions or the bottom 25%
+                                                            stage QAT procedure, where a BF16 fine-tuned model islowest-entropy token predictions, and compare their effects
+                                                                                first obtained in Stage-1 and then further optimized withon AIME-2025 accuracy. As shown in Fig. 2(e), injecting
+                                      QAT in Stage-2. Crucially, Stage-2 QAT is performed onnoise on low-entropy token predictions causes a large drop
+                                                             the same reasoning traces used during Stage-1, ensuringin accuracy across models, while perturbations applied only
+                                                                    that quantization-aware updates repeatedly act on the sameto high-entropy token predictions have a much smaller ef-
+                                                        low-entropy token decisions. Second, SEM (Selective En-fect. Qualitative examples in Fig. 9 in Appendix further
+                                                            tropy Minimization) introduces an auxiliary loss that se-indicate that corrupting low-entropy token prediction often
+                                                                  lectively reduces predictive entropy at low-entropy tokenintroduces minor symbolic errors (e.g., incorrect digits or
+                                                                positions, reinforcing confidence where sampling errorsoperators) yet such errors often cascade into complete rea-
+                                                             are most harmful. Finally, Q-FIT (Quantization-Friendlysoning failures. In contrast, even substantial perturbations
+                                                                     Initialization via Transformation) addresses residual degra-confined to high-entropy predictions frequently preserve the
+
+
+                                                4
+
+      ReQAT: Achieving Full-Precision Reasoning Accuracy with 4-bit Floating-Point Quantization-Aware Training
+
+
+       Input           Stage 1: BF16 FT         Stage 1.5: Q-FIT            Stage 2: Trace-Aligned QAT (TAQ) with SEM Loss        Output
+  Pre-trained                                              Fine-tuned                                  LRM        LRM     𝜃←𝜃#$%                                                        𝜃←𝜃)+!,"                                                                                               ReQAT                                                                                        LRM
+                                                                                                  𝑥/ ∈𝒟"*)  ...  But   R   ^   4   =   2  ...      (BF16)                                              (BF16)             𝜃= 𝜃−𝜂∇&ℒ'!"                                         𝜃= 𝜃−𝜂∇&ℒ'-.                                                                                                                                        (FP4)                                                                Calibrate s, m
+                                                                  to minimize ∆𝒛                    Entropy 𝐻/ ...  1.3  0.8  0.5  0.2  0.2  0.1  ...
+                                             𝜃'!"                          𝜃)+!,"
+                                                                                     Weight 𝑤/ ...  0.0  0.0  0.6  0.9  0.9  1.0  ...
+
+        𝜃#$%                   ■: Calibration Target                      SEM Loss  ℒ'-. = ℒ'!" + 𝜆2 𝔼/ 𝑤/𝐻/        𝜃($)*"
+                                      Q                     TAQ
+                                                  RoPE        Matmul Softmax                     FT Subset     WQ  s-1                                                                                   Subset          BF16       QAT     QAT w/ ℒ!"#                                      K
+                                                  RoPE Quant m       Matmul   z                          Prob                      Prob                      Prob    Long-Chain                      WK  s                                                                                                                                                                                                                                                                                                                                                                                          token/s 3.05×   +9.11%                                      V  Reasoning Dataset                                   WV             Quant
+                         𝒟!"                                                                  𝒟"*) ⊂𝒟!"     4   3   2      4   3   2      4   3   2     AIME acc.
+
+Figure 3. ReQAT overview. ReQAT performs BF16 FT, calibrates RoPE quantization parameters (s, m) to minimize attention logit error
+∆z, and applies Q-FIT initialization followed by trace-aligned QAT with SEM loss on a TAQ subset to obtain an FP4 ReQAT model.
+
+
+       ■FT (280M)                                       model to update low-entropy token predictions during QAT.
+                  (280M)       ■QAT
+           FT (280M)+QAT                              (35/70/140/280M)                                  Fig. 4(b) further compares the entropy magnitude across     Changes                                                                                    Entropy                                                            bins for QAT and FT+QAT. FT+QAT consistently results
+                                                                in lower entropy for low-entropy tokens than QAT. Impor-     Entropy                            ■QAT (280M)                      tantly, this effect is not due to additional training alone, as
+                                ■FT (280M) + QAT (70M, Diff. Trace)                                                                                                                                         Normalized   ■FT (280M) + QAT (70M, Same Trace)        it disappears when Stage-2 QAT is performed on different   Avg.
+          0-25% 25-50% 50-75% 75-100%      0-25% 25-50% 50-75% 75-100%     reasoning traces.
+  (a)     Entropy Percentile Bins     (b)    Entropy Percentile Bins
+                                                         Trace-aligned training. TAQ implements a two-stage QAT
+Figure 4. (a) Average entropy change across baseline entropy bins.    procedure by constructing the Stage-2 QAT dataset from
+(b) Normalized entropy across entropy bins.                       the same reasoning traces used during Stage-1 FT. As il-
+                                                                 lustrated in Fig. 3, we first perform Stage-1 BF16 FT on a
+                                                                 dataset DFT to obtain a full-precision reasoning checkpoint.
+dation from KV-cache quantization in W4A4KV4 by cal-                                                         Stage-2 QAT is then applied to a subset DTAQ ⊆DFT,
+ibrating functionality-preserving transformations prior to                                                          ensuring that quantization-aware updates revisit the same
+Stage-2 QAT. Fig. 3 summarizes the overall pipeline.                                                            reasoning traces and the same low-entropy token predictions
+                                                          encountered during FT. In practice, we find that a relatively
+4.1. TAQ: Trace-Aligned Quantization-Aware Training    small budget (e.g., 70M tokens) for DTAQ is sufficient to
+                                                         reach accuracy comparable to BF16 fine-tuning, and thisTAQ is a two-stage QAT procedure that targets FP4 rea-
+                                                        performance is maintained when the total fine-tuning budgetsoning failures, which are dominated by sampling errors at
+                                                                            is matched across methods.low-entropy tokens (Sec. 3), by reusing the same reasoning
+traces across stages, ensuring that quantization-aware up-
+                                                                    4.2. SEM: Selective Entropy Minimizationdates repeatedly act on the same high-confidence symbolic
+commitments under quantization.                           Despite focusing updates on the same low-entropy token
+Motivation from entropy dynamics. We analyze entropy    positions, trace alignment alone is not sufficient to fully
+dynamics during QAT using an entropy-change metric in-    recover FP4 reasoning accuracy, as illustrated in Fig. 1(c).
+troduced in prior RL training work (Wang et al., 2025a),    Thus, recovery depends not only on where training is ap-
+which measures how much token entropy changes from     plied, but also on how strongly confidence at low-entropy
+the base model during training. We consider three settings:    positions is reinforced.
+(i) FT from base model with 280M tokens, (ii) QAT from   SEM strengthens low-entropy token predictions during TAQ
+base model with 280M tokens, and (iii) FT followed by                                                  by selectively minimizing predictive entropy. This entropy
+an additional stage of QAT (FT+QAT). For FT+QAT, the                                                        minimization is applied only to token positions expected
+second-stage QAT reuses the same training tokens as the                                                                to be near-deterministic, rather than uniformly across all
+first-stage FT, with the QAT budget varied from 35M to                                                             tokens. As illustrated in Fig. 3, for each training sample
+280M tokens. As shown in Fig. 4(a), both FT and QAT pri-    with a reasoning trace {xt} from DTAQ, we compute the
+marily induce entropy changes in high-entropy bins, while    predictive entropy Ht at each decoding step and assign a
+low-entropy bins remain largely unchanged. In contrast,    weight wt that controls the strength of entropy minimization.
+FT+QAT exhibits a different behavior: as Stage-2 QAT pro-                                                      Tokens that are already near-deterministic, such as the digit
+ceeds, entropy changes increasingly appear in low-entropy    “4”, receive stronger entropy minimization via larger wt.
+bins. This indicates that the two-stage procedure enables the
+
+
+                                                5
+
+      ReQAT: Achieving Full-Precision Reasoning Accuracy with 4-bit Floating-Point Quantization-Aware Training
+
+
+  (a) NVFP4 W4A4/W4A4KV4 TAQ       (b) Layer 13 Pre-RoPE Key     (c) Layer 13 Error Heatmap   (d) Layer 1 Post-RoPE Key   (e) Layer 1 Error Heatmap
+                                                Asymmetric                                                                             outliers                                            2                               +Q-FIT                                        𝑖= 𝑟                               𝑖= 𝑟+                                                                                                        Token-wise       TAQ          TAQ                         +SEM                                          𝑑                                                         within RoPE                                                                            pairs
+               TAQ +Q-FIT                                ■: No Calib                           outlier oscillation      Avoid shifting               +SEM                                                    ■: Best 𝛼   Accuracy        TAQ                                  𝛼s                                    𝛼s
+                                                                                             ■: No Calib                                                                                                                                    Magnitude                                                                                                                                                                                               Magnitude                           ■: Best 𝛼  AIME                                                                 Avoid scaling
+                                    i                             i
+     W4A4    W4A4KV4           Tokens          ChannelLow      High   𝛼m           Tokens          Channel            𝛼m
+
+    Figure 5. Visualization of Pre-/Post-RoPE key cache and calibration results via Q-FIT. More results are in Fig. 10 in Appendix.
+
+
+Formally, SEM augments the standard SFT objective with   Q-FIT is a lightweight initialization step that reduces KV
+an entropy minimization term:                            cache quantization error before Stage-2 QAT. Instead of
+                                                               relying on a single transformation, Q-FIT jointly calibrates
+                                 T
+                            1                        channel-wise scaling before RoPE and shifting after RoPE:
+       LSEM = LSFT + λ · X wt Ht,        (1)
+                        T                                  t=1                          ˜Q = R(Qpre ⊙s),     ˜K = R(Kpre ⊘s) −m.   (2)
+
+where λ controls the strength of entropy sharpening and wt   The scaling vector s is folded into the projection weights
+specifies where the regularizer is active. Rather than using    and introduces no inference-time overhead, while the shift
+a hard binary mask, we employ a soft weighting function    vector m is fixed after calibration and applied as a sub-
+parameterized by an entropy threshold τ, preventing tokens     traction during inference. We parameterize s and m using
+near the threshold from being overly penalized:            two scalars (αs, αm) ∈[0, 1]. For paired scaling, we first
+                                                  compute the maximum absolute value within each RoPE
+                       Ht −Hmin        wt = max  0, 1 −                         ,                half, s0 = max(max |K0:d/2|, max |Kd/2:d|), and define
+                            τ −Hmin + ϵ                s = sαs0  , where αs = 0 disables scaling. For shifting, we
+                                                                       initialize m as the channel-wise mean of post-RoPE keys
+where Hmin is the minimum entropy within the minibatch,
+                                                  on a calibration set and scale it by αm, where αm = 0 dis-and ϵ ensures numerical stability.  In practice, we set τ
+                                                              ables shifting. Then, we select (αs, αm) by minimizing theto the 75th percentile of the entropy values within each
+                                                             distance between BF16 and KV4 attention outputs. Q-FITminibatch. Empirically, this soft weighting is more effective
+                                                           adapts the use of scaling and shifting to layer-specific Keythan a hard mask (Table 12). SEM differs from prior entropy
+                                                         cache characteristics. As shown in Fig. 5(b–c), when RoPE-minimization or regularization approaches in that it applies
+                                                              paired channels exhibit asymmetric outliers and token-wiseentropy control selectively based on token-level entropy,
+                                                               variation is relatively small, Q-FIT avoids paired scalingrather than uniformly across all tokens.
+                                                                                  (i.e., αs = 0) and primarily relies on post-RoPE shifting.
+                                                            In contrast, as shown in Fig. 5(d–e), when key magnitudes
+4.3. Q-FIT: Quantization-Friendly QAT Initialization
+                                                               exhibit strong token-wise oscillations, Q-FIT suppresses
+Quantizing the KV cache introduces additional challenges     shifting and applies paired scaling instead. As a result, Q-
+beyond W4A4 QAT. As shown in Fig. 5(a), TAQ alone is    FIT significantly improves W4A4KV4 QAT accuracy, as
+sufficient to largely recover accuracy under W4A4, but per-   shown in Fig. 5(a).
+formance drops sharply under W4A4KV4. While SEM pro-
+                                                       Additional implementation details. For MXFP4 configu-
+vides an additional ∼1.3% accuracy gain, a substantial gap
+                                                                      rations, we apply a block-wise rotation prior to quantization,
+remains. Motivated by prior work on KV cache quantization
+                                                                  treated as a quantization-friendly special case within Q-FIT,
+for inference (Lin et al., 2025; Zhang et al., 2025b), we con-
+                                                          following common MXFP4 practice (Castro et al., 2025;
+sider functionality-preserving transformations that reduce
+                                                   Tseng et al., 2025). For NVFP4, this step is unnecessary.
+KV cache quantization error, including channel-wise pre-
+                                                         Challenges in MXFP4 QAT are discussed in Appendix C.2.
+RoPE scaling and channel-wise post-RoPE shifting. How-
+                                                                Additionally, we use the E1M2 FP4 format for the KV cache,
+ever, using either transformation alone can be insufficient.
+                                                             as it consistently yields lower training loss (Fig. 10(b)).
+As shown in Fig. 5(b), channels within the same RoPE pair
+can exhibit different outlier patterns, so a single shared scal-
+ing factor may not adequately reduce outliers across the    5. Experiments
+pair. In addition, post-RoPE key magnitudes oscillate across
+                                                                    5.1. Experimental Settings
+tokens due to the rotational structure of RoPE (Hooper et al.,
+2024), making a fixed channel-wise offset potentially sub-  We evaluate three FP4 deployment settings: MXFP4
+optimal over long decoding sequences (Fig. 5(d)).         W4A16, MXFP4 W4A4, and NVFP4 W4A4KV4. For Re-
+
+                                                6
+
+      ReQAT: Achieving Full-Precision Reasoning Accuracy with 4-bit Floating-Point Quantization-Aware Training
+
+Table 1. AIME accuracy comparison of quantization methods on     Table 3. Comparison with existing PTQ methods on AIME bench-
+R1-Qwen-14B. ⋆marks the best accuracy per bit-precision.        mark across different quantization settings (R1-Qwen-14B).
+
+                                    Total Fine-tuning Tokens               Bit-Precision  FT  Method        Format  Group   Acc.
+    Bit-Precision  Method
+                       140M  210M  280M  350M                       –     Baseline        BF16      –     56.83
+                   Baseline                  56.83                                                          BF16     ✓   FT            BF16      –     65.46
+   BF16
+              FT           63.70   64.17   65.46    64.79                   AWQ          INT4     128    53.02
+                                                                              –
+                    Direct PTQ                50.37                          AWQ        MXFP4    32     51.46
+              FT + PTQ    54.38   57.71   56.87    56.77                        FT + AWQ      INT4     128    63.33
+  MXFP4     QAT         59.88   61.35   61.09    62.29                        FT + AWQ     MXFP4    32     60.11
+                                                   W4A16  W4A16      ReQATT     61.15   63.65   65.00    67.29                                               ✓  QAD        MXFP4    32     54.29
+              ReQATTQ    61.36   65.32   66.04    66.98                      QAT         MXFP4    32     62.29
+              ReQATTQS   65.00   66.25   67.08   68.02⋆                      ReQAT       MXFP4    32     68.02
+                    Direct PTQ                43.96                              ReQAT       NVFP4    16     68.75
+              FT + PTQ    45.21   49.17   49.48    48.33                           QuaRot         INT4    Row    40.42
+  MXFP4     QAT         54.59   55.67   54.06    58.03                        –    FlatQuant       INT4    Row    49.16
+  W4A4       ReQATT     56.15   59.79   59.48    59.69                        FT + QuaRot     INT4    Row    47.92
+              ReQATTQ    59.48   62.60   64.27    64.48        W4A4KV4                                               ✓   FT + FlatQuant   INT4    Row    56.15
+              ReQATTQS   59.69   62.81   64.48   65.94⋆                      QAT         NVFP4    16     58.86
+                    Direct PTQ                50.13                              ReQAT       NVFP4    16     65.63
+              FT + PTQ    55.00   55.83   55.21    55.73
+  NVFP4      QAT         57.09   57.60   58.86    58.23
+  W4A4KV4   ReQATT     60.32   60.42   63.13    63.12
+              ReQATTQ    59.79   63.44   65.94⋆   65.21         to improve with additional budget and consistently matches
+              ReQATTQS   59.79   64.28   64.37    65.63
+                                                              or exceeds the best BF16 FT accuracy across all FP4 settings.
+                                                      For example, under NVFP4 W4A4KV4, ReQAT reaches
+Table 2. Results on R1-Llama-8B under NVFP4 W4A4KV4 (Total                                                 65.94% AIME accuracy, surpassing both the BF16 baseline
+fine-tuning budget: 350M tokens) across various benchmarks.
+                                                     (56.83%) and BF16 FT (65.46%) without increasing the
+  Bit-Precision  Method    GSM8K  MATH-500  AIME-120       total training budget. Accuracy increases monotonically as
+                  Baseline       88.49       90.00        36.67      TAQ, Q-FIT, and SEM are added. Table 2 reports results  BF16
+             FT            91.15       92.18        48.75
+                                                  on R1-Llama-8B under NVFP4 W4A4KV4 with a fixed                  Direct PTQ    86.45       84.62        23.13
+             FT + PTQ     88.42       88.53        34.06       350M-token budget. ReQAT consistently outperforms PTQ
+ NVFP4
+             ReQATT      89.38       89.80        38.34        baselines across benchmarks. On GSM8K and MATH-500, W4A4KV4
+             ReQATTQ     89.86       90.72        40.32     TAQ and Q-FIT recover most of the accuracy loss, while
+             ReQATTQS    89.85       90.53        41.85
+                                    SEM provides only marginal changes. In contrast, on the
+                                                more challenging AIME benchmark, SEM yields a clear
+                                                               gain, improving accuracy from 40.32% to 41.85%. This
+QAT, we report stage-wise variants, where T, TQ, and TQS
+                                                           suggests that reinforcing low-entropy token confidence is
+denote TAQ only, TAQ with Q-FIT, and the full method
+                                                                  particularly effective for harder reasoning tasks.
+with SEM, respectively; unless otherwise specified, ReQAT
+refers to the full TQS configuration. For TAQ, the total fine-   Comparison against other methods. Table 3 compares
+tuning budget is split into BF16 FT and a fixed 70M-token   ReQAT with representative PTQ- and QAT-based methods
+QAT stage on DTAQ ⊂DFT, with budgets matched across    on AIME under different quantization settings. Recent PTQ
+methods. We compare against BF16 FT, QAT, QAD and    methods such as AWQ, QuaRot, and FlatQuant recover a
+representative PTQ techniques, reporting the best accuracy    substantial portion of accuracy, but still fall below BF16
+under varying budgets. Experiments are conducted on R1-    baseline or BF16 full fine-tuning. QAT and QAD further
+Qwen-14B and R1-Llama-8B (Guo et al., 2025). AIME-120    improve over PTQ, yet their gains remain limited even with
+(2022–2025) is the primary metric, with GSM8K (Cobbe     fine-tuning, resulting in accuracy comparable to or only
+et al., 2021) and MATH-500 (Hendrycks et al., 2021) re-    slightly above strong PTQ baselines. In contrast, ReQAT
+ported as complementary benchmarks. Additional details    achieves the highest accuracy across all evaluated settings.
+are provided in Appendix D.1.                            Across both W4A16 and the more challenging W4A4KV4
+                                                              configurations, ReQAT consistently outperforms existing
+5.2. Experimental Results                       PTQ and QAT approaches by a clear margin.
+
+Impact of ReQAT. Table 1 shows AIME accuracy on R1-
+                                                                    5.3. Throughput Evaluation
+Qwen-14B as the total fine-tuning budget increases. Under
+BF16, fine-tuning yields large gains over the baseline but sat-  We  evaluate  end-to-end  inference  throughput  using
+urates around 280M tokens. QAT exhibits similar saturation:   trtllm-bench (NVIDIA, 2024) on two NVIDIA Black-
+although it improves over PTQ, it remains well below BF16    well platforms, DGX Spark and B200. To reflect real-world
+FT even with larger budgets. In contrast, ReQAT continues    batched serving scenarios with bursty concurrency (Wang
+
+                                                7
+
+      ReQAT: Achieving Full-Precision Reasoning Accuracy with 4-bit Floating-Point Quantization-Aware Training
+
+    DGX Spark                                                  Table 4. Effect of two-stage QAT and trace alignment under differ-
+                                                                       3.91× 3.90×          3.93× 3.85×        ■BF16 Weight                 ent token budgets (MXFP4 W4A16 R1-Qwen-14B).
+                                   ■BF16 KV Cache                             3.34× 3.30×          3.53× 3.45×
+                                  ■NVFP4 Weight
+                                                          Method   Trace Aligned  140M  210M  280M  350M     Speedup                              ■NVFP4 KV Cache
+               ■BF16                                             BF16                                                                  Total                                                     Memory                                                   QAT                                                                                –                                                                                                  59.88                                                                                                          61.35                                                                                                                  61.09                                                                                                                          62.29                                                        (GB)              ■NVFP4                                         NVFP4                                                                    Total                                                      Memory  TPS                                                     FT+QAT                                                                                –                                                                                                  60.10                                                                                                          59.89                                                                                                                  62.19                                                                                                                          62.60
+                                                                                             .                                      GPU Memory                                                                  (B200)                        1.00×                1.00×                ■NVFP4-ReQAT1.00×                1.00×                                                ✓                                                                                                                          67.29                                                     FT+QAT                                                                                                  61.15                                                                                                          63.65                                                                                                                  65.00  (a)    1024   2048   4096   8192       Memory
+      B200
+                                                                       3.13× 3.05×          3.12× 2.96×                                   Table 5. Ablation of Q-FIT designs (W4A4KV4 R1-Qwen-14B).
+                                                  2.57× 2.42×                                                                                                                 Required                                E1M2  Pre-RoPE  Post-RoPE   Final  AIME
+                                                         Method     Speedup                 1.87× 1.75×     ■BF16                                                  KV      Scale         Shift      Loss    Acc.
+                                                                            –        –          –       0.7666   63.13  TPS           1.00×                1.00×  ■NVFP4■NVFP4-ReQAT1.00×                1.00×                                  ReQATT
+                                              ✓     ✓          –       0.7648   63.44
+          2048   4096   8192  16384                             ✓        –      ✓       0.7634   62.71  (b)      Output Token Length     (c)       Output Token Length        ReQATTQ                                                                            –     ✓      ✓       0.7643   62.40
+                                              ✓     ✓      ✓       0.7633   65.94
+Figure 6. End-to-end throughput speedup for (a) DGX Spark and
+(b) B200. (c) BF16 vs. NVFP4 inference memory breakdown.
+
+                                                     Role of trace alignment in TAQ. Table 4 isolates the effect
+                                                             of trace alignment in two-stage QAT. Two-stage QAT with-
+et al., 2025b), we evaluate throughput with 1K requests (512-    out trace alignment yields limited accuracy gains (≤1%),
+token prompts), batching up to 256 requests, and maximum    whereas trace-aligned two-stage QAT improves accuracy
+generation lengths of 8K/16K tokens on DGX Spark/B200.    about 5%. This supports that Stage-2 QAT compute be-
+We report output-token throughput (TPS; tokens/s) rela-   comes most effective when optimization repeatedly revisits
+tive to a BF16 baseline. Additional experimental details    the same token traces.
+are provided in Appendix D.3. As shown in Fig. 6(a-b),
+                                             Q-FIT designs. Table 5 ablates Q-FIT components underNVFP4 achieves up to 3.93× (DGX Spark) and 3.13×
+                                         NVFP4 W4A4KV4. Neither pre-RoPE scaling nor post-(B200) throughput speedup over BF16. The overhead in-
+                                           RoPE shifting alone provides reliable gains across budgets.troduced by Q-FIT in ReQAT is small (4–5% compared to
+                                                 The full Q-FIT design achieves the strongest accuracy, sup-native NVFP4), while still delivering up to 3.90× and 3.05×
+                                                               porting that robust W4A4KV4 training benefits from jointlyspeedup. We observe that NVFP4’s throughput gains arise
+                                                                  calibrating key transformations rather than committing to afrom two complementary factors: (i) larger batch sizes en-
+                                                                single stabilization method.abled by reduced weight and KV cache memory footprints,
+and (ii) improved compute efficiency from 4-bit GEMM    Robustness across response lengths. We further analyze
+enabled by activation quantization. Fig. 6(c) reports the    accuracy as a function of generated response length. This
+memory breakdown at batch size 256 for BF16 and NVFP4     directly probes whether quantization errors accumulate over
+inference.  It shows that BF16 cannot sustain large batch    long reasoning traces. As shown in Table 6, PTQ suffers
+sizes at longer output lengths due to KV cache growth,    substantial degradation on longer responses, while ReQAT
+whereas NVFP4’s smaller memory footprint maintains a     consistently maintains stronger accuracy among FP4 meth-
+batch size of 256 up to 8K tokens. The TPS speedup corre-    ods, achieving the best accuracy in the 24K–32K regime.
+spondingly increases. At 16K output tokens, NVFP4 also
+                                                       Generalization to code generation. To evaluate whetherbecomes capacity-constrained, leading to speedup satura-
+                                         ReQAT generalizes beyond mathematical reasoning, wetion (Fig. 6(b)). When both BF16 and NVFP4 fit within
+                                                                additionally evaluate on LiveCodeBench (Jain et al., 2024).memory—i.e., at 2K output tokens on B200—there is no
+                                                     Although ReQAT is trained using mathematical reasoningbatch-size advantage; the observed 1.8–1.9× speedup is
+                                                                      traces, it consistently improves over PTQ and QAT on codethus likely driven primarily by the compute benefit of 4-bit
+                                                             generation. As shown in Table 7, ReQATTQS matches orGEMM. On DGX Spark, NVFP4 already achieves over 3×
+                                                                     slightly exceeds BF16 full fine-tuning while operating underTPS speedup even at short output lengths; for instance, it
+                                               FP4 quantization.reaches 3.3× at 1K output tokens in Fig. 6(a), where the
+gain is largely consistent with the compute benefit.
+                                                        6. Discussions
+5.4. Ablation Studies
+                                         An interesting question is how TAQ improves low-entropy
+We ablate SEM design choices, multi-epoch training with    token predictions during QAT (Fig. 4).  Our observa-
+TAQ, decoding effects, comparison of Q-FIT with ran-    tions suggest that repeatedly revisiting aligned reasoning
+dom rotation, and differences between reasoning and non-    traces may progressively concentrate learning signals on
+reasoning benchmarks in Appendix D.4.                       quantization-sensitive low-entropy token positions.
+
+                                                8
+
+      ReQAT: Achieving Full-Precision Reasoning Accuracy with 4-bit Floating-Point Quantization-Aware Training
+
+Table 6. Accuracy across response-length ranges (AIME-120,
+                                                       ■FT (35M)W4A4KV4 R1-Qwen-14B). Each cell reports acc/#samples.
+                                                                                                                                                                                     Ratio    ■FT■FT (35M)(35M) ++ QATQAT (35M,(35M, Diff.SameTrace)Trace)  Response Length    0–8K    8–16K   16–24K   24–32K
+  BF16 Baseline      92.1/355   55.1/303   21.9/178   12.9/124
+  BF16 FT            99.4/166   91.5/318   57.4/230   17.5/246 PTQ                84.6/363   48.5/297   14.7/204    6.3/96                                                                                                   Contribution
+  FT+PTQ            98.8/170   80.5/302   42.3/213   12.7/275
+ QAT               100.0/155   88.5/288   50.9/222   14.2/295 ReQAT             98.9/159   91.7/333   55.7/219   19.3/249                                                              Gradient
+
+
+     Table 7. LiveCodeBench accuracy on R1-Qwen-14B.                                                Training Step
+
+    Method      MXFP4 W4A16  NVFP4 W4A4KV4          Figure 7. Gradient contribution ratio of low-entropy tokens during
+    BF16 Baseline        51.68              51.68             QAT. TAQ increases gradient allocation toward vulnerable low-
+    BF16 FT             53.68              53.68                entropy tokens, while misaligned traces dilute this effect.
+   PTQ                 48.88              47.99
+   QAT                 52.01              50.68
+    ReQATTQ            53.82              53.08              7. Related Works
+    ReQATTQS           54.52              53.59
+                                            FP4 quantization for LRMs. Recent hardware platforms
+                                                           provide native support for microscaled FP4 formats such as
+Mechanism of TAQ. To analyze the learning dynamics   MXFP4 and NVFP4 (Nvidia, 2024; AMD, 2025), enabling
+of TAQ, we study token-level embedding gradients. Let   W4A16, W4A4, and W4A4KV4 deployments (OpenAI
+E ∈RT ×D denote the token embedding matrix and G =     et al., 2025; Rouhani et al., 2023). However, substantial
+∇EL. We define the per-token gradient magnitude st and    reasoning degradation under aggressive FP4 quantization
+the gradient contribution ratio of low-entropy tokens Clow:    has been widely reported for LRMs (Liu et al., 2025a; Li
+                                                                        et al., 2025; Zhang et al., 2025c). Existing deployments rely
+              P                                              t∈Ilow st              on PTQ or mixed-precision designs (Nvidia, 2025; NVIDIA,
+            st = ∥Gt,:∥22,   Clow =                 ,                2025c;b;a), and prior QAT approaches remain limited under
+              Pt∈I st                                      W4A4KV4 settings (Lv et al., 2026).
+
+where I denotes all token positions and Ilow denotes the    Entropy-based analysis for LRMs. Token-level entropy
+low-entropy subset.                                      has been used as a diagnostic signal to analyze reason-
+                                                          ing traces and training dynamics in LRMs (Wang et al.,
+As shown in Fig. 7, revisiting aligned traces during QAT
+                                                            2025a). It has also been leveraged in reinforcement learning
+consistently increases Clow. Because the model has already
+                                                     and instruction-tuned models to modulate or study training
+learned the overall reasoning structure during Stage-1 BF16
+                                                             behavior, such as controlling exploration or encouraging
+fine-tuning, Stage-2 QAT allocates a larger fraction of its
+                                                           sharper predictions (Wang et al., 2025c; Agarwal et al.,
+learning signal to correcting low-entropy token predictions
+                                                           2025), primarily in settings with limited reasoning capabil-
+that are vulnerable under quantization. In contrast, when
+                                                                                ity. Recent work further explores the entropy-increasing
+QAT is performed on misaligned traces, this effect becomes
+                                                                     effect of quantization noise as an analysis and control signal
+substantially weaker, indicating diluted learning signals on
+                                                                in RL-based reasoning pipelines (Huang et al., 2025). Un-
+quantization-sensitive token positions. These observations
+                                                                    like prior entropy-based studies that mainly use entropy as
+suggest that TAQ does not primarily rely on unusually large
+                                                     an analysis or exploration signal, our work identifies low-
+or specialized reasoning datasets. Instead, its main require-
+                                                           entropy token predictions as the primary failure point under
+ment is consistent supervision across stages, which enables
+                                               FP4 quantization and directly targets them during QAT.
+gradient reallocation toward low-entropy token predictions
+during QAT.
+                                                        8. Conclusion
+Limitations. TAQ is currently built on top of SFT and
+therefore depends on the quality of the supervision signal   We introduce ReQAT, a reasoning-centric FP4 training
+provided by the SFT dataset. When the reasoning traces    framework for W4A4KV4 deployment of large reasoning
+themselves are weak or noisy, TAQ may provide limited    models. By targeting low-entropy token failures, ReQAT
+gains (Burns et al., 2024). Nevertheless, the underlying    matches or surpasses BF16 fine-tuning accuracy under the
+mechanism of TAQ—reinforcing quantization-sensitive low-   same training budget, while achieving up to 3.9× through-
+entropy token predictions under quantization noise—may    put speedup on production hardware. These results demon-
+also be applicable to other supervision paradigms such as     strate that FP4 quantization can simultaneously deliver high
+knowledge distillation, which we leave for future work.        efficiency and strong reasoning performance.
+
+                                                9
+
+      ReQAT: Achieving Full-Precision Reasoning Accuracy with 4-bit Floating-Point Quantization-Aware Training
+
+Acknowledgements                                  Burns, C., Izmailov, P., Kirchner, J. H., Baker, B., Gao,
+                                                                      L., Aschenbrenner, L., Chen, Y., Ecoffet, A., Joglekar,
+This work was supported by the National Research Foun-                                                        M., Leike, J., Sutskever, I., and Wu, J. Weak-to-strong
+dation of Korea (NRF) grants funded by the Korea gov-                                                                 generalization: eliciting strong capabilities with weak
+ernment (MSIT) (No. RS-2025-00561961 and No. RS-                                                                supervision.  In Proceedings of the 41st International
+2023-00260527). This work was partly supported by the                                                         Conference on Machine Learning, ICML’24. JMLR.org,
+Institute of Information & Communications Technology                                                           2024.
+Planning & Evaluation (IITP) grant funded by the Korea
+government (MSIT) (No. RS-2020-II201373, Artificial In-    Castro, R. L., Panferov, A., Tabesh, S., Sieberling, O., Chen,
+telligence Graduate School Program (Hanyang University)).         J., Nikdan, M., Ashkboos, S., and Alistarh, D. Quartet:
+This research was also supported by the High-Performance      Native fp4 training can be optimal for large language
+Computing Support Project and the Advanced GPU Utiliza-      models, 2025. URL https://arxiv.org/abs/25
+tion Support Program, funded by the Government of the     05.14669.
+Republic of Korea (Ministry of Science and ICT).
+                                                    Cobbe, K., Kosaraju, V., Bavarian, M., Chen, M., Jun, H.,
+                                                                Kaiser, L., Plappert, M., Tworek, J., Hilton, J., Nakano,
+Impact Statement
+                                                                     R., Hesse, C., and Schulman, J. Training verifiers to solve
+This paper presents work whose goal is to advance the field      math word problems, 2021. URL https://arxiv.
+of machine learning.  There are many potential societal     org/abs/2110.14168.
+consequences of our work, none of which we feel must be
+                                                       Fishman, M., Chmiel, B., Banner, R., and Soudry, D. Scal-
+specifically highlighted here.
+                                                               ing FP8 training to trillion-token LLMs. In The Thirteenth
+                                                                International Conference on Learning Representations,
+References                                             2025. URL https://openreview.net/forum
+                                              ?id=E1EHO0imOb.Agarwal, S., Zhang, Z., Yuan, L., Han, J., and Peng, H. The
+  unreasonable effectiveness of entropy minimization in                                                                Frantar, E., Ashkboos, S., Hoefler, T., and Alistarh, D.
+ LLM reasoning. In The Thirty-ninth Annual Conference                                             OPTQ: Accurate quantization for generative pre-trained
+  on Neural Information Processing Systems, 2025. URL                                                               transformers.  In The Eleventh International Confer-
+  https://openreview.net/forum?id=UfFT                                                         ence on Learning Representations, 2023. URL https:
+  BEsLgI.                                            //openreview.net/forum?id=tcbBPnfwxS.
+
+Alvarez, E., Almog, O., Chung, E., Layton, S., Stosic, D.,                                                   Guha, E., Marten, R., Keh, S., Raoof, N., Smyrnis, G.,
+  Krashinsky, R., and Aubrey, K. Introducing nvfp4 for                                                             Bansal, H., Nezhurina, M., Mercat, J., Vu, T., Sprague,
+   efficient and accurate low-precision inference. 2025. URL                                                                      Z., Suvarna, A., Feuer, B., Chen, L., Khan, Z., Frankel,
+  https://developer.nvidia.com/blog/in
+                                                                      E., Grover, S., Choi, C., Muennighoff, N., Su, S., Zhao,
+  troducing-nvfp4-for-efficient-and-acc
+                                                          W., Yang, J., Pimpalgaonkar, S., Sharma, K., Ji, C. C.-J.,
+  urate-low-precision-inference/.                                                     Deng, Y., Pratt, S., Ramanujan, V., Saad-Falcon, J., Li,
+                                                                                       J., Dave, A., Albalak, A., Arora, K., Wulfe, B., Hegde,AMD. Amd instinct™mi355x gpu. 2025. URL https:
+                                                                  C., Durrett, G., Oh, S., Bansal, M., Gabriel, S., Grover,  //www.amd.com/content/dam/amd/en/doc
+                                                               A., Chang, K.-W., Shankar, V., Gokaslan, A., Merrill,  uments/instinct-tech-docs/product-bri
+                                             M. A., Hashimoto, T., Choi, Y., Jitsev, J., Heckel, R.,  efs/amd-instinct-mi355x-gpu-brochure.
+                                                            Sathiamoorthy, M., Dimakis, A. G., and Schmidt, L.  pdf.
+                                                          Openthoughts: Data recipes for reasoning models, 2025.
+Ashkboos,  S., Mohtashami, A., Croci, M. L., Li, B.,    URL https://arxiv.org/abs/2506.04178.
+  Cameron, P., Jaggi, M., Alistarh, D., Hoefler, T., and
+                                                   Guo, D., Yang, D., Zhang, H., Song, J., Wang, P., Zhu, Q.,  Hensman, J. Quarot: Outlier-free 4-bit inference in ro-
+                                                      Xu, R., Zhang, R., Ma, S., Bi, X., Zhang, X., Yu, X., Wu,   tated LLMs.  In The Thirty-eighth Annual Conference
+                                                                       Y., Wu, Z. F., Gou, Z., Shao, Z., Li, Z., Gao, Z., Liu, A.,  on Neural Information Processing Systems, 2024. URL
+  https://openreview.net/forum?id=dfqs      Xue, B., Wang, B., Wu, B., Feng, B., Lu, C., Zhao, C.,
+  W38v1X.                                            Deng, C., Ruan, C., Dai, D., Chen, D., Ji, D., Li, E., Lin,
+                                                                                 F., Dai, F., Luo, F., Hao, G., Chen, G., Li, G., Zhang, H.,
+Baek, D., Choi, J., Son, J., Bin, K., Choi, S., Moon, K., Jang,     Xu, H., Ding, H., Gao, H., Qu, H., Li, H., Guo, J., Li,
+  M., and Lee, H.  Fireq: Fast int4-fp8 kernel and rope-         J., Chen, J., Yuan, J., Tu, J., Qiu, J., Li, J., Cai, J. L., Ni,
+  aware quantization for llm inference acceleration, 2025.         J., Liang, J., Chen, J., Dong, K., Hu, K., You, K., Gao,
+  URL https://arxiv.org/abs/2505.20839.         K., Guan, K., Huang, K., Yu, K., Wang, L., Zhang, L.,
+
+                                                10
+
+      ReQAT: Achieving Full-Precision Reasoning Accuracy with 4-bit Floating-Point Quantization-Aware Training
+
+  Zhao, L., Wang, L., Zhang, L., Xu, L., Xia, L., Zhang,    Lee, J., Park, J., Kim, J., Kim, Y., Oh, J., Oh, J., and
+  M., Zhang, M., Tang, M., Zhou, M., Li, M., Wang, M.,      Choi, J.  AMXFP4: Taming activation outliers with
+   Li, M., Tian, N., Huang, P., Zhang, P., Wang, Q., Chen,      asymmetric microscaling floating-point for 4-bit LLM
+  Q., Du, Q., Ge, R., Zhang, R., Pan, R., Wang, R., Chen,       inference.  In Che, W., Nabende, J., Shutova, E., and
+  R. J., Jin, R. L., Chen, R., Lu, S., Zhou, S., Chen, S., Ye,       Pilehvar, M. T. (eds.), Findings of the Association for
+   S., Wang, S., Yu, S., Zhou, S., Pan, S., Li, S. S., Zhou, S.,      Computational Linguistics: ACL 2025, pp. 14993–15013,
+  Wu, S., Yun, T., Pei, T., Sun, T., Wang, T., Zeng, W., Liu,      Vienna, Austria, July 2025. Association for Compu-
+  W., Liang, W., Gao, W., Yu, W., Zhang, W., Xiao, W. L.,       tational Linguistics.  ISBN 979-8-89176-256-5.  doi:
+  An, W., Liu, X., Wang, X., Chen, X., Nie, X., Cheng, X.,      10.18653/v1/2025.findings-acl.776. URL https:
+  Liu, X., Xie, X., Liu, X., Yang, X., Li, X., Su, X., Lin, X.,    //aclanthology.org/2025.findings-acl
+   Li, X. Q., Jin, X., Shen, X., Chen, X., Sun, X., Wang, X.,     .776/.
+  Song, X., Zhou, X., Wang, X., Shan, X., Li, Y. K., Wang,
+                                                                    Li, Z., Su, Y., Yang, R., Xie, C., Wang, Z., Xie, Z., Wong, N.,  Y. Q., Wei, Y. X., Zhang, Y., Xu, Y., Li, Y., Zhao, Y., Sun,
+                                                      and Yang, H. Quantization meets reasoning: Exploring   Y., Wang, Y., Yu, Y., Zhang, Y., Shi, Y., Xiong, Y., He, Y.,
+                                                          llm low-bit quantization degradation for mathematical  Piao, Y., Wang, Y., Tan, Y., Ma, Y., Liu, Y., Guo, Y., Ou,
+                                                              reasoning, 2025. URL https://arxiv.org/abs/   Y., Wang, Y., Gong, Y., Zou, Y., He, Y., Xiong, Y., Luo,
+                                              2501.03035.   Y., You, Y., Liu, Y., Zhou, Y., Zhu, Y. X., Huang, Y., Li,
+   Y., Zheng, Y., Zhu, Y., Ma, Y., Tang, Y., Zha, Y., Yan, Y.,
+                                                             Lin, J., Tang, J., Tang, H., Yang, S., Chen, W.-M., Wang,
+  Ren, Z. Z., Ren, Z., Sha, Z., Fu, Z., Xu, Z., Xie, Z., Zhang,
+                                                           W.-C., Xiao, G., Dang, X., Gan, C., and Han, S. Awq:
+   Z., Hao, Z., Ma, Z., Yan, Z., Wu, Z., Gu, Z., Zhu, Z., Liu,
+                                                            Activation-aware weight quantization for on-device llm
+   Z., Li, Z., Xie, Z., Song, Z., Pan, Z., Huang, Z., Xu,
+                                                        compression and acceleration.  In Gibbons, P., Pekhi-
+   Z., Zhang, Z., and Zhang, Z. Deepseek-r1 incentivizes
+                                                      menko, G., and Sa, C. D. (eds.), Proceedings of Machine
+  reasoning in llms through reinforcement learning. Nature,
+                                                          Learning and Systems, volume 6, pp. 87–100, 2024. URL
+  645(8081):633–638, September 2025. ISSN 1476-4687.                                          https://proceedings.mlsys.org/paper_
+   doi: 10.1038/s41586-025-09422-z. URL http://dx                                          files/paper/2024/file/42a452cbafa9dd
+  .doi.org/10.1038/s41586-025-09422-z.                                         64e9ba4aa95cc1ef21-Paper-Conference.
+Hendrycks, D., Burns, C., Kadavath, S., Arora, A., Basart,     pdf.
+   S., Tang, E., Song, D., and Steinhardt, J.  Measuring
+                                                               Lin, Y., Tang, H., Yang, S., Zhang, Z., Xiao, G., Gan, C., and  mathematical problem solving with the MATH dataset. In
+                                                      Han, S. QServe:w4a8KV4 quantization and system co-   Thirty-fifth Conference on Neural Information Processing
+                                                            design for efficient LLM serving. In Eighth Conference  Systems Datasets and Benchmarks Track (Round 2), 2021.
+                                                     on Machine Learning and Systems, 2025. URL https: URL https://openreview.net/forum?id=
+                                            //openreview.net/forum?id=1FfmStySS1.  7Bywt2mQsCe.
+
+                                                             Liu, R., Sun, Y., Zhang, M., Bai, H., Yu, X., YU, T., Yuan,Hooper, C., Kim, S., Mohammadzadeh, H., Mahoney,
+                                                                  C., and Hou, L. Quantization hurts reasoning? an em-  M. W., Shao, Y. S., Keutzer, K., and Gholami, A.
+                                                                       pirical study on quantized reasoning models. In Second  Kvquant: Towards 10 million context length llm inference
+                                                           Conference on Language Modeling, 2025a. URL https:  with kv cache quantization. In Globerson, A., Mackey, L.,
+                                            //openreview.net/forum?id=BM192Ps5Nv.  Belgrave, D., Fan, A., Paquet, U., Tomczak, J., and Zhang,
+  C. (eds.), Advances in Neural Information Processing Sys-
+                                                              Liu, Z., Yuan, J., Jin, H., Zhong, S., Xu, Z., Braverman, V.,
+  tems, volume 37, pp. 1270–1303. Curran Associates, Inc.,
+                                                       Chen, B., and Hu, X. KIVI: A tuning-free asymmetric
+  2024.  doi: 10.52202/079017-0040. URL https:
+                                                                  2bit quantization for KV cache. In Forty-first Interna-
+  //proceedings.neurips.cc/paper_files
+                                                                  tional Conference on Machine Learning, 2024. URL
+  /paper/2024/file/028fcbcf85435d39a40
+                                          https://openreview.net/forum?id=L057
+  c4d61b42c99a4-Paper-Conference.pdf.
+                                                s2Rq8O.
+Huang, W., Ge, Y., Yang, S., Xiao, Y., Mao, H., Lin, Y., Ye,
+                                                             Liu, Z., Zhao, C., Huang, H., Chen, S., Zhang, J., Zhao,  H., Liu, S., Cheung, K. C., Yin, H., Lu, Y., Qi, X., Han,
+                                                                                       J., Roy, S., Jin, L., Xiong, Y., Shi, Y., Xiao, L., Tian,   S., and Chen, Y. Qerl: Beyond efficiency – quantization-
+                                                                      Y., Soran, B., Krishnamoorthi, R., Blankevoort, T., and  enhanced reinforcement learning for llms. 2025.
+                                                           Chandra, V. Paretoq: Improving scaling laws in extremely
+Jain, N., Han, K., Gu, A., Li, W.-D., Yan, F., Zhang, T.,      low-bit LLM quantization. In The Thirty-ninth Annual
+  Wang, S., Solar-Lezama, A., Sen, K., and Stoica, I. Live-      Conference on Neural Information Processing Systems,
+  codebench: Holistic and contamination free evaluation of      2025b. URL https://openreview.net/forum
+   large language models for code. arXiv preprint, 2024.      ?id=PMSNd8xTHp.
+
+                                                11
+
+      ReQAT: Achieving Full-Precision Reasoning Accuracy with 4-bit Floating-Point Quantization-Aware Training
+
+Luo, Y., Zhu, F., Zhou, R., Huang, M., Zhu, J., Fan, F.,       C., Shen, C., Zhang, C., Koch, C., Orsinger, C., Hesse,
+  and Shao, W. A case study of selected ptq baselines       C., Fischer, C., Chan, C., Roberts, D., Kappler, D., Levy,
+   for reasoning llms on ascend npu, 2026. URL https:      D., Selsam, D., Dohan, D., Farhi, D., Mely, D., Robinson,
+  //arxiv.org/abs/2602.17693.                       D., Tsipras, D., Li, D., Oprica, D., Freeman, E., Zhang,
+                                                                      E., Wong, E., Proehl, E., Cheung, E., Mitchell, E., Wal-
+Lv, K., Zhang, M., Xia, X., Ni, J., Yan, S., Yu, X., Hou, L.,                                                                       lace, E., Ritter, E., Mays, E., Wang, F., Such, F. P., Raso,
+  Yuan, C., and Bai, H. What makes low-bit quantization-                                                                               F., Leoni, F., Tsimpourlas, F., Song, F., von Lohmann,
+  aware training work for reasoning llms? a systematic                                                                               F., Sulit, F., Salmon, G., Parascandolo, G., Chabot, G.,
+   study, 2026. URL https://arxiv.org/abs/26                                                        Zhao, G., Brockman, G., Leclerc, G., Salman, H., Bao,
+  01.14888.                                                               H., Sheng, H., Andrin, H., Bagherinezhad, H., Ren, H.,
+                                                        Lightman, H., Chung, H. W., Kivlichan, I., O’Connell,Maxwell-Jia. Aime dataset. 2024. URL https://hugg
+                                                                                             I., Osband, I., Gilaberte, I. C., Akkaya, I., Kostrikov, I.,  ingface.co/datasets/Maxwell-Jia/AIME_
+                                                               Sutskever, I., Kofman, I., Pachocki, J., Lennon, J., Wei,  2024.
+                                                                                         J., Harb, J., Twore, J., Feng, J., Yu, J., Weng, J., Tang, J.,
+Merity, S., Xiong, C., Bradbury, J., and Socher, R. Pointer      Yu, J., Candela, J. Q., Palermo, J., Parish, J., Heidecke,
+   sentinel mixture models, 2016.                                           J., Hallman, J., Rizzo, J., Gordon, J., Uesato, J., Ward,
+                                                                                       J., Huizinga, J., Wang, J., Chen, K., Xiao, K., Singhal,
+Nvidia. Nvidia blackwell architecture technical brief. 2024.      K., Nguyen, K., Cobbe, K., Shi, K., Wood, K., Rimbach,
+ URL https://resources.nvidia.com/en-u       K., Gu-Lemberg, K., Liu, K., Lu, K., Stone, K., Yu, K.,
+  s-blackwell-architecture.                    Ahmad, L., Yang, L., Liu, L., Maksin, L., Ho, L., Fedus,
+                                                                      L., Weng, L., Li, L., McCallum, L., Held, L., Kuhn, L.,
+NVIDIA. Tensorrt-llm. https://github.com/NVI
+                                                           Kondraciuk, L., Kaiser, L., Metz, L., Boyd, M., Trebacz,
+  DIA/TensorRT-LLM, 2024.
+                                                          M., Joglekar, M., Chen, M., Tintor, M., Meyer, M., Jones,
+Nvidia. nvidia/deepseek-r1-nvfp4. 2025. URL https:     M., Kaufer, M., Schwarzer, M., Shah, M., Yatbaz, M.,
+  //huggingface.co/nvidia/DeepSeek-R1-N      Guan, M. Y., Xu, M., Yan, M., Glaese, M., Chen, M.,
+  VFP4.                                            Lampe, M., Malek, M., Wang, M., Fradin, M., McClay,
+                                                         M., Pavlov, M., Wang, M., Wang, M., Murati, M., Bavar-
+NVIDIA. Nvidia model-optimizer. 2025a. URL https:       ian, M., Rohaninejad, M., McAleese, N., Chowdhury,
+  //github.com/NVIDIA/Model-Optimizer.          N., Chowdhury, N., Ryder, N., Tezak, N., Brown, N.,
+                                                   Nachum, O., Boiko, O., Murk, O., Watkins, O., Chao, P.,
+NVIDIA.     nvidia/nvidia-nemotron-nano-9b-v2-nvfp4.
+                                                         Ashbourne, P., Izmailov, P., Zhokhov, P., Dias, R., Arora,
+  2025b. URL https://huggingface.co/nvi
+                                                                     R., Lin, R., Lopes, R. G., Gaon, R., Miyara, R., Leike, R.,
+  dia/NVIDIA-Nemotron-Nano-9B-v2-NVFP4.
+                                                   Hwang, R., Garg, R., Brown, R., James, R., Shu, R., Cheu,
+                                                                   R., Greene, R., Jain, S., Altman, S., Toizer, S., Toyer, S.,NVIDIA. nvidia/phi-4-reasoning-plus-nvfp4. 2025c. URL
+  https://huggingface.co/nvidia/Phi-4-r      Miserendino, S., Agarwal, S., Hernandez, S., Baker, S.,
+  easoning-plus-NVFP4.                           McKinney, S., Yan, S., Zhao, S., Hu, S., Santurkar, S.,
+                                                            Chaudhuri, S. R., Zhang, S., Fu, S., Papay, S., Lin, S., Bal-
+Nvidia. Nvidia dgx spark. 2025. URL https://nvdam.        aji, S., Sanjeev, S., Sidor, S., Broda, T., Clark, A., Wang,
+  widen.net/s/tlzm8smqjx/workstation-d        T., Gordon, T., Sanders, T., Patwardhan, T., Sottiaux, T.,
+  atasheet-dgx-spark-gtc25-spring-nvidi      Degry, T., Dimson, T., Zheng, T., Garipov, T., Stasi, T.,
+  a-us-3716899-web.                                    Bansal, T., Creech, T., Peterson, T., Eloundou, T., Qi, V.,
+                                                               Kosaraju, V., Monaco, V., Pong, V., Fomenko, V., Zheng,
+NVIDIA. Quantization-aware distillation for nvfp4 infer-                                                           W., Zhou, W., McCabe, W., Zaremba, W., Dubois, Y., Lu,
+  ence accuracy recovery. 2026.                                                                          Y., Chen, Y., Cha, Y., Bai, Y., He, Y., Zhang, Y., Wang, Y.,
+                                                          Shao, Z., and Li, Z. Openai o1 system card, 2024. URLOpenAI, :, Jaech, A., Kalai, A., Lerer, A., Richardson, A.,
+                                             https://arxiv.org/abs/2412.16720.  El-Kishky, A., Low, A., Helyar, A., Madry, A., Beu-
+   tel, A., Carney, A., Iftimie, A., Karpenko, A., Passos,
+  A. T., Neitz, A., Prokofiev, A., Wei, A., Tam, A., Bennett,   OpenAI, :, Agarwal, S., Ahmad, L., Ai, J., Altman, S., Ap-
+  A., Kumar, A., Saraiva, A., Vallone, A., Duberstein, A.,      plebaum, A., Arbus, E., Arora, R. K., Bai, Y., Baker,
+  Kondrich, A., Mishchenko, A., Applebaum, A., Jiang, A.,       B., Bao, H., Barak, B., Bennett, A., Bertao, T., Brett,
+   Nair, A., Zoph, B., Ghorbani, B., Rossen, B., Sokolowsky,      N., Brevdo, E., Brockman, G., Bubeck, S., Chang, C.,
+   B., Barak, B., McGrew, B., Minaiev, B., Hao, B., Baker,      Chen, K., Chen, M., Cheung, E., Clark, A., Cook, D.,
+   B., Houghton, B., McKinzie, B., Eastman, B., Lugaresi,      Dukhan, M., Dvorak, C., Fives, K., Fomenko, V., Garipov,
+   C., Bassin, C., Hudson, C., Li, C. M., de Bourcy, C., Voss,        T., Georgiev, K., Glaese, M., Gogineni, T., Goucher, A.,
+
+                                                12
+
+      ReQAT: Achieving Full-Precision Reasoning Accuracy with 4-bit Floating-Point Quantization-Aware Training
+
+  Gross, L., Guzman, K. G., Hallman, J., Hehir, J., Hei-      reasoning.  In The Thirty-ninth Annual Conference on
+  decke, J., Helyar, A., Hu, H., Huet, R., Huh, J., Jain, S.,      Neural Information Processing Systems, 2025a. URL
+  Johnson, Z., Koch, C., Kofman, I., Kundel, D., Kwon,    https://openreview.net/forum?id=yfcp
+   J., Kyrylov, V., Le, E. Y., Leclerc, G., Lennon, J. P.,     dY4gMP.
+  Lessans, S., Lezcano-Casado, M., Li, Y., Li, Z., Lin, J.,
+   Liss, J., Lily, Liu, Liu, J., Lu, K., Lu, C., Martinovic, Z.,   Wang, Y., Chen, Y., Li, Z., Kang, X., Fang, Y., Zhou, Y.,
+  McCallum, L., McGrath, J., McKinney, S., McLaughlin,      Zheng, Y., Tang, Z., He, X., Guo, R., Wang, X., Wang,
+  A., Mei, S., Mostovoy, S., Mu, T., Myles, G., Neitz, A.,      Q., Zhou, A. C., and Chu, X. BurstGPT: A real-world
+  Nichol, A., Pachocki, J., Paino, A., Palmie, D., Pantu-     workload dataset to optimize llm serving systems.  In
+   liano, A., Parascandolo, G., Park, J., Pathak, L., Paz, C.,      Proceedings of the 31st ACM SIGKDD Conference on
+  Peran, L., Pimenov, D., Pokrass, M., Proehl, E., Qiu, H.,     Knowledge Discovery and Data Mining V.2 (KDD ’25),
+  Raila, G., Raso, F., Ren, H., Richardson, K., Robinson,      Toronto, ON, Canada, 2025b. ACM. doi: https://doi.org/
+  D., Rotsted, B., Salman, H., Sanjeev, S., Schwarzer, M.,     10.1145/3711896.3737413. URL https://doi.or
+   Sculley, D., Sikchi, H., Simon, K., Singhal, K., Song, Y.,     g/10.1145/3711896.3737413.
+  Stuckey, D., Sun, Z., Tillet, P., Toizer, S., Tsimpourlas, F.,
+                                                Wang, Y., Yang, Q., Zeng, Z., Ren, L., Liu, L., Peng, B.,
+  Vyas, N., Wallace, E., Wang, X., Wang, M., Watkins, O.,
+                                                        Cheng, H., He, X., Wang, K., Gao, J., Chen, W., Wang, S.,
+  Weil, K., Wendling, A., Whinnery, K., Whitney, C., Wong,
+                                                     Du, S. S., and yelong shen. Reinforcement learning for
+   H., Yang, L., Yang, Y., Yasunaga, M., Ying, K., Zaremba,
+                                                             reasoning in large language models with one training ex-
+  W., Zhan, W., Zhang, C., Zhang, B., Zhang, E., and Zhao,
+                                                            ample. In The Thirty-ninth Annual Conference on Neural
+  S. gpt-oss-120b & gpt-oss-20b model card, 2025. URL
+                                                           Information Processing Systems, 2025c. URL https:
+  https://arxiv.org/abs/2508.10925.
+                                            //openreview.net/forum?id=IBrRNLr6JA.
+Rouhani, B. D., Zhao, R., More, A., Hall, M., Khodamoradi,
+                                                     Yang, A., Li, A., Yang, B., Zhang, B., Hui, B., Zheng,  A., Deng, S., Choudhary, D., Cornea, M., Dellinger,
+                                                                  B., Yu, B., Gao, C., Huang, C., Lv, C., Zheng, C., Liu,   E., Denolf, K., Dusan, S., Elango, V., Golub, M., Hei-
+                                                               D., Zhou, F., Huang, F., Hu, F., Ge, H., Wei, H., Lin,  necke, A., James-Roxby, P., Jani, D., Kolhe, G., Lang-
+                                                               H., Tang, J., Yang, J., Tu, J., Zhang, J., Yang, J., Yang,  hammer, M., Li, A., Melnick, L., Mesmakhosroshahi,
+                                                                                       J., Zhou, J., Zhou, J., Lin, J., Dang, K., Bao, K., Yang,  M., Rodriguez, A., Schulte, M., Shafipour, R., Shao,
+                                                               K., Yu, L., Deng, L., Li, M., Xue, M., Li, M., Zhang,   L., Siu, M., Dubey, P., Micikevicius, P., Naumov, M.,
+                                                                                  P., Wang, P., Zhu, Q., Men, R., Gao, R., Liu, S., Luo,   Verrilli, C., Wittig, R., Burger, D., and Chung, E. Mi-
+                                                                         S., Li, T., Tang, T., Yin, W., Ren, X., Wang, X., Zhang,  croscaling data formats for deep learning, 2023. URL
+                                                               X., Ren, X., Fan, Y., Su, Y., Zhang, Y., Zhang, Y., Wan,  https://arxiv.org/abs/2310.10537.
+                                                                      Y., Liu, Y., Wang, Z., Cui, Z., Zhang, Z., Zhou, Z., and
+Song, J., Jo, D., Kim, Y., and Kim, J.-J. Reasoning path      Qiu, Z. Qwen3 technical report, 2025. URL https:
+  compression: Compressing generation trajectories for     //arxiv.org/abs/2505.09388.
+   efficient LLM reasoning.  In The Thirty-ninth Annual
+                                                       Zhang, J., Huang, H., Zhang, P., Wei, J., Zhu, J., and Chen, J.  Conference on Neural Information Processing Systems,
+  2025. URL https://openreview.net/forum       Sageattention2: Efficient attention with thorough outlier
+                                                       smoothing and per-thread int4 quantization. In Interna-  ?id=894Yo61h1P.
+                                                                    tional Conference on Machine Learning (ICML), 2025a.
+Sun, Y., Liu, R., Bai, H., Bao, H., Zhao, K., Li, Y., JiaxinHu,
+  Yu, X., Hou, L., Yuan, C., Jiang, X., Liu, W., and Yao,    Zhang, J., Wei, J., Zhang, P., Zhu, J., and Chen, J. Sageatten-
+   J.  Flatquant: Flatness matters for LLM quantization.       tion: Accurate 8-bit attention for plug-and-play inference
+  In Forty-second International Conference on Machine       acceleration. In International Conference on Learning
+  Learning, 2025. URL https://openreview.net      Representations (ICLR), 2025b.
+  /forum?id=uTz2Utym5n.
+                                                     Zhang, N., Kwek, E., Zhang, Y., Nguyen, N.-H., Mitra,
+Tseng, A., Yu, T., and Park, Y. Training llms with mxfp4,        P., and Zhang, R. When reasoning meets compression:
+  2025. URL https://arxiv.org/abs/2502.2      Understanding the effects of llms compression on large
+  0586.                                                    reasoning models, 2025c. URL https://arxiv.or
+                                             g/abs/2504.02010.
+Wang, S., Yu, L., Gao, C., Zheng, C., Liu, S., Lu, R., Dang,
+  K., Chen, X.-H., Yang, J., Zhang, Z., Liu, Y., Yang, A.,    Zhang, T., Zeng, Z., Peng, H., Zhuang, H., and Chen,
+  Zhao, A., Yue, Y., Song, S., Yu, B., Huang, G., and      C.  Mixkvq: Query-aware mixed-precision kv cache
+  Lin, J. Beyond the 80/20 rule: High-entropy minority       quantization for long-context reasoning, 2025d. URL
+  tokens drive effective reinforcement learning for LLM     https://arxiv.org/abs/2512.19206.
+
+                                                13
+
+      ReQAT: Achieving Full-Precision Reasoning Accuracy with 4-bit Floating-Point Quantization-Aware Training
+
+Zhao, Y., Lin, C.-Y., Zhu, K., Ye, Z., Chen, L., Zheng, S.,
+  Ceze, L., Krishnamurthy, A., Chen, T., and Kasikci, B.
+  Atom: Low-bit quantization for efficient and accurate llm
+  serving. In Gibbons, P., Pekhimenko, G., and Sa, C. D.
+   (eds.), Proceedings of Machine Learning and Systems,
+  volume 6, pp. 196–209, 2024. URL https://proc
+  eedings.mlsys.org/paper_files/paper/
+  2024/file/5edb57c05c81d04beb716ef1d5
+  42fe9e-Paper-Conference.pdf.
+
+
+
+
+
+                                                14
+
+      ReQAT: Achieving Full-Precision Reasoning Accuracy with 4-bit Floating-Point Quantization-Aware Training
+
+A. Microscaling Formats
+
+                                     Element Data   Block Scale   Global Scale
+                      Name                                             Block Size
+                                       Type        Data Type     Data Type
+                    MXFP4   FP4 (E2M1)   FP8 (E8M0)           -           32
+                     NVFP4   FP4 (E2M1)   FP8 (E4M3)     FP32         16
+
+                                  Table 8. Quantization configurations of MXFP4 and NVFP4.
+
+
+Table 8 summarizes the quantization metadata of two widely used microscaled FP4 formats, MXFP4 and NVFP4. Both
+formats store elements in FP4 with an E2M1 layout, but differ in how scaling is represented and applied. In microscaled
+formats, values are typically interpreted with a block-wise scaling factor (shared across a fixed number of elements),
+optionally combined with an additional global scaling factor.
+
+MXFP4. MXFP4 uses a block-wise scale stored in FP8 (E8M0) with block size 32, and does not use an explicit global
+scale. The larger block size amortizes scale overhead, while the E8M0 exponent-only scale provides a wide dynamic range
+for coarse magnitude adjustment. This design is commonly adopted in FP4 deployment regimes such as W4A16 and W4A4,
+where activations may remain in higher precision or where the KV cache is not aggressively quantized.
+
+NVFP4. NVFP4 uses a smaller block size (16) with a block-wise FP8 scale in E4M3, and additionally applies a global
+FP32 scale. The extra global scale can help stabilize overall magnitude calibration, while the smaller block improves local
+adaptability at the cost of slightly higher metadata overhead. NVFP4 can be used in end-to-end low-precision settings (e.g.,
+W4A4KV4) that also quantize the KV cache, where tighter control of scaling is beneficial for long-context decoding and
+KV cache growth.
+
+B. Details for Token Entropy Analysis in Sec. 3
+
+B.1. Token Entropy Analysis Settings (Fig. 2)
+
+Sampling setup. Unless otherwise stated, all results are obtained using stochastic decoding with temperature 0.6 and top-p
+sampling with p = 0.95.
+
+Visualization of low- and high-entropy tokens (Fig. 2(a)). For the word-cloud visualizations in Fig. 2(a), we collect
+token-level entropy statistics from long reasoning traces generated by R1-Qwen-14B on 90 prompts from AIME 2022–
+2024 (Maxwell-Jia, 2024). In total, more than 1.5M tokens and their corresponding entropies are extracted. We focus on
+frequently generated tokens (appearing more than 100 times) and visualize them by separating low-entropy and high-entropy
+tokens.
+
+Setting for entropy-aware mixed-precision decoding (Fig. 2(c-d)). To analyze whether quantization errors are more
+critical when selecting low- or high-entropy tokens, we perform entropy-aware mixed-precision inference using two models:
+BF16 and MXFP4 W4A16 versions of R1-Qwen-14B. Following (Wang et al., 2025a), we set the entropy threshold τ = 0.6,
+which corresponds to approximately the top 25% highest-entropy tokens based on the offline statistics collected from the
+1.5M-token corpus.
+
+At each decoding step, we run model.forward() from HuggingFace Transformers for both the BF16 and quantized
+models. The entropy of the BF16 model’s predicted distribution is used to decide whether to select the next token from the
+BF16 model or the quantized model. The selected token is then fed back as input to both models in the subsequent decoding
+step. Fig. 2(c) presents a representative challenging example in which the BF16 model produces the correct answer in 6
+out of 8 trials, while the quantized model succeeds only once. Additional examples are shown in Fig. 8, exhibiting similar
+behavior: allowing the quantized model to select only high-entropy tokens results in higher accuracy than allowing it to
+select only low-entropy tokens.
+
+Tail mass ratio and Top-1 mismatch ratio (Fig. 2(f)). To investigate the impact of quantization noise on the model’s output
+distribution, we analyze the redistribution of probability mass, specifically focusing on the relationship between the Top-1
+mismatch rate and the Tail mass ratio across different entropy levels. We use the AIME (2022-2024) dataset and collect the
+full probability distributions from the R1-Qwen-14B model in both BF16 (reference) and NVFP4 (W4A4KV4) settings. For
+each token position t, we compute the entropy H(pt) of the BF16 distribution to represent the model’s confidence. The data
+is then partitioned into N = 20 equal-sized bins based on these entropy values (quantiles).
+
+                                                15
+
+      ReQAT: Achieving Full-Precision Reasoning Accuracy with 4-bit Floating-Point Quantization-Aware Training
+
+
+                                                       Baseline vs. Quantized Model (Other Sample)
+
+                                                        In isosceles trapezoid $ABCD$, parallel bases $\overline{AB}$ and $\overline{CD}$ have lengths
+                  Prompt
+                                                 $500$ and $650$, respectively, and $AD=BC=333$. The angle bisectors of $\angle{A}$ and
+           (AIME-90 Sample 25)
+                                              $\angle{D}$ meet at $P$, and the angle bisectors of $\angle{B}$ and $\angle{C}$ meet at $Q$. Find $PQ$.
+
+               Gold Answer                                                           242
+
+                                                                                       Seed
+       𝐻! ≥𝜏               𝐻! < 𝜏
+                                              1          2          3          4          5          6          7          8
+
+     Baseline Model         Baseline Model              -          242        242              -          242        242        242        242
+
+    Quantized Model        Baseline Model        242        242        242        242              -                -          65               -
+
+     Baseline Model        Quantized Model        92               -                -          92               -          92               -          242
+
+    Quantized Model       Quantized Model       242              -          92         242              -          92         242              -
+
+Figure 8. Example of entropy-aware mixed-precision decoding. We route low-entropy tokens to the full-precision model and high-entropy
+tokens to the quantized model, using an entropy threshold τ (e.g., τ = 0.6).
+
+
+B.2. Controlled Logit-Noise Perturbation (Fig. 2(e))
+
+Setup. Routing-based mixed-precision decoding (Fig. 2(c)) is expensive to evaluate auto-regressively at scale when
+comparing quantized and full-precision models during generation. To obtain a lightweight proxy, we inject logit perturbations
+into a fixed fraction of token decisions within each batched decoding invocation, while varying which decisions (high- vs.
+low-entropy) are perturbed.
+Entropy-based selection with fixed budget. Let Z ∈RN×V denote the pre-softmax logits from a single model invocation,
+where N indexes token decisions processed in the current batched step (flattened across requests) and V is the vocabulary
+size. For each decision n ∈{1, . . . , N}, we compute predictive entropy Hn from softmax(Zn). We then form low- and
+high-entropy subsets by selecting the bottom and top q quantiles of {Hn}Nn=1, respectively (with q = 25% unless otherwise
+stated). This quantile-based selection keeps the perturbation budget constant (i.e., a fixed fraction q per invocation), enabling
+a fair comparison between perturbing low-entropy and high-entropy tokens.2
+
+Scale-aware logit perturbation. We inject multiplicative, scale-aware Gaussian noise into the logits at the selected
+positions:
+                                                    ˜Z = Z + M ⊙ σ Z ⊙η  ,                                             (3)
+
+where η ∼N(0, IN×V ) is i.i.d. Gaussian noise, ⊙denotes element-wise multiplication, σ controls noise magnitude, and
+M ∈{0, 1}N×1 is a broadcastable mask selecting which token decisions are perturbed. We use this perturbation as a simple
+proxy for relative logit distortions induced by low-bit quantization.
+
+Observation. Across model sizes and architectures, perturbing low-entropy decisions consistently causes a sharp drop in
+AIME-2025 accuracy, whereas perturbations restricted to high-entropy decisions have a substantially smaller impact and
+can occasionally be benign (Fig. 2(e)). Qualitative examples (Fig. 9) suggest that corrupting low-entropy decisions often
+introduces small symbolic errors (e.g., incorrect digits or operators) that cascade into complete reasoning failure, while
+perturbations confined to high-entropy decisions frequently preserve the final answer despite changing the surface form of
+the explanation.
+
+
+B.3. Qualitative Analysis of Entropy-Selective Logit Noise (Fig. 9)
+
+To complement our quantitative analysis, we present a qualitative case study that illustrates the asymmetric impact of logit
+noise on low-entropy and high-entropy tokens during long-chain reasoning.
+
+Noise on high-entropy tokens. When noise is injected into high-entropy tokens, the generated reasoning trace exhibits
+noticeable stylistic and lexical variation. For example, discourse markers and transition phrases (e.g., “Wow”, “Hmm”, or
+alternative connective expressions) appear, and the overall wording of the reasoning chain may differ substantially from the
+baseline. In some cases, entirely different transition tokens are sampled, leading to a reasoning trace that is superficially
+very different from the original one.
+
+   2Because selection is performed over the flattened set of decisions in the current batched step, individual requests may receive different
+amounts of perturbation depending on their local entropy profiles; however, the global perturbation rate is fixed by construction.
+
+
+                                                16
+
+      ReQAT: Achieving Full-Precision Reasoning Accuracy with 4-bit Floating-Point Quantization-Aware Training
+
+
+  <R1-Qwen-7B>
+  Alright, so I've got this geometry problem here about a right triangle ABC with a right angle at A, and the hypotenuse BC is 38 units long. Inside this triangle,
+  there are two points, K and L, such that the lengths AK, AL, BK, CL, and KL are all 14 units each. The goal is to find the area of quadrilateral BKLC, which
+  can be expressed as n\u221a3, and then determine the integer n.\n\nFirst off, since ABC is a right-angled triangle at A, I can recall that in such triangles, the
+  Pythagorean theorem holds. So, AB\u00b2 + AC\u00b2 = BC\u00b2. But BC is given as 38, so AB\u00b2 + AC\u00b2 = 38\u00b2 = 1444.\n\nNow, the points
+ K and L are inside the triangle with all those equal lengths. Let me visualize this. Points K and L are such that AK = AL = BK = CL = KL = 14. Hmm, that's
+  quite a configuration. So, K is 14 units away from A, B, and L. Similarly, L is 14 units away from A, C, and K.\n\nWait, that seems a bit confusing. Let me
+  break it down. AK = 14, AL = 14, BK = 14, CL = 14, and KL = 14. So, K is a point inside the triangle that is 14 units away from A, B, and L. Similarly, L is 14
+  units away from A, C, and K. So, K and L are each equidistant from two vertices and from each other.\n\nThis makes me think that K and L might lie on the
+  angle bisectors or maybe on some perpendicular bisectors? But since the triangle is right-angled, maybe they lie on the medians or something else.
+  Hmm.\n\nAlternatively, since K is 14 units from A and B, it must lie somewhere on the intersection of two circles: one centered at A with radius 14 and another
+  centered at B with radius 14. ...
+  Answer: boxed{104} ✓
+
+  <R1-Qwen-7B with Noise on 25% High-Entropy Tokens (alpha=0.2)>
+  Okay, so I've got this problem about a right triangle ABC with a right angle at A, and the length of BC is 38. There are some points K and L inside the triangle
+  such that AK, AL, BK, CL, and KL are all 14 units long. The task is to find the area of quadrilateral BKLC, which can be expressed as n\u221a3, and determine
+  the value of n.\n\nHmm, right triangles have nice properties, especially concerning the geometric mean. Let me sketch out what I know so far:\n\nFirst, it's a
+  right triangle at A, so triangle ABC is right-angled at A, implies that AB and AC are the legs, and BC is the hypotenuse, which is given as 38. So, using
+  Pythagoras, AB\u00b2 + AC\u00b2 = BC\u00b2 = 38\u00b2 = 1444.\n\nNow, there are points K and L inside the triangle such that AK = AL = BK = CL = KL
+  = 14. That's quite a lot of equal lengths, so they must form some kind of equilateral component perhaps?\n\nWait, from the question, the quadrilateral BKLC is
+  being considered. So since BK, CL, and KL are all 14, triangle BKL and triangle CKL might be equilateral? Hmm, not necessarily, not yet
+  sure.\n\nAlternatively, because of the various equal lengths, maybe B, K, L, C form a rhombus or something symmetrical?\n\nAdditionally, points K and L are
+  inside the triangle. Okay, so they're somewhere between the sides AB, BC, and AC.\n\nAlso, AK = 14 is mentioned, so point K is somewhere on the triangle
+  such that its distance from A is 14. Similarly, AL = 14, so L is another point at distance 14 from A.\n\nSimilarly, BK = 14, so K is 14 units away from B as well.
+  And CL = 14, so L is 14 units away from C.\n\nWow, so that makes two circles: ...
+  Answer: boxed{104} ✓
+
+  <R1-Qwen-7B with Noise on 25% Low-Entropy Tokens (alpha=0.2)>
+  Alright, so I've got this geometry problem here about a right triangle ABC with a right angle at A, and the hypotenuse BC is 38 units long. Inside this triangle,
+  there are two points, K and L, such that the lengths AK, AL, BK, CL all equal 14 units, and also the distance between K and L is 14 units. The goal is to find the
+  area of quadrilateralBKLC, which can be expressed as n\u221a3, and we need to find n.\n\nHmm, okay. Let me try to visualize this triangle first. Since ABC is
+  a right-angled triangle at A, sides AB and AC are the legs (the ones forming the right angle), whereas hypotenuse BC is opposite the right angle. The length of
+ BC is 38. So, if I denote AB as 'a' and AC as' b', then by Pythagoras theorem, a\u00b2 + b\u00b2 = 38\u00b2 = 144. Hmm, wait, 38\u00b2 is actually 1444, not
+  144. I think I made a mistake there. Let me correct that. 38 squared is indeed 1444, ...
+  Answer: boxed{70} ✗
+
+Figure 9. Qualitative examples of entropy-selective logit-noise perturbation. Injecting noise into low-entropy token predictions often
+introduces minor symbolic errors that cascade into incorrect final answers, whereas perturbations applied only to high-entropy token
+predictions typically preserve the final answer despite altering the surface form of the reasoning trace.
+
+
+
+
+Importantly, despite these variations, the core logical structure of the solution remains intact. The model preserves correct
+arithmetic operations, symbolic relationships, and geometric constraints, and successfully arrives at the correct final answer.
+This suggests that high-entropy regions primarily govern narrative flow and exploration, and are therefore tolerant to
+significant perturbations without compromising correctness.
+
+Noise on low-entropy tokens. In contrast, injecting noise into low-entropy tokens leads to immediate and catastrophic
+failure. Even small perturbations frequently cause errors in simple arithmetic (e.g., incorrect squaring or summation) or the
+mis-selection of critical symbols such as numerical constants. Once such an error occurs, the subsequent reasoning becomes
+increasingly incoherent, as later steps are built upon an incorrect intermediate result.
+
+Qualitatively, we observe that the reasoning trace quickly diverges from any valid solution path, exhibiting confusion,
+contradiction, or premature termination. In all tested cases, the model fails to recover and does not reach the correct answer
+when low-entropy anchors are corrupted.
+
+C. ReQAT Details
+
+C.1. Multi-Epoch Training vs. Quantization
+
+A natural question is whether FP4 brittleness can be resolved simply by training longer on fixed reasoning traces. Table 9
+shows that increasing FT epochs before PTQ does not close the NVFP4 W4A4KV4 gap and can even widen it (up to 15.42
+points at k = 4). Likewise, extending QAT from a fixed FT4-ep checkpoint yields limited improvement, with the drop
+remaining around 12–13 points. These results suggest that recovery is not driven by more iterations alone, but by where the
+learning signal is applied—motivating SEM to reinforce low-entropy anchors (Section 4.2).
+
+                                                17
+
+      ReQAT: Achieving Full-Precision Reasoning Accuracy with 4-bit Floating-Point Quantization-Aware Training
+
+Table 9. Accuracy drop ∆(AIME-120) under NVFP4 W4A4KV4 on R1-Llama-8B, measured relative to the corresponding full-precision
+FT baseline.
+
+                       FT/QAT Epochs (k)     1      2      3      4      5
+                        FT (k-ep) →PTQ      11.05   14.79   15.21   15.42   14.69
+                                FT4-ep →QAT (k-ep)   13.02   12.09   12.50   11.88   13.65
+
+
+C.2. Detailed Algorithm and Design for Q-FIT
+
+
+Algorithm 1 Q-FIT: Calibration of Pre-RoPE Paired Scaling and Post-RoPE Key Shift
+Require: Pre-RoPE Qpre, Kpre, V ; RoPE (cos, sin); KV quantizer QKV4(·); #heads H, #KV heads Hkv, head dim d; grid sizes
+   Gs, Gm; ε
+Ensure: Paired scales S⋆Q, S⋆K and post-RoPE shift m⋆
+ 1: nrep ←H/Hkv                                                 ▷GQA replication factor
+ 2: ¯d ←d/2                                                           ▷RoPE pairing half-dimension
+ 3: (Init paired scale from key magnitudes)
+ 4: for h = 1, . . . , Hkv do
+ 5:    for r = 1, . . . , ¯d do
+ 6:   Mh,r(1) ←maxt Kpret,h,r
+ 7:   Mh,r(2) ←maxt Kpret,h,r+d¯
+ 8:     S0K,h,r ←max max(Mh,r,(1) Mh,r),(2)  ε
+ 9:     S0K,h,r+d¯ ←S0K,h,r                                                                     ▷enforce sh,r = sh,r+d¯
+10:   end for
+11: end for
+12: S0Q ←Replicate(S0K, nrep)                                          ▷map KV-head scale to query heads
+13: (Init post-RoPE shift template)
+14: ˜K0 ←RoPE(Kpre; cos, sin)
+15: µ ←Et ˜K0t                                                                          ▷channel-wise mean over tokens
+16: (BF16 reference attention)
+17: ˜Q0 ←RoPE(Qpre; cos, sin)
+18: Yref ←Attn(˜Q0, ˜K0, V )
+19: E⋆←+∞
+20: for a = 0, . . . , Gs −1 do
+21:   αs ←a/Gs
+22:   SK(αs) ←(S0K)αs
+23:   SQ(αs) ←(S0Q)αs
+24:    for b = 0, . . . , Gm −1 do
+25:    αm ←b/Gm
+26:    m(αm) ←αm · µ
+27:     (Apply RoPE-consistent transformations)
+28:      ˜Q ←RoPE Qpre ⊙SQ(αs); cos, sin
+29:      ˜K ←RoPE Kpre ⊘SK(αs); cos, sin
+30:      ˆK ←QKV4(˜K −m(αm))                                                  ▷KV4 cache
+31:       ˆV ←QKV4(V )                                                                            ▷optional: match KV4 path
+32:    Y ←Attn(˜Q, ˆK, ˆV )
+33:   E ←MSE(Yref, Y )
+34:        if E < E⋆then
+35:    E⋆←E
+36:      S⋆Q ←SQ(αs), S⋆K ←SK(αs), m⋆←m(αm)
+37:     end if
+38:   end for
+39: end for
+40: return (S⋆Q, S⋆K, m⋆)
+
+
+More layer-wise results. Fig. 10(a) presents additional layer-wise calibration results. Across different layers, Q-FIT
+consistently reduces post-RoPE calibration errors.
+
+Training loss. Fig. 10(b) shows the training loss under different QAT configurations. Compared to TAQ-only baselines,
+incorporating Q-FIT results in lower and more stable training loss, suggesting improved optimization behavior during
+
+                                                18
+
+      ReQAT: Achieving Full-Precision Reasoning Accuracy with 4-bit Floating-Point Quantization-Aware Training
+
+
+                       Layer 0                     : No calib    : Best 𝛼Low     High       Layer 4
+       Pre-RoPE         Post-RoPE        Error Heatmap        Pre-RoPE         Post-RoPE        Error Heatmap                 Train loss with Q-FIT
+
+
+
+
+
+                       Layer 30                                          Layer 47
+       Pre-RoPE         Post-RoPE       Error Heatmap         Pre-RoPE         Post-RoPE        Error Heatmap
+
+
+
+
+
+                                                    (a)                                                                     (b)
+
+Figure 10. (a) Layer-wise calibration behavior with Q-FIT. We visualize key-cache statistics before and after RoPE across multiple layers,
+together with the corresponding calibration error heatmaps. (b) Training loss comparison under different QAT settings. Using an E1M2
+KV cache consistently results in lower training loss compared to TAQ, which adopts E2M1 by default. Incorporating Q-FIT further
+reduces the training loss relative to TAQ-only variants, indicating more stable and effective quantized training (Model: R1-Qwen-14B).
+
+
+
+
+
+               Before Block Rotation                        After Block Rotation
+
+    Magnitude                                                                                                                                                  Magnitude
+
+      Token                Dim    Token                Dim        Dim             Hidden         Dim             Hidden
+
+                                          (a)                                                                         (b)
+
+
+Figure 11. Effect of block rotation and Q-FIT in MXFP4 W4A4. (a) Activation magnitude before and after block rotation, showing a small
+number of extreme outlier channels. After block-wise Hadamard rotation, outliers are redistributed across channels. (b) Training loss
+comparison under different QAT settings. Applying block rotation with Q-FIT achieves a training loss comparable to leaving the MLP
+down-projection layer unquantized, and consistently improves over TAQ with fully quantized down-projection (Model: R1-Qwen-14B).
+
+
+
+
+
+quantized fine-tuning.
+
+Challenges in MXFP4 activation quantization. Large activation outliers are a well-known source of significant error in
+MXFP4 W4A4 during both training and inference (Tseng et al., 2025; Castro et al., 2025; Lee et al., 2025). A commonly
+adopted mitigation strategy during training is block rotation (Castro et al., 2025), which typically employs a randomized
+Hadamard transform (Ashkboos et al., 2024) to redistribute information within a block and reduce the impact of outliers. As
+illustrated in Fig. 11(a), block rotation effectively spreads extreme activation values across channels.
+
+In training, the challenges posed by activation outliers are particularly pronounced in the MLP down-projection layers
+of Transformers due to the use of SwiGLU activations (Fishman et al., 2025). As shown in Fig. 11(b), excluding the
+down-projection layer from quantization leads to a substantial reduction in training loss. We incorporate block-wise
+Hadamard transforms into MXFP4 as part of Q-FIT to make the model more amenable to QAT. With this design, we observe
+training loss curves that are nearly identical to those obtained when leaving the down-projection layer unquantized. We
+note that such block rotation is not applied for NVFP4, which employs more fine-grained and precise scaling factors that
+sufficiently mitigate activation outliers without requiring additional rotations.
+
+                                                19
+
+      ReQAT: Achieving Full-Precision Reasoning Accuracy with 4-bit Floating-Point Quantization-Aware Training
+
+D. Experimental Details and More Results
+
+D.1. Experimental Details
+
+Quantization settings. We evaluate ReQAT under three practical FP4 deployment configurations: MXFP4 W4A16
+(weight-only), MXFP4 W4A4 (weight–activation), and NVFP4 W4A4KV4 (end-to-end FP4 with a 4-bit KV cache). For all
+settings, every linear layer in the Transformer decoder is quantized.
+
+We compare against representative PTQ baselines, including AWQ (Lin et al., 2024) for W4A16, and QuaRot (Ashkboos
+et al., 2024) and FlatQuant (Sun et al., 2025) for W4A4KV4. We additionally include a FT+PTQ baseline, which applies
+advanced PTQ after BF16 fine-tuning, to isolate the effect of post-training refinement from QAT.
+
+For ReQAT, we use λ = 0.1 by default. The entropy threshold τ is set to the 75th percentile of token entropy, so that SEM
+is applied to the lowest-entropy 75% of tokens, while the highest-entropy 25% are left unaffected. For PTQ baselines, we
+disable the clipping option in AWQ under MXFP4 due to reduced accuracy, and apply GPTQ (Frantar et al., 2023) within
+QuaRot. For INT4 methods under W4A4KV4, Row in Table 3 denotes row-wise quantization for weights and activations,
+with the KV cache quantized using group size 128.
+
+Models and tasks. Our main model is R1-Qwen-14B (Guo et al., 2025), and we additionally evaluate transfer on R1-Llama-
+8B (Guo et al., 2025). We focus on mathematical reasoning and use AIME-120 (Maxwell-Jia, 2024) accuracy (AIME
+2022–2025) as the primary metric, aggregating four years of AIME to reduce variance from limited test samples. We also
+report results on MATH-500 (Hendrycks et al., 2021) and GSM8K (Cobbe et al., 2021) as complementary benchmarks. All
+results are averaged over 8 random seeds.
+
+
+Table 10. Year-wise AIME accuracy on R1-Qwen-14B under NVFP4 W4A4KV4. For fine-tuned methods, we report the best accuracy
+across training budgets.
+
+                Method                                  2022   2023   2024   2025    Avg.
+                BF16 Baseline (ours)                         56.67   52.92   68.33   49.38   56.83
+                BF16 Baseline (official)                                  -          -     69.70       -          -
+                BF16 Baseline (reported in (Luo et al., 2026))        -          -          -          -     57.50
+                BF16 Baseline (reported in (Liu et al., 2025a))       -          -          -          -     54.70
+                BF16 FT                                    66.25   64.58   72.08   58.96   65.47
+              PTQ                                        48.33   49.58   59.58   42.92   50.10
+               FT+PTQ                                    55.00   56.67   58.33   52.92   55.73
+              QAT                                        60.83   56.25   67.50   50.83   58.85
+              ReQAT                                     67.92   65.42   71.25   59.17   65.94
+
+
+Evaluation protocol. Our main AIME results report average accuracy over AIME-120, covering AIME 2022–2025. This
+differs from evaluations that report results only on AIME-2024. Under the same AIME-2024 setting, our reproduced BF16
+baseline achieves 68.33%, closely matching the official DeepSeek report of 69.70%. Table 10 provides the year-wise
+breakdown.
+
+
+D.2. Training Details
+
+Training details. We train on the Math subset of OpenThought-3 (Guha et al., 2025), randomly sampling examples to
+match the target fine-tuning token budget. For R1-Qwen-14B, Stage-1 BF16 fine-tuning is performed for a single epoch
+while increasing the token budget. For R1-Llama-8B, we instead train on a fixed 70M-token subset with multiple epochs; for
+example, a 280M-token budget corresponds to four epochs over the same 70M-token subset. For TAQ, we fix the Stage-2
+QAT budget to 70M tokens. For Q-FIT calibration, we use Wikitext-2 (Merity et al., 2016) with an input length of 512 and
+256 samples. This calibration takes approximately 7 minutes on a single H200 GPU for R1-Llama-8B. Additional training
+details and hyperparameters are provided in Table 11.
+
+
+D.3. Throughput Evaluation Details
+
+All throughput experiments are conducted on two NVIDIA Blackwell platforms: DGX Spark and a single B200 GPU. DGX
+Spark has compute capability sm 121 with 128 GB unified memory and 283 GB/s memory bandwidth, delivering 500
+TFLOPS for FP4 inference. In contrast, B200 has compute capability sm 100a with 180 GB HBM3e and 8 TB/s bandwidth,
+delivering 9 PFLOPS for FP4. We use TensorRT-LLM v1.2.0rc8 with CUDA 13.0, PyTorch 2.9.0, and Python 3.12.3. For
+
+                                                20
+
+       ReQAT: Achieving Full-Precision Reasoning Accuracy with 4-bit Floating-Point Quantization-Aware Training
+
+                                 Table 11. Key hyperparameters for training in our experiments.
+
+                       Category                Setting
+
+                   Max sequence length    25K
+                   RoPE θ                 1,000,000
+
+                          Dataset                 open-thoughts/OpenThoughts3-1.2M (Math Subset)
+
+                           Training objective        Completion-only loss (NLL)
+                         Optimizer          AdamW
+                         Learning rate          1 × 10−5
+                  LR scheduler            Cosine with minimum LR
+                    Min LR rate             0.01
+                    Warmup ratio            0.03
+                        Weight decay            0.00
+
+                           Per-device batch size     1
+                         Grad. accumulation      2 steps
+                            Effective batch size      2 (per device)
+                          Gradient checkpointing   Enabled
+
+                           Precision             BF16 enabled (dtype=bfloat16)
+
+
+
+the 4-bit configuration, DGX Spark does not support the native NVFP4 KV cache path in TensorRT-LLM; therefore, we use
+an FP8 KV cache on DGX Spark (W4A4KV8), while B200 uses the native 4-bit KV cache path (W4A4KV4). To stress
+memory and capture long-generation serving behavior, we always allow batching up to the maximum batch size of 256 and
+configure the benchmark to use the largest feasible batch size under a KV cache memory–saturated regime, i.e., we push KV
+cache allocation toward the memory limit so that batch size is primarily determined by KV cache capacity at longer output
+lengths. Finally, to implement Q-FIT, we disable RoPE fusion in model implementation and apply the required shifting after
+RoPE; as shown in Fig. 6, this introduces a negligible runtime overhead compared to native NVFP4, consistent with the
+small throughput reduction reported in the main text.
+
+
+D.4. Ablation Studies
+
+Table 12. AIME-90 (2022-2024) accuracy comparison between SEM binary mask and SEM soft weighting under MXFP4 W4A4 TAQ
+with Q-FIT. Bold denotes the better result at each fine-tuning token budget (Model: R1-Qwen-14B).
+
+                                 Total Fine-Tuning Tokens   Binary Mask   Soft Weighting
+
+                        140M                          60.14           61.81
+                        210M                          63.19           65.14
+
+
+SEM: binary mask vs. soft weighting. Table 12 shows that soft weighting consistently outperforms a hard binary mask,
+yielding higher AIME accuracy. Even within low-entropy tokens, aggressively enforcing entropy minimization can be
+harmful for tokens near the entropy boundary. A hard binary mask may suppress necessary flexibility for such tokens,
+whereas soft weighting provides smoother control over the regularization strength.
+
+Multi-epoch QAT vs. SEM. Table 13 compares simply increasing aligned QAT tokens via multi-epoch TAQ with adding
+ReQAT. Even with up to 5 epochs (350M tokens), multi-epoch TAQ yields only marginal or even degraded performance,
+whereas ReQAT achieves higher accuracy even with a single epoch. This indicates that anchor robustness is not obtained by
+“more QAT” alone; the learning signal must explicitly emphasize low-entropy anchor decisions.
+
+ReQAT vs. non-reasoning benchmarks. Table 14 reports results on the MMLU benchmark. Compared to AIME-120,
+MMLU exhibits substantially smaller accuracy degradation under PTQ, indicating that non-reasoning tasks are less sensitive
+to quantization. Consequently, both FT and ReQAT provide only marginal improvements over PTQ on MMLU, despite
+delivering clear gains on reasoning-intensive benchmarks. These results suggest that ReQAT provides its most pronounced
+benefits on reasoning-intensive benchmarks, while maintaining comparable performance to PTQ and BF16 baselines on
+non-reasoning tasks such as MMLU.
+
+Decoding strategy vs. Quantization. Table 15 shows a related decoding effect. Greedy decoding, which always selects the
+top-1 token, reduces the PTQ accuracy drop relative to stochastic sampling, but also lowers absolute accuracy. This suggests
+
+
+                                                21
+
+      ReQAT: Achieving Full-Precision Reasoning Accuracy with 4-bit Floating-Point Quantization-Aware Training
+
+                                Table 13. Multi-epoch TAQ vs. ReQAT on AIME (R1-Llama-8B).
+
+                                              Multi-epoch TAQ (1-5 epochs)     ReQAT
+                   TAQ Tokens  70M   140M  210M  280M  350M   70M
+                   AIME Acc.    38.34   39.27   38.86   39.48   37.71    41.85
+
+                           Table 14. Results of ReQAT on MMLU benchmark (model: R1-Qwen-14B).
+
+                                     Bit-Precision       Method   AIME-120  MMLU
+                            BF16                Baseline      56.83       74.96
+                                           FT           64.79       74.84
+                         W4A16 MXFP4    PTQ         50.37       73.60
+                                         ReQAT      68.02       74.14
+                        W4A4KV4 NVFP4  PTQ         50.13       72.12
+                                         ReQAT      65.63       73.14
+
+Table 15. Accuracy (AIME-120) under NVFP4 W4A4KV4 on R1-Llama-8B, measured relative to the corresponding full-precision FT
+baseline. T denotes temperature.
+
+                                                           FT Epochs (k)
+          Decoding Setting   Decoding Params    Method
+                                                                   1      2      3      4      5
+                                        FT                  37.61   48.54   51.46   51.36   48.75
+          Sampling         T=0.6, top-p=0.95  FT+PTQ            26.56   33.75   36.25   35.94   34.06
+                                    ∆(FT −FT+PTQ)   11.05   14.79   15.21   15.42   14.69
+                                        FT                  23.33   35.83   44.17   45.84   43.33
+          Greedy         T=0, top-k=1      FT+PTQ            15.84   24.17   33.33   30.84   35.00
+                                    ∆(FT −FT+PTQ)    7.50    11.66   10.84   15.00    8.33
+
+
+that while eliminating sampling errors mitigates some quantization-induced failures, decoding strategy alone is insufficient
+to fully recover reasoning performance.
+
+                                    Table 16. Ablation results of λ in SEM (R1-Llama-8B).
+
+                        Q-FIT  λSEM  GSM-8K  MATH-500  AIME-120   Avg.
+                           –         –       89.38        89.80        38.34      72.51
+                ✓        –       89.86        90.72        40.32      73.63
+                ✓        0.03     89.84        89.68        41.46      73.66
+                ✓         0.1      89.95        90.53        41.85      74.11
+                ✓         0.5      89.69        90.45        41.88      74.01
+
+Effect of SEM strength. Table 16 ablates the SEM regularization strength λ with Q-FIT enabled. Across a broad range of
+values, SEM yields consistent improvements over the no-SEM baseline, indicating that its benefit is not highly sensitive
+to precise hyperparameter tuning. A moderate setting (λSEM = 0.1) achieves the best average accuracy across GSM8K,
+MATH-500, and AIME-120, while both smaller and larger values perform comparably with only minor variation.
+
+                                   Table 17. Q-FIT vs. RHT on top of TAQ (R1-Qwen-14B).
+
+                                         Transformation       Total Fine-tuning Tokens
+                              Bit-Precision
+                                   Method        140M  210M  280M  350M
+                                       –                 60.32   60.42   63.13   63.12
+                     NVFP4
+                                         Block Hadamard   58.34   62.50   63.02   62.71
+                   W4A4KV4
+                                      Q-FIT             59.79   63.44   65.94   65.21
+
+
+Q-FIT vs. rotation in NVFP4. Table 17 compares Q-FIT against randomized Hadamard transformation (RHT) (Ashkboos
+et al., 2024) under NVFP4 W4A4KV4. Q-FIT yields consistently higher accuracy than RHT.
+
+
+
+
+
+                                                22

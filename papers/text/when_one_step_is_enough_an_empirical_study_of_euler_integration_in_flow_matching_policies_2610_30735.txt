@@ -1,0 +1,1551 @@
+         When One Step Is Enough: An Empirical Study of
+               Euler Integration in Flow-Matching Policies
+
+
+                   Shivakanth Sujit∗1, Luca Nunziante∗1, Rousslan Fernand Julien Dossa1, Kai Arulkumaran1
+                                                    1Araya Inc., Tokyo
+                           <sujit shivakanth, luca nunziante, dossa, kai arulkumaran>@araya.org
+                                                            onestepflow.github.io
+
+
+
+
+                           Abstract: Flow matching is now the dominant approach for vision-language ac-
+                               tion (VLA) robot policies, thanks to its expressiveness and simple training objec-
+                                   tive. However, inference for standard flow matching requires iteratively solving2026
+                         an ODE, limiting the control frequency at deployment. While several works have
+                          proposed novel methods to allow for single-shot action generation, we ask whether
+Oct                      such additional objectives are actually necessary. We find that across six flow
+                          matching VLAs, one-step action generation largely matches multi-step sampling
+                                 at scale: multi-step integration confers little to no consistent advantage at infer-22
+                             ence. We empirically find that this holds as long as models are sufficiently trained
+                         and have enough capacity. Practically, the implication is that for large VLAs, the
+                              single-step policy comes essentially for free from the multi-step model, enabling
+                            low-latency deployment without retraining, distillation, or auxiliary objectives.
+
+                       Keywords: Vision-language action models, Flow matching, Policy evaluation[cs.RO]
+
+              1  Introduction
+
+                                LIBERO / LIBERO+              RoboTwin               CALVIN ABC D                Real world
+                             100        Spatial                              Clean                           SR1                                  Real world suite
+                                               Object                            Randomized                      SR2
+                                             Goal                                                           SR3
+                              75       LIBERO-10                                                      SR4
+                          (%)          LIBERO                                                         SR5
+                                        LIBERO+
+                 SR
+                              50
+                                                    1-step
+                              25
+
+                                                                                                            |  | 3 pp: 80%                                           |  | 3 pp: 74%                                           |  | 3 pp: 93%                                           |  | 3 pp: 67%
+                               0
+                                 0     25     50     75    100 0     25     50     75    100 0     25     50     75    100 0     25     50     75    100
+                                                ref-step SR (%)                    ref-step SR (%)                    ref-step SR (%)                    ref-step SR (%)
+                                          DiT (0.21 B)     SmolVLA (0.45 B)      X-VLA (0.90 B)     FLOWER (0.95 B)          0.5 (3.30 B)     LAP (3.00 B)      XR-0 (4.70 B)arXiv:2610.30735v1
+                   Figure 1: 1-step vs. reference-step success rates (SR) across all (model, benchmark) cells in our
+                     study; ∆= SRref −SR1 is the performance gap in percentage points (pp). Points on or near the
+                x=y diagonal indicate a negligible performance gap between the two conditions. For the three larger
+                 models (π0.5, LAP, XR-0) all reported gaps are small and either statistically equivalent under two
+                   one-sided t-tests (TOST) or inconclusive with one-step having a higher aggregate SR. In the real
+                  world pooled deltas ∆are at most 3.7 pp, although with some task-level differences.
+
+
+                    Diffusion and flow matching models have now become the common choice for training robotic con-
+                        trol policies for manipulation [1, 2, 3, 4, 5], consistently outperforming simple regression/Gaussian
+                     baselines. To generate action samples, these models learn a vector field that drives noise samples,
+                   taken from a source distribution, to a target distribution. Of these, flow matching is now the dominant
+
+                        *Equal contribution
+                        Correspondence to luca nunziante@araya.org
+
+paradigm by virtue of its simpler form (solving an ordinary differential equation (ODE) instead of a
+stochastic differential equation (SDE)). Many of the latest robot foundation models, in the form of
+vision-language-action (VLA) models, combine a large, pretrained vision-language model (VLM)
+backbone [6, 7, 8, 9], providing existing image and text understanding, with a flow matching action
+head [10, 11, 12, 13, 14, 15].
+
+In flow matching policies, a velocity field is learned and generating actions requires integrating
+the learned velocity field, typically with an Euler integrator that evaluates the network N times.
+Higher N results in lower discretization error at the cost of increased latency, thus limiting control
+frequency, and subsequently hurting fluid motion in dynamic or contact-rich tasks. Recent works
+mitigate these issues by distilling the multi-step policy into a single-step proxy [4], introducing
+distribution-shaping objectives that are expensive for large-scale VLAs [16], or augmenting the flow
+matching objective to encourage straight-line flows that need fewer integration steps [17, 18, 19, 20].
+This multi-step formulation also necessitates backpropagation-through-time (BPTT) for gradient-
+based optimization of reinforcement learning (RL) objectives, which is costly and prone to unstable
+gradients.
+
+Due to the simplicity of its formulation, in practice VLAs are trained with the rectified flow matching
+objective) [21], where the target velocity along each training pair is constant, producing linear inter-
+polation paths between source and target samples. It is not the case in general that the learned trajec-
+tories are straight, as intersecting linear paths produce curved learned trajectories, which in image
+generation degrades single-step sample quality [21]. However, for robot control, given the current
+observation and state, the nature of the conditional target distribution may differ substantially from
+the image generation setting. Prior work [22] finds that, for control policies, the performance advan-
+tage of generative models over regression ones mainly comes from stochasticity injection and the
+dense supervision signal during training, rather than from modeling multimodality, which they find
+largely absent in robotics datasets (including the ones understood to be multimodal like Push T),
+likely due to their high-dimensional observation space.  Concurrent work [23] reaches a similar
+conclusion for VLAs, but studies a single architecture, focusing on training hyperparameters on
+LIBERO [24] and its variants, with a small real-world experiment. In contrast, we study six VLAs
+across multiple benchmarks, run a large-scale real-world evaluation, and analyse the smoothness
+and diversity of the generated trajectories.
+
+We ask whether large-scale VLAs trained with the rectified flow objective and no additional regu-
+larization can be integrated in a single step at inference without loss of performance. We answer
+this question with what is, to our knowledge, the first paired one-step vs multi-step ablation of flow
+matching VLAs, covering six VLAs across multiple benchmarks. We evaluate six flow matching
+VLA models spanning 450M to 4.7B parameters (SmolVLA [10], FLOWER [12], X-VLA [11],
+π0.5 [13], LAP [14], XR-0 [15]) on four simulation benchmarks (LIBERO [24], LIBERO+ [25],
+CALVIN [26], RoboTwin 2.0 [27]) and a real world Franka suite [28]. All comparisons use matched
+seeds and real world paired testing. We compare success rates through the two one-sided t-tests
+(TOST) equivalence test [29], analyse the difference in smoothness and diversity of the generated
+trajectories and also report a latency comparison. Results are summarised in Fig. 1. Our findings
+are as follows:
+
+        • Step-equivalence is a factor of model scale, VLM pretraining and training maturity:
+       The four largest VLAs show strong robustness to single-step inference across simulation
+        benchmarks.  π0.5 and XR-0 are statistically equivalent within 3 percentage points (pp)
+       on every simulation benchmark for which a public checkpoint was available. X-VLA and
+      LAP are equivalent on all but one benchmark each (Sec. 4.1). Initialization ablations fur-
+         ther suggest that pretrained visual-language representations favour step-equivalence, even
+        without robot-action pretraining, and the difference between one-step and multi-step in-
+         ference fades with longer fine-tuning (Sec. 4.5). Similarly, for the real world, multi-step
+         inference confers no consistent advantage in terms of success rate or trajectory smoothness
+         (Sec. 4.1 and 4.3).
+
+
+
+
+                                       2
+
+        • Longer task horizons expose greater sensitivity to inference steps: The two smaller
+       models (FLOWER, SmolVLA) retain a performance gap that is larger on long-horizon
+         tasks while their short-horizon performance is more robust to the number of integration
+         steps (Sec. 4.1). Importantly, additional Euler steps do not always help: the direction of the
+        performance gap varies across the smaller models (Sec. 4.1 and 4.5).
+        • Practical payoff:  For most current flow matching VLAs, multi-step inference does
+        not improve performance over one step, enabling 1.6-4.8× lower latency at deployment
+         (Sec. 4.2).
+
+Taken together, these results reframe the conventional wisdom around inference in VLAs. While
+a growing body of work proposes auxiliary objectives explicitly to recover the single-step regime,
+we find that for the dominant class of present day flow matching VLAs, the single-step regime is
+already accessible without any retraining, architectural changes, or additional regularization.
+
+2  Background and Related Work
+
+2.1  Flow matching models
+
+Flow matching [30] is a generative modelling framework that learns a time-dependent velocity field
+vθ(xt, t) defining a continuous-time transport from a source distribution p0 to a target data distribu-
+tion p1. The transport is described by the ordinary differential equation (ODE)
+
+                          dxt
+                  = vθ(xt, t),    x0 ∼p0, t ∈[0, 1]                           (1)
+                            dt
+that converts x0 ∼p0 to x1 ∼p1. In rectified flow matching [21], the driving velocity field is
+set to follow the direction of the linear path from x0 to x1, i.e., vθ(xt, t) = x1 −x0, resulting in
+xt = (1 −t) x0 + t x1. The rectified flow matching objective regresses the predicted velocity onto
+this target:
+                                                               2
+               LFM(θ) = Et, x0, x1  vθ(xt, t) −(x1 −x0)  2,     with t ∼ρ                (2)
+where ρ is a distribution in [0, 1]. As discussed in [21], the minimiser of Eq. 2 is v⋆(x, t) = E[x1 −
+x0|xt = x] and it is straight iff the interpolation paths do not cross.
+
+To generate a sample from the target distribution, the learned velocity field is integrated from t = 0
+to t = 1. The simplest and most used integrator for flow matching is the explicit Euler scheme with
+N uniform steps of size h = 1/N:
+
+                 xt+h = xt + h · vθ(xt, t)   t = 0, 1/N, . . . , (N −1)/N .                  (3)
+
+The choice of N trades inference cost against discretization error, and the choice of a single Euler
+step (N = 1) is exact only if the flow is straight. The reference N reported by published VLAs
+ranges from 4 to 10 (Tab. 1). In this work, we ask whether using N = 1 leads to a drop in perfor-
+mance for robot action generation.
+
+2.2  Accelerating flow and diffusion inference
+
+The cost of iterative sampling has motivated a broad line of work on reducing the number of inte-
+gration steps required at inference time. Consistency models [31], shortcut models [19], and Mean-
+Flow [20] augment the training objective to recover the multi-step solution from a single forward
+pass. The motivation for doing so is well-documented in image generation, where the quality of
+the generated image shows that vanilla flow and diffusion models degrade sharply when collapsed
+into a few Euler steps [32], which further motivates work on improved ODE solvers and sampling
+schedules [33, 34].
+
+The few-step methods that have been applied to robotics, MeanFlow [35] and ManiFlow [18], were
+evaluated on small-scale policies where empirically vanilla flow matching policies with single-step
+inference perform substantially worse than with multi-step inference. Recent work [22] shows that
+the choice of the model architecture is a major component of policy performance. This motivates
+
+
+                                       3
+
+asking whether the one-step degradation actually remains with large flow matching VLAs and, to
+the best of our knowledge, this has not been thoroughly investigated.
+
+3  Experimental Design
+
+Our central question is whether the multi-step Euler integration is buying meaningful improvements
+in task success rates over a single Euler step. We answer this with a paired comparison protocol. For
+each (model, benchmark) pair, we take a single trained policy, and evaluate once with the reference
+number of integration steps reported by the original paper, and once with a single Euler step. To
+reduce stochasticity in the evaluation process, for every (model, benchmark) pair, the 1-step and
+reference-step rollouts have the same initial conditions [36].  In simulation this means matched
+initial seeds for each episode trial. For real world evaluation, trials are run as paired A/B tests. To
+further control for experimenter bias, the experimenter is blind to the variant being tested. Finally, in
+real world experiments we also seed the noise sampled from the policy before every rollout within
+the pair.
+
+
+3.1  Models
+
+We evaluate six flow matching VLAs, spanning roughly an order of magnitude in parameter count,
+and a DiT [5] baseline trained from scratch on each benchmark (Tab. 1).
+
+Table 1: Model overview. We report the total parameter count, VLM backbone details, reference
+number of Euler integration steps as reported by authors, and action generation latency on a single
+A100 GPU, with the speedup of 1 step in parentheses.
+
+  Model            Total params      VLM backbone      VLM params   Reference steps      Latency (ms)
+
+                                                                                               Reference   1 Step
+
+  DiT [5]            211M  CLIP ViT-B/16 + CLIP text [37]      149.2M        10           30     15 (2.0×)
+ SmolVLA [10]       450M        SmolVLM2 [6]         ∼350M        10          436     91 (4.8×)
+ X-VLA [11]        900M      Florence-2-L (pruned) [7]         570M        10          215     70 (3.1×)
+ FLOWER [12]       947M      Florence-2-L (pruned) [7]         570M        4–51         140     60 (2.3×)
+  π0.5 [13]              3.3B       PaliGemma VLM [8]              3.0B        10           80     50 (1.6×)
+ LAP [14]              3.3B       PaliGemma VLM [8]              3.0B        10           60     35 (1.7×)
+  XR-0 [15]             4.7B     Qwen3-VL-4B-Instruct [9]        ∼4.0B        5           170     90 (1.9×)
+   1 4 steps for simulation and 5 for real world experiments as reported by the model authors.
+
+
+For all simulation benchmarks the VLA checkpoints are obtained from the authors’ official releases
+and evaluated as-is, with no extra fine tuning or modification of inference-time parameters (e.g., ref-
+erence number of Euler steps, chunk length or replanning horizon). For the real world experiments
+we finetune the models on our internal dataset. For the DiT model, we finetune it for all the bench-
+marks tested. We report fine tuning details in Sec. D.1, and an analysis over different replanning
+horizons in Sec. C. We strive to reuse the released checkpoints and not re-implement models to not
+introduce any bias, and so that the community can readily reproduce our results and findings.
+
+
+3.2  Benchmarks
+
+We evaluate seven models across four simulation benchmarks and one real world suite.
+
+Simulation Benchmarks: We test all the models on the LIBERO [24] benchmark. LIBERO has
+four task suites (Spatial, Object, Goal, LIBERO-10), each comprising 10 tasks. We report aggre-
+gate results over the Spatial, Object and Goal suites (denoted as SGO), and separate results for
+the long-horizon LIBERO-10 suite. For evaluation, we run 50 trials per task, totalling 2000 tri-
+als per model variant. To test our hypothesis against distribution shift, we also test the models on
+LIBERO+ [25], a perturbation-extended version of LIBERO with 10 030 task instances. We also
+evaluate on the CALVIN ABC→D [26] setting that tests for zero shot generalization. CALVIN
+is a long-horizon language-conditioned benchmark, and evaluation requires policies to complete
+a sequence of 5 tasks across 1000 instruction chains. We report SR@5 (full-chain success) and
+
+
+                                       4
+
+average chain length. Finally, we also include the RoboTwin 2.0 [27] benchmark, a 50-task biman-
+ual manipulation benchmark with two difficulty regimes (”clean” and ”randomised”). We use the
+matched-seed paired protocol (100 episodes per task) from the original benchmark, yielding 5000
+paired episodes per regime per (model, number of steps) cell.  Separately, we also examine how
+the different models behave on one task from D3IL [38], a benchmark that explicitly evaluates the
+model’s ability to learn multimodal behaviours.
+
+Real world Franka suite: This consists of four in-house kitchen-style tasks using a Franka Emika
+Panda arm (Fig. 2): spoon to drawer (longest-horizon, pick-and-place), open drawer (contact-rich),
+open oven (precise manipulation), and close oven (short horizon task). The training dataset is the
+same as the one used in [28]. We run 100 trials per task per (model, num steps), totalling 400
+episodes per model variant and a total of 4800 rollouts. Additional evaluation details are provided
+in the Appendix (Table D4).
+
+
+
+
+
+Figure 2: Real world Franka suite: spoon drawer, open drawer, open oven, close oven (left to right).
+
+
+
+3.3  Evaluation Protocol
+
+To claim a positive equivalence we test our hypothesis of step-invariance through the TOST proce-
+dure [29] (see Tab. 2). We conduct this test aggregating results across tasks within a benchmark:
+this violates the i.i.d. assumption for the samples of the compared distributions, but the effect is
+negligible and recommended practice in prior work [36]. For real world experiments, due to a more
+restricted evaluation budget than simulation, we report and discuss the confidence intervals (CIs) of
+the difference between the approaches, and conduct a McNemar analysis (see Tab. 3 and Sec. B.2).
+We also investigate the quality of the executed real world trajectories through a jerk analysis (see
+Fig. 3). For a per-task breakdown we refer to Sec. E.
+
+For TOST, we set a margin of practical equivalence of δ = 3 pp (percentage points) when comparing
+success rates, and δ = 0.15 when comparing chain length for CALVIN1 and a confidence level
+α = 0.05. To claim equivalence, TOST needs to reject two composite null hypotheses, hence the
+CIs will be computed at a confidence of 90%, i.e., 100(1 −2α)%. We declare the two methods
+ equivalent  within the margin δ iff the CI for the difference in means of the two distributions is
+
+strictly contained in [−δ, δ], we declare a relevant difference  if it lies completely outside of it, and
+otherwise the test is inconclusive (more details in Sec. B).
+
+
+4  Experimental Results
+
+We evaluate every (model, benchmark) cell and report results in Tables 2 and 3: among the 36
+test cells in simulation benchmarks 23 show equivalence, 4 show that multi-step is better, 2 show
+that 1-step is better, and 7 are inconclusive. Step-equivalence appears in models trained on differ-
+ent pretraining corpora, in different codebases, and under different architectural and hyperparameter
+choices. The presence of this phenomenon across heterogeneous pipelines suggests that it is an effect
+of well-trained rectified-flow VLAs rather than an artifact of any single model, codebase, or bench-
+mark. The remaining performance gaps are concentrated 1) on long horizon suites, and 2) mainly
+among ≤1B models (DiT, SmolVLA, FLOWER). On short horizon suites and for every model
+
+   1The chain length in CALVIN is up to 5, so we map 3 pp to this range
+
+
+                                       5
+
+Table 2: Simulation metrics with TOST equivalence colouring (Sec. 3.3). SGO groups Spatial, Goal
+and Object suites. – indicates that no public checkpoint was available for evaluation.
+ Model      LIBERO SGO       LIBERO-10      LIBERO+ SGO     LIBERO+ 10     CALVIN SR@5   CALVIN Avg. Len.   RoboTwin Clean    RoboTwin Rand.
+             Reference   1 Step   Reference   1 Step   Reference   1 Step   Reference  1 Step   Reference   1 Step   Reference   1 Step   Reference  1 Step   Reference  1 Step
+
+ DiT         89.9%    91.9%   68.4%    53.8%    30.8%    28.6%    22.0%    14.5%      –        –        –        –        –        –        –        –
+ SmolVLA    72.2%    82.0%    34.6%    44.2%    4.8%    5.0%    1.2%     0.7%      –        –        –        –        –        –        –        –
+ X-VLA     97.6%    97.3%    96.2%    96.0%    70.3%    70.4%   67.4%    66.9%   71.0%    70.0%      4.18      4.14    65.5%    65.1%   24.3%    23.3%
+ FLOWER    97.3%    96.5%    89.6%    83.6%    77.6%    74.4%    72.0%    59.3%   78.5%    75.5%      4.51      4.43       –        –        –        –
+ π0.5         98.5%    98.9%    94.4%    94.4%    86.4%    86.3%    77.6%    76.1%      –        –        –        –        –        –        –        –
+ LAP        97.7%    98.8%    90.2%    92.0%   77.6%    76.9%    66.4%    65.7%      –        –        –        –        –        –        –        –
+ XR-0       97.3%    97.0%    96.8%    97.4%    75.8%    76.5%   70.2%    69.6%    87.2%    88.1%     4.73      4.73       –        –        –        –
+
+
+Table 3: Real-world success rates (%) per task and pooled (n=100 per task, 400 pooled). In grey
+the 90% CI for ∆= pref −p1. Cells with * marks a significant McNemar difference (α = 0.05;
+per-task decisions are after Holm correction within each model; no correction for pooled analysis).
+            Spoon →Drawer     Open Drawer       Open Oven          Close Oven           Pooled
+ Model
+             Reference  1 Step   Reference  1 Step   Reference  1 Step   Reference  1 Step   Reference  1 Step
+
+                33.0      32.0      59.0      64.0       0.0        1.0       22.0      23.0      28.5      30.0
+ DiT               [−8.2, +10.2]            [−13.5, +3.6]             [−4.4, +1.7]             [−7.2, +5.2]             [−5.0, +2.0]
+                 0.0        0.0       68.0      72.0       0.0        0.0       49.0      50.0      29.2      30.5
+ X-VLA           [−2.6, +2.6]             [−9.5, +1.4]             [−2.6, +2.6]             [−7.5, +5.5]             [−3.4, +0.9]
+                46.0      50.0      81.0      97.0*      20.0      31.0      92.0      75.0*      59.8      63.2
+ FLOWER        [−13.8, +5.9]           [−22.9, −10.0]           [−20.0, −1.8]            [+9.4, +24.8]             [−7.7, +0.7]
+                88.0      90.0      78.0      77.0      63.0      73.0      87.0      74.0*      79.0      78.5
+ π0.5               [−7.8, +3.7]             [−3.8, +5.8]            [−19.7, −0.1]            [+6.4, +19.9]             [−3.0, +4.0]
+                75.0      73.0      78.0      76.0      56.0      47.0      88.0      86.0      74.2      70.5
+ LAP               [−4.8, +8.8]             [−3.0, +7.1]             [+1.1, +16.7]             [−2.6, +6.8]             [+0.7, +6.8]
+                73.0      69.0      81.0      83.0      42.0      42.0      88.0      88.0      71.0      70.5
+ XR-0             [−3.1, +11.1]             [−6.7, +2.5]             [−9.6, +9.6]             [−5.3, +5.3]             [−2.9, +3.9]
+
+
+
+≥1B, single and multi-step inference performance are equivalent based on our tests. A trajectory-
+smoothness analysis in the real world (Sec. 4.3) points the same way: multi-step yields smoother mo-
+tion only for the two sub-1B models, while for every larger model one-step is marginally smoother.
+Finally, in Sec. 4.4, we find that, while not reducing the success rate, one-step inference yields less
+diverse trajectories.
+
+4.1  Success Rate Analysis
+
+LIBERO/LIBERO+. The largest VLAs are step-equivalent on the short-horizon SGO suites: X-
+VLA, π0.5, LAP, and XR-0 show equivalence and their success rate aggregate differences are within
+a percentage point, while on LIBERO-10 only LAP shows higher SR with one-step, failing the
+equivalence test. Non-equivalences come almost entirely from the ≤1B models and on the longer-
+horizon, shifted suites (LIBERO-10, LIBERO+ 10). We further investigate the action difference
+between the two approaches in Sec. A.
+
+CALVIN ABC→D. The largest VLA model is step-invariant on the long-horizon, zero-shot transfer
+setting while the smaller models exhibit degradation in performance with one-step inference. For
+the two smaller models, the CI of the SR gap is [+0.4, +4.6] for FLOWER and [−1.0, +3.0] for X-
+VLA. FLOWER’s CI does not include 0 so there is a statistical difference in performance between
+the two inference settings, while for X-VLA the CI reaches the margin of our equivalence bounds
+making the test inconclusive (more details in Sec. E.1).
+
+RoboTwin. X-VLA, the only model with a public checkpoint on this benchmark, lands within a
+percentage point on both the clean and randomised suites, and TOST returns an equivalence verdict.
+This extends our claim to a bimanual manipulation setting, although with a single model.
+
+Real World (Table 3). Unlike in simulation, our physical rollouts cannot resolve the pre-registered
+equivalence at this evaluation budget (see the CI for the degenerate X-VLA cells). In simulation, it
+is possible to run many rollouts cheaply, and fixed seeds with near deterministic dynamics make the
+coupling much tighter. For real robot evaluation these factors are not there, inflating the variance of
+the estimated gap. To avoid resting on absence of evidence, we also report the results of a McNemar
+
+
+                                       6
+
+test (see Sec. B.2). Only 3 of 24 cells exhibit a genuine difference and they are bidirectional: the
+multi-step reference is better on Close Oven for π0.5 (p = 2.3e-3) and FLOWER (p = 5e-4), while
+1-step is better on FLOWER Open Drawer (p = 3.1e-5). Pooled per-model gaps are uniformly small
+and in both directions (|∆| ≤3.8 pp; 4 of 6 models within ±2 pp). LAP is the only model where the
+CI of the pooled difference does not straddle 0, and on the pooled results the McNemar test results
+in p = 0.0545, so a genuine multi-step advantage cannot be excluded for this model. Therefore, our
+real world results indicate that multi-step inference confers no systematic or consistent advantage
+over 1-step inference in the real world, rather than asserting equivalence as in simulation.
+
+
+4.2  Inference Latency
+
+On a single A100 GPU, collapsing to 1-step cuts latency by 1.6× to 4.8×, raising the achievable
+control frequency (see Tab. 1). Since only the action head re-runs per Euler step, models with a
+small action head relative to the VLM gain the least (π0.5, 1.6×), while those where the action head
+is comparable gain the most (SmolVLA, 4.8×). For the larger models, the latency gains generally
+come at little cost to task success, with the exceptions noted above.
+
+
+4.3  Trajectory smoothness
+
+
+
+
+               multi-step smoother                            1-step smoother           multi-step smoother                            1-step smoother
+
+      DiT    1                         n=81                                π0.5              n=280
+
+
+   X-VLA            n=107                                  LAP                n=263
+
+
+ FLOWER                                        n=193            XR-0                   n=250
+
+              −0.6  −0.4  −0.2    0.0    0.2    0.4    0.6                −0.6  −0.4  −0.2    0.0    0.2    0.4    0.6
+                                       paired log-ratio log(dref/d1)
+
+Figure 3: Paired jerk-RMS comparison of real world rollouts. Violins are kernel density estimates;
+boxes give quartiles with 5–95% whiskers; the coloured line is the median. n is the number of
+samples (pairs with both runs successful).
+
+
+Beyond success rates, we ask whether one-step inference changes the smoothness of the executed
+motion. To quantify trajectory smoothness we use the per-episode root mean square (RMS) of the
+joint jerk: after recording the executed joint trajectory, we first smooth it with a Savitzky-Golay filter
+(polynomial of order 3, window size 11) and then compute the jerk via finite differences. Because
+failure modes can produce different jerk profiles, we only compare episodes where both approaches
+succeed. We report the per-model distribution of the log ratio of the paired joint-space jerk in Fig. 3.
+We find no consistent smoothness cost to one-step inference: the multi step reference is meaningfully
+smoother only for two sub-1B models (DiT, FLOWER), while for every model above 1B, one-step
+is in fact marginally smoother, echoing the scale-dependence of our task-success results.
+
+
+4.4  Trajectory diversity
+
+
+
+
+
+                                                                                                                                                                             1 step                                 10 steps
+              *                       *                                                                                       inference                                                                                            step                                                                                0.8     1                               100 *    100   100                                                                                   reference                                                                                              inference                                                                                                     steps     0.737                                                   100 * 95    91 *                          90                                          87  88
+                                                                  84
+                      79
+   (%) 75        70                                                                                                                                                                           entropy 0.6                                                               0.499    rate
+     50                                                                       0.4                                                          0.373
+
+                                                                                                                            0.286       Success                                                                                                                                                                                                                                                                                                                Normalized
+     25                            12                                        0.2       0.148                 0.167                 0.140
+
+                                                                                                      0.051
+                                                                                                          0.019  0.000                                                                                                                                       0.000
+                                                                                          X-VLA                                                                                                               LAP      XR-0                   failed rollout      0     DiT      X-VLA   FLOWER      π0.5      LAP      XR-0          0.0  0.000DiT                                                                                 FLOWER      π0.5
+
+          (a) Success rate with 95% CIs and normalised entropy            (b) Trajectories executed by π0.5
+
+ Figure 4: D3IL Avoiding results. In (a), ∗indicates a significant McNemar difference (p < 0.05).
+
+
+                                       7
+
+We evaluated the models on D3IL Avoiding [38], a multimodal control task with 24 valid success
+modes, to study policy behaviour diversity. As the original benchmark only has a state-based version
+of the Avoiding task, we built a visual version of this dataset by collecting image data replaying the
+state demos. We evaluated each model through 200 evaluation episodes on matched initial state and
+policy noise stream. Fine-tuning details can be found in Tab. D2 and Sec. D.2.
+
+As shown in Fig. 4a, one-step inference improves performance for DiT and FLOWER, degrades it
+for X-VLA, while among larger models one-step inference consistently does not hurt success rate,
+even increasing it for LAP and XR-0. However, it changes behaviour diversity by generating trajec-
+tories with less entropy, i.e., concentrating the generated trajectories on fewer valid strategies. Under
+one-step inference, DiT, FLOWER, and LAP each produce a single successful strategy, yielding zero
+strategy entropy, whilst maintaining success rates of at least 99.5%. Multi-step inference recovers
+multiple successful strategies, although with lower overall success. For the π0.5 model, while the
+two approaches have similar success rates, one-step inference has far less entropy, and the number
+of observed successful strategies drops from 19 to 8 (Fig. 4b). Together, these findings suggest that
+one-step inference does not hurt success rate, but does narrow the range of generated behaviours.
+
+4.5  Ablations
+
+                                                                                                                                0.5 initialization variants (3.30B)            Pretrained VLAs          20      VLM initialization           X-VLA initialization variants (0.90B)
+          15
+          10
+           5
+           0
+           5LIBERO-10      10    (pp)  15
+   gap  20
+    rate  20
+          15       DiT (0.21B)                                    X-VLA                                                     0.5                                                          0.5 (3.30B)
+          10            0.5 Paligemma VLM (3.30B)                     X-VLA VLM                                               0.5 VLM                          FLOWER (0.95B)
+                                                                                           VLM                         X-VLA (0.90B)                X-VLA Florence VLM (0.90B)                        Florence VLM                         Paligemma           5                                                                                                           ScratchSGOSuccess
+           0
+           5
+          10LIBERO      15
+          20
+        0%    20%   40%   60%   80%   100%  0%    20%   40%   60%   80%   100%  0%    20%   40%   60%   80%   100%  0%    20%   40%   60%   80%   100%
+                                              % of training
+
+Figure 5: Step-count gap over training on LIBERO. Each panel reports ∆= SRref −SR1 with
+shaded area as 90% CIs. Multi-step gains, when present, are concentrated on LIBERO-10 and fade
+with training. The short-horizon suites are close to step-invariant throughout.
+
+
+The main results show that multi-step Euler inference does not guarantee higher success rates for
+current flow matching VLAs. We now investigate two questions: (Q1) How do model scale and
+pretraining influence step-equivalence? (Q2) How does the gap evolve over the course of training?
+We focus on LIBERO because it contains both short-horizon SGO suites, and the longer-horizon
+LIBERO-10 suite, where most of the performance gaps appear. Our findings are visualised in Fig. 5.
+
+Q1: How do model scale and pretraining influence step-equivalence? We first consider the
+randomly initialised π0.5 (scratch; Fig. 5, third column).  It favours one-step inference throughout
+training and has not reached step-equivalence by the final checkpoint, although its gap narrows sub-
+stantially (from −20 to −3 pp on SGO with a [−4.38, −1.64] CI). In the second column of Fig. 5,
+we omit the from-scratch X-VLA variant because of its low absolute task performance: across eval-
+uated checkpoints and inference-step settings, success rates remain below 10% on LIBERO-10, 5%
+on Goal, and 20% on Spatial, and peak at 42.8% on Object. Despite its low absolute performance,
+from-scratch X-VLA favours one-step inference more often, including on pooled SGO at the fi-
+nal two checkpoints, where the 90% CIs for the performance gap lie entirely below zero. Thus,
+within our training budget, step-equivalence does not emerge from random initialization, though the
+converging trend for π0.5 suggests that longer training might close the gap.
+
+To identify which kind of pretraining matters, we compare different initializations for both π0.5 and
+X-VLA: a generic VLM (PaliGemma2 [8] or Florence [7], respectively) with a randomly initialised
+action expert, the VLA’s own VLM backbone (trained also on robot data) with a randomly initialised
+
+
+                                       8
+
+action expert, and the fully pretrained VLA. For both models, all three achieve step-equivalence on
+SGO and reach near-zero gaps by the final checkpoint, so robot-action pretraining is not required.
+However, pretrained vision-language features alone are not sufficient: the 211M DiT, which condi-
+tions on pretrained CLIP image and text encoders [37] but trains the remaining model from scratch,
+develops a multi-step advantage on LIBERO-10 that grows to 15 pp over training (first column),
+echoing our scale-dependent main results.
+
+Q2: How does the gap evolve over the course of training? π0.5 is step-equivalent on SGO from
+the earliest checkpoint. For X-VLA, early in training, additional Euler steps hurt performance, and
+this gap collapses by the final checkpoint. FLOWER is the clearest case where multi-step helps, but
+the benefit is localised to LIBERO-10 at early and intermediate checkpoints, while the short-horizon
+SGO gap remains near zero and step-equivalence is verified on both SGO and LIBERO-10 at the
+last checkpoint (Fig. 5, rightmost column).
+
+This last point resolves an apparent tension with Tab. 2 where FLOWER shows a residual gap on
+LIBERO while X-VLA, a model of similar scale (950M), does not. The discrepancy is one of
+checkpoint selection, not scale. The authors of FLOWER train their model for up to 40 epochs
+but mention that they use early stopping and for LIBERO use the checkpoint at epoch 19. Our
+ablation sweep instead retains all checkpoints during training, and at the final checkpoint FLOWER’s
+step-count performance gap disappears, bringing it in line with X-VLA. The Tab. 2 gap therefore
+reflects an early-stopped checkpoint evaluated before step-invariance has fully emerged, rather than
+a property of FLOWER’s scale or architecture.
+
+Together, these refine the main claim: step-equivalence is favoured by larger models, generic VLM
+pretraining, and longer fine-tuning. When one of these properties is missing, tasks with longer
+horizons tend to show step-dependence.
+
+5  Limitations
+
+To aid reproducibility and avoid confounding step-invariance with our own training decisions, we
+deliberately used released checkpoints as-is rather than fine-tuning base models for all our evalu-
+ations in simulation. The downside is uneven coverage: not every model ships a checkpoint for
+every benchmark, so some (model, benchmark) cells could not be evaluated. A full grid would re-
+quire training each model on each benchmark, which we leave to future work. While the aggregate
+results for the real world tasks are close, we observed up to 13 pp difference between single- and
+multi-step regimes on single tasks. Real world evaluation could therefore benefit from an increased
+dataset size, matching the scale of the simulated benchmarks. Finally, we show the single-step pol-
+icy matches the multi-step reference in most cases and that single-step gradient computations are
+therefore cheap. However, we do not run RL experiments to validate that resulting policy gradient
+updates are stable and effective at VLA scale.
+
+6  Conclusion
+
+Across six flow matching VLAs from 450M to 4.7B parameters, plus a 211 M DiT, four simulation
+benchmarks and a real world Franka suite, we find the assumption that multi-step inference is nec-
+essary for task performance does not hold for well-trained large VLAs. Where multi-step helps, the
+benefit is localised to smaller models on long-horizon tasks. Our ablations trace step-invariance to a
+combination of large scale models, training maturity and the quality of the pretrained VLM features
+rather than to large-scale robot-action pretraining which we find to be not necessary.
+
+The key implication is deployment latency: N multiplies action-head compute at every replanning
+step, limiting control frequency. A single Euler step removes this overhead with negligible impact
+on success rate, enabling low-latency deployment of existing flow-matching VLA checkpoints with-
+out retraining, distillation, or auxiliary objectives. The same property makes single-backward-pass
+actor updates attractive for RL post-training without differentiating through the integration chain.
+Converting this into a concrete recipe is a promising direction for future work.
+
+
+                                       9
+
+Acknowledgments
+
+This work was supported by JST under Moonshot R&D Grant Number JPMJMS2012. This work
+was also partially supported by a Lambda, Inc. research grant. We also thank the reviewers for the
+discussion and feedback during the rebuttal period.
+
+References
+
+ [1] C. Chi, Z. Xu, S. Feng, E. Cousineau, Y. Du, B. Burchfiel, R. Tedrake, and S. Song. Diffusion
+     policy: Visuomotor policy learning via action diffusion. The International Journal of Robotics
+     Research, 44(10-11):1684–1704, 2025.
+
+ [2] C. Wang, H. Fang, H.-S. Fang, and C. Lu. Rise: 3d perception makes real-world robot imitation
+     simple and effective. In 2024 IEEE/RSJ International Conference on Intelligent Robots and
+     Systems (IROS), pages 2870–2877. IEEE, 2024.
+
+ [3] Q. Zhang, Z. Liu, H. Fan, G. Liu, B. Zeng, and S. Liu. Flowpolicy: Enabling fast and robust
+    3d flow-based policy via consistency flow matching for robot manipulation. In Proceedings of
+     the AAAI Conference on Artificial Intelligence, volume 39, pages 14754–14762, 2025.
+
+ [4] S. Park, Q. Li, and S. Levine. Flow q-learning. arXiv preprint arXiv: 2502.02538, 2025.
+
+ [5] B.    Jones.          Dissecting   and   open-sourcing    multitask    diffusion    trans-
+     former    policy,    2025.      URL   https://brysonkjones.substack.com/p/
+    dissecting-and-open-sourcing-multitask-diffusion-transformer-policy.
+    Blog post.
+
+ [6] A. Marafioti, O. Zohar, M. Farr´e, M. Noyan, E. Bakouch, P. Cuenca, C. Zakka, L. B. Allal,
+    A. Lozhkov, N. Tazi, et al. Smolvlm: Redefining small and efficient multimodal models. arXiv
+     preprint arXiv:2504.05299, 2025.
+
+ [7] B. Xiao, H. Wu, W. Xu, X. Dai, H. Hu, Y. Lu, M. Zeng, C. Liu, and L. Yuan. Florence-2:
+    Advancing a unified representation for a variety of vision tasks. In 2024 IEEE/CVF Conference
+    on Computer Vision and Pattern Recognition (CVPR), pages 4818–4829. IEEE, 2024.
+
+ [8] L. Beyer, A. Steiner, A. S. Pinto, A. Kolesnikov, X. Wang, D. Salz, M. Neumann, I. Alabdul-
+     mohsin, M. Tschannen, E. Bugliarello, et al. Paligemma: A versatile 3b vlm for transfer. arXiv
+     preprint arXiv:2407.07726, 2024.
+
+ [9] S. Bai, Y. Cai, R. Chen, K. Chen, X. Chen, Z. Cheng, L. Deng, W. Ding, C. Gao, C. Ge, et al.
+    Qwen3-vl technical report. arXiv preprint arXiv:2511.21631, 2025.
+
+[10] M. Shukor, D. Aubakirova, F. Capuano, P. Kooijmans, S. Palma, A. Zouitine, M. Aractingi,
+     C. Pascal, M. Russi, A. Marafioti, et al. SmolVLA: A Vision-Language-Action Model for
+     Affordable and Efficient Robotics. URL https://arxiv. org/abs/2506.01844, 2, 2025.
+
+[11]  J. Zheng, J. Li, Z. Wang, D. Liu, X. Kang, Y. Feng, Y. Zheng, J. Zou, Y. Chen, J. Zeng, et al.
+    X-VLA: Soft-prompted Transformer as Scalable Cross-Embodiment Vision-Language-Action
+     Model. arXiv preprint arXiv:2510.10274, 2025.
+
+[12] M. Reuss, H. Zhou, M. R¨uhle, ¨O. E. Ya˘gmurlu, F. Otto, and R. Lioutikov. Flower: Democratiz-
+     ing generalist robot policies with efficient vision-language-action flow policies. arXiv preprint
+     arXiv:2509.04996, 2025.
+
+[13] K. Black, N. Brown, J. Darpinian, K. Dhabalia, D. Driess, A. Esmail, M. R. Equi, C. Finn,
+    N. Fusai, M. Y. Galliker, et al. π0.5: a vision-language-action model with open-world general-
+      ization. In 9th Annual Conference on Robot Learning, 2025.
+
+
+                                       10
+
+[14] L. Zha, A. J. Hancock, M. Zhang, T. Yin, Y. Huang, D. Shah, A. Z. Ren, and A. Majum-
+      dar. Lap: Language-action pre-training enables zero-shot cross-embodiment transfer. arXiv
+     preprint arXiv:2602.10556, 2026.
+
+[15] R. Cai, J. Guo, X. He, P. Jin, J. Li, B. Lin, F. Liu, W. Liu, F. Ma, K. Ma, et al. Xiaomi-robotics-
+      0: An open-sourced vision-language-action model with real-time execution. arXiv preprint
+     arXiv:2602.12684, 2026.
+
+[16] Q. Li and S. Levine. Q-learning with adjoint matching. arXiv preprint arXiv: 2601.14234,
+     2026.
+
+[17] A. Prasad, K. Lin, J. Wu, L. Zhou, and J. Bohg. Consistency policy: Accelerated visuomotor
+      policies via consistency distillation. arXiv preprint arXiv: 2405.07503, 2024.
+
+[18] G. Yan, J. Zhu, Y. Deng, S. Yang, R.-Z. Qiu, X. Cheng, M. Memmel, R. Krishna, A. Goyal,
+    X. Wang, and D. Fox. Maniflow: A general robot manipulation policy via consistency flow
+      training. arXiv preprint arXiv: 2509.01819, 2025.
+
+[19] K. Frans, D. Hafner, S. Levine, and P. Abbeel. One step diffusion via shortcut models.  In
+     International Conference on Learning Representations, volume 2025, pages 34668–34684,
+     2025.
+
+[20] Z. Geng, M. Deng, X. Bai, Z. Kolter, and K. He. Mean flows for one-step generative modeling.
+     Advances in Neural Information Processing Systems, 38:75460–75482, 2026.
+
+[21] X. Liu, C. Gong, and Q. Liu. Flow straight and fast: Learning to generate and transfer data
+     with rectified flow. arXiv preprint arXiv:2209.03003, 2022.
+
+[22] C. Pan, G. Anantharaman, N.-C. Huang, C. Jin, D. Pfrommer, C. Yuan, F. Permenter, G. Qu,
+    N. M. Boffi, G. Shi, and M. Simchowitz. Much ado about noising: Dispelling the myths of
+     generative robotic control. In The Fourteenth International Conference on Learning Represen-
+      tations, 2026. URL https://openreview.net/forum?id=LzWKuxTKuW.
+
+[23] Y. Chen, S. Zhang, J. Gong, and X. Qiu.  Let it be simple: One-step action generation for
+     vision-language-action models. arXiv preprint arXiv: 2606.05737, 2026.
+
+[24] B. Liu, Y. Zhu, C. Gao, Y. Feng, Q. Liu, Y. Zhu, and P. Stone. Libero: Benchmarking knowl-
+     edge transfer for lifelong robot learning. Advances in Neural Information Processing Systems,
+     36:44776–44791, 2023.
+
+[25] S. Fei, S. Wang,  J. Shi, Z. Dai,  J. Cai, P. Qian, L. Ji, X. He, S. Zhang, Z. Fei, et al.
+     Libero-plus: In-depth robustness analysis of vision-language-action models. arXiv preprint
+     arXiv:2510.13626, 2025.
+
+[26] O. Mees, L. Hermann, E. Rosete-Beas, and W. Burgard. Calvin: A benchmark for language-
+     conditioned policy learning for long-horizon robot manipulation tasks. IEEE Robotics and
+     Automation Letters, 7(3):7327–7334, 2022.
+
+[27] T. Chen, Z. Chen, B. Chen, Z. Cai, Y. Liu, Z. Li, Q. Liang, X. Lin, Y. Ge, Z. Gu, et al.
+    Robotwin 2.0: A scalable data generator and benchmark with strong domain randomization
+      for robust bimanual robotic manipulation. arXiv preprint arXiv:2506.18088, 2025.
+
+[28] S. Zhang, R. F. J. Dossa, L. Nunziante, M. D. Vincenzo, and K. Arulkumaran. An aug-
+    mented reality brain-robot interface for generalist robot arm manipulation.  arXiv preprint
+     arXiv: 2606.16413, 2026.
+
+[29] D. J. Schuirmann. A comparison of the two one-sided tests procedure and the power approach
+      for assessing the equivalence of average bioavailability. Journal of pharmacokinetics and bio-
+     pharmaceutics, 15(6):657–680, 1987.
+
+
+                                       11
+
+[30] Y. Lipman, R. T. Chen, H. Ben-Hamu, M. Nickel, and M. Le. Flow matching for generative
+     modeling. arXiv preprint arXiv:2210.02747, 2022.
+
+[31] D. Kim, C.-H. Lai, W. Liao, N. Murata, Y. Takida, T. Uesaka, Y. He, Y. Mitsufuji, and S. Er-
+    mon.  Consistency trajectory models: Learning probability flow ode trajectory of diffusion.
+     In International Conference on Learning Representations, volume 2024, pages 44493–44525,
+     2024.
+
+[32] N. Shaul, J. Perez, R. T. Chen, A. Thabet, A. Pumarola, and Y. Lipman. Bespoke solvers for
+     generative flow models.  In International Conference on Learning Representations, volume
+     2024, pages 12510–12546, 2024.
+
+[33]  J. Song, C. Meng, and S. Ermon.  Denoising diffusion implicit models.  arXiv preprint
+     arXiv:2010.02502, 2020.
+
+[34] C. Lu, Y. Zhou, F. Bao, J. Chen, C. Li, and J. Zhu. DPM-Solver: A Fast ODE Solver for
+     Diffusion Probabilistic Model Sampling in around 10 Steps. Advances in Neural Information
+     Processing Systems, 35:5775–5787, 2022.
+
+[35] G. Zhan, L. Tao, P. Wang, Y. Wang, Y. Li, Y. Chen, H. Li, M. Tomizuka, and S. E. Li. Mean
+    Flow Policy with Instantaneous Velocity Constraint for One-Step Action Generation. arXiv
+     preprint arXiv:2602.13810, 2026.
+
+[36]  J. Barreiros, A. Beaulieu, A. Bhat, R. Cory, E. Cousineau, H. Dai, C.-H. Fang, K. Hashimoto,
+    M. Z. Irshad, M. Itkina, et al. A Careful Examination of Large Behavior Models for Multitask
+     Dexterous Manipulation. Science Robotics, 11(113):eaea6201, 2026.
+
+[37] A. Radford, J. W. Kim, C. Hallacy, A. Ramesh, G. Goh, S. Agarwal, G. Sastry, A. Askell,
+      P. Mishkin, J. Clark, et al. Learning transferable visual models from natural language supervi-
+      sion. In International conference on machine learning, pages 8748–8763. PmLR, 2021.
+
+[38] X. J. et al. Towards diverse behaviors: A benchmark for imitation learning with human demon-
+      strations. In ICLR, 2024.
+
+[39] R. G. Newcombe. Improved confidence intervals for the difference between binomial propor-
+      tions based on paired data. Statistics in medicine, 17(22):2635–2650, 1998.
+
+[40] E. B. Wilson. Probable inference, the law of succession, and statistical inference. Journal of
+     the American Statistical Association, 22(158):209–212, 1927.
+
+[41] D. Lakens. Equivalence tests: A practical primer for t tests, correlations, and meta-analyses.
+     Social psychological and personality science, 8(4):355–362, 2017.
+
+[42] Q. McNemar. Note on the sampling error of the difference between correlated proportions or
+     percentages. Psychometrika, 12(2):153–157, 1947.
+
+[43] D. Snyder, A. J. Hancock, A. Badithela, E. Dixon, P. Miller, R. A. Ambrus, A. Majumdar,
+    M. Itkina, and H. Nishimura. Is your imitation learning policy better than mine? policy com-
+     parison with near-optimal stopping. arXiv preprint arXiv:2503.10966, 2025.
+
+
+
+
+
+                                       12
+
+Appendix
+
+Table of Contents
+
+    A  Action space disagreement and flow geometry                                  14
+        A.1  Action space divergence analysis   .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .   14
+        A.2  Flow geometry and endpoint disagreement   .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .   15
+
+    B  Statistical tools                                                            16
+         B.1  Equivalence Testing  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .   16
+         B.2  McNemar’s test   .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .   17
+
+    C  Different planning horizons                                                 17
+
+    D  Experimental details                                                       18
+        D.1  Real world experiment details  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .   18
+        D.2  D3IL setup .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .   19
+
+    E  Per-task testing                                                           20
+         E.1  CALVIN  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .   21
+         E.2  LIBERO and LIBERO+  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .   21
+
+
+
+
+
+                                       13
+
+A  Action space disagreement and flow geometry
+
+Our main results show that one-step and multi-step Euler inference often achieve statistically equiv-
+alent success rates. However, as shown in Sec. 4.4, similar task performance does not necessarily
+imply that the two methods produce identical actions. We investigate this distinction by examining
+how action-space disagreement relates to task success during training in Sec. A.1, and whether the
+geometry of the learned flow explains the benefits of additional integration steps A.2.
+
+A.1  Action space divergence analysis
+
+               SGO                           LIBERO 10
+   6
+            5k
+   5
+                5k                                                                  5k
+                                              5k
+   4                                                                                5k                                                                                                           5k
+                                10k
+   3                                                                                                    10k(mm/step)         5k             10k           10k         15k                     15k                                                                                        15k                 20k         20k                                                                           10k                                                                                             10k15k5k                                                                                                20kL22        10k           15k        25k                                                                                     25k             29k25k                                                                   20k10k        29k         15k        29k                                                                           29k                                                                                20k25k                                                                     15k20k15k25k29k29k         25k20k25k20k        29k                                                                    25k                                                                          29k   1
+
+   0    0       5      10      15      20      25        0.0    2.5    5.0    7.5   10.0   12.5   15.0   17.5
+                |Success-rate gap| (pp)                        |Success-rate gap| (pp)
+                                               0.5        Paligemma VLM               0.5 VLM         Scratch
+
+Figure A1: Comparison between the 1-step and 10-step integration approaches: L2 distance in the
+action space against the absolute value of the success rate gap. Each marker is a checkpoint (labeled
+5k–29k), and color/shape of the marker identify the initialization variant. Dashed lines capture per-
+variant trend.
+
+In our ablations (Sec. 4.5) we investigated how the success rate (SR) gap between the 1-step and
+multi-step approach varies during training. To further investigate the mechanism behind this gap,
+we here analyse the action divergence, i.e., the L2 distance between the 1-step and reference-step
+actions, which corresponds to 10 steps for the π0.5 model family. We chose to conduct this analysis
+on the LIBERO benchmark because it contains both short-horizon Spatial, Goal, Object (SGO)
+suites, and the longer-horizon LIBERO-10 suite.
+
+We consider the same four initializations as in Sec. 4.5: 1) the base π0.5 model, 2) π0.5VLM
+weights with a randomly initialised action expert, 3) Paligemma VLM initialised with Paligemma2
+weights [8], and 4) Scratch, where all weights are randomly initialised. All the models are finetuned
+for 30 000 gradient steps and with a batch size of 256.
+
+We randomly sample 5, 000 transitions for each LIBERO suite, and measure the L2 distance between
+actions generated with 1 and 10 Euler steps, using the same initial noise2 against the SR gap.
+
+Fig. A1 shows that the two quantities shrink together over training as every variant moves toward
+the origin, but the correlation between the observed gap and the action divergence decreases as the
+amount of pretraining increases. The pretrained variants π0.5 VLM and Paligemma VLM can have
+large action divergence early in training yet exhibit an SR gap of less than five percentage points,
+while the Scratch variant turns a slightly lower L2 distance into an 18 percentage point gap.
+
+Thus, the magnitude of action disagreement alone does not determine its effect on task success. We
+hypothesise that this decoupling reflects multi-modality in the action distribution: with informative
+VLM features, the 1-step and 10-step solutions can land on different but equally valid action modes,
+
+   2We report the L2 distance over only the first 3 action dimensions so that the distance has interpretable units
+(mm/step). Note that an equivalent plot considering the rotation dimensions (deg/step) shows the same trend.
+
+
+                                       14
+
+so a large L2 difference need not imply a worse outcome. Without such features, as in the randomly
+initialised variant, the 1-step approach instead drifts toward genuinely worse actions.
+
+
+
+A.2  Flow geometry and endpoint disagreement
+
+
+We next investigate whether the geometry of the learned flow can explain when additional Euler
+steps improve performance. Given a noise sample x0 ∼N(0, I), we indicate with a1 and aN
+the action obtained with one-step and N step inference respectively. We define the chord as c =
+∥aN −x0∥, that is the distance the flow transports.
+
+We study the geometry of the learned flow field across models through two normalised metrics
+
+        • Geometric excess (Excess): we measure the sum of the norm of the instantaneous ve-
+                           PN−1i=0 ∥x(i+1)/N−xi/N∥
+          locities divided by the chord             c                  . It is the length of the integrated path
+          relative to the straight line between its endpoints. It is exactly 1 when every step points in
+         the same direction, and its excess over 1 grows with the total turning of the path. We report
+         the excess over 1 as a percentage for easier reading.
+        • Endpoint error (Error): we report the disagreement between the one-step and multi-step
+         action divided by the chord ∥a1−aref∥c        .
+We evaluate both metrics on 4000 LIBERO demonstration observations (1000 per suite) with eight
+fixed noise draws per observation. We compute the the mean of both metrics over the eight draws,
+and we report the mean over observations. Six of the seven checkpoints travel within 0.7% of their
+chord (Tab. A1), including every step-invariant model. The exception is SmolVLA with an excess
+of 2.35%.
+
+
+
+                     Model      Params   k   Excess (%)   Error (%)
+
+                    DiT       211M   10          0.59         9.87
+                  SmolVLA   450M   10          2.35        29.29
+                 X-VLA     900M   10       <0.01         0.52
+                FLOWER   947M    4          0.24         4.56
+                          π0.5          3.3B   10          0.25         4.85
+                 LAP          3.3B   10          0.27         5.00
+                   XR-0         4.7B    5          0.64         8.97
+Table A1: Flow geometry and normalised endpoint error across released VLA checkpoints, evalu-
+ated on 4000 LIBERO demonstration observations (1000 per suite), with eight fixed noise draws per
+observation. Excess measures the relative length of the integration path beyond the straight-line
+distance between its endpoints; Error measures normalised disagreement between one-step and
+reference-step actions. Smaller values indicate straighter trajectories and closer action agreement,
+respectively.
+
+
+
+
+However, neither curvature nor action disagreement predicts benefit from additional steps across
+models. XR-0 and DiT have nearly identical metrics, yet XR-0 shows step-equivalence while DiT
+gains from multi-step integration; FLOWER also benefits from additional steps despite having a
+small geometric excess of 0.24%. SmolVLA provides a further counterexample:  it is 3–4× more
+curved, while having higher one-step performance.
+
+These results reinforce the findings of Sec. A.1: more similar flow geometry and closer flow trajec-
+tory endpoints between one- and multi-step inference do not necessarily lead to more similar success
+rates. One-step and multi-step inference can produce different actions while achieving equivalent
+task performance, like the XR-0 model. Thus, agreement in action space does not necessarily imply
+agreement in task success, or vice versa.
+
+
+                                       15
+
+B   Statistical tools
+
+B.1  Equivalence Testing
+
+To claim a positive equivalence we test our hypothesis of step-invariance through the two one-
+sided t-tests (TOST) procedure [29] (see Tab. 2). We conduct this test aggregating results across
+tasks, while for a per-task breakdown we refer to Appendix E. For TOST we set a confidence level
+α = 0.05 and a margin of practical equivalence δ. To claim equivalence, TOST needs to reject two
+composite null hypotheses, hence the CIs are computed at a confidence of 90%, i.e., 100(1 −2α)%.
+The procedure is identical for every metric: we estimate the gap ∆between the 1-step and reference-
+step settings, compute its 90% CI, [∆L, ∆U], and apply the decision rule Π of Eq. (B5). The only
+metric-dependent component is how the CI for ∆is computed, which differs between binary success
+outcomes and the CALVIN mean chain length.
+
+Binary success outcomes.  For all success-rate metrics, including the CALVIN 5-task chain suc-
+cess (SR@5), we use a margin δ = 3 pp (percentage points). Since per-rollout outcomes are binary,
+we treat the 1-step and reference-step methods as paired Bernoulli outcomes over matched rollouts.
+Using the paired contingency table (Tab. B1), we estimate the success rates pref, p1 and the gap ∆as
+
+                     a + b         a + c                     c −b
+                    p1 =           ,    pref =           , ∆= pref −p1 =                     (B1)
+               N       N             N
+
+where we note that the gap only depends on the discordant pairs.
+
+
+Table B1: Contingency table. Each of the N matched rollouts is classified by the joint outcome of
+the two inference settings: a when both methods succeed, b when 1-step succeeds but reference-step
+fails, c when 1-step fails but reference-step succeeds, and d when both fail.
+                                  reference-step Success   reference-step Failure
+
+                1-step Success          a                      b
+                1-step Failure              c                  d
+
+                        N = a + b + c + d
+
+
+Since the two proportions are not independent due to matched rollouts, to compute the CI of the
+difference between the two means we adopt Newcombe’s score-interval method for the difference
+between two paired proportions (method 10 of [39]). This method computes the CI for ∆based on
+the Wilson score intervals [40] for p1 and pref. Let [l1, u1] and [lref, uref] denote the Wilson score
+intervals at confidence level 1 −2α for p1 and pref, respectively. The corresponding 100(1 −2α)%
+CI [∆L, ∆U] for ∆is
+
+           q        ∆L = ∆−    (pref −lref)2 −2 ˆϕ (pref −lref)(u1 −p1) + (u1 −p1)2 ,
+                                                                                   (B2)
+           q        ∆U = ∆+    (uref −pref)2 −2 ˆϕ (uref −pref)(p1 −l1) + (p1 −l1)2 ,
+
+where    ˆϕ   estimates   the   within-pair    correlation.        Writing  ψ = ad −bc   and
+D = (a + b)(c + d)(a + c)(b + d), ˆϕ is defined as
+                 √
+         (ψ −N/2)/ D ,  ψ > N/2,
+                             ˆϕ =  0 ,              0 ≤ψ ≤N/2,       (ˆϕ = 0 if D = 0) .          (B3)
+             √
+         ψ/ D ,       ψ < 0.
+
+CALVIN mean chain length.  For CALVIN we additionally test the mean chain length, i.e., the
+number of completed subtasks s ∈{0, . . . , 5}, which is no longer a Bernoulli outcome. For this
+test, we follow the procedure described in [41] to conduct an equivalence test for the differences
+
+
+                                       16
+
+between dependent means, and describe it using CIs instead of p values. Let srefi  , s1i ∈{0, . . . , 5} be
+the completion scores of the two settings on matched rollout i, and di = srefi −s1i their per-rollout
+difference. The gap is now the mean difference ∆= ¯d and, since both settings are evaluated on the
+same rollouts, we compute its CI as
+                    ∆L = ∆−t1−α,N−1 √sd  ,                                      N                                                                                   (B4)                                                                                           ,                    ∆U = ∆+ t1−α,N−1 √sd                                      N
+where t1−α,N−1 is the upper-α quantile of the Student’s t-distribution with N −1 degrees of free-
+                 q
+dom, and sd is the standard deviation sd =                                                1 PNi=1(di −¯d)2. To keep the margin comparable                                N−1
+to the 3 pp used for the success rates, we set δ = 0.15, i.e. the same 3%, expressed on the 0–5 scale.
+
+Given [∆L, ∆U], in either case TOST declares the two methods equivalent within the pre-registered
+margin δ iff the CI for ∆is strictly contained in [−δ, δ], we declare a difference if it lies completely
+outside of it, and otherwise the test is inconclusive. Formally, the TOST outcome Π(·) is defined as
+                 Equivalent      if [∆L, ∆U] ⊂(−δ, δ),
+                               Π(∆L, ∆U, δ) =   Different        if ∆L > δ ∨∆U < −δ,             (B5)
+                 Inconclusive  otherwise.
+
+B.2  McNemar’s test
+
+Since our real world evaluation setup is paired, i.e., the 1-step and reference-step approaches are
+tested under the same initial conditions and seeded policy noise, we can treat the binary outcome of
+each trial (success/failure) as paired observations and employ the two-sided McNemar test [42] to
+assess if the difference in performance is statistically significant.
+
+Given the contingency table Tab. B1, the null hypothesis H0 is that the discordance is equally likely,
+i.e., b = c. As in standard practice, p-value computation changes depending on the sample size of
+discordant pairs: if there are no discordant pairs, p = 1.0; for b + c < 25 we use the exact binomial
+test
+                                          min(b,c)              b+c
+                                            b + c    1
+                         p = 2 X                                  ;                        (B6)
+                                                          i     2
+                                     i=0
+when b + c ≥25, we use chi-square approximation with Yates’ correction for continuity
+                            (|b −c| −1)2
+               χ2 =                      ,    p = Pr(χ21 ≥χ2) = 1 −Fχ21(χ2)             (B7)                            b + c
+where Fχ21(χ2) is the cumulative distribution function of the chi-squared distribution with 1 degree
+of freedom.
+
+Multiple-testing adjustment.  For aggregate results, we compute a single p-value as described
+above for each model and compare it directly to the significance level α = 0.05. For single task
+decision, to control the family-wise error rate at α, we apply the Holm correction: given the raw
+p-value for each task computed as above, we first sort them as (p(1) ≤· · · ≤p(4)), then compute
+the adjusted p-values as
+                                    q(1) = min(1, 4p(1)),
+                                    q(2) = min(1, max(q(1), 3p(2))) ,
+                                                                                   (B8)
+                                    q(3) = min(1, max(q(2), 2p(3))) ,
+                                    q(4) = min(1, max(q(3), p(4))),
+and per-task decisions use q(i) < α.
+
+C  Different planning horizons
+
+All the results reported in the main paper use the replanning horizon H, i.e., the number of actions
+in the current action chunk to execute before rolling out actions from the next chunk, chosen by
+
+
+                                       17
+
+Table C1: Replanning horizon H analysis on LIBERO and CALVIN ABC→D. Success rates and
+average chain length are reported along with TOST equivalence colouring (see Sec. B). SGO pools
+Spatial, Goal and Object suites; LIBERO-10 is its own suite. † marks that model’s deployment
+default for that benchmark. LIBERO and CALVIN defaults differ for X-VLA (30 vs. 20), so those
+rows are benchmark-specific.
+                LIBERO SGO       LIBERO-10      CALVIN SR@5   CALVIN Avg. Len.
+ Model     h
+                   Reference   1 Step   Reference   1 Step   Reference   1 Step   Reference   1 Step
+
+             1     61.6%    62.9%    10.6%    13.6%    0.0%     0.0%      0.31      0.30
+            10    96.7%    97.2%   94.4%    94.4%    55.2%    56.4%     3.64      3.64
+ X-VLA
+             20†      –        –        –        –     71.0%    70.0%      4.18      4.14
+             30†   97.6%    97.3%    96.2%    96.0%      –        –        –        –
+
+             1    97.1%    96.7%    90.0%    85.0%    46.7%    4.8%      3.48      1.44
+ FLOWER   5    97.4%    96.4%    90.0%    85.0%    75.1%    68.4%      4.45      4.22
+             10†   97.3%    96.5%    89.6%    83.6%    79.5%    77.0%      4.55      4.43
+
+             1    94.2%    88.9%    85.6%    64.2%      –        –        –        –
+ π0.5         5†    98.5%    98.9%   94.4%    94.4%      –        –        –        –
+            10    98.5%    98.4%    93.2%    92.2%      –        –        –        –
+
+             1    95.1%    91.7%    82.4%    78.2%      –        –        –        –
+ LAP        5†    97.7%    98.8%    90.2%    92.0%      –        –        –        –
+            10    98.1%    98.2%   93.4%    93.0%      –        –        –        –
+
+             1    91.7%    88.9%    78.0%    65.0%    81.3%    74.5%      4.58      4.29
+ XR-0       5    98.7%    98.1%    92.8%    93.4%   88.7%    86.7%      4.77      4.70
+             10†   97.3%    97.0%    96.8%    97.4%    87.2%    88.1%     4.73      4.73
+
+
+
+the model authors for that task. Here, we test whether using a different H would change our step
+equivalence claim (Tab. C1).
+
+X-VLA, π0.5 and XR-0 generally maintain equivalence at H ≥5; LAP at the default of H = 5
+cannot claim equivalence on LIBERO-10, while at H = 10 performance improves and the equiv-
+alence is established for every suite; for XR-0, on CALVIN we see less robustness to the choice
+of a smaller H than the default value. At H = 1 multi-step generally outperforms one-step, with
+gains concentrated on long horizon tasks. However, at H = 1, for all models except FLOWER, the
+multi-step policy still underperforms or matches the 1-step policy run at any longer horizon, so the
+choice of replanning at every timestep is in fact a net loss.
+
+
+D  Experimental details
+
+D.1  Real world experiment details
+
+Dataset: Our in-house dataset is composed of 68 872 frames spanning 410 episodes and 9 tasks,
+collected at a frequency of 12.5 Hz by a single human operator. Tab. D1 lists the prompt and du-
+ration associated with each task. Every task is a tabletop task, and together they cover a range of
+contact-rich interactions: opening and closing hinge joints (the oven) and slide joints (the drawer),
+precision manipulation in the Open oven task, as well as simpler pick-and-place tasks. The dataset is
+deliberately designed to require language grounding, i.e., given the same initial state multiple tasks
+can be carried out depending on the input prompt. Although the dataset consists of 9 tasks, in this
+work we evaluate only on a subset of 4 tasks. The training dataset is the same as the one used in [28].
+
+Model Training: Each training sample combines the robot proprioceptive information with three
+camera images: a front view, a wrist view, and a left egocentric view. The proprioceptive state of the
+robot is (x, r, g), where x ∈R3 is the end effector position, r ∈R3 is the end effector orientation
+in axis-angle representation, and g ∈[0, 1] is the gripper state. The action space is (∆x, ∆r, gcmd),
+where ∆x, ∆r, gcmd are deltas to the end effector pose and the gripper command, respectively. The
+batch size and the number of gradient steps used for fine-tuning are reported in Tab. D2. To avoid
+
+
+                                       18
+
+Table D1: Median episode length per task in the Real World dataset (410 total episodes). Lengths
+are reported in frames, with the corresponding duration in seconds in parentheses.
+           Task prompt                     Median length in frames (seconds)
+
+           Close the drawer                                     106 (8.83)
+           Close the oven                                         113.5 (9.46)
+          Open the drawer                                      177.5 (14.79)
+          Open the oven                                       119 (9.92)
+            Put the green plate in the oven                         197 (16.42)
+            Put the mug in the white basket                        195 (16.25)
+            Put the spoon in the drawer                           170 (14.17)
+            Put the spoon in the yellow plate                       257 (21.42)
+           Take the mug and give it to the user                     187 (15.58)
+
+
+Table D2: Training and deployment hyperparameters. Budget denotes the total number of fine-
+tuning gradient steps, while checkpoint denotes the checkpoint used for evaluation. We also report
+the action chunk size and the replanning horizon.
+
+           Model      Benchmark     Budget  Checkpoint  Batch  Chunk  Replan
+
+                         Real World     30 000      30 000    256      25      15
+           DiT       LIBERO       30 000      30 000    256      25      10
+                     D3IL Avoiding  50 000      50 000    256      10      10
+
+                         Real World     50 000      50 000    128      25      25
+         X-VLA
+                     D3IL Avoiding  10 000      10 000    128      10      10
+                          †   Real World     40 000      23 000     32      25      15
+         FLOWER
+                     D3IL Avoiding  10 000       5000     32      10      10
+
+                         Real World     30 000      30 000    128      25      10
+              π0.5
+                     D3IL Avoiding  20 000       5000    256      10      10
+
+                         Real World     40 000      40 000    256      25      10
+         LAP
+                     D3IL Avoiding  10 000       5000    256      10      10
+
+                         Real World     30 000      30 000    128      30      10
+          XR-0
+                     D3IL Avoiding  10 000      10 000    256      10      10
+  † For FLOWER we use early stopping as in the original work and hence evaluate earlier checkpoints based
+  on the action loss.
+
+
+introducing confounders, we reuse the hyperparameters reported by the authors of each method for
+the post-training experiments.
+
+Policy Deployment: In Tab D2 we report the hyperparameters used for our real world experiments,
+all of which run at a control frequency of 12.5 Hz. During deployment we observed that a replanning
+horizon of 10 degraded performance for X-VLA, FLOWER, and DiT, so we increased this horizon
+on a per-model basis until we obtained smoother trajectories. The reported parameters were kept the
+same for the one-step and reference-step variants. Across all the experiments, a trial was counted
+as a failure when either a timeout of 400 steps was reached, when the robot got into unrecoverable
+error cases, or when poor language following caused the policy to carry out a task other than the one
+specified in the prompt. The evaluation budget is reported in Tab. D4.
+
+
+D.2  D3IL setup
+
+We consider only the Avoiding task in D3IL benchmark: the training dataset from the authors is
+state based and is made of 24 successful trajectories with 4 demonstrations each (Tab. D4). We
+replay those demonstrations and collect images to build the training dataset to train our models on.
+As reported in Tab. D2, we do not always take the last checkpoint when training models on D3IL. In
+Tab. D3, we report the success rate and the entropy across models and checkpoints. All conditions
+use 200 rollouts, an action chunk and replanning horizon of 10, and a maximum episode length of
+
+
+                                       19
+
+Table D3: D3IL Avoiding success rate and normalised entropy across evaluated training check-
+points. The checkpoints that were used for the main results are highlighted in grey.
+                                      Success Rate (%) ↑   Normalised Entropy ↑
+         Model      Gradient Step
+                                  1 Step   Reference  1 Step    Reference
+
+                    10 000           4.0       76.5      0.000      0.045
+                    20 000          19.5      79.5      0.000      0.000
+         DiT       30 000          78.5      98.0      0.218      0.037
+                    40 000          86.5      99.5      0.101      0.000
+                    50 000         100.0      70.0      0.000      0.148
+
+                    5000            62.5      54.0      0.376      0.363
+        X-VLA
+                    10 000          79.0      89.5      0.051      0.019
+
+       FLOWER  5000            99.5      12.5      0.000      0.167
+
+                    5000            87.0      88.5      0.286      0.737
+                    10 000          93.0      87.0      0.191      0.857
+            π0.5                    15 000          92.5      92.5      0.154      0.538
+                    20 000          73.5      89.0      0.562      0.515
+
+                    5000           100.0      95.0      0.000      0.140
+        LAP
+                    10 000          71.5      86.0      0.356      0.568
+
+                    5000            48.0      66.0      0.361      0.537
+         XR-0
+                    10 000          91.0      83.5      0.373      0.499
+
+
+     Table D4: Benchmark Overview. Eval. Budget refers to the number of per-task rollouts.
+
+ Benchmark                               Splits                  Data Samples   Tasks   Eval. Budget
+
+ LIBERO [24]          Spatial, Object, Goal (SGO); LIBERO 10     273,465      40        50
+ LIBERO+ [25]        Spatial, Object, Goal (SGO); LIBERO 10    2,238,036     40     ∼250
+ CALVIN [26]            ABC→D [26]                1,071,743     389       10001
+ RoboTwin [27]                 Clean, Randomised              248,105      50       100
+ Real world [28]                                 -                       68,872       9        100
+ D3IL Avoiding [38]                            -                       96         1        200
+  1 CALVIN does not evaluate per task, but instead on 1000 chains of 5 randomly chosen tasks.
+
+
+150 steps. Entropy is computed over successful trajectory modes and normalised ∈[0, 1] by dividing
+by log(24).
+
+E  Per-task testing
+
+Following the approach in [36], we use violin plots to visualise the uncertainty in the success
+rate estimation. The violin plots represent a Bayesian posterior probability under a uniform Beta
+prior given the observed success rate and total number of runs. We model the binary outcome
+yi ∼Bernoulli(θ) and θ ∼Beta(1, 1). Given N rollouts with binary outcomes Y = {y1, . . . , yN},
+assuming we recorded s successes in N trials, the posterior probability is
+
+                             p(θ|Y ) ∝Beta(s + 1, N −s + 1),                         (E1)
+
+and the violin plots are made with points sampled from Eq. (E1).
+
+The comparison is carried out using the STEP framework [43], with the Bonferroni correction over
+the per-task family of hypotheses controlling the family-wise error rate at αglobal = 0.05, hence
+running task-level tests with αsplit = αglobal/K where K is the family size. We note that we use
+Bonferroni correction here instead of Holm correction as in Sec. B.2 since the STEP framework
+does not return a p-value like McNemar, but a decision at a given α. We use K = 10 for LIBERO
+and LIBERO+, K = 50 for RoboTwin, K = 4 for the Real World suite, while for CALVIN we do
+not apply Bonferroni correction.
+
+
+                                       20
+
+In the violin plots, we use compact letter display to mark a statistically significant difference. Violins
+with different letters and marked with ⋆⋆were separable at the given level of confidence αsplit after
+Bonferroni correction. Violins sharing the same letter but with a single ⋆, are separable at αglobal =
+0.05 but are not after Bonferroni correction. Violins that share the same letter and do not have a ⋆
+are not separable.
+
+
+E.1  CALVIN
+
+Evaluation for the CALVIN datasets consists of 1000 chains of 5 randomly chosen tasks. We report
+in Tab. E1 the success rate of 1 up to 5 consecutive tasks, and the average chain length. We compare
+the full chain success rate SR@5 with STEP, without Bonferroni correction, and the two methods
+are not separable with this evaluation budget for any VLA. For the Avg. Len. we run a Welch t-test
+and FLOWER shows a significant drop with p = 0.013.
+
+
+Table E1: CALVIN ABC-D success rates for 1-step and reference-step variants. Glyphs on SR@5
+and Avg. Len. encode the 1-step vs reference-step comparison: ▲1-step significantly better, ▼
+1-step significantly worse. Avg. Len. uses a Welch t-test at p < 0.05.
+             SR@1          SR@2          SR@3          SR@4          SR@5            Avg. Len.
+ Model
+             Reference   1-step   Reference   1-step   Reference   1-step   Reference   1-step   Reference   1-step   Reference   1-step
+
+ X-VLA     95.8%    95.1%   89.8%    88.9%   83.8%    83.1%   77.9%    77.3%   71.0%    70.0%      4.18      4.14
+ FLOWER   99.5%    99.3%   96.1%    95.2%   91.6%    89.9%   85.8%    83.2%   78.5%    75.5%      4.51     4.43 ▼
+ XR-0       99.9%    99.9%   98.1%    97.8%   95.6%    95.4%    92.2%    92.2%    87.2%    88.1%     4.73      4.73
+
+
+
+E.2  LIBERO and LIBERO+
+
+
+Table E2: LIBERO and LIBERO+ success rates. SGO is an average over Spatial, Goal, and Object
+suites.
+
+             LIBERO SGO         LIBERO-10       LIBERO+ SGO       LIBERO+ 10
+ Model
+             Reference    1 Step    Reference   1 Step    Reference   1 Step    Reference   1 Step
+
+ DiT         89.9%    91.9% ▲▼   68.4%    53.8% ▼    30.8%    28.6%    22.0%    14.5% ▼
+ SmolVLA    72.2%    82.0% ▲▼    34.6%    44.2% ▲    4.8%    5.0% ▼    1.2%     0.7%
+ X-VLA     97.6%     97.3%     96.2%     96.0%     70.3%    70.4%    67.4%    66.9%
+ FLOWER    97.3%     96.5%     89.6%     83.6%    77.6%    74.4% ▼   72.0%    59.3% ▼
+ π0.5         98.5%     98.9%     94.4%     94.4%    86.3%    86.2%    77.7%    76.3% ▼
+ LAP        97.7%     98.8%     90.2%    92.0%    77.6%    76.9%    66.4%    65.7%
+ XR-0       97.3%     97.0%     96.8%    97.4%     75.9%    76.6%    70.4%    69.7%
+
+
+We consider four suites of the LIBERO and LIBERO+ benchmark: Spatial, Goal, Object (SGO) and
+LIBERO 10. Within each of these suites, there are 10 subtasks, and for our evaluation we perform
+50 rollouts per task. We compare each model doing 1-step inference and multi-step inference with
+the number of steps as reported in the original paper.
+
+DiT: For DiT (see Fig. E1), in the SGO suites there is not a setting that is clearly better than the
+other, with each setting being better at 3 out of the 6 separable tasks before Bonferroni correction for
+LIBERO. For the long horizon LIBERO 10, the 10-step approach is the clear winner for this small
+scale model, especially in the LIBERO+ setting, and it aligns with our findings.
+
+SmolVLA: For SmolVLA (see Fig. E2), in LIBERO there are 7 tasks where the 1-step is signifi-
+cantly better than the 10-step approach, while the opposite happens only twice in the Goal suite. The
+signal for this model is quite strong: since multi-step Euler integration better approximates the in-
+tegration of the learned velocity field, a worse performance would indicate that the 1-step approach
+learns a field that poorly approximates the target. Therefore, integrating it more faithfully hardly
+improves the performance, and can actually be detrimental. For LIBERO+ the model performance
+is near zero so the information signal is low.
+
+
+                                       21
+
+X-VLA, π0.5 , XR-0: For X-VLA and XR-0 (see Fig. E3 and Fig. E7), none of the tasks is sepa-
+rable even at αglobal. For π0.5 (Fig. E5), only one task in the long horizon and distribution shifted
+LIBERO+ 10 suite shows a separation.
+
+FLOWER: For FLOWER (see Fig. E4), no task survives Bonferroni correction in the LIBERO
+benchmark, but three of them are separable before correction in favour of the multi-step approach.
+This signal is stronger in the LIBERO+ benchmark, especially in the long horizon suite, corrobo-
+rating our findings of long horizon and small scale being a setting where the two approaches most
+often differ.
+
+LAP: For LAP (see Fig. E6) only one task is separable at αglobal in favour of the 1-step approach.
+The 1-step approach is also marginally better on the aggregate results.
+
+                    LIBERO             LIBERO+
+                                 *                 *
+                    1.0                      aa aa aa aa aa aa aa aa aa aa                  rate                                    aa                                                       aa   aa                                                          aa        aa      aa    Spatial
+                    0.5                                           aa aa   aa aa                                Success
+                    0.0
+                         aa aa aa aa aa aa* aa aa ab**                    1.0  aa                  rate
+                                                               *                                                 a aa                   *    Object                    0.5                              a    aa aa   aa * aa aa aa                                                               aa   aa                                Success
+                    0.0
+                      aa    **b aa aa* aa   aa aa aa                    1.0     aa a         aa                  rate
+                                                               aa        aa     Goal                    0.5                                 aa   aa                                                                              * aa       *                                                       aa                                                                  aa   aa   aa                                Success                                                             aa
+                    0.0
+
+                           **                    b                                             aa                                                   *                           aa **b aa aa                                        a                                             *                  rate 1.0  a                              **                      b                                   a aa a
+  LIBERO-10               a      a                     *    aa                    0.5    a                                                                       aa                                                       aa aa                                                            b                                                               **                                                                                          **                                                                           **                                               b                                                       b aa **                                                              a    aa ab                                Success                                 a        a
+                    0.0
+                      0 1 2 3 4 5 6 7 8 9       0 1 2 3 4 5 6 7 8 9
+                                Task ID                         Task ID
+                                       1-step      10-step
+
+
+Figure E1: DiT per-task analysis on LIBERO. Violins sharing the same letter but with a single ⋆,
+are separable at αglobal = 0.05 but are not after Bonferroni correction.
+
+
+
+
+
+                                       22
+
+                    LIBERO             LIBERO+
+                                          **                                 **                                    **                           * a**                         a                           a                                                      **                                             *                                         a                      aa                                        aa                                aa a                               b a                      b                        b                  rate 1.0                           b                                           aa                                        b                                   a
+    Spatial                    0.5
+                                                     aa                                                                                       ** aa                                                                       aa                                Success                                                                        ab                                                          aa aa* aa aa aa                                                       aa
+                    0.0
+
+                                       *             **                      aa aa aa aa aa aa   aa aa ab
+                  rate 1.0                 aa
+    Object                    0.5                                                          *                                                                              * aa                                                                                          *                                                       aa aa aa aa aa                                                                       aa aa aa                                Success                                    aa
+                    0.0
+
+                                 *    aa aa       * aa                                           aa                    b   aa                                     aa a                  rate 1.0   **                              aa
+                              **             a     Goal             b                    0.5  a
+                       a                                                        **                                                                        ab                                                                            aa                                Success                                    aa aa aa aa aa aa aa aa
+                    0.0
+
+
+                                             aa                  rate 1.0  aa a**       * aa     a                              a         a                               a      aa                      b a  LIBERO-10                    0.5                          a aa
+                                     aa                                                                  aa                                Success                                                                    aa aa aa aa                                                     aa aa aa aa aa
+                    0.0
+                      0 1 2 3 4 5 6 7 8 9       0 1 2 3 4 5 6 7 8 9
+                                Task ID                         Task ID
+                                       1-step      10-step
+
+
+Figure E2: SmolVLA per-task analysis on LIBERO. Violins sharing the same letter but with a single
+⋆, are separable at αglobal = 0.05 but are not after Bonferroni correction.
+
+
+
+
+
+                                       23
+
+                    LIBERO             LIBERO+
+                      aa aa aa aa aa aa aa aa aa aa      aa   aa aa                    1.0                  rate                                      aa      aa   aa aa aa aa
+    Spatial                                                      aa                    0.5                                Success
+                    0.0
+
+                      aa aa aa aa aa aa aa aa aa aa
+                  rate 1.0                                 aa                aa aa aa                                                       aa aa aa aa aa aa
+    Object                    0.5                                Success
+                    0.0
+
+                      aa aa aa aa aa aa aa aa aa aa      aa                                                                         aa                                                               aa                                                          aa                  rate 1.0                                                                            aa                                                       aa                                                                    aa aa                                                             aa                                                                  aa
+     Goal                    0.5                                Success
+                    0.0
+
+                      aa aa aa aa aa aa aa aa aa aa
+                  rate 1.0                                 aa aa   aa aa aa aa   aa                                                          aa           aa   aa
+  LIBERO-10                    0.5                                Success
+                    0.0
+                      0 1 2 3 4 5 6 7 8 9       0 1 2 3 4 5 6 7 8 9
+                                Task ID                         Task ID
+                                       1-step      10-step
+
+
+Figure E3: X-VLA per-task analysis on LIBERO. Violins sharing the same letter but with a single
+⋆, are separable at αglobal = 0.05 but are not after Bonferroni correction.
+
+
+
+
+
+                                       24
+
+                    LIBERO             LIBERO+
+                                       *                      aa aa aa aa aa aa aa aa aa aa      aa                                                                                       **                                                          aa aa **                                                                    aa                                                       aa                                                       b aa                                                                b aa                                                                       aa                  rate 1.0                                                                   a                                                          a
+    Spatial                    0.5                                Success
+                    0.0
+
+                                                                                       **                      aa aa aa aa aa aa aa aa aa aa                                                                       aa ab                                                                            aa                                                     aa aa* aa aa aa aa aa                  rate 1.0
+    Object                    0.5                                Success
+                    0.0
+
+                                                                       aa                      aa aa aa aa aa aa aa aa aa aa      aa                                                                            aa                  rate 1.0                                                       aa aa   aa*    aa                                                                         aa                                                             aa   aa
+     Goal                    0.5                                Success
+                    0.0
+
+                                                   * aa*                      aa                                                               **                                           aa                           aa aa aa aa aa                                                                              *                        a                                                             aa                                                                                    *                                                                           ** aa                                               b aa* ab**                  rate 1.0                       a                                        aa                                                                       aa                                                                                 **                                                                                          **                                                 a                                                            b                                                                  b                                                              ab
+  LIBERO-10                                                  a    aa a                    0.5                                Success
+                    0.0
+                      0 1 2 3 4 5 6 7 8 9       0 1 2 3 4 5 6 7 8 9
+                                Task ID                         Task ID
+                                       1-step       4-step
+
+
+Figure E4: FLOWER per-task analysis on LIBERO. Violins sharing the same letter but with a single
+⋆, are separable at αglobal = 0.05 but are not after Bonferroni correction.
+
+
+
+
+
+                                       25
+
+                    LIBERO             LIBERO+
+                                                                                       *                                                                    aa                      aa aa aa aa aa aa aa aa aa aa      aa aa aa aa                                                                         aa aa                                                                       aa                                                                  aa                    1.0                  rate                                              aa
+    Spatial                    0.5                                Success
+                    0.0
+
+                      aa aa aa aa aa aa aa aa aa aa      aa aa aa aa                                                                            aa                    1.0                                                               aa aa aa aa aa                  rate
+    Object                    0.5                                Success
+                    0.0
+
+                      aa aa aa aa aa aa aa aa aa aa                                                          aa                                                               aa   aa aa aa                                                     aa aa                                                                            aa                                                             aa                  rate 1.0                                                                  aa
+     Goal                    0.5                                Success
+                    0.0
+
+                      aa                                                                                    **                           aa aa aa aa aa aa aa aa                                                              b                         aa                                                                    aa                                                                 a                                                                            aa                                                     aa aa aa aa aa aa                  rate 1.0
+                                                                         aa  LIBERO-10                    0.5                                Success
+                    0.0
+                      0 1 2 3 4 5 6 7 8 9       0 1 2 3 4 5 6 7 8 9
+                                Task ID                         Task ID
+                                       1-step      10-step
+
+
+Figure E5: π0.5 per-task analysis on LIBERO. Violins sharing the same letter but with a single ⋆,
+are separable at αglobal = 0.05 but are not after Bonferroni correction.
+
+
+
+
+
+                                       26
+
+                    LIBERO             LIBERO+
+                                    *                      aa aa aa aa aa aa aa aa aa aa      aa                                                          aa aa      aa                    1.0                                                       aa                                                                         aa aa                                                                       aa                  rate                                                aa                                                               aa
+    Spatial                    0.5                                Success
+                    0.0
+
+                      aa aa aa aa aa aa aa aa aa aa                                                                         aa aa                                                                    aa                                                                       aa                                                                  aa                  rate 1.0                                 aa aa aa aa aa
+    Object                    0.5                                Success
+                    0.0
+
+                      aa aa aa aa aa aa aa aa aa aa
+                                                                    aa aa aa aa                  rate 1.0                                 aa aa aa   aa aa                                                             aa
+     Goal                    0.5                                Success
+                    0.0
+
+                      aa   aa aa aa aa aa aa aa aa
+                                                                       aa                  rate 1.0    aa                          aa aa aa aa aa aa aa                                                                            aa  LIBERO-10                                                            aa                    0.5                                Success
+                    0.0
+                      0 1 2 3 4 5 6 7 8 9       0 1 2 3 4 5 6 7 8 9
+                                Task ID                         Task ID
+                                       1-step      10-step
+
+
+Figure E6: LAP per-task analysis on LIBERO. Violins sharing the same letter but with a single ⋆,
+are separable at αglobal = 0.05 but are not after Bonferroni correction.
+
+
+
+
+
+                                       27
+
+                    LIBERO             LIBERO+
+                                                                         aa                                                          aa                      aa aa aa aa aa aa aa   aa aa      aa                                                       aa                    1.0                                                             aa aa aa aa aa                  rate                                                           aa
+                                        aa    Spatial                    0.5                                Success
+                    0.0
+
+                      aa aa aa aa aa aa aa aa aa aa                                                                         aa                                                                            aa                                                                  aa aa                  rate 1.0                                 aa aa aa aa                                                                       aa                                                               aa
+    Object                    0.5                                Success
+                    0.0
+
+                      aa aa aa aa aa aa aa aa aa aa                                                                       aa                                                     aa                                                                         aa                                                          aa   aa                  rate 1.0                                                                            aa                                                       aa                                                                  aa aa                                                             aa     Goal                    0.5                                Success
+                    0.0
+
+                      aa aa aa aa aa aa aa aa aa aa                                                     aa aa aa                  rate 1.0                                                             aa aa aa aa aa   aa
+                                                                         aa  LIBERO-10                    0.5                                Success
+                    0.0
+                      0 1 2 3 4 5 6 7 8 9       0 1 2 3 4 5 6 7 8 9
+                                Task ID                         Task ID
+                                       1-step       5-step
+
+
+Figure E7: XR-0 per-task analysis on LIBERO. Violins sharing the same letter but with a single ⋆,
+are separable at αglobal = 0.05 but are not after Bonferroni correction.
+
+
+
+
+
+                                       28

@@ -1,0 +1,828 @@
+                              Quantizing in the Loop:
+               Drift-Aware Ultra-Low-Bit Vision-Language-Action Models
+
+
+                  Yanlong Chen   Thongthornpatch Chamadol   Yichen Guo   Yunfei Gao
+                         Mohan Liu   Addison Lin Wang   Yawei Li†
+                                Nanyang Technological University
+                                                           †Corresponding author
+
+                   § github.com/ForeverBlue816/LoopQ
+2026
+
+                       Abstract                               lion parameters evaluated many times per second on on-
+                                                                 board hardware. While language models of this scale areNov
+       Deploying large vision-language-action (VLA) models on      routinely compressed to 2 bits per weight with modest
+23   resource-constrained robots demands extreme compression,      loss [10, 30, 31], VLAs resist such extreme compression.         yet existing post-training quantization (PTQ) methods fre-     Existing VLA quantizers stop at 4 bits or keep the action
+        quently collapse at ultra-low bit-widths (≤2 bits). We trace     head in higher precision [1, 36, 37]; applying the strongest
+          this failure to two mismatches in standard pipelines. First,      2-bit quantizers across an entire VLA drops perturbed suc-
+         calibrating on static offline demonstrations induces distri-     cess by 4 to 62 points.  Figure 1a illustrates this failure:
+        bution shift: minor quantization perturbations drive the     from the same initial state and noise, the full-precision pol-
+        policy into unseen states where uncalibrated errors com-      icy opens the drawer, whereas its 2-bit counterpart reaches[cs.RO]       pound.  Second, minimizing the layer-wise weight recon-      for the upper drawer and stalls.
+         struction error is a flawed proxy, as action generation de-     Why does a recipe that works for language models break
+       pends only on the representations consumed by the action     a policy? Because a policy acts in closed loop: its outputs
+        head. We present LoopQ, an on-policy ultra-low-bit quan-     determine its next inputs. This single fact invalidates two
+         tization framework.  LoopQ closes the loop by calibrat-     core assumptions behind standard post-training quantizers,
+        ing on states from the quantized policy’s own rollouts.  It     explaining both why they fail and how to fix them.
+        then adds readout-aligned fine-tuning, which freezes the       Quantization drift.  Layer-wise quantizers minimize
+          trellis codes and optimizes only lightweight lookup tables     output error on static calibration data (human demonstra-
+       and scaling factors to align the backbone readout with      tion frames), pushing the unavoidable ultra-low-bit error
+        the full-precision teacher. With all linear layers at 2 bits,      into input directions that those frames never excite. While
+      LoopQ achieves a 60.4% success rate on LIBERO-Plus with     a language model rarely encounters this hidden error be-
+      GR00T N1.7, close to the 61.8% of full precision.  Even     cause its test and calibration distributions align, a closed-
+         at 1 bit per weight, π0.5 still completes 80.0% of LIBERO     loop robot inevitably does: a 2-bit policy acts slightly differ-
+         tasks. With 8-bit activations, the 2-bit π0.5 runs on integer      ently from full precision, enters an unseen state, triggers the
+        kernels on an embedded NVIDIA Jetson AGX Thor, with      error hidden there, and deviates further. We term this self-arXiv:2611.30178v1
+       4.1× smaller weights and 44% less memory. On a real Ag-      reinforcing divergence quantization drift. Figure 1b traces it
+        ileX Piper arm, it stays within one success of full precision      in a real episode, where the 2-bit end-effector leaves the ref-
+       on each of three tasks. Code and checkpoints are available     erence path and never recovers. Across every VLA module,
+         at § github.com/ForeverBlue816/LoopQ.           policy-induced states dominate the input distribution shift
+                                                                                 at deployment, accounting for 45% in the language model
+                                                             and up to 83% in the action head.
+        1. Introduction                                      Readout corruption.  Because the action head inter-
+                                                                            acts with the backbone solely through attention readouts
+        Vision-language-action (VLA) models [3–5, 17, 27] have     over backbone tokens, action generation depends not on
+       become the standard recipe for generalist robot policies: a     raw weights, but on what the head reads.  Ultra-low-bit
+        pretrained vision-language backbone, a flow-matching or     quantization systematically displaces this interface, shifting
+         diffusion transformer action head [9, 20], and several bil-      the readout by a nearly constant offset at every step of an
+
+
+                                                        1
+
+ (a) Task: open the middle drawer                                     (b) Cause 1: quantization drift
+                            call 0        5         10        14        end       End-effector paths in the camera view
+ Full precision
+ drawer open
+ after 19 calls
+
+ 2-bit base
+ drawer closed
+ after 38 calls
+
+ LoopQ (ours)
+ drawer open
+ after 22 calls
+
+ (c) Cause 2: readout corruption       (d) LIBERO-Plus success (%)                  (e) On Jetson AGX Thor
+ Readout distance to full precision: 219 →111  Linear layers at 2 bits per weight                           π0.5 memory (GB)
+                                              GR00T N1.7    π0.5
+                                                          Full precision     61.8                  76.5      Weights           6.47
+                                                                                            on disk     1.58 4.1× smaller
+                                       QTIP (2-bit base)   55.9                  72.6
+                                                                                                             Inference            6.65
+                                         LoopQ (ours)     60.4                  74.9     memory          3.72 −44%
+
+                                                          50 60 70 80    50 60 70 80              0   2   4   6   8
+
+
+
+Figure 1. Closed-loop failure of a 2-bit VLA and its correction by LoopQ. (a) GR00T N1.7 on a LIBERO-Plus instance (Goal suite,
+perturbed initial state) with identical noise, at matched policy calls. Full precision and LoopQ succeed, whereas the 2-bit post-training
+baseline fails. (b) Cause 1: quantization drift. End-effector trajectories on the initial frame. The 2-bit baseline departs from the full-
+precision trajectory and halts, while LoopQ tracks it to completion. (c) Cause 2: readout corruption. Readouts of the π0.5 action expert
+along the rollout, in their first three principal components. LoopQ halves the distance to full precision. (d) LIBERO-Plus success with
+linear layers at 2 bits per weight. (e) Storage and memory of π0.5 with 8-bit activations on Jetson AGX Thor.
+
+
+episode (Fig. 1c). The head is not reading a noisier copy of      best existing 2-bit quantizer on GR00T. Nor does our ap-
+the same content; it is reading something else.                 proach stop at 2 bits:  at 1 bit per weight, π0.5 still com-
+                                                                   pletes 80.0% of LIBERO, far surpassing the 48.0% reported
+  LoopQ translates both diagnoses into two steps atop a      for 2-bit backbone-only quantization [1]. Finally, the com-
+trellis-coded format [25, 31]. Closed-loop calibration quan-     pressed policy is directly deployable: with 8-bit activations,
+tizes every layer on the states the quantized policy itself      the 2-bit π0.5 executes on integer kernels on an embedded
+visits, so the quantizer can no longer hide error where the    NVIDIA Jetson AGX Thor with 4.1× smaller weights and
+policy will go;  it requires a few hundred rollouts and no    44% less memory (Fig. 1e). On a real AgileX Piper arm,
+training. Readout-aligned fine-tuning then updates only a      the 2-bit policy succeeds in 58 of 75 trials, against 59 for
+512-entry lookup table and a scale vector per layer around       full precision. Our contributions are:
+the frozen codes, aligning the action head’s readouts with
+the full-precision model. Neither step alters the storage for-      • A closed-loop diagnosis. We show that ultra-low-bit
+mat, bit budget, or decoder.  The result is a VLA quan-     VLAs fail due to two phenomena rooted in closed-loop
+tized end to end, across both backbone and action head,        execution: quantization drift, caused by calibration statis-
+that behaves like the original (Fig. 1d). Without any train-         tics that miss policy-induced states, and readout corrup-
+ing, closed-loop calibration alone outperforms the strongest         tion, a systematic displacement of the representations
+post-training quantizer on LIBERO-Plus, reaching 73.4%      consumed by the action head under layer-wise objectives.
+vs. 72.6% on π0.5 and 57.5% vs. 55.9% on GR00T N1.7.      • LoopQ. We propose closed-loop calibration to align cal-
+Adding readout alignment brings the 2-bit policies to 74.9%        ibration statistics with the policy’s own state distribu-
+and 60.4%, within 1.6 and 1.4 points of full precision, re-         tion, outperforming the strongest post-training quantiz-
+covering three quarters of the degradation incurred by the        ers on two VLAs without any training, followed by
+
+
+                                                 2
+
+  readout-aligned fine-tuning, which optimizes only per-     3. Failure Analysis of Low Bits VLAs
+  layer lookup tables and scales while keeping all stored
+                                                               3.1. Preliminaries  codes and the decoder untouched.
+• End-to-end VLAs at 2 bits and below. We present the   A flow-matching VLA [4, 27] consists of a prefix network
+   first VLAs with both backbone and action head quan-      (vision encoder and language model), evaluated once per
+  tized entirely to 2 bits that stay within two points of full      inference, and an action head, evaluated at each of T de-
+  precision under perturbation, while remaining functional     noising steps [20]. At layer ℓ, step t and attention head h,
+  policies even at 1 bit.  Furthermore, we deploy the 2-      the action head forms the readout
+  bit policy on a physical AgileX Piper arm, demonstrat-                      √
+                                                                                        oℓ,t,h = softmax qℓ,t,hK⊤ℓ/  d  Vℓ,         (1)  ing reliable closed-loop execution across three real-world
+  manipulation tasks: precision stacking, two-stage lidded-                                                     where the queries q come from the action tokens and
+  bin lemon placement, and multi-object grasping in clutter,                                                       (Kℓ, Vℓ) from the prefix: the cached keys and values in π0.5,
+  each within one success of full precision.                                                                the backbone tokens read by the cross-attention of the diffu-
+                                                              sion transformer in GR00T [26]. The readouts are the only
+2. Related Work                                                            path from perception to action.
+                                                                    Post-training quantizers replace each weight matrix WℓVision-language-action models.   RT-2 [5] and Open-
+                                                    by ˆWℓthat minimizes the layer-wise objective [12]VLA [17] cast actions as tokens of a vision-language model;
+π0 and π0.5 [4, 27] and the GR00T family [3] attach a flow-                                                      min tr (ˆWℓ−Wℓ) Hℓ(ˆWℓ−Wℓ)⊤  ,
+matching action head that reads the backbone through atten-             Wℓˆ                                                                                                                             (2)
+tion and denoises an action chunk in a few steps. We study                                        Hℓ= Ex∼D xx⊤  ,
+the latter family, where the interface between backbone and
+head is an attention readout.                                 with the second moment Hℓof the layer input estimated on
+  Low-bit quantization of large models. GPTQ [12] and     a calibration set D of demonstration frames.
+AWQ [19] quantize layer by layer using second-order statis-
+                                                               3.2. Quantization drift under closed-loop executiontics of the layer inputs, following the optimal-brain line of
+work [15]. At two bits, scalar quantizers collapse and vec-     Equation (2) weights the reconstruction error by Hessian
+tor formats take over: QuIP and QuIP# [6, 30] combine in-      calibration Hℓ. Because errors along low-energy directions
+coherence processing with lattice codebooks, AQLM [10]     of Hℓincur negligible penalty, an ultra-low-bit quantizer in-
+and VPTQ [22] learn additive and vector codebooks, and      evitably hides its unavoidable distortion in those subspaces.
+QTIP [31] uses trellis-coded quantization [25] to approach     For y = w1x1+w2x2, the output error is ∆w1x1+∆w2x2:
+the rate–distortion limit with a decoder that needs only a       if x2 ≈0 on the demonstration set D, ∆w2 is unconstrained
+small lookup table.  Rotations reshape weight and acti-     and w2 is quantized coarsely. This is harmless only when
+vation statistics before quantization [2, 7, 23], and fine-     x2 is near zero. Because a policy’s actions alter the future
+tuning or distillation repairs the continuous parameters af-     scene, small quantization perturbations steer a 2-bit policy
+terwards [8, 10, 24, 30]. We adopt the trellis-coded format      into states where x2̸ = 0, exposing the hidden error ∆w2x2,
+and contribute what is specific to policies: the calibration     amplifying the deviation, and closing a self-reinforcing loop
+statistics and the fine-tuning objective.                            [28].  To quantify this effect, we decompose the second
+   Quantizing VLAs. QVLA [36], QuantVLA [37], Ac-     layer-wise moment of the deployment input shift relative to
+tQuant [1], and DA-PTQ [35] adapt bit allocation, scaling,      calibration frames across three sources: photometric vari-
+or calibration to action sensitivity, mostly at four bits or      ations, geometric variations, and states visited by the 2-bit
+with parts of the action pathway kept in higher precision.     policy itself. Across the entire VLA, policy-induced states
+BitVLA [32] instead train the policy with quantization in     dominate the distribution shift, accounting for 45% in the
+the loop. VLAQuantBench [34] shows that a single action-     language model, 51% in the vision encoder, 48–57% in the
+interface layer can dominate the loss. These works calibrate      action head’s attention layers, and up to 83% in its remain-
+on demonstrations; we quantize every linear layer to two     ing layers (Fig. 2a).
+bits and identify the closed loop as the root cause of failure.       To isolate this mismatch, we change only the calibra-
+   Calibration data and distribution shift. Post-training      tion statistics so that they include on-policy states (Sec. 4)
+quantization is sensitive to its calibration set [33]. In imita-     and keep everything else fixed (Fig. 2b). The output er-
+tion learning, DAgger [29] corrects the mismatch between      ror on on-policy states then falls in 427 of the 432 layers,
+demonstrations and learner-induced states by querying an     most strongly in the action head (median 14%, up to 50%)
+expert and retraining.  Closed-loop calibration needs nei-     and least in the backbone (median 3%). The improvement
+ther labels nor training:  it re-estimates layer statistics on    comes at a nearly linear cost on demonstrations: in the ac-
+the states the quantized policy itself visits.                       tion head, each 1% of additional error on demonstrations
+
+
+                                                 3
+
+ (a) Sources of input shift        (b) Closed-loop calibration            (c) Readout displacement
+                                     On-policy error change (%) 0        −50  Two leading error directions
+                                             q           2                                                                             100                                      full precision                                             k
+                                             v                                                                               2-bit base
+  Demo   Lighting   Crop  On-policy         out                                                      ff-up                                                                                                    direction  0                      LoopQ
+ Share of input shift (%)                   ff-down
+                                  VL       8     16    24    31                                                                                    0     100    200
+                                                    action-head block index
+        Language   45                                                                                 direction 1
+          model                      Error change per layer (%)                 Distance to full precision (std. units)
+           Vision   51                    0          encoder                                                               backbone        200                                                                                         mean 219
+                                                                          action head      Action head:                                            states                48      self-attention                                                                                                                                                                                                                  distance 100                                     −25                       slope −4.6                              mean 111
+      Action head:    57     cross-attention                                                                  on-policy                                         0
+                         on
+      Action head:      83              −50       other layers
+                                                                                  0        5       10     14     18               0       50      100               0      +5     +10
+                                               on demonstrations                                 policy call
+
+
+Figure 2. The two failure causes of 2-bit VLAs and their correction. (a) Decomposition of the deployment input shift across modules,
+indicating that on-policy states outweigh visual perturbations. (b) Layer-wise effect of closed-loop calibration relative to demonstration
+calibration. On-policy error decreases across the action head (top) and in 427 of 432 layers. Each 1% added on demonstrations removes
+4.6% on on-policy states in the head (bottom). (c) Action-expert readout error on identical inputs from the pictured rollout, in the two
+leading directions of both models’ errors (top) and over policy calls (bottom). LoopQ halves the mean distance to full precision.
+
+
+corresponds to a 4.6% reduction on on-policy states. The     and readout alignment accounts for the rest.
+gain does not appear along individual principal directions of
+the layer inputs: on-policy calibration does not reduce the
+per-direction error, but aligns the errors so that they cancel     4. Method
+on the inputs seen at deployment. This indicates that fidelity
+on demonstrations and fidelity under closed-loop deploy-    LoopQ keeps the quantization format fixed and changes two
+ment are distinct objectives, and the calibration data decide      things around it: the statistics that guide the quantizer and
+which one the quantizer optimizes.                             the objective that repairs its output (Fig. 3).
+
+3.3. Readout corruption in the action head
+                                                               4.1. Base format: trellis-coded quantization
+Calibration  statistics determine where weight  error  is
+placed, and the second failure cause lies in the layer-wise   We quantize every linear layer of the prefix and the ac-
+objective itself, which leaves the readout of the action head      tion head with trellis-coded quantization [25] in the bitshift
+unconstrained [13, 16]. To measure the effect, we feed the     formulation of QTIP [31]. Each weight matrix undergoes
+same episode, with identical inputs, to the full-precision     a two-sided randomized Hadamard transform and is parti-
+π0.5 and to its 2-bit versions and record the attention readout     tioned into 256-weight tiles. Each tile is encoded as a 512-
+of the action expert at each of the 19 policy calls (Fig. 2c).      bit path through a 216 state trellis: the decoder slides a 16-
+Quantization to 2 bits displaces the readout by a nearly con-      bit window over the bitstream in 4-bit strides, hashes the
+stant offset at every policy call. The plot axes are the two    window to index a 512-entry lookup table Tℓ, and outputs
+leading directions of both models’ errors: the base error lies     a weight pair scaled by a per-row factor sℓ. Viterbi search
+along the first, and LoopQ removes it, leaving a residual half     with block-wise error feedback selects the path minimiz-
+as large along the second. LoopQ is closer to full precision     ing Eq. (2). Because adjacent windows overlap, all weights
+at all 19 calls (0.51 of the base distance on average). The     within a tile are optimized jointly, allowing a compact 512-
+trellis format and closed-loop calibration bring it to 0.63,      pair table to approach the 2-bit rate–distortion limit [14].
+
+
+                                                 4
+
+  Format: trellis-coded weights      Step 1: closed-loop calibration            Step 2: readout-aligned fine-tuning
+                                                                                           teacher (full precision)
+                                  demo    lighting    crop   on-policy            16-bit window
+                                                                                                                                          action                                                                                                          vision                                                                                  +             Σ   1 0 1 1 0 0 1 0 1 0 0 1 1 0 1 0 …                                                                                                                        head                                                                                             language                                                                                                                   prefix                                                                                                      image   language  q
+                                                                                                                               query
+                                                                                                                                 match    index            advance 4 bits            1     ⅓     ⅓     ⅓                                             align readout    lookup                                                                                                                                                            velocity                                                                                           student (2-bit LoopQ)
+
+                                +     +     +                                                                                                                                          action                                                                                                          vision                                                                                  +             Σ           ×    =                                                                                                                        head                                                                                             language                                                                                                                   prefix
+                                             unseen           trace-normalized                                          q
+  lookup table T row scale s                  directions               in the loop                     T, s, norm                                     T, s, norm
+       trainable       trainable   decoded
+                              =
+
+
+
+Figure 3. Overview of LoopQ. Format. A 16-bit window slides over the frozen trellis code stream and indexes a 512-entry table T. A
+row scale s multiplies each output. Step 1. Closed-loop calibration adds trace-normalized lighting, crop and on-policy statistics to Hdemo.
+Step 2. Readout-aligned fine-tuning trains only T, s and the normalization weights to match the teacher’s readout o and velocity v.
+
+
+4.2. Closed-loop calibration                                  error satisfies
+To  eliminate  the  distribution mismatch between  static          tr ∆WH′ℓ∆W ⊤  ≤tr ∆WHℓ∆W ⊤
+                                                                                                                             (6)
+demonstrations D and closed-loop execution, the calibra-                 + H′ℓ−Hℓ  2 ∥∆W∥2F ,
+tion second moment should be estimated under the state
+distribution dˆπ induced by the quantized policy ˆπ(H) that     where ∆W = ˆWℓ−Wℓ. When the shift H′ℓ−Hℓis un-
+it produces, which defines a fixed point:                    known, the second term is controlled by diagonal damp-
+                                                             ing (Hℓ+ λI), which penalizes weight error equally in
+          H⋆ℓ= Ex∼dˆπ(H⋆) xx⊤  .               (3)     every direction, including those that deployment never ex-
+                                                                           cites.  Closed-loop calibration measures the shift instead:
+                                                    Hclℓ−Hdemoℓ     concentrates its energy in the subspaces ex-Standard demonstration statistics Hdemoℓ    correspond to the
+                                                                   cited by visual variations and on-policy states. The stepzeroth iterate of this fixed-point problem. We perform one
+                                                                 costs 256 simulated rollouts and a second quantization passfixed-point iteration and incorporate visual invariance by
+                                                                     that reuses the quantizer, rotation, storage format and bitconstructing the closed-loop Hessian:
+                                                          budget of the first.
+           Hclℓ= Hdemoℓ  + X wℓ,s H(s)ℓ,           (4)     4.3. Readout-aligned fine-tuning
+                           s∈S
+                                                           Readout-aligned fine-tuning then repairs the representations
+                             tr Hdemoℓ                         consumed by the action head.  Freezing all trellis codes                   wℓ,s =                  ,                 (5)
+                           |S| tr H(s)ℓ                       and rotations, we optimize only the per-layer lookup tables
+                                                                Tℓ, row scales sℓ, and normalization weights. Let oq and
+where S comprises three sources: lighting augmentations    oFP denote the attention readouts (1) of the quantized and
+and random crops of the calibration frames, and on-policy      full-precision policies along the quantized policy’s denois-
+states, one from each of 256 rollouts of the 2-bit policy     ing trajectory under identical observations and noise. We
+calibrated on demonstrations in the unperturbed environ-     minimize
+ment. Trace normalization gives every source the same to-                                           2                 2
+                                       L = X  WO,ℓ,h oqℓ,t,h −oFPℓ,t,h  + β  vq −vFPtal energy. We start these rollouts from the benchmark’s
+                                                                                            ℓ,t,h
+full distribution of initial states, which covers more states
+                                                       ∥ˆWℓ−Wℓ∥2Fthan a single start pose and preserves initial-state robust-                                     + µ X                                                                                                                                         ,
+ness (Sec. 5.3). The perturbations used for evaluation never                                                              ∥Wℓ∥2F                                                                                              ℓ
+appear in the calibration data.                                                                                              (7)
+   Spectral robustness view. Let H′ℓdenote the true sec-     where WO is the attention output projection, v the predicted
+ond moment at deployment. The deployment reconstruction      velocity over the executed chunk, and the Frobenius anchor
+
+
+                                                 5
+
+                                                   By perturbation              By suite
+    Method                      bpw    All     vs. FP   Camera     Init. state    Spatial    Object   Goal   Long
+   GR00T N1.7: all 432 linear layers of backbone and action head at 2 bits
+     Full precision                     16     61.8     –        65.2        58.4       74.7      50.2     69.5    52.8
+   AQLM [10]                         2.02    40.1   −21.7     40.2        40.0       58.4      39.0     40.6    22.6
+   VPTQ [22]                          2.00    49.5   −12.3     51.6        47.4       65.7      44.2     55.9    32.3
+    QuIP# [30]                          2.03    53.1    −8.7      54.4        51.8       67.3      45.0     59.0    41.1
+    QTIP [31]                          2.02    55.9    −5.9      54.4        57.4       71.4      48.6     60.2    43.5
+    Closed-loop calibration only (ours)    2.02    57.5    −4.3      57.8        57.2       71.0      50.6     65.2    43.1
+   LoopQ (ours)                       2.02    60.4    −1.4      62.2        58.6       75.1      49.0     68.4    49.2
+     π0.5: all 414 linear layers of backbone and action expert at 2 bits
+     Full precision                     16     76.5     –        74.4        78.6       82.0      81.7     76.6    65.7
+   AQLM [10]                         2.02    63.9   −12.6     60.8        67.0       73.1      71.7     60.5    50.4
+    QuIP# [30]                          2.03    66.2   −10.3     64.6        67.8       73.5      70.9     68.8    51.6
+   VPTQ [22]                          2.00    68.5    −8.0      65.8        71.2       78.8      74.9     68.0    52.4
+    QTIP [31]                          2.02    72.6    −3.9      71.0        74.2       79.2      77.3     71.1    62.9
+    Closed-loop calibration only (ours)    2.02    73.4    −3.1      70.2        76.6       81.2      79.7     74.2    58.5
+   LoopQ (ours)                       2.02    74.9    −1.6      72.8        77.0       82.9      77.7     75.8    63.3
+
+Table 1. LIBERO-Plus against vector quantizers, every linear layer at 2 bits: success (%) on 1,000 paired instances per model, by
+perturbation type (500 each) and suite. bpw: bits per weight over the quantized layers, all stored tensors included; bold: best 2-bit result.
+
+
+keeps decoded weights near full precision (µ sets it to 10%     by one scale per row. One file runs in two modes: decoding
+of the initial loss).                                        once at load gives the highest speed, and decoding on the fly
+   Readout-level alignment: constraining the projected at-     keeps only the 2-bit stream in GPU memory. Both modes
+tention outputs WOo instead of raw prefix keys and values     reproduce the reference arithmetic bit for bit (Sec. 5.4).
+focuses the limited trainable capacity on the subspace ex-
+tracted by the action queries. Student-side queries: oq is
+computed with the quantized action head’s own queries, so     5. Experiments
+that gradients flow through the head’s lookup tables; this
+                                                               5.1. Setupis essential for GR00T, whose 1.1B-parameter head holds
+half of the quantized weights, whereas freezing the compact                                                  Models and benchmarks. We quantize every linear layer
+head of π0.5 is a special case, and β is set once to balance                                                              of GR00T N1.7 [3] (216 in the vision-language backbone,
+prefix and head gradient norms. Table-scale stability: each                                                    216 in the 1.1B-parameter diffusion-transformer head) and
+table entry is shared by thousands of weights, so standard                                                              of π0.5 [27] (288 in the backbone, 126 in the 0.3B action ex-
+codebook learning rates destabilize entire layers. We pair a                                                                         pert). We evaluate on LIBERO [21], on a fixed set of 1,000
+small cosine-decayed learning rate with a root-mean-square                                                             perturbed LIBERO-Plus instances [11], 500 with changed
+re-normalization of each table after every step, absorbing                                                      camera viewpoints and 500 with changed robot initial states
+the factor into sℓ. Fine-tuning sees only the 256 demonstra-                                                              across the four suites, and on a real AgileX Piper arm. All
+tion observations used for calibration: 768 updates on 216                                                      methods run on identical instances, and we report the mean
+of them, with the checkpoint selected on the other 40.                                                           over three noise seeds. Results on the SimplerEnv Bridge
+                                                                 tasks [18] are in the supplementary material.
+4.4. Deployed format and inference
+                                                                 Baselines.  AQLM  [10], VPTQ  [22], QuIP#  [30],
+The stored model is a packed stream of 2-bit codes with    QTIP  [31] and  the  scalar  quantizers GPTQ  [12] and
+one 512-entry table and one scale vector per layer, 2.02 bits   AWQ [19], run layer-wise from their official toolkits, with-
+per weight over all linear layers, unchanged by both steps.     out end-to-end fine-tuning, on the same 256 calibration ob-
+Each weight pair is decoded from a fixed 16-bit window of      servations as LoopQ, so our calibration-only rows are the
+the stream, so all pairs decode independently, with one shift      training-free comparison; bits per weight count every stored
+and one table lookup, inside the GPU kernel that uses them.      tensor. On π0.5 we also list the results reported by Ac-
+With 8-bit tables and 8-bit activations taken in the rotated     tQuant [1] and QVLA [36]. Hyperparameters and compute
+space, a layer becomes an integer matrix product followed      cost are in the supplementary material.
+
+
+                                                 6
+
+                                                  Bits per weight              LIBERO success (%)          LIBERO-Plus
+   Method                            quantized layers  whole model   Spatial   Object  Goal  Long  Avg.    success (%)
+   Reported in [1]: vision encoder and language model quantized; projector and action expert kept in higher precision
+    Full precision                         16            16         98.4     98.4    97.6   93.6   97.0        –
+  QVLA [36]                                2.5              5.3        93.0     97.6    71.0   55.0   79.2        –
+  QVLA [36]                                2.0              4.7         0.0      0.0     0.0     0.0     0.0        –
+   ActQuant [1]                              3.0              5.6        98.2     98.8    95.0   87.2   94.8        –
+   ActQuant [1]                              2.5              5.2        96.6     98.4    74.0   73.6   85.7        –
+   ActQuant [1]                              2.0              4.8        61.2     80.0    25.0   25.0   48.0        –
+   Our evaluation, 2 bits: all 414 linear layers of backbone and action expert quantized
+    Full precision                         16            16         98.2     98.8    96.8   91.8   96.4       76.5
+  AWQ [19]                               2.15            3.02        80.2     68.0    44.4   13.6   51.5       15.4
+  GPTQ [12]                              2.14            3.02        89.6     97.2    47.6   45.6   70.0       39.3
+  AQLM [10]                             2.02            2.92        98.2     99.0    95.4   90.4   95.8       63.9
+   QuIP# [30]                              2.03            2.93        98.0     98.0    97.4   91.6   96.3       66.2
+  VPTQ [22]                              2.00            2.91        98.4     98.6    98.0   93.0   97.0       68.5
+   QTIP [31]                               2.02            2.93        98.6     99.6    97.8   94.2   97.6       72.6
+    Closed-loop calibration only (ours)        2.02            2.92        98.6     99.6    98.2   96.0   98.1       73.4
+   LoopQ (ours)                           2.02            2.92        98.4     99.2    97.8   94.8   97.6       74.9
+   Our evaluation, 1 bit: the same 414 layers
+  VPTQ [22]                              1.00            2.10                             fails                         0.0
+   QuIP# [30]                              1.02            2.11        55.6     25.2    18.4    0.0    24.8       13.8
+  AQLM [10]                             1.01            2.11        70.0     29.6    20.6    1.0    30.3       18.1
+   QTIP [31]                               1.02            2.12        92.0     92.2    50.0   28.2   65.6       39.9
+    Closed-loop calibration only (ours)        1.02            2.11        95.0     98.6    58.2   43.6   73.9       45.0
+   LoopQ (ours)                           1.02            2.11        95.2     99.0    69.4   56.4   80.0       49.8
+
+Table 2. π0.5 on LIBERO and LIBERO-Plus at 2 bits and 1 bit. Top: results reported by ActQuant [1], whose bit budget covers the
+vision encoder and language model only (different protocol, shown for reference). Middle and bottom: our evaluation with every linear
+layer of backbone and action expert quantized (2,000 LIBERO episodes; 1,000 paired LIBERO-Plus instances).
+
+
+5.2. Simulation results                                           this harder operating point, where ActQuant retains 48.0%
+                                                    on LIBERO, the vector quantizers stay at the level of full
+GR00T N1.7 (Tab. 1, top). The strongest baseline, QTIP,      precision and our two rows reach 98.1% and 97.6% against
+loses 5.9 points and the other vector quantizers 9 to 22.     96.4%. Since unperturbed LIBERO is saturated at 2 bits,
+In QTIP’s storage format, closed-loop calibration adds 1.6      the methods separate on LIBERO-Plus, where the baselines
+points without any training, exactly where the analysis pre-      lose 4 to 13 points, closed-loop calibration alone surpasses
+dicts: +3.4 under viewpoint changes with the initial-state       all of them, and LoopQ narrows the gap to 1.6 points.  It
+half preserved, and +5.0 on LIBERO-Goal, whose tasks     leads under both perturbation types (72.8% vs. 71.0% for
+share scenes and differ only in the instructed goal. Readout-    QTIP under viewpoint changes, 77.0% vs. 74.2% under
+aligned fine-tuning adds a further 2.9.  LoopQ reaches       initial-state perturbations) and on three of the four suites,
+60.4%, 4.5 points above the best baseline and within 1.4 of     exceeding full precision on Spatial.
+full precision, recovering three quarters of what 2-bit quan-                                              One bit per weight (Tab. 2, bottom). The trellis coder
+tization costs at the same bit budget and decoder; under                                                        changes rate by changing the bits consumed per step, so the
+initial-state perturbations and on the Spatial suite it is on                                                   same pipeline runs at 1 bit unchanged.  Existing quantiz-
+par with full precision.                                                                   ers do not survive this rate: VPTQ fails, QuIP# and AQLM
+   π0.5 (Tab. 2; Tab. 1, bottom). ActQuant [1], the strongest       fall to 25% and 30% on LIBERO, and QTIP retains 65.6%.
+published VLA quantizer below four bits, keeps the action    LoopQ remains a working policy at 80.0%, within three
+expert and projector in higher precision, so its nominal 2.0      points of full precision on the Spatial and Object suites and
+bits correspond to 4.8 bits over the whole policy; our rows     14.4 points above the best baseline (9.9 on LIBERO-Plus),
+quantize the action expert as well and reach 2.9 bits. At     and closed-loop calibration alone exceeds every baseline.
+
+
+                                                 7
+
+                                                                                      Gripper status:       open         closed     LoopQ (2-bit π0.5) on an AgileX Piper arm
+
+         (a)
+    Cup onto
+     tape roll
+                         0.0 s            1.0 s      GRASP 2.0 s        2.8 s            3.5 s     RELEASE 4.2 s       5.1 s            5.9 s
+
+
+         (b)
+    Lemon
+      into bin
+                         0.0 s            0.2 s      GRASP 0.5 s        1.8 s     RELEASE 3.0 s  GRASP 5.7 s  RELEASE 7.3 s       9.1 s
+
+
+          (c)
+   Cube, apple
+      into box
+                         0.0 s            1.4 s      GRASP 3.1 s        3.7 s     RELEASE 4.4 s  GRASP 7.2 s  RELEASE 8.9 s      10.7 s
+
+
+
+Figure 4. LoopQ (2-bit π0.5) on an AgileX Piper arm. One successful episode of each task: (a) stacking a cup onto a tape roll, (b) placing
+a lemon into a lidded bin, and (c) moving a cube and an apple into a box in clutter. The ribbon under the frames gives their time stamps
+and the gripper state. Videos are in the supplementary material.
+
+
+Readout alignment matters more the less precision is left: it                    Successes / 25 trials     RTX 6000 Ada
+lifts GR00T on LIBERO-Plus from 8.1% to 29.2%.                                  (a) (b) (c)  Avg.   Disk Mem. Prefill Chunk
+                                                                      π0.5 policy               (%)   (GB) (GB)  (ms)   (ms)
+5.3. Ablations
+                                                                        Full precision  25 21 13   78.7   6.47  6.65   51.8   81.6
+Calibration Hessian.   Without fine-tuning on GR00T,                                                LoopQ (2-bit) 25 21 12   77.3   1.58  3.72   38.2   74.6
+adding on-policy states collected from a single start pose
+to Hdemo changes LIBERO-Plus success from 55.9% to      Table 3. Real-world deployment of π0.5 on an AgileX Piper arm
+55.3%: robustness to viewpoint rises by 3.6 points, but ro-      (tasks as in Fig. 4) and inference on the RTX 6000 Ada that drives
+bustness to the initial state falls by 4.8, because one pose         it, with integer kernels and 8-bit activations.
+covers fewer states than demonstrations.  Starting rollouts
+from the benchmark’s initial-state distribution, as in Hcl,
+keeps the gain and removes the loss (57.5%). What the cal-     ing a cube and an apple into a box in clutter. Its on-policy
+ibration statistics cover is what the 2-bit model is robust to.      states are collected by rolling out the 2-bit policy on the real
+  Complementarity. On held-out observations, the action     arm. The 2-bit policy succeeds in 58 of 75 trials against 59,
+error of the 2-bit policy relative to full precision falls from     matching full precision on the first two tasks and staying
+5.70 × 10−3 for the base to 5.15 × 10−3 with closed-loop     within one trial on the third. On the RTX 6000 Ada that
+calibration and to 4.59×10−3 with fine-tuning on top, 20%      drives the arm it is also the faster policy: an action chunk
+in total, and the readout error falls by 13%: the two steps      takes 74.6 ms against 81.6 ms and the prefill 38.2 ms against
+address different causes, and their effects add. The supple-     51.8 ms, while the weights shrink from 6.47 to 1.58 GB and
+mentary material ablates the sources and the weighting of     peak GPU memory from 6.65 to 3.72 GB. The speed comes
+Hcl, a second fixed-point iteration, and the design choices     from custom CUDA kernels that decode the weights once
+of the fine-tuning objective.                                         at load and run each layer as an 8-bit integer product, with
+                                                      one shared rotation and quantization per input tensor.
+5.4. Real-world deployment                                               Embedded platform.  On an NVIDIA Jetson AGX
+Real robot (Fig. 4, Tab. 3). We deploy π0.5 on an AgileX     Thor, an embedded computer built for robots, the policy
+Piper arm and compare the 2-bit LoopQ policy with its full-     with 2-bit weights and 8-bit activations stores 1.58 GB on
+precision counterpart on three tasks, 25 trials each: stacking     disk instead of the 6.47 GB of full precision (4.1× smaller)
+a cup onto a tape roll, which demands precise placement;     and holds 3.72 GB of memory instead of 6.65 GB at infer-
+putting a lemon into a lidded bin, a two-stage task; and mov-     ence (44% less). Kernel design and all operating points are
+
+
+                                                 8
+
+in the supplementary material.                                         [9] Cheng Chi, Zhenjia Xu, Siyuan Feng, Eric Cousineau, Yilun
+                                                               Du, Benjamin Burchfiel, Russ Tedrake, and Shuran Song.
+6. Conclusion                                                       Diffusion policy: Visuomotor policy learning via action dif-
+                                                                               fusion. The International Journal of Robotics Research, 44
+A quantizer treats a policy as weights to approximate, but a           (10-11):1684–1704, 2025. 1
+policy is a closed loop:  it chooses its own inputs and acts      [10] Vage Egiazarian, Andrei Panferov, Denis Kuznedelev, Elias
+                                                                                Frantar, Artem Babenko, and Dan Alistarh. Extreme com-on what its action head reads. LoopQ lets calibration follow
+                                                                           pression of large language models via additive quantization.
+the quantized policy and the objective follow the readout,
+                                                                      arXiv preprint arXiv:2401.06118, 2024. 1, 3, 6, 7
+and two bits per weight then keep an entire VLA within
+                                                                     [11] Senyu Fei, Siyin Wang, Junhao Shi, Zihao Dai, Jikun Cai,
+two points of full precision under perturbation and within                                                                  Pengfang Qian, Li Ji, Xinzhe He, Shiduo Zhang, Zhaoye Fei,
+one success of it on a real arm, while one bit still yields a             et al. LIBERO-Plus: In-depth robustness analysis of vision-
+working policy. The lesson reaches beyond quantization: an           language-action models. arXiv preprint arXiv:2510.13626,
+embodied model should be compressed on the distribution           2025. 6
+it induces and for the signals it consumes.                         [12] Elias Frantar, Saleh Ashkboos, Torsten Hoefler, and Dan
+                                                                                 Alistarh.   GPTQ:  Accurate  post-training  quantization
+References                                                                for generative pre-trained transformers.   arXiv preprint
+                                                                      arXiv:2210.17323, 2022. 3, 6, 7
+ [1] Arash Akbari, Arman Akbari, Masih Eskandar, Qitao Tan,      [13] Ruihao Gong, Xianglong Liu, Yuhang Li, Yunqiang Fan,
+     Yixiao Chen,  Jingwu Luo,  Bertha Pangaribuan,  Liyun          Xiuying Wei, and Jinyang Guo. Pushing the limit of post-
+     Zhang, Jennifer Dy, Geng Yuan, et al. ActQuant: Sub-4-bit            training quantization. IEEE Transactions on Pattern Analy-
+     action-guided quantization for vision-language-action mod-             sis and Machine Intelligence, 2025. 4
+       els. arXiv preprint arXiv:2605.24011, 2026. 1, 2, 3, 6, 7          [14] Robert M. Gray and David L. Neuhoff.   Quantization.
+ [2] Saleh Ashkboos, Amirkeivan Mohtashami, Maximilian L         IEEE Transactions on Information Theory, 44(6):2325–
+     Croci, Bo Li, Pashmina Cameron, Martin Jaggi, Dan Alis-           2383, 1998. 4
+      tarh, Torsten Hoefler, and James Hensman. QuaRot: Outlier-      [15] Babak Hassibi and David Stork. Second order derivatives
+      free 4-bit inference in rotated LLMs.  Advances in Neural            for network pruning: Optimal Brain Surgeon. Advances in
+     Information Processing Systems, 37:100213–100240, 2024.          Neural Information Processing Systems, 5, 1992. 3
+    3                                                               [16] Jinuk Kim, Marwa El Halabi, Wonpyo Park, Clemens JS
+                                                                           Schaefer, Deokjae Lee, Yeonhong Park, Jae W Lee, and [3] Johan  Bjorck,  Fernando  Casta˜neda,  Nikita Cherniadev,
+                                                        Hyun Oh Song. GuidedQuant: Large language model quan-     Xingye Da, Runyu Ding, Linxi Fan, Yu Fang, Dieter Fox,
+                                                                                   tization via exploiting end loss guidance.  arXiv preprint     Fengyuan Hu, Spencer Huang, et al. GR00T N1: An open
+                                                                      arXiv:2505.07004, 2025. 4     foundation model for generalist humanoid robots.  arXiv
+     preprint arXiv:2503.14734, 2025. 1, 3, 6                         [17] Moo Jin Kim, Karl Pertsch, Siddharth Karamcheti, Ted Xiao,
+                                                            Ashwin Balakrishna, Suraj Nair, Rafael Rafailov, Ethan Fos-
+ [4] Kevin Black, Noah Brown, Danny Driess, Adnan Esmail,
+                                                                                                  ter, Grace Lam, Pannag Sanketi,  et  al.  OpenVLA: An
+     Michael Equi, Chelsea Finn, Niccolo Fusai, Lachy Groom,
+                                                                      open-source vision-language-action model.  arXiv preprint
+     Karol Hausman, Brian Ichter, et al. π0: A vision-language-
+                                                                      arXiv:2406.09246, 2024. 1, 3
+     action flow model for general robot control. arXiv preprint
+                                                                     [18] Xuanlin Li, Kyle Hsu, Jiayuan Gu, Karl Pertsch, Oier     arXiv:2410.24164, 2024. 3
+                                                                Mees, Homer Rich Walke, Chuyuan Fu, Ishikaa Lunawat,
+ [5] Anthony Brohan, Noah Brown, Justice Carbajal, Yevgen
+                                                                              Isabel Sieh, Sean Kirmani, et al.  Evaluating real-world
+     Chebotar, Xi Chen, Krzysztof Choromanski, Tianli Ding,                                                                          robot manipulation policies in simulation.  arXiv preprint
+    Danny Driess, Avinava Dubey, Chelsea Finn, et al.  RT-2:                                                                      arXiv:2405.05941, 2024. 6
+     Vision-language-action models transfer web knowledge to
+                                                                     [19]  Ji Lin, Jiaming Tang, Haotian Tang, Shang Yang, Wei-Ming
+     robotic control. arXiv preprint arXiv:2307.15818, 2023. 1,
+                                                                  Chen, Wei-Chen Wang, Guangxuan Xiao, Xingyu Dang,
+    3
+                                                            Chuang Gan, and Song Han. AWQ: Activation-aware weight
+ [6] Jerry Chee, Yaohui Cai, Volodymyr Kuleshov, and Christo-           quantization for on-device LLM compression and accelera-
+     pher M De Sa. QuIP: 2-bit quantization of large language             tion. Proceedings of Machine Learning and Systems, 6:87–
+     models with guarantees.  Advances in Neural Information           100, 2024. 3, 6, 7
+     Processing Systems, 36:4396–4429, 2023. 3                                                                     [20] Yaron Lipman, Ricky TQ Chen, Heli Ben-Hamu, Maximil-
+ [7] Yanlong Chen, Yining Chen, Song Zhang, Amirhossein            ian Nickel, and Matt Le. Flow matching for generative mod-
+     Habibian, and Yawei  Li.   PrismQuant:  Optimal  null-             eling. arXiv preprint arXiv:2210.02747, 2022. 1, 3
+     space rotations for grouped quantizers.   arXiv preprint      [21] Bo Liu, Yifeng Zhu, Chongkai Gao, Yihao Feng, Qiang Liu,
+     arXiv:2609.32429, 2026. 3                                   Yuke Zhu, and Peter Stone. LIBERO: Benchmarking knowl-
+ [8] Yanlong Chen, Amirhossein Habibian, Luca Benini, and          edge transfer for lifelong robot learning. Advances in Neural
+    Yawei  Li.   Gated  relational alignment via confidence-           Information Processing Systems, 36:44776–44791, 2023. 6
+     based  distillation  for  efficient VLMs.    arXiv  preprint      [22] Yifei Liu, Jicheng Wen, Yang Wang, Shengyu Ye, Li Lyna
+     arXiv:2601.22709, 2026. 3                                      Zhang, Ting Cao, Cheng Li, and Mao Yang. VPTQ: Extreme
+
+
+                                                 9
+
+     low-bit vector post-training quantization for large language      [34] Jiuyi Xu, Qing Jin, Meida Chen, Song Wang, Yang Sui, and
+     models. In Proceedings of the 2024 Conference on Empirical         Yangming Shi. VLAQuantBench: Closed-loop evaluation of
+     Methods in Natural Language Processing, pages 8181–8196,            post-training quantization for vision-language-action mod-
+     2024. 3, 6, 7                                                                      els. arXiv preprint arXiv:2609.25376, 2026. 3
+[23] Zechun Liu, Changsheng Zhao, Igor Fedorov, Bilge So-      [35] Siyuan Xu,  Tianshi Wang,  Fengling  Li,  Lei Zhu, and
+      ran, Dhruv Choudhary, Raghuraman Krishnamoorthi, Vikas         Heng Tao Shen. DA-PTQ: Drift-aware post-training quan-
+     Chandra, Yuandong Tian, and Tijmen Blankevoort.  Spin-             tization for efficient vision-language-action models.  arXiv
+     Quant: LLM quantization with learned rotations.  In In-            preprint arXiv:2604.11572, 2026. 3
+     ternational Conference on Learning Representations, pages      [36] Yuhao Xu, Yantai Yang, Zhenyang Fan, Yufan Liu, Yuming
+     92009–92032, 2025. 3                                                    Li, Bing Li, and Zhipeng Zhang. QVLA: Not all channels are
+[24] Vladimir  Malinovskii,  Denis  Mazur,  Ivan  Ilin,  Denis           equal in vision-language-action model’s quantization. arXiv
+     Kuznedelev, Konstantin Burlachenko, Kai Yi, Dan Alistarh,            preprint arXiv:2602.03782, 2026. 1, 3, 6, 7
+     and Peter Richtarik. PV-Tuning: Beyond straight-through es-      [37] Jingxuan Zhang, Yunta Hsieh, Zhongwei Wan, Haokun
+     timation for extreme LLM compression. Advances in Neural            Lin,  Xin  Wang,  Ziqi  Wang,  Yingtie  Lei,  and Mi
+     Information Processing Systems, 37:5074–5121, 2024. 3             Zhang.  QuantVLA: Scale-calibrated post-training quanti-
+[25] Michael W Marcellin and Thomas R Fischer. Trellis coded            zation for vision-language-action models.  arXiv preprint
+     quantization of memoryless and Gauss-Markov sources.           arXiv:2602.20309, 2026. 1, 3
+    IEEE Transactions on Communications, 38(1):82–93, 1990.
+      2, 3, 4
+[26] William Peebles and Saining Xie. Scalable diffusion models
+     with transformers. In 2023 IEEE/CVF International Confer-
+     ence on Computer Vision (ICCV), pages 4172–4182. IEEE,
+     2023. 3
+[27] Physical Intelligence, Kevin Black, Noah Brown, James
+     Darpinian, Karan Dhabalia, Danny Driess, Adnan Esmail,
+     Michael Equi, Chelsea Finn, Niccolo Fusai, et al.  π0.5: A
+     vision-language-action model with open-world generaliza-
+      tion. arXiv preprint arXiv:2504.16054, 2025. 1, 3, 6
+[28] St´ephane Ross and Drew Bagnell.  Efficient reductions for
+      imitation learning.  In Proceedings of the Thirteenth Inter-
+     national Conference on Artificial Intelligence and Statistics,
+     pages 661–668. JMLR Workshop and Conference Proceed-
+      ings, 2010. 3
+[29] St´ephane Ross, Geoffrey Gordon, and Drew Bagnell. A re-
+     duction of imitation learning and structured prediction to no-
+      regret online learning. In Proceedings of the Fourteenth In-
+     ternational Conference on Artificial Intelligence and Statis-
+       tics, pages 627–635. JMLR Workshop and Conference Pro-
+     ceedings, 2011. 3
+[30] Albert  Tseng,  Jerry  Chee,  Qingyao  Sun,  Volodymyr
+     Kuleshov, and Christopher De Sa. QuIP#: Even better LLM
+     quantization with Hadamard incoherence and lattice code-
+     books.  Proceedings of Machine Learning Research, 235:
+     48630, 2024. 1, 3, 6, 7
+[31] Albert Tseng, Qingyao Sun, David Hou, and Christopher De.
+     Qtip: Quantization with trellises and incoherence process-
+      ing.  Advances in Neural Information Processing Systems,
+     37:59597–59620, 2024. 1, 2, 3, 4, 6, 7
+[32] Hongyu Wang, Chuyan Xiong, Ruiping Wang, and Xilin
+     Chen.  BitVLA: 1-bit vision-language-action models for
+      robotics manipulation.  arXiv preprint arXiv:2506.07530,
+     2025. 3
+[33] Miles Williams and Nikolaos Aletras. On the impact of cal-
+      ibration data in post-training quantization and pruning.  In
+     Proceedings of the 62nd Annual Meeting of the Associa-
+      tion for Computational Linguistics (Volume 1: Long Papers),
+     pages 10100–10118, 2024. 3
+
+
+                                                 10
+
+                         Quantizing in the Loop:
+          Drift-Aware Ultra-Low-Bit Vision-Language-Action Models
+
+                           Supplementary Material
+
+
+                                              By perturbation                By suite
+         Variant                                     All    Camera      Init. state     Spatial    Object    Goal    Long
+         Calibration sources added to Hdemo (no fine-tuning)
+       None (demonstrations only)                55.9      54.4        57.4        71.4       48.6      60.2     43.5
+        On-policy states                           54.8      56.4        53.2        66.9       47.0      61.3     44.0
+        Lighting and crop                          55.4      56.6        54.2        66.5       49.8      58.6     46.8
+         Lighting, crop and on-policy states (Hcl)    57.5      57.8        57.2        71.0       50.6      65.2     43.1
+        Weighting of the three sources (no fine-tuning)
+         Plain sum, no trace normalization           54.4      54.0        54.8        67.8       46.2      62.1     41.5
+        Trace-normalized, total weight ×0.5        55.9      56.6        55.2        66.5       46.2      64.5     46.4
+        Trace-normalized, total weight ×2          55.8      58.6        53.0        67.8       48.6      63.7     43.1
+        Trace-normalized, total weight 1 (Hcl)      57.5      57.8        57.2        71.0       50.6      65.2     43.1
+         Fixed-point iterations (no fine-tuning)
+       One (Hcl)                                57.5      57.8        57.2        71.0       50.6      65.2     43.1
+      Two                                      56.7      59.4        54.0        70.2       49.4      62.1     45.2
+         Fine-tuning objective, starting from the closed-loop-calibrated model
+        Readout term only (β = 0)                 58.6      61.0        56.2        71.8       50.6      63.7     48.4
+         Velocity term only                         57.9      61.0        54.8        70.6       47.4      67.6     46.0
+         Teacher-side queries                       57.9      59.8        56.0        74.7       47.0      65.2     44.8
+        Without table re-normalization              59.2      62.0        56.4        72.7       49.4      65.2     49.6
+      LoopQ (Tab. 1)                           60.4      62.2        58.6        75.1       49.0      68.4     49.2
+
+
+Table S1. Ablations of LoopQ on GR00T N1.7 at 2 bits: LIBERO-Plus success (%) on the 1,000 instances of Tab. 1. Green rows are the
+default Hcl and the blue row is LoopQ; bold: best of each group.
+
+
+   This supplement provides comprehensive ablations of      tion (53.2% and 54.2% vs. 57.4%).  Integrating all three
+LoopQ (Sec. A), additional simulation and real robot re-     sources resolves this tension cleanly: camera robustness
+sults (Sec. B), full implementation details (Sec. C), and the     jumps by 3.4 points to 57.8%, Object and Goal success
+design and benchmarking of our inference kernels (Sec. D).      rise sharply to 50.6% (+2.0) and 65.2% (+5.0), and initial
+Accompanying videos document the real robot evaluation      state robustness is preserved at 57.2%. All three sources are
+episodes.                                                        therefore mutually complementary and jointly necessary to
+                                                         unlock the full calibration gain.
+A. Ablations of LoopQ                                Source weighting.  Equal trace normalization with a
+                                                                         total weight of 1 decisively outperforms  all alternative
+All ablations evaluate GR00T N1.7 with every linear layer
+                                                         schemes, achieving 57.5% overall while leading on initial
+quantized to 2 bits across the 1,000 LIBERO-Plus instances
+                                                                       state robustness (57.2%) as well as the Spatial, Object, and
+of Tab. 1. Each group in Tab. S1 isolates a single design
+                                                     Goal suites.  Because the raw second moments of each
+choice while keeping the remaining pipeline at its default
+                                                      added source carry roughly the same energy as the demon-
+configuration.
+                                                                       strations, a plain unnormalized sum overweights the auxil-
+   Calibration sources. Combining all three closed-loop
+                                                                   iary sources threefold and degrades accuracy by 3.1 points
+sources in Hcl delivers the highest overall success rate
+                                                                   to 54.4%. Trace normalization eliminates this scale imbal-
+(57.5%, +1.6 points over demonstration calibration alone)
+                                                              ance, and unit total weight strikes the optimal balance be-
+and  exhibits strong synergy across  perturbation  types.
+                                                      tween demonstration fidelity and closed-loop coverage, out-
+Adding on-policy states or visual augmentations in isolation
+                                                          performing both halved (55.9%, −1.6) and doubled (55.8%,
+improves camera robustness by roughly two points (56.4%
+                                                      −1.7) weights.
+and 56.6% vs. 54.4%) but reduces initial state generaliza-
+
+
+                                                 1
+
+a  GR00T N1.7 at 1 bit                                      b  Real robot, 2 bits
+             Closed-loop calibration only       LoopQ                                                Full precision       QuIP#
+                                                                              QTIP       LoopQ
+ (%)
+                                                40.4                                             25      25
+                                                                                                22     21                                                                                                              21                                                          33.1      31.3            25                29.2      29.6      28.8                                                                                                            18                                                      of 20   success 40                                                                                             15
+                                                                                                         13       13      12                                            18.0     20                                                                                                                 9                                                                               12.1           10             8.1        7.0        9.2                   9.6        5.1                                                                Successes                                 3
+                                                                               0.0
+      0                                                                          0    LIBERO-Plus          All    Camera      Init.     Spatial    Object    Goal    Long                       Stack     Lemon    Cube and
+                                       state                                                          cup         in bin        apple
+
+
+
+Figure S1. Additional results. (a) GR00T N1.7 at 1 bit per weight on the 1,000 LIBERO-Plus instances of Tab. 1. (b) π0.5 at 2 bits on the
+AgileX Piper arm: successes in 25 trials on the three tasks of Fig. 4.
+
+
+       Setting                 GR00T N1.7                                      π0.5
+      Format
+       Trellis code                        bitshift, 16-bit window, 2 weights per step, 4 bits per step (2 bits per step at 1 bit per weight)
+     Lookup table and scale        512 entries of 2 values and one scale per output row, 16-bit floats (8-bit tables at inference)
+      Search                          Viterbi with block-wise error feedback, one pass; damping 0.01 of the mean diagonal of Hℓ
+       Bits per weight, linear layers   2.018 (2 bits), 1.018 (1 bit)                          2.016 (2 bits), 1.016 (1 bit)
+      Closed-loop calibration
+      Lighting                   2 copies per observation: brightness and contrast in [0.8, 1.2], hue ±5◦, Gaussian blur with σ ∈[0.5, 1.0]
+     Crop                      1 copy per observation: square crop of 90–95% of the area, resized to the input resolution
+      On-policy states             256 rollouts from the official initial states of each task; one state from the first 40% of the policy calls
+      Readout-aligned fine-tuning
+      Trainable parameters            tables and row scales of all 432 layers, normalization    tables and row scales of the 288 backbone layers, nor-
+                                   weights                                              malization weights; action expert frozen
+      Velocity weight β             matches the gradient norms of the two terms at the    0.1
+                                                  first update
+      Frobenius anchor µ              sets the anchor to 10% of the initial loss
+      Schedule                   768 updates of 8 samples; Adam; 5% linear warm-up, cosine decay; gradient clipping at 1.0
+      Learning rates              2 × 10−5 for tables and normalization weights, 10−4 for the logarithm of the row scales
+      Table re-normalization         each table rescaled to its initial root mean square after every update, factor absorbed into sℓ
+      Exported weights              exponential moving average (0.99); checkpoint with the lowest held-out readout loss, evaluated every 64
+                                    updates
+      Data                      216 calibration observations for training, 40 held out
+
+                Table S2. Hyperparameters of LoopQ. Entries spanning both columns are shared by the two models.
+
+
+   Fixed-point iterations. A single closed-loop iteration      overall success by 2.9 points to 60.4% (Tab. 1), deci-
+already converges closely to the fixed point while achiev-      sively outperforming every ablated variant on both cam-
+ing higher overall accuracy (57.5% vs. 56.7% for two itera-      era (62.2%) and initial state (58.6%) perturbations as well
+tions) at half the rollout cost. Recollecting 256 rollouts from     as the Spatial (75.1%) and Goal (68.4%) suites.  Each
+the Hcl calibrated policy shifts the trace normalized sec-     component contributes directly to this gain. The readout
+ond moments by a mean relative Frobenius distance of only     term alone reaches 58.6% and cuts the held-out readout
+0.014 in the vision encoder, 0.010 in the language model,      loss from 7,998 to 6,464, whereas the velocity term alone
+and 0.054 in the action head, an order of magnitude smaller      yields only 57.9% and leaves the readout loss nearly un-
+than the first iteration’s shift away from the demonstrations     changed (7,757), confirming that explicit readout alignment
+(0.140, 0.083, and 0.268). One iteration thus captures virtu-       is what repairs the quantized cross attention interface. Cou-
+ally the entire distribution shift without incurring additional     pling both terms adds a further +1.8 points over readout
+rollout overhead.                                                 training alone. Evaluating the readout with student queries
+   Fine-tuning objective.  Starting from the closed-loop      rather than teacher queries is likewise crucial (+2.5 points,
+calibrated model (57.5%), the full LoopQ objective lifts    60.4% vs. 57.9%) because it aligns the representation un-
+
+
+                                                 2
+
+    Method                           Successes  (%)             all 2-bit trellis variants remain at or above full precision, and
+     Full precision                      507     60.4          readout-aligned fine-tuning still delivers a clear gain on top
+   AWQ [19]                           0∗       0.0           of calibration. These results confirm that LoopQ transfers
+    QuIP# [30]                        533     63.5          cleanly across robot embodiments and benchmarks without
+                                                                     sacrificing nominal accuracy.      Trellis, demonstration calibration      514     61.2
+     Closed-loop calibration only (ours)     512     61.0
+                                             C. Implementation details
+    LoopQ (ours)                      536     63.8
+                                                     Hyperparameters. Table S2 summarizes the complete set-
+Table S3. SimplerEnv Bridge with GR00T N1.7 at 2 bits: suc-      tings for both models. The 1-bit models share the same con-
+cesses out of 840 episodes (seven WidowX tasks, 120 seeded                                                                   figuration while consuming 2 bits per trellis step.
+episodes each), all rows on one RTX 6000 Ada. ∗Stopped after
+                                                                 Baselines. All baselines follow their official implemen-
+509 episodes.
+                                                                    tations and use the same 256 demonstration observations as
+                                                   LoopQ. AQLM [10] uses 2 codebooks of 8 bits over groups
+                                                              of 8 weights. VPTQ [22] uses vectors of length 4 with 256der the student’s actual inference distribution, and table re-
+normalization contributes another +1.2 points (60.4% vs.      centroids. QuIP# [30] uses the E8P12 codebook with its de-
+                                                                       fault 10 tuning sweeps. QTIP [31] uses the bitshift trellis of59.2%) by keeping codebook scales properly conditioned.
+                                                              Tab. S2. GPTQ [12] and AWQ [19] quantize to 2 bits withFinally, aligning raw prefix keys and values in place of WOo
+starts from a 30× larger loss and diverges with non-finite     group size 128.
+                                                Compute cost. Every stage runs on a single GPU (RTXgradients after 245 of 768 updates under identical optimizer
+                                                    6000 Ada or RTX A6000). For GR00T N1.7, collecting thesettings, underscoring the superior conditioning and stabil-
+                                                    256 on-policy states takes 32 minutes and accumulating theity of our readout formulation.
+                                                        second moments of the four sources takes about 15 minutes.
+B. Additional results                                    Quantization takes 2.2 hours for the GR00T N1.7 backbone,
+                                                              1.9 to 2.8 hours per suite for the action head, and 3.9 hours
+GR00T N1.7 at 1 bit. Figure S1a breaks down the extreme      for all of π0.5. Readout-aligned fine-tuning takes 18.7 hours
+1-bit result from the main text. Readout-aligned fine-tuning      for GR00T N1.7 and 3.3 hours for π0.5.
+more than triples the success rate of the calibrated 1-bit pol-
+icy, jumping by 21.1 points from 8.1% to 29.2%, with con-    D. Inference kernels and operating points
+sistent and substantial gains under both perturbation types
+                                                      Kernel design.  Each quantized layer computes y =and across all four suites.
+  Real robot against 2-bit baselines.  Figure S1b com-    SvH diag(sℓ) Q HSux, where Q holds the decoded table
+                                                                 values, H is the Hadamard transform, and Su, Sv are thepares LoopQ against two strong 2-bit baselines on the phys-
+                                                                stored sign vectors. Our CUDA kernels execute this in fourical AgileX Piper arm (Tab. 3). LoopQ achieves 58 of 75
+                                                                    steps: rotating and quantizing the input to 8 bits per token,successes, virtually matching full precision (59/75), while
+                                                         decoding all weight pairs in parallel from their 16-bit win-outperforming QTIP (49/75) by 9 trials and QuIP# (31/75)
+                                                        dows, computing an 8-bit integer product with 32-bit accu-by 27 trials. This advantage widens markedly on the hardest
+                                                             mulation, and applying the token and row scales togethercluttered two-object task, where LoopQ succeeds 12 times
+                                                          with the output rotation. Projections reading the same in-(vs. 13 for full precision) while QTIP and QuIP# fall to 9
+                                                             put tensor (query, key, and value; the two MLP input pro-and 3 successes, respectively. The accompanying videos
+                                                                    jections) share a single input rotation, eliminating 162 ofshow the 2-bit LoopQ policy executing all three tasks of
+                                                                the 414 input rotations exactly.  The 8-bit tables are de-Fig. 4.
+                                                                rived from the stored tables at load with a maximum relative  SimplerEnv Bridge. We apply the same 2-bit quantiza-
+                                                         weight error of only 5.9 × 10−5.tion pipeline to the GR00T N1.7 Bridge checkpoint, cali-
+                                                     Deployment on the RTX 6000 Ada (Fig. S2). The pol-brating on 256 Bridge demonstration observations and, for
+                                                                 icy runs in PyTorch 2.7 with CUDA 12.6 on a single RTXthe closed-loop rows, 256 SimplerEnv rollouts. Each pol-
+                                                    6000 Ada. Our CUDA C++ kernels are compiled at load viaicy is evaluated across all seven WidowX tasks for 120
+                                       NVRTC and launched on PyTorch’s native stream, enablingseeded episodes (Tab. S3).  While AWQ collapses com-
+                                                          a single CUDA graph to capture the entire inference call.pletely (0.0%), LoopQ achieves the highest overall success
+                                                  The prefill stage (about 1,000 tokens) executes its integerrate at 63.8% (536/840), outperforming full precision by 3.4
+                                     GEMMs on cuBLASLt, while the 10-token action expertpoints (60.4%), trellis quantization with demonstration cali-
+                                                            uses a custom kernel built on 8-bit dot-product instructions.bration by 2.6 points (61.2%), closed-loop calibration alone
+                                                  The speedup over full precision is driven by prefill, whereby 2.8 points (61.0%), and QuIP# (63.5%). Because Bridge
+                                                            matrix products drop by 3.1× from 34 ms in 16-bit floatingevaluates standard layouts without external perturbations,
+
+
+                                                 3
+
+ At load                    One inference call, captured as one CUDA graph
+
+          stored file, 1.58 GB
+        2-bit codes, tables, scales                     vision encoder             language-model prefill               action expert            action
+                                             3 cameras             ≈1,000 tokens, cuBLASLt         10 steps, 10 tokens        chunk                  decoded once
+        8-bit weights on the GPU                                                                      prefill 38.2 ms, full chunk 74.6 ms  (full precision: 51.8 and 81.6 ms)
+              3.72 GB
+
+
+ kernels: CUDA C++, compiled                                     In every layer   x           rotate the input,                8-bit product,               scale,        y at load with NVRTC                                             8 bits per token                32-bit sums                rotate
+
+
+Figure S2. Deployment of the 2-bit π0.5 with 8-bit activations on an RTX 6000 Ada. The stored file is decoded once at load into 8-bit
+weights. One CUDA graph then runs each inference call, and every quantized layer executes the three steps at the bottom.
+
+
+
+                         Disk Mem.  Prefill Chunk
+       Operating point    (GB)  (GB)   (ms)   (ms)
+        Full precision       6.47   6.65   51.8   81.6
+        2-bit weights, floating-point activations
+      Decoded at load    1.58   6.16   52.4   82.1
+      Decoded on the fly  1.58   1.99   86.5   133.1
+        2-bit weights, 8-bit activations, integer kernels
+      Decoded at load    1.58   3.72   38.2   74.6
+      Decoded on the fly  1.58   1.92   40.6   79.8
+
+Table S4. Operating points of the 2-bit π0.5 on an RTX 6000
+Ada: median of 200 runs at batch size 1 with 10 denoising steps.
+Memory is the peak GPU allocation after load.
+
+
+point to 11 ms.
+  Operating points. Table S4 benchmarks all operating
+points of the stored 2-bit checkpoint. Both integer kernel
+modes beat full precision in latency while dramatically re-
+ducing GPU memory. Decoding at load (reported in Tab. 3)
+cuts chunk latency from 81.6 ms to 74.6 ms and memory
+by 44% to 3.72 GB. Decoding on the fly retains only the
+2-bit stream on the GPU, slashing peak memory by 71%
+to 1.92 GB (29% of full precision) while still running faster
+than full precision (79.8 ms vs. 81.6 ms). Both modes match
+a PyTorch reference implementation bit for bit across all
+414 layers and in the final actions of all 40 held-out obser-
+vations.
+
+
+
+
+
+                                                 4

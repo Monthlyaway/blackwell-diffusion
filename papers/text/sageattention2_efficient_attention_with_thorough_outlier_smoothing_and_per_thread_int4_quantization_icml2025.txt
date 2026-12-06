@@ -1,0 +1,1332 @@
+  SageAttention2: Efficient Attention with Thorough Outlier Smoothing and
+                       Per-thread INT4 Quantization
+
+
+
+           Jintao Zhang * 1 Haofeng Huang * 1 2 Pengle Zhang 1  Jia Wei 1 Jun Zhu 1  Jianfei Chen 1
+
+                     https://github.com/thu-ml/SageAttention
+
+
+                 Abstract                            increase in real-world applications (Jiang et al., 2024; Zhang
+                                                                     et al., 2025b). Several strategies have been developed to    Although quantization for linear layers has been
+                                                              mitigate the computational demands of attention —such as    widely used, its application to accelerate the atten-
+                                                                (1) Linear attention methods (Wang et al., 2020; Choro-     tion process remains limited. To further enhance
+                                                    manski et al., 2021; Yu et al., 2022; Katharopoulos et al.,     the efficiency of attention computation compared
+                                                     2020) that reduce complexity to O(N) and (2) Sparse at-     to SageAttention while maintaining precision, we
+                                                                 tention methods (Liu et al., 2021; Chu et al., 2021; Li et al.,    propose SageAttention2, which utilizes sig-
+                                                      2022; Xiao et al., 2024b;a; Chen et al., 2024; Jiang et al.,     nificantly faster 4-bit matrix multiplication (Mat-
+                                                      2024; Venkataramanan et al., 2024; Gao et al., 2024; Fu    mul) alongside additional precision-enhancing
+                                                                       et al., 2024; Zhang et al., 2025e; Xi et al., 2025; Yang et al.,     techniques. First, we propose to quantize matri-
+                                                         2025a; Zhang et al., 2025f;h;i) that selectively process parts
+     ces (Q, K) to INT4 in a hardware-friendly thread-
+                                                             of the context — these methods are only suitable for a lim-
+     level granularity and quantize matrices (eP, V ) to          ited range of models and tasks. The widely used attention
+    FP8. Second, we propose a method to smooth Q,
+                                                    methods optimize attention by exploiting hardware capaci-
+     enhancing the accuracy of INT4 QK⊤. Third, we
+                                                                            ties, such as FlashAttention V1, V2, V3 (Dao et al., 2022;
+     propose a two-level accumulation strategy for ePV        Dao, 2024; Shah et al., 2024), xformers (Lefaudeux et al.,
+     to enhance the accuracy of FP8 ePV . The oper-         2022), and SageAttention (Zhang et al., 2025c;d;g;a). These
+     ations per second (OPS) of SageAttention2
+                                                    works do not omit computations across the entire sequence
+     surpass FlashAttention2 and xformers by about
+                                                    and achieve impressive speed and accuracy performance
+    3x and 4.5x.  Moreover, SageAttention2
+                                                             across various tasks.
+    matches the speed of FlashAttention3(fp8) on the
+    Hopper GPUs, while delivering much higher ac-        Motivation. For the two matrix multiplication (Matmul)
+     curacy. Comprehensive experiments confirm that         operations in attention: QK⊤and ePV , SageAttention ac-
+    our approach incurs negligible end-to-end met-         celerates them by quantizing the QK⊤to INT8 and uses
+      rics loss across diverse models, including those       FP16 Matmul with FP16 accumulators for ePV .  More-
+     for language, image, and video generation. The          over, to maintain attention accuracy, SageAttention pro-
+    code is available at https://github.com/        poses smoothing K by eliminating its channel-wise out-
+   thu-ml/SageAttention.                                 liers. SageAttention achieves 2 × speedup compared with                                                          FlashAttention2 and is the first quantized attention that in-
+                                                            curs a negligible end-to-end metrics loss across language,
+                                                       image, and video generation models. However, SageAt-
+1. Introduction                                            tention has two weaknesses. (W1) INT8 Matmul achieves
+                                                          only half the speed of INT4. (W2) FP16 Matmul with FP16Due to the quadratic time complexity of attention, its effi-
+                                                        accumulators provides a speedup only on RTX 4090 andcient implementation becomes crucial as sequence lengths
+                                       RTX 3090 GPUs. To leverage the faster INT4 tensor cores
+  *Equal contribution 1Dept. of Comp. Sci. and Tech., Insti-    for QK⊤and using a method that can accelerate ePV on
+tute for AI, BNRist Center, THBI Lab, Tsinghua-Bosch Joint ML    a broader range of GPUs, we propose to quantize Q, K to
+Center, Tsinghua University 2Institute for Interdisciplinary Infor-
+                                               INT4 and eP, V to FP8.mation Sciences, Tsinghua University. Correspondence to: Jianfei
+Chen <jianfeic@tsinghua.edu.cn>.                           Challenges. Quantizing Q, K to INT4 and eP, V to FP8
+                    nd                                        presents significant challenges. For example, when only per-
+Proceedings of the 42    International Conference on Machine
+                                                             tensor quantizing Q, K to INT4, the text-to-video modelLearning, Vancouver, Canada. PMLR 267, 2025. Copyright 2025
+by the author(s).                                     CogvideoX will generate a completely blurry video, and
+
+
+                                                1
+
+          SageAttention2: Efficient Attention with Thorough Outlier Smoothing and Per-thread INT4 Quantization
+
+
+    RTX4090           L20
+
+
+
+                481      39s  1.7x          3x
+                                   23s          FlashAttention2          SageAttention2       163
+
+
+
+
+       FlashAttention2:
+      End-to-End Latency:
+      1040s on RTX4090
+
+
+      SageAttention2:
+     End-to-End Latency:
+       577s on RTX4090
+          1.8x Speedup
+
+
+Figure 1. The upper left figure shows the kernel speedup on RTX4090 GPU. The upper right figure shows the end-to-end inference
+speedup of generating the first token and performance metrics for the Needle-in-a-Haystack task (Kamradt, 2023) with a sequence length
+of 100K on Llama3.1 on L20 GPU. The figure below shows two videos generated by CogvideoX (1.5-5B) using FlashAttention2 and
+SageAttention2 on RTX4090, showing that SageAttention2 accelerates generation by 1.8x with no video quality loss.
+Llama3 only achieves a random-guessing-level accuracy    sion of Q, referred to as −→Qm. Then, we add −→QmK after
+of 25% on MMLU. After an in-depth investigation, we    the QK⊤Matmul to ensure the correctness of the attention
+identified three primary challenges: (C1) The numerical    computation. To address (C2), the accuracy loss caused by
+range of INT4 is quite limited compared to FP16 or INT8,    the 22-bit accumulator for FP8 Matmul of ePV , we propose
+leading to significant quantization errors when Q and K    a two-level accumulation strategy that uses an FP32 buffer
+have some abnormal values. (C2) We discover that the     to accumulate the values from the 22-bit accumulator after
+FP32 accumulator designed for FP8 matrix multiplication in    each block Matmul of ePV . This method confines the errors
+the tensor core (mma.f32.f8.f8.f32) is actually FP22,    to the block range.  Additionally, we design an optional
+specifically with 1 sign bit, 8 exponent bits, and 13 mantissa    technique to enhance the accuracy of the 22-bit accumulator.
+bits. This will lead to an accuracy loss of ePV .                  Specifically, we could smooth V by subtracting the average
+                                                          value of its channel dimension and adding the subtracted
+Our approach. To address (C1), we first discover that the
+                                                         item to the attention output to maintain the correctness.
+per-block quantization of Q, K in SageAttention does not
+achieve sufficient accuracy for INT4 quantization. Simul-   Performance. We offer a high-performance implementation
+taneously, to avoid the extra latency caused by per-token    of SageAttention2 on RTX4090 and L20 GPUs. This
+dequantization, where each GPU thread corresponds to mul-    implementation achieves a peak performance of 481 TOPS
+tiple quantization scales, we propose an adequately precise    on the RTX4090, outperforming FlashAttention2 and xform-
+quantization method that incurs no additional dequantization     ers by approximately 3x and 4.5x, respectively. To support
+overhead. Specifically, we introduce a per-thread quanti-   NVIDIA Hopper GPUs, which lack native INT4 tensor core
+zation approach based on the mapping between the GPU    support, we additionally provide SageAttention2-8b,
+threads and the memory layout of matrices as dictated by    a variant that quantizes Q, K to INT8. FlashAttention3, in
+the PTX mma instructions. This method groups tokens cor-    contrast, is tailored to and only compatible with the Hopper
+responding to the same thread for quantization and dequan-    architecture. Moreover, SageAttention2-8b matches
+tization, ensuring that each thread is associated with a single    the speed of FlashAttention3(fp8) on Hopper GPUs, while
+quantization scale. This approach achieves much better ac-    delivering much better accuracy. For example, on popu-
+curacy performance than per-block quantization with no     lar video generation models, our method does not compro-
+additional dequantization overhead. Second, for the signifi-   mise end-to-end accuracy, whereas FlashAttention3(fp8)
+cant channel-wise outliers in matrices Q and K, we adopt    brings noticeable degradation, as visualized in Fig. 7 and
+smoothing K in SageAttention and further propose an effec-    9.  We extensively evaluate the end-to-end metrics of
+tive method to remove these outliers in Q. Specifically, we     state-of-the-art text, image, and video generation models.
+propose subtracting the average value of the channel dimen-   SageAttention2 can accelerate models in a plug-and-
+
+
+                                                2
+
+          SageAttention2: Efficient Attention with Thorough Outlier Smoothing and Per-thread INT4 Quantization
+
+play way with negligible loss in end-to-end metrics.            ˆA = ⌈A/δA⌋, δA = max(|A|)/7. The dequantization pro-                                                              cess is an element-wise scaling. For example, for per-tensor
+2. Preliminary                                                              dequantization, ψ−1δAδB(ˆAˆB) = ˆAˆB × δAδB.
+
+2.1. FlashAttention
+                                                                Table 1. Speedup compared to matrix multiplication in FP16 with
+The attention computation can be formulated as: S =    an FP32 accumulator.
+QK⊤/√ d, P = σ(S), O = PV , where σ(S)ij =      GPU   MM Input  MM Accumulator   Speedup
+exp(Sij)/ Pk exp(Sik). The matrices Q, K, and V each      RTX4090     FP16           FP16            2x
+have dimensionality N × d, and S, P are N × N. d is       L40, L20      FP16FP8           FP32FP16            2x1xtypically small, e.g., 64 or 128, and N can be thousands or
+                                                         H100       FP8           FP32            2xmillions. The time complexity of attention is O(N 2), pri-
+marily due to two matrix multiplications (QK⊤and PV ),
+both with complexities of O(N 2d). FlashAttention (Dao,    2.3. SageAttention
+2024) is a GPU-friendly attention implementation, which
+                                                   Based on the block tiling in FlashAttention (Dao et al.,
+tiles Q, K, and V from the token dimension into blocks
+                                                           2022), SageAttention (Zhang et al., 2025c) quantizes Q, K
+{Qi}nqi=1, {Ki}nki=q, {Vi}nvi=1 with block sizes of bq, bk, bv     to INT8 in a per-block granularity, that is, each Qi, Ki
+tokens, respectively, where nq, nk, nv are the number of
+                                                        has a separate scalar scale: δQi =               δKj =tiles, and bk = bv. FlashAttention computes the output ma-                                 max(|Qi|)/127,
+                                                                             In this way, the product Sij in Eq. (1)trix O in parallel in tiles. Each streaming multiprocessor    max(|Kj|)/127.                                                       √ d). To                                                                                                                        j(SM) computes a block Oi (corresponds to a Qi) by itera-                                                       can be approximated as Sij ≈ˆQi ˆK⊤                                                    × (δQiδKj/                                                         maintain accuracy, SageAttention proposes a preprocess-tively loads Kj, Vj for each j, and update the output with
+                                                           ing technique by subtracting the token-wise mean from K.online softmax (Milakov & Gimelshein, 2018):
+                                                              Additionally, SageAttention keeps ePij and Vj in FP16, but
+         √ d, (mij,    Sij =QiK⊤j /                                  ePij) = ˜σ(mi,j−1, Sij),   (1)     utilizes an FP16 accumulator (rather than FP32) for com-
+                                                           puting the product ePijVj. Reducing accumulator precision
+      lij = exp(mi,j−1 −mij)li,j−1 + rowsum(ePij),         can accelerate matrix multiplication (MM) on the RTX4090
+   Oij =diag (exp(mi,j−1 −mij)) Oi,j−1 + ePijVj,       GPU. However, other GPUs, such as L20, L40, or H100, do                                                           not exhibit this behavior, as shown in Table 1.
+where mij and lij are bq-dimenalional vectors, initialized
+with −∞and 0 respectively.  ˜σ(·) is an online softmax    3. SageAttention2
+operator: mij = max{mi,j−1, rowmax(Sij)},  ePij =
+exp(Sij −mij). Finally, the output is computed as Oi =    In this section, we introduce SageAttention2, an efficientdiag(li,nq)−1Oi,nq.                                    and accurate quantized attention. The workflow of SageAt-
+                                                             tention2 is shown in Fig. 3. We quantize Q, K to INT4
+2.2. Quantization                                     and ˜P, V to FP8 to maximize the efficiency and propose
+                                                              several techniques, including QK-smoothing, per-thread
+A matrix multiplication C = AB can be accelerated with                                                              quantization, and two-level accumulation to preserve the
+quantization as:                                                              accuracy, which we shall discuss in subsequent subsections.
+ (δA, ˆA) = ψ(A), (δB, ˆB) = ψ(B), C = ψ−1δAδB(ˆAˆB)
+                                                                    3.1. Smooth Q
+ψ is a quantizer which converts a high-precision (e.g.,
+                                                                       First, we discuss how to accurately compute QK⊤withFP32 or FP16) matrix A to a low-precision format ˆA
+                                                   INT4. The numerical range of INT4 is notably restrictive.
+(e.g., INT4 or FP8) with a scale δA, and ψ−1 is a de-
+                                                          This affects quantization due to the presence of outliers (Lin
+quantizer to convert back to high-precision. We should
+                                                                     et al., 2025). Given the INT4 range [-7, +7], any element
+have ψ−1δA (ˆA) ≈A. The actual matrix multiplication ˆAˆB     will be quantized to zero if it is more than 14 times (0.5is performed with low precision. In modern GPUs, low-
+                                                        vs 7) smaller than the largest element in the group. Since
+precision matrix multiplication is usually multiple times
+                                                                     outliers are much larger than other elements, it is likely that
+faster than higher-precision ones. Quantizers differ in nu-
+                                             many non-outlier elements are quantized to zero, leading
+merical format and granularity, e.g., how many elements
+                                                                 to substantial accuracy degradation. Therefore, to keep the
+(“quantization group”) share a common scale factor. For
+                                                             quantization accurate, we need to keep the largest element
+example, an INT4, per-tensor quantizer first computes the
+                                                              small, making the magnitude of elements as uniform as
+scale as the maximum absolute value of the entire tensor,
+                                                                 possible. Such technique is called smoothing.
+scales the elements to the maximum representable range
+of INT4 [-7, +7], and then casts to INT4 with rounding:    Here, we propose a smoothing technique inspired by
+
+                                                3
+
+          SageAttention2: Efficient Attention with Thorough Outlier Smoothing and Per-thread INT4 Quantization
+
+
+
+
+
+                               Figure 2. Typical examples of tensors’ data distribution in attention.
+
+
+           QF P 16     KF P 16      VF P 16               quantization, and GEMV (general matrix-vector multiplica-
+                                                                  tion) for computing ∆S can be fused into a single kernel,
+                  1   |             1  |              1   |   Optional       which reads the off-chip Q and K only once.
+         Qmean =    Kmean=     Vmean =
+                                                                (2) attention: execute the low-precision GEMM, dequan-
+       QF P 16    KF P 16                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          mM4BQ8uoQp3UIM6MJDwDK/w5jw6L8678zFvzTnZzCH8gfP5A0mNj34=</latexit>VF P 16           tize, and add back the vector ∆S: Sij = ψ−1                                                                                                                   (ˆQi ˆK⊤j )+                                                                                                     δQiδKj
+    Mat                                                    3 2    Mul                                               ∆Sij. These operations are all done on chip, and the dequan-              3  Per-thread Quantization     Per-channel Quantization
+                                                                  tization and vector addition only add a marginal overhead
+                                                   compared to the expensive mma operation for MM.
+         sq                    sk        VF                                            P 8          Importantly, γ(Qi), γ(Kj) are quantized rather than Qi, Kj.            QINT 4                                                                            nAh3AMLlxABW6gCnWgIOAZXuENPaIX9I4+Zq05lM3swx+gzx9sZo+V</latexit>KINT 4     sv
+                                                          Since the smoothed matrices are much smaller in magnitude
+                        4 SageAttention2 Kernel                    and contain fewer outliers, the quantization accuracy can be
+                                                                   significantly improved. A theoretical analysis of the benefit
+                                                             of smoothing is included in Appendix A.5.
+             O  +  5 Optional
+                                              Remark. Classical techniques to improve the activation-
+                                                       weight MM,  such  as  per-channel  quantization,  or
+Figure 3. Workflow of SageAttention2. 1 Smooth Q, K, V .   SmoothQuant (Xiao et al., 2023) are not applicable here
+ 2 A GEMV to obtain ∆S. 3 Per-thread quantize Q, K and per-    for the query-key MM in attention. Per-channel quantiza-
+channel quantize V . 4 Perform the SageAttention2 kernel.                                                                tion cannot be applied to Q, K because the quantization
+ 5 Correct the output.
+                                                   must be conducted along the outer axis (token dimension)
+                                                              of QK⊤. On the other hand, both Q and K have significantSageAttention (Zhang et al., 2025c).  SageAttention ob-
+                                                                       outliers, so trading the quantization accuracy between them
+served that Q, K for all tokens are actually highly similar,
+                                                        with SmoothQuant cannot work effectively, as shown in
+with only small variations between different tokens (Fig. 2
+                                                            Sec. 4. Here, we utilize the unique token similarity pattern
+shows the heatmap distributions of the Q, K, and V ran-
+                                                                  in attention to derive a dedicated quantization method for Qdomly sampled from Llama3.1 (Dubey et al., 2024) and
+                                                     and K. The previous work SageAttention only smooths K,CogvideoX (Yang et al., 2025b)). We propose to smooth
+                                                         so it is less accurate than our method.
+K as SageAttention does and further smooth Q by subtract-
+ing a common mean of each block:                       Empirical results. Fig. 20 in Appendix A.9 shows an ex-
+                                                    ample from CogvideoX of the distribution of ˆQ with and
+                                                         without smoothing Q. We can find that with smoothing Q,        γ(Qi) = Qi −¯qi,  γ(Kj) = Kj −¯k,        (2)
+                                                              the range of INT4 is utilized more uniformly and fully. Ta-
+where ¯qi = mean(Qi), ¯k = mean(K) are 1 × D vectors,    ble 5 presents end-to-end metrics for different quantizationthe mean is conducted along the token axis, and ¯qi, ¯k are                                                    methods with and without smoothing Q+K on Llama3.1
+broadcasted to tokens in a block and a tensor for subtraction.                                                      and CogvideoX (2b). The results demonstrate that smooth-
+With the decomposion, we have Sij = QiK⊤j =  (¯qi +    ing Q+K offers significant accuracy benefits. Also, Table 4
+γ(Qi))(¯k + γ(Kj))⊤= ¯qi¯k⊤+ ¯qiγ(Kj)⊤+ γ(Qi)¯k⊤+   and 17 show that the order of effectiveness is smoothing
+γ(Qi)γ(Kj)⊤= γ(Qi)γ(Kj)⊤+∆Sij +b. Here, ∆Sij =   Q+K > smoothing Q > smoothing K > other baselines.
+¯qiγ(Kj)⊤is an 1 × N vector, and b = ¯qi¯k⊤+ γ(Qi)¯k⊤is
+an N × 1 vector. We do not need to compute b since adding     3.2. INT4 Per-thread Quantizationa common bias to an entire row of S does not affect the
+                                                       Orthogonal to smoothing, we can mitigate the problem
+result after softmax. Therefore, we can accelerate QiK⊤j                                                            of outliers by refining the quantization granularity so
+with INT4 by the following two stages:
+                                                                  that the number of affected elements by outliers becomes
+(1) preprocessing: smooth Q, K according to Eq. (2), ap-
+                                                               smaller.  Although per-token quantization offers a de-
+ply quantization (δQi, ˆQi) = ψQ(γ(Qi)), (δKj, ˆKj) =                                                                    tailed level of granularity, it results in significant overhead
+ψK(γ(Kj)), and compute ∆Sij = ¯qiγ(Kj)⊤. Smoothing,
+
+                                                4
+
+          SageAttention2: Efficient Attention with Thorough Outlier Smoothing and Per-thread INT4 Quantization
+
+
+ Quantization in each Warp                       MMA.m16n8k64                                   Dequantization
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                152Qzh/AHzucP2NKOAw=</latexit>C = AB   B                                 Token0                                                             ωK[0]                                                                                       ( ˆK→)  Token0   Token1   Token2   Token3   Token4   Token5   Token6   Token7                 Token0          Token1
+                                                                                                                                                        T0                                                                                                               T1                                                                                                                   T1                                                                                                                       T2                                                                                                                           T2                                                                                                                                T3                                                                                                                                    T3                                                                                                T0                                                                                                    T0                                                                   Token0                 Token1          Token2                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     GMLSFUc3urS4dE4o2oJINwV98eZk0z6r+ZfXi/rxSu8njKMIRHMp+HAFNbiDOjSAwiM8wyu8Ocp5cd6dj3lrwclnDuEPnM8fuWuPg=</latexit>→
+                                                                                                                                                        T0                                                                                                       T4                                                                                                           T4                                                                                                               T5                                                                                                                   T5                                                                                                                       T6                                                                                                                           T6                                                                                                                                T7                                                                                                                                    T7       ωQ[0]     T0T0                                                                   Token1 ωQ[0]                                 Token3          ωK[0]                                                                   Token2                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        AwiM8wyu8Ocp5cd6dj3lrwclnDuEPnM8fuWuPg=</latexit>→
+                                                                   Token3                                 Token8                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       sOiCIUTU4lE4K7+PIyaZ5V3cvqxcN5pXaTx1GEIziGU3DhCmpwB3VoAIUneIZXeLNG1ov1bn3MWwtWPnMIf2B9/gCLZJH3</latexit>ωK[1]
+                                                                   Token4           ·Token8· ·       ·Token9· ·                             Token5
+                                                                                                                                                        T5                                          →                 Token9          Token10                            Token6                              ωQ[1]     T5T5                                Token11                            Token7        T28 T28 T29 T29 T30 T30 T31 T31                           T5                                        →                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 XxRPxHERGT6NelxhcyIsSWUKW5vJWxIFWXGZlOwIXiLy+TxlnZuyxf1M5LldsjwcwTGcgdXUIF7qEIdGCA8wyu8OY/Oi/PufMxbc042cwh/4Hz+AJYdjM8=</latexit>A     Token8        T0  T0  T1  T1  T2  T2  T3  T3 C
+  xit>ωQ[1]                                  ωK[1]  ( ˆQ)    Token9        T4  T4  T5  T5  T6  T6  T7  T7 ( ˆQ ˆK→)        ωK[3]                                                                   Token10                                Token56                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           1KEBFB7hGV7hzVHOi/PufMxbC04+cwh/4Hz+ALGXjzk=</latexit>· · ·
+                                                                   Token11
+                                                                                                                                                                    T31                                       it>·Token24· ·                                                                                                                                                                                               fMxbC04+cwh/4Hz+ALGXjzk=</latexit>·Token57· ·                                                                   Token12                                                                                      ωQ[7]   T31→T31 T31                Token25         Token58                                                                   Token13 · · ·                         Token59           · · ·          Token14               → ωQ[7]                                  ωK[3]
+         Qw       Kj                         EachToken15Thread CorrespondsT28 T28 T29 toT29OneT30 ScaleT30 T31 T31      ω→1ωQωK( ˆQ ˆK↑)
+
+
+Figure 4. An example of per-thread quantization. The left figure shows the correspondence between the quantization scales and the tokens
+in each GPU warp. The right figure shows the correspondence between quantization tokens and GPU threads in a MMA.m16n8k64
+instruction, showing that each GPU thread only corresponds to one quantization scale in δQ and δK in dequantization.
+
+
+during dequantization.  Specifically, each GPU thread in    Empirical results. As shown in Table 6 and Table 15, we
+per-token quantization must handle multiple quantization    compare the average and worst accuracy of INT4 quantiza-
+scales, leading to a high latency of the dot product of the     tion at per-token, per-thread, per-block, and per-tensor gran-
+quantization scale vectors δQ and δK. SageAttention uses     ularity using real Q, K, V across all layers of CogvideoX.
+per-block quantization, where each block Qi (bq tokens)    Results indicate that the accuracy of per-thread quantization
+and Ki (bk tokens) have a single quantization scale. Such      is very close to per-token and significantly outperforms other
+a quantization strategy could achieve an accuracy perfor-    granularities. Moreover, Table 19 shows that per-thread
+mance close to per-token quantization and avoid the high    quantization incurs almost no speed degradation, while per-
+dequantization overhead. However, quantizing Q and K to    token quantization introduces noticeable overhead due to
+INT4 demands a finer quantization granularity. To address    the reduced hardware efficiency.
+this, we propose per-thread quantization, a more precise
+and granular approach than the per-block quantizer, also     3.3. FP8 quantization for ˜PV
+without the additional overhead of the vector dot product
+                                       We now turn to the MM ˜PV , where ˜Pij = exp(Sijbetween δQ and δK.                                                                −mij)                                                                            is the unnormalized quantity according to Eq. (1). The dis-
+Specifically, each block of Q, i.e., Qi, in SageAttention     tribution of ˜P is unique and differs from other activations.
+will    be         split             into                          and processed                                     by              cw segments                                        cw GPU                                                                          First,                                                we                                                                                         so                                                                    note that Sij                                                       −mij                                                              ≤0,                                                                                                Pij ∈[0,                                                                                                                 1] (≤and                                                                        ∈warps       in         a GPU                streaming                          processor                                (SM). We                                                      call                                              each                                                          apply                                                                   element-wise).                                                     We                                                                                             find                                                                                                   often                                                                                                            consists                                                                                                               of many                                                                                                     that ˜P
+segment of Qi as Qw, and kw = Kj since Kj is shared    small elements, but their sum is non-negligible (e.g., 5000
+among warps. Then, each warp containing 32 threads uses    elements around 10−4). In this case, we must represent
+the mma.m16n8k64 PTX instruction (NVIDIA) for the                                                         small elements accurately. INT quantization is unsuitable
+QwK⊤j  . According to the layout requirement of this instruc-    for this setting, since it distributes the quantization points
+tion, we find that Qw[8k + i] could share one quantization    evenly within the numerical range. SageAttention (Zhang
+scale, and Kj[8k + 2i] together with Kj[8k + 2i + 1] could     et al., 2025c) choose to retain ˜P and V in FP16, and ac-
+share one quantization scale. Such a quantization method                                                                celerate the MM by decreasing the accumulator precision.
+is more fine-grained with no additional overhead. This is    However, this strategy is only effective on very few GPUs.
+because it assigns different GPU threads to distinct quanti-
+zation groups based on the MMA instruction layout, with   We propose to quantize eP, V to FP8 with 4 exponent bits
+each thread performing dequantization only using a single    and 3 mantissa bits (E4M3).  The numerical range of
+quantization scale value. We show an example of per-thread   E4M3 is                                                                       1 [−448, +448]. We quantize P with a static scale:
+quantization in Fig. 4. The detailed formulation is shown in    δP = 448 since the original P elements are already in [0, 1].
+Equation 8 and Fig. 18 (please see Appendix A.6 for more   We quantize V per-channel to address the channel-wise
+detail).                                                           outliers shown in Fig. 2. Empirical results in Table 7 and
+                                                         Table 16 show the average and worst accuracy of different
+
+
+                                                5
+
+          SageAttention2: Efficient Attention with Thorough Outlier Smoothing and Per-thread INT4 Quantization
+
+Algorithm 1 Implementation of SageAttention2.
+  Input: Matrices Q(FP16), K(FP16), V (FP16) ∈RN×d, block size bq, bkv, warp count cw.
+  Preprocessing: K = K −mean(K),  (δV , ˆV ) = ψV (V ). //per-channel.
+  Divide Q to Tm = N/bq blocks {Qi}; divide K, and V to Tn = N/bkv blocks {Ki}, {Vi};
+   for i = 1 to Tm do
+        ¯qi = mean(Qi), (δQ, ˆQi) = ψQ(Qi −¯qi) //per-thread ;
+     for j in [1, Tn] do
+      (δK, ˆKj) = ψK(Kj) //per-thread,  w = range(cw), st = w ∗cw ;
+       Sij[st : st + cw] = ψ−1δQδK(Matmul(ˆQi[st : st + cw], ˆK⊤j )) + GEMV(¯qi, K⊤j ) ; // Paralleled by cw warps. The ψ−1δQδK is
+        illustrated in Fig. 4.
+      mij = max(mi,j−1, rowmax(Sij)),  ePij = exp(Sij −mij),  lij = emi,j−1−mij + rowsum(ePij) ;
+      Oij(FP22) = Matmul((ePij ∗448).to(FP8.e4m3), Vj) ;
+      Oij(FP32) = diag(emi,j−1−mij)−1Oi,j−1(FP32) + Oij(FP22) ;
+    end for
+    Load δV into an SM ;  Oi = diag(li,Tn)−1Oi,Tn(FP32) /448 ∗δV  ;  Write Oi ;
+  end for
+  return O = {Oi}
+
+
+data types used for eP, V across all layers of CogvideoX.    accumulated to Oij in the high FP32 precision.
+The accumulator is always 32-bit. We can see that the ac-
+                                              Remark.  The two-level accumulation strategy is also
+curacy of E4M3 is very close to that of FP16 and superior
+                                                    implemented in CUTLASS (NVIDIA, 2023) and Deep-
+to E5M2 and INT8. Most modern GPUs have tensor cores
+                                     Gemm (DeepSeek-AI et al., 2024) for computing weight-
+that support FP8 Matmul operations, which are twice as fast
+                                                                  activation products in linear layers. To the best of our knowl-
+as those using FP16.
+                                                          edge, we are the first to discover and investigate the effect
+                                                              of the FP22 accumulator and implement the two-level accu-
+3.4. FP32 MMA Buffer for FP22 Accumulator                                                         mulation for attention.
+While FP8 quantization for ˜PV above is theoretically accu-                                                     Optional smooth V technique. We also figure out an-
+rate in simulation, we observe that the actual CUDA imple-                                                             other way to mitigate the accuracy loss due to the FP22
+mentation suffers a consistent accuracy degradation. After                                                         accumulator when V possesses channel-wise biases: −→Vm =
+narrowing down the problem, we find that the accumulator
+                                                 mean(V, axis = 0), V = V  Vm. Furthermore, to maintainfor the mma(f32f8f8f32) instruction on the Ada and                  −−→                                                                the correctness of the attention computation, it is only neces-Hopper architecture is actually FP22, specifically with 1
+sign bit, 8 exponent bits, and 13 mantissa bits. Specifically,    sary to add −→Vm to the final calculation of O: O = O + −→Vm.
+for mma(f32f8f8f32) instruction C = AB +D, where    This is because the sum of each row of the eP matrix equals
+                                            Vm = −→Vm.A, B are FP8 matrices and C, D are FP32 matrices, we ini-    1, so                                                    eP−→
+tialize the A, B to zero and vary D to test the data type of                                              Remark. For details on smoothing V, see Appendix A.3.
+the accumulator. When D is initialized with 1 sign bit, 8                                                        This technique is optional and not employed in our main
+exponent bits, and 13 mantissa bits, the value of C exactly                                                          experiments, as it provides significant benefits only when
+matches D. However, when D is initialized with more than                                            V exhibits channel-wise bias, which are absent in some
+13 mantissa bits, the value of C is equal to D with its least                                                         models, such as Llama3.1 (see Fig. 2).
+significant 10 mantissa bits zeroed out (i.e., truncated). Con-
+sequently, matrix multiplication of ePV , quantized to FP8,    4. Experiment
+incurs a certain degree of accuracy loss compared to using
+an FP32 accumulator.                             Main result.  SageAttention2 is faster than FlashAtten-
+                                                            tion2 and xformers by about 3x and 4.5x.  Moreover,
+To mitigate this accuracy loss, we adopt a two-level accumu-
+                                          SageAttention2 matches the speed of FlashAttn3(fp8)
+lation strategy, which uses an FP32 buffer to accumulate the
+                                                  on the Hopper GPUs and is much more accurate than
+values of ePijVj in FP22. Specifically, we rewrite Eq. (1) as    FlashAttn3(fp8). SageAttention2 maintains end-to-end met-
+Rij = ePijVj, Oij = diag (exp(mi,j−1 −mij)) Oi,j−1 +    rics across language, image, and video generation models.
+Rij.  Here, two sets of accumulators Rij and Oij are
+maintained in the register.  Rij  is computed with the                                                                    4.1. Setup
+mma(f32f8f8f32) instruction, providing 22 effective
+bits, which is sufficient since we only accumulate over a    Models.     We   validate   the   effectiveness   of
+small number of bk tokens (e.g., bk = 64). Then, Rij is   SageAttention2  across  a  diverse  set  of  repre-
+
+
+                                                6
+
+          SageAttention2: Efficient Attention with Thorough Outlier Smoothing and Per-thread INT4 Quantization
+
+                RTX4090, (Head dim = 128, causal = False)                       RTX4090, (Head dim = 128, causal = True)
+                     Torch            FlashAttn2        SageAttn2-8b                      Torch            FlashAttn2        SageAttn2-8b    800                                                         800
+    600                                                                          481  600                                                                                                                                                    479                                                                                                                                         473                                                               471                                                    465   (TOPS)               xformers        SageAttn1         SageAttn2-4b                     xformers        SageAttn1         SageAttn2-4b                                                                                                                              454                                         439                                                                                                                                                  432                                                                        430                                                                                                                                       425                                                             424                                                  420                   399                                       397                            370409                 338                                                            323                                      322                                                                       322                                                                                                                                                322                                                 317                                                                                                                                     316    400                                                                400                                                                                             310                           303                                                                                                      308344     292356391     307405                259                                                                                           256                                                                                                    247                                                                                         188                                                          164                                               164                                                                     164                                    161                                                                                                                                              161                                                                                                                                   161                                                                                                                         160   Speed                                                                                                              155                         151              145                                                                                                   138    200                                                                200                                                                   106                                                                                                                                             106                                                        106                                                                                                                                  105                                             105                                  104                                                                                                                       104                                                                                                            100                96        93                                                                 89                                                         78118                      55       46              42                                                        16                                                                       16                                                               14                                            OOM                                                       OOM                                                                 OOM                                                                                                                     OOM                                                                                                                                OOM                                                                                                                                           OOM
+      0                                                           0           1K      2K      4K      8K      16K     32K            1K      2K      4K      8K      16K     32K
+                            Sequence Length                                            Sequence Length
+                Figure 5. Speed comparison between SageAttention2 and baselines (RTX4090, headdim=128).
+Table 2. End-to-end metrics across text, image, and video generation models. ✗indicates an inability to generate results for evaluation.
+     Model           Attention            WikiText (Ppl.) ↓   Lambda (Acc.) ↑  MMLU (Acc.) ↑   Longbench ↑
+                          Full-Precision                6.013               0.815              0.635            49.40
+                 HadmdAttn                7.872               0.762              0.500            44.07
+                 SmoothAttn               7.180               0.783              0.541            44.69
+     Llama3.1
+                 SageAttention           6.017               0.812              0.634            49.55
+                 SageAttn2-4b            6.256               0.798              0.607            48.79
+                 SageAttn2-8b            6.019               0.811              0.634            49.59
+                          Full-Precision                7.241               0.432              0.743            49.78
+                 HadmdAttn                7.989               0.435              0.669            45.97
+                 SmoothAttn               8.943               0.449              0.592            42.20
+     GLM4
+                 SageAttention           7.243               0.433              0.744            49.79
+                 SageAttn2-4b            7.352               0.433              0.725            49.23
+                 SageAttn2-8b            7.242               0.432              0.745            49.60
+
+      Model           Attention          CLIPSIM ↑     CLIP-T ↑    VQA-a ↑     VQA-t ↑     FScore ↑
+                          Full-Precision             0.1778          0.9979        70.231        70.928         2.507
+                 HadmdAttn              0.1576          0.9933         8.990         2.299         ✗
+    CogvideoX    SmoothAttn             0.1559          0.9950         8.812         2.277         ✗
+        (1.5-5B)      SageAttention         ✗            ✗           ✗          ✗          ✗
+                 FlashAttn3-fp8       0.1562          0.9918         6.531         2.181         ✗
+                 SageAttn2-4b          0.1721          0.9978        57.729        52.989         2.884
+                 SageAttn2-8b          0.1775          0.9980        69.492        74.415         2.487
+                          Full-Precision             0.1783          0.9995        82.516        75.934         0.604
+                 HadmdAttn              0.1727          0.9989         7.514         0.762         0.175
+     Hunyuan      SmoothAttn             0.1739          0.9988         6.987         0.609         0.148
+      Video       SageAttention         0.1786          0.9995        82.496        79.843         0.597
+                 FlashAttn3-fp8       0.1742          0.9941         4.433         1.460         ✗
+                 SageAttn2-4b          0.1751          0.9995        81.478        65.371         0.610
+                 SageAttn2-8b          0.1782          0.9996        81.786        75.354         0.586
+                          Full-Precision             0.1798          0.9986        45.549        65.416         1.266
+                 HadmdAttn              0.1733          0.9980         9.053        25.133         0.704
+                 SmoothAttn             0.1687          0.9978         3.383         3.480         0.241
+     Mochi
+                 SageAttention         0.1800          0.9987        48.707        63.763         1.269
+                 FlashAttn3-fp8       0.1762          0.9982        14.964        13.711         0.457
+                 SageAttn2-4b          0.1783          0.9986        35.955        43.735         1.137
+                 SageAttn2-8b          0.1797          0.9986        46.760        64.901         1.255
+
+         Model          Attention            FID ↓           sFID ↓         CLIP ↑          IR ↑
+                          Full-Precision               10.960            16.648             26.180             1.009
+                 HadmdAttn               11.353            18.495             26.123             0.965
+                 SmoothAttn              11.149            19.017             26.109             0.959
+      Flux
+                 SageAttention           10.944            16.641             26.171             1.008
+                 SageAttn2-4b            10.577            17.497             26.141             0.998
+                 SageAttn2-8b            10.927            16.723             26.175             1.009
+                          Full-Precision               14.105            15.646             25.505             0.902
+                 HadmdAttn               14.259            15.909             25.513             0.886
+    Stable-Dif   SmoothAttn              14.161            15.649             25.510             0.887
+     fusion3.5   SageAttention           14.140            15.678             25.503             0.902
+                 SageAttn2-4b            14.097            15.397             25.487             0.895
+                 SageAttn2-8b            14.106            15.647             25.499             0.901
+
+
+                                                7
+
+          SageAttention2: Efficient Attention with Thorough Outlier Smoothing and Per-thread INT4 Quantization
+
+    Full precision Attention      SageAttention2-8b        SageAttention2-4b          SmoothAttn             HadmdAttn
+
+
+
+
+
+             Figure 6. Comparison examples from HunyuanVideo, prompts are sampled from open-sora prompt sets.
+    Full-Precision
+    SageAttn2-8b
+     FlashAttn3(fp8)
+
+                  Figure 7. A comparison example using SageAttn2-8b and FlashAttention3 on CogvideoX-1.5.
+
+
+sentative models from  language,  image,  and  video     for NVIDIA Hopper GPUs, which lack native INT4 tensor
+generation.   Specifically, we conduct experiments on    core support, and incorporates all techniques described in
+ten models:  Llama2 (7B) (Touvron  et  al.,  2023),    Sec. 3 except for smoothing Q.
+Llama3.1  (8B) (Dubey  et  al.,  2024),  and GLM4
+                                                           Baselines.  (1) SmoothAttn.  Following Qserve (Lin
+(9B) (GLM  et  al., 2024)  for  text2text, CogvideoX
+                                                                     et  al., 2025), we apply smooth quant for Q, K with
+(2B), CogvideoX  (1.5-5B)  (Yang  et   al.,  2025b),
+                                                     smoothing factor α =  0.5.  (2) HadmdAttn.  Follow-
+HunyuanVideo (Kong et al., 2024), and Mochi (Team,
+                                                          ing Quarot (Ashkboos et al., 2024), we apply random
+2024) for text2video, Flux (schnell) (Black Forest Labs,
+                                                Hadamard transformation for Q, K before INT4 quanti-
+2023) and Stable-Diffusion3.5 (turbo) (Stability
+                                                                   zation. (3) SageAttention (Zhang et al., 2025c), which
+AI, 2023) for text2image, and TIMM (Wightman, 2019) for
+                                                          uses smoothing K, INT8 per-block quantization for Q, K,
+image classification.
+                                                      and FP16 for eP, V . (4) FlashAttn3(fp8), the FP8 ver-
+Datasets and metrics. For Details about the datasets and    sion of FlashAttention3, which only runs on Hopper GPUs.
+metrics we used, please refer to Appendix. A.7.
+Table 3. Two kernel implementations of SageAttention2.        4.2. Speed and Accuracy of Kernels
+      Kernel     ψQ(Q), ψK(K)      ψP (eP), ψV (V )         Kernel  Speed.    We  compare   the  speed   of
+ SageAttn2-4b INT4 per-thread FP8 per-block and per-channel   SageAttention2   against  baselines  using  head-
+ SageAttn2-8b INT8 per-thread FP8 per-block and per-channel
+                                                dim=64 and headdim=128, both with and without Causal
+Implemetation. We implement two attention kernels as   Mask (Vaswani, 2017).   Detailed setup can be found
+shown in Table 3 using CUDA. The 8-bit variant is adapted
+
+
+                                                8
+
+          SageAttention2: Efficient Attention with Thorough Outlier Smoothing and Per-thread INT4 Quantization
+
+                                                     Accuracy. Table 4 and 17 show the average accuracy ofTable 4. Average accuracy across all layers of CogvideoX using
+different smoothing methods.                                       different methods with INT4 Q, K and FP8 P, V across all
+                                                                 layers of CogvideoX. The results indicate the accuracy of
+      Method     CosSim ↑    Relative L1 ↓  RMSE ↓     SageAttn2-4b is superior to other baselines.
+        None        80.04%        0.3906        0.2223
+    HadmdAttn     79.77%        0.3782        0.2180
+    SmoothAttn    90.21%        0.3383        0.1952         4.3. End-to-end Performance
+     Smooth K     98.07%        0.1493        0.0743
+     Smooth Q     98.30%        0.1250        0.0712       Metrics loss. We assessed the end-to-end metrics of various
+    Smooth Q+K    99.46%       0.0648        0.0334       models using SageAttention2 compared to baselines.
+                                                           Detailed evaluation results are presented in Table 2. The
+                                                                     results indicate that SageAttn2-4b outperforms all base-
+Table 5. End-to-end metrics comparison, where Q, K are quan-
+                                                                   lines and maintains most of the end-to-end accuracy across
+tized into INT4, while eP, V stay in full precision.                      all models. Additionally, SageAttn2-8b incurs almost
+            Smooth Llama3.1                         no metrics loss across various models. More experiment
+     Q, K            (Q+K) (Lambda) ↑Llama3.1(WikiText) ↓CogVideoX(vqa-t)   ↑     results on other models are shown in Appendix A.9.
+ Full-Precision      -      81.5%       6.013        75.360
+    INT4      ✗      72.6%       11.698       24.670        Visible image and video examples.    Fig.  6,  7,  8,
+  Quantization  ✓     80.8%       6.219        75.147       and 9 show some visible comparison examples from
+                                            HunyuanVideo, Mochi and CogvideoX. We can ob-
+                                                             serve that SageAttn2-8b does not introduce any visible
+Table 6. Average accuracy across all layers of CogvideoX using
+                                                              differences compared to full-precision attention, whereas
+different quantization granularities.
+                                          SageAttn2-4b has minor differences but is much better
+    Method      Cos Sim ↑      Relative L1 ↓   RMSE ↓      than the baselines.
+    Per-token       99.45%          0.0649         0.0335
+   Per-thread     99.45%          0.0622         0.0313      End-to-end speedup. We compared the original genera-
+    Per-block       98.03%          0.1492         0.0744       tion latency and the latency using SageAttention2 for
+    Per-tensor      97.15%          0.1800         0.0865      models with long sequence lengths in Table 8, observing sig-
+                                                                     nificant speedup effects. For instance, SageAttention2
+                                                         achieved a 1.8x speedup in CogvideoX (1.5-5B) without
+Table 7. Average accuracy using different data types of (eP, V )
+across all layers of CogvideoX, where (Q, K) are smoothed.      any metrics loss (SageAttn2-8b). SageAttn2-4b fur-
+                                                                 ther accelerated these models but with a little metrics loss.
+  Q, K      eP, V    Cos Sim ↑    Relative L1 ↓   RMSE ↓
+          INT8     77.05%         0.5618        0.5044
+         E5M2     99.20%         0.0905        0.0903       4.4. Ablation Study
+  INT4
+        E4M3    99.44%        0.0683        0.0347
+                                               Overhead of techniques we proposed. As shown in Ta-
+          FP16     99.45%         0.0649        0.0335
+                                                               ble 18, the overhead on kernel speed of per-thread quantiza-
+                                                                     tion, smoothing Q, and two-level accumulation are 0.35%,
+Table 8. End-to-end generation latency using SageAttention2    3.7%, and 0% compared to the attention kernel.
+(The latency of Llama3.1 is the time to first token generation
+using different sequence lengths).                               Benefit of smoothing V. The experiment showing the bene-
+                                       SageAttn     fit of smoothing V is shown in Appendix. A.4.        Model       GPU  OriginalSageAttn
+                                 2-8b    2-4b
+   CogvideoX (2B)   RTX4090  86 s     54 s      52 s      5. Conclusion
+  CogvideoX (1.5-5B) RTX4090 1040 s    577 s     555 s
+                                      We introduce SageAttention2, an efficient and accu-   HunyuanVideo     L20   2221 s   1486 s    1435 s
+       Mochi         L20   2336 s   1316 s    1190 s      rate quantized attention.  First, we propose to quantize
+ Llama3.1 (48K token) RTX4090  9.2 s      5.7 s       5.6 s      matrices (Q, K) in a thread-level granularity and (eP, V )
+ Llama3.1 (100K token)  L20    39.9 s    25.4 s      23.2 s      to FP8. Second, we propose a method to smooth Q, en-
+                                                       hancing the accuracy of QK⊤. Third, we propose a two-
+                                                                 level accumulation strategy to enhance the accuracy of
+in Appendix A.8.  Specifically, Fig. 5 shows the speed   FP8 ePV . SageAttention2 is faster than FlashAtten-
+across varying sequence lengths on RTX4090, indicat-    tion2 and xformers by approximately 3x and 4.5x, respec-
+ing  that SageAttn2-4b and SageAttn2-8b  are     tively. Moreover, SageAttention2 matches the speed
+approximately 3x and 2.7x faster than FlashAttention2,    of FlashAttention3(fp8) on the Hopper GPUs, but offers
+and about 4.5x and 4x faster than xformers, respectively.    significantly higher accuracy. Extensive experiments con-
+Fig. 10, 11, 12, 13, 14, 15, and 16 in Appendix A.2 show    firm that our approach maintains end-to-end metrics across
+more speed results on RTX4090, L20, H20, H100 GPUs.      language, image, and video generation models.
+
+                                                9
+
+          SageAttention2: Efficient Attention with Thorough Outlier Smoothing and Per-thread INT4 Quantization
+
+Acknowledgment                                   Dao, T., Fu, D. Y., Ermon, S., Rudra, A., and Re, C. Flashat-
+                                                                    tention: Fast and memory-efficient exact attention with
+This work was supported by the NSFC Projects (Nos.                                                           IO-awareness. In Oh, A. H., Agarwal, A., Belgrave, D.,
+92270001, 62376131). J.Z is also supported by the XPlorer                                                       and Cho, K. (eds.), Advances in Neural Information Pro-
+Prize.                                                               cessing Systems, 2022.
+
+Impact Statement                                   DeepSeek-AI, Liu, A., Feng, B., Xue, B., Wang, B., Wu, B.,
+                                                          Lu, C., Zhao, C., Deng, C., Zhang, C., Ruan, C., Dai, D.,
+This paper presents work that aims to advance the field      Guo, D., Yang, D., Chen, D., Ji, D., Li, E., Lin, F., Dai,
+of Machine Learning. There are many potential societal        F., Luo, F., Hao, G., Chen, G., Li, G., Zhang, H., Bao,
+consequences of our work, none of which we feel must be       H., Xu, H., Wang, H., Zhang, H., Ding, H., Xin, H., Gao,
+specifically highlighted here.                                    H., Li, H., Qu, H., Cai, J. L., Liang, J., Guo, J., Ni, J., Li,
+                                                                                       J., Wang, J., Chen, J., Chen, J., Yuan, J., Qiu, J., Li, J.,
+References                                            Song, J., Dong, K., Hu, K., Gao, K., Guan, K., Huang,
+                                                               K., Yu, K., Wang, L., Zhang, L., Xu, L., Xia, L., Zhao,
+Ashkboos,  S., Mohtashami, A., Croci, M. L., Li, B.,                                                                      L., Wang, L., Zhang, L., Li, M., Wang, M., Zhang, M.,
+  Cameron, P., Jaggi, M., Alistarh, D., Hoefler, T., and                                                        Zhang, M., Tang, M., Li, M., Tian, N., Huang, P., Wang,
+  Hensman, J. Quarot: Outlier-free 4-bit inference in ro-                                                                                     P., Zhang, P., Wang, Q., Zhu, Q., Chen, Q., Du, Q., Chen,
+   tated LLMs. In The Thirty-eighth Annual Conference on                                                           R. J., Jin, R. L., Ge, R., Zhang, R., Pan, R., Wang, R., Xu,
+  Neural Information Processing Systems, 2024.                                                                     R., Zhang, R., Chen, R., Li, S. S., Lu, S., Zhou, S., Chen,
+                                                                           S., Wu, S., Ye, S., Ye, S., Ma, S., Wang, S., Zhou, S., Yu,Bai, Y., Lv, X., Zhang, J., Lyu, H., Tang, J., Huang, Z., Du,
+                                                                         S., Zhou, S., Pan, S., Wang, T., Yun, T., Pei, T., Sun, T.,   Z., Liu, X., Zeng, A., Hou, L., Dong, Y., Tang, J., and
+                                                             Xiao, W. L., Zeng, W., Zhao, W., An, W., Liu, W., Liang,   Li, J. LongBench: A bilingual, multitask benchmark for
+                                                           W., Gao, W., Yu, W., Zhang, W., Li, X. Q., Jin, X., Wang,  long context understanding. In Proceedings of the 62nd
+                                                                 X., Bi, X., Liu, X., Wang, X., Shen, X., Chen, X., Zhang,  Annual Meeting of the Association for Computational
+                                                                  X., Chen, X., Nie, X., Sun, X., Wang, X., Cheng, X., Liu,  Linguistics (Volume 1: Long Papers), pp. 3119–3137,
+                                                               X., Xie, X., Liu, X., Yu, X., Song, X., Shan, X., Zhou,  2024.
+                                                               X., Yang, X., Li, X., Su, X., Lin, X., Li, Y. K., Wang,
+Black Forest Labs.  Flux.  https://github.com/      Y. Q., Wei, Y. X., Zhu, Y. X., Zhang, Y., Xu, Y., Xu, Y.,
+  black-forest-labs/flux, 2023.                   Huang, Y., Li, Y., Zhao, Y., Sun, Y., Li, Y., Wang, Y., Yu,
+                                                                         Y., Zheng, Y., Zhang, Y., Shi, Y., Xiong, Y., He, Y., Tang,
+Chen, Y., Qian, S., Tang, H., Lai, X., Liu, Z., Han, S., and       Y., Piao, Y., Wang, Y., Tan, Y., Ma, Y., Liu, Y., Guo, Y.,
+   Jia, J. Longlora: Efficient fine-tuning of long-context     Wu, Y., Ou, Y., Zhu, Y., Wang, Y., Gong, Y., Zou, Y., He,
+   large language models. In The International Conference       Y., Zha, Y., Xiong, Y., Ma, Y., Yan, Y., Luo, Y., You, Y.,
+  on Learning Representations, 2024.                           Liu, Y., Zhou, Y., Wu, Z. F., Ren, Z. Z., Ren, Z., Sha, Z.,
+                                                            Fu, Z., Xu, Z., Huang, Z., Zhang, Z., Xie, Z., Zhang, Z.,
+Choromanski, K. M., Likhosherstov, V., Dohan, D., Song,
+                                                      Hao, Z., Gou, Z., Ma, Z., Yan, Z., Shao, Z., Xu, Z., Wu,
+  X., Gane, A., Sarlos, T., Hawkins, P., Davis, J. Q., Mo-
+                                                                        Z., Zhang, Z., Li, Z., Gu, Z., Zhu, Z., Liu, Z., Li, Z., Xie,
+  hiuddin, A., Kaiser, L., Belanger, D. B., Colwell, L. J.,
+                                                                        Z., Song, Z., Gao, Z., and Pan, Z. Deepseek-v3 technical
+  and Weller, A. Rethinking attention with performers. In
+                                                                      report. arXiv preprint arXiv:2412.19437, 2024.
+  International Conference on Learning Representations,
+  2021.                                                     Deng, J., Dong, W., Socher, R., Li, L.-J., Li, K., and Fei-Fei,
+                                                            L. Imagenet: A large-scale hierarchical image database.Chu, X., Tian, Z., Wang, Y., Zhang, B., Ren, H., Wei, X.,
+                                                                In 2009 IEEE conference on computer vision and pattern  Xia, H., and Shen, C. Twins: Revisiting the design of
+                                                                  recognition, pp. 248–255. Ieee, 2009.   spatial attention in vision transformers. In Beygelzimer,
+  A., Dauphin, Y., Liang, P., and Vaughan, J. W. (eds.), Ad-
+                                                          Dettmers, T., Pagnoni, A., Holtzman, A., and Zettlemoyer,
+  vances in Neural Information Processing Systems, 2021.
+                                                            L. QLoRA: Efficient finetuning of quantized LLMs. In
+Chu, Y., Xu, J., Yang, Q., Wei, H., Wei, X., Guo, Z., Leng,      Thirty-seventh Conference on Neural Information Pro-
+   Y., Lv, Y., He, J., Lin, J., Zhou, C., and Zhou, J. Qwen2-      cessing Systems, 2023.
+  audio technical report, 2024.
+                                                    Dubey, A., Jauhri, A., Pandey, A., Kadian, A., Al-Dahle,
+Dao, T. Flashattention-2: Faster attention with better paral-      A., Letman, A., Mathur, A., Schelten, A., Yang, A., Fan,
+   lelism and work partitioning. In The Twelfth International       A., et al. The llama 3 herd of models. arXiv preprint
+  Conference on Learning Representations, 2024.              arXiv:2407.21783, 2024.
+
+                                                10
+
+          SageAttention2: Efficient Attention with Thorough Outlier Smoothing and Per-thread INT4 Quantization
+
+Fu, T., Huang, H., Ning, X., Zhang, G., Chen, B., Wu,    Jiang, H., LI, Y., Zhang, C., Wu, Q., Luo, X., Ahn, S., Han,
+   T., Wang, H., Huang, Z., Li, S., Yan, S., Dai, G., Yang,       Z., Abdi, A. H., Li, D., Lin, C.-Y., Yang, Y., and Qiu, L.
+  H., and Wang, Y.  Moa: Mixture of sparse attention      MInference 1.0: Accelerating pre-filling for long-context
+   for automatic large language model compression. arXiv     LLMs via dynamic sparse attention. In The Thirty-eighth
+  preprint arXiv:2406.14909, 2024.                        Annual Conference on Neural Information Processing
+                                                              Systems, 2024.
+Gao, Y., Zeng, Z., Du, D., Cao, S., So, H. K.-H., Cao,
+   T., Yang, F., and Yang, M.  Seerattention: Learning    Kamradt, G.  Llmtest needle in a haystack - pressure
+   intrinsic sparse attention in your llms. arXiv preprint       testing llms. https://github.com/gkamradt/
+  arXiv:2410.13276, 2024.                          LLMTest_NeedleInAHaystack, 2023.
+
+GLM, T., Zeng, A., Xu, B., Wang, B., Zhang, C., Yin, D.,    Katharopoulos, A., Vyas, A., Pappas, N., and Fleuret, F.
+  Rojas, D., Feng, G., Zhao, H., Lai, H., Yu, H., Wang, H.,      Transformers are rnns: Fast autoregressive transformers
+  Sun, J., Zhang, J., Cheng, J., Gui, J., Tang, J., Zhang, J.,      with linear attention. In International conference on ma-
+   Li, J., Zhao, L., Wu, L., Zhong, L., Liu, M., Huang, M.,      chine learning, pp. 5156–5165. PMLR, 2020.
+  Zhang, P., Zheng, Q., Lu, R., Duan, S., Zhang, S., Cao, S.,
+  Yang, S., Tam, W. L., Zhao, W., Liu, X., Xia, X., Zhang,   Kong, W., Tian, Q., Zhang, Z., Min, R., Dai, Z., Zhou, J.,
+  X., Gu, X., Lv, X., Liu, X., Liu, X., Yang, X., Song, X.,      Xiong, J., Li, X., Wu, B., Zhang, J., Wu, K., Lin, Q.,
+  Zhang, X., An, Y., Xu, Y., Niu, Y., Yang, Y., Li, Y., Bai,     Wang, A., Wang, A., Li, C., Huang, D., Yang, F., Tan,
+   Y., Dong, Y., Qi, Z., Wang, Z., Yang, Z., Du, Z., Hou,      H., Wang, H., Song, J., Bai, J., Wu, J., Xue, J., Wang,
+   Z., and Wang, Z. Chatglm: A family of large language         J., Yuan, J., Wang, K., Liu, M., Li, P., Li, S., Wang, W.,
+  models from glm-130b to glm-4 all tools. arXiv preprint      Yu, W., Deng, X., Li, Y., Long, Y., Chen, Y., Cui, Y.,
+  arXiv:2406.12793, 2024.                                 Peng, Y., Yu, Z., He, Z., Xu, Z., Zhou, Z., Xu, Z., Tao,
+                                                                       Y., Lu, Q., Liu, S., Zhou, D., Wang, H., Yang, Y., Wang,
+Hendrycks, D., Basart, S., Mu, N., Kadavath, S., Wang, F.,      D., Liu, Y., Jiang, J., and Zhong, C. Hunyuanvideo: A
+  Dorundo, E., Desai, R., Zhu, T., Parajuli, S., Guo, M.,      systematic framework for large video generative models.
+   et al. The many faces of robustness: A critical analysis of      arXiv preprint arXiv:2412.03603, 2024.
+   out-of-distribution generalization. In Proceedings of the
+  IEEE/CVF international conference on computer vision,    Lefaudeux,  B., Massa,  F., Liskovich, D., Xiong, W.,
+  pp. 8340–8349, 2021a.                                   Caggiano, V., Naren, S., Xu, M., Hu, J., Tintore, M.,
+                                                         Zhang, S., Labatut, P., Haziza, D., Wehrstedt, L., Reizen-
+Hendrycks, D., Burns, C., Basart, S., Zou, A., Mazeika, M.,       stein, J., and Sizov, G. xformers: A modular and hack-
+  Song, D., and Steinhardt, J. Measuring massive multitask       able transformer modelling library. https://github.
+  language understanding. Proceedings of the International     com/facebookresearch/xformers, 2022.
+  Conference on Learning Representations (ICLR), 2021b.
+                                                                    Li, D., Kamko, A., Akhgari, E., Sabet, A., Xu, L., and Doshi,
+Hessel, J., Holtzman, A., Forbes, M., Le Bras, R., and       S.  Playground v2.5: Three insights towards enhanc-
+  Choi, Y. Clipscore: A reference-free evaluation metric for      ing aesthetic quality in text-to-image generation. arXiv
+  image captioning. In Proceedings of the 2021 Conference       preprint arXiv:2402.17245, 2024.
+  on Empirical Methods in Natural Language Processing,
+  pp. 7514–7528, 2021.                                        Li, K., Wang, Y., Peng, G., Song, G., Liu, Y., Li, H., and
+                                                           Qiao, Y. Uniformer: Unified transformer for efficient
+Heusel, M., Ramsauer, H., Unterthiner, T., Nessler, B., and       spatial-temporal representation learning. In International
+  Hochreiter, S. Gans trained by a two time-scale update      Conference on Learning Representations, 2022.
+   rule converge to a local nash equilibrium. Advances in
+  neural information processing systems, 30, 2017.            Lin, Y., Tang, H., Yang, S., Zhang, Z., Xiao, G., Gan, C., and
+                                                      Han, S. QServe:w4a8KV4 quantization and system co-
+Hu, Y., Huang, W., Liang, Z., Chen, C., Zhang, J., Zhu,      design for efficient LLM serving. In Eighth Conference
+   J., and Chen, J. Identifying sensitive weights via post-     on Machine Learning and Systems, 2025.
+  quantization integral. arXiv preprint arXiv:2503.01901,
+  2025.                                                     Liu, Y., Cun, X., Liu, X., Wang, X., Zhang, Y., Chen, H.,
+                                                               Liu, Y., Zeng, T., Chan, R., and Shan, Y.  Evalcrafter:
+Jelinek, F., Mercer, R. L., Bahl, L. R., and Baker, J. K. Per-     Benchmarking and evaluating large video generation
+  plexity—a measure of the difficulty of speech recognition      models. In Proceedings of the IEEE/CVF Conference
+   tasks. The Journal of the Acoustical Society of America,     on Computer Vision and Pattern Recognition, pp. 22139–
+  62(S1):S63–S63, 1977.                                   22149, 2024.
+
+                                                11
+
+          SageAttention2: Efficient Attention with Thorough Outlier Smoothing and Per-thread INT4 Quantization
+
+Liu, Z., Lin, Y., Cao, Y., Hu, H., Wei, Y., Zhang, Z., Lin,    Vaswani, A. Attention is all you need. Advances in Neural
+   S., and Guo, B. Swin transformer: Hierarchical vision      Information Processing Systems, 2017.
+  transformer using shifted windows. In Proceedings of the
+  IEEE/CVF international conference on computer vision,    Venkataramanan, S., Ghodrati, A., Asano, Y. M., Porikli,
+  pp. 10012–10022, 2021.                                               F., and Habibian, A. Skip-attention: Improving vision
+                                                             transformers by paying less attention.  In The Twelfth
+Merity, S., Xiong, C., Bradbury, J., and Socher, R. Pointer                                                               International Conference on Learning Representations,
+   sentinel mixture models. In International Conference on                                                          2024.
+  Learning Representations, 2022.
+
+                                                Wang, H., Ge, S., Lipton, Z., and Xing, E. P. LearningMilakov, M. and Gimelshein, N. Online normalizer cal-
+                                                               robust global representations by penalizing local predic-  culation for softmax. arXiv preprint arXiv:1805.02867,
+                                                                       tive power. Advances in Neural Information Processing  2018.
+                                                              Systems, 32, 2019.
+NVIDIA.      Parallel  thread  execution  isa  version
+   8.5.      https://docs.nvidia.com/cuda/   Wang, S., Li, B. Z., Khabsa, M., Fang, H., and Ma, H.
+  parallel-thread-execution/.                     Linformer: Self-attention with linear complexity. arXiv
+                                                                 preprint arXiv:2006.04768, 2020.
+NVIDIA. CUTLASS: CUDA Templates for Linear Algebra
+  Subroutines and Solvers. GitHub repository, 2023. URL
+                                                 Wang, Y., Chen, Z., Chen, X., Zhu, J., and Chen, J. Frame-
+  https://github.com/NVIDIA/cutlass.
+                                                                  bridge: Improving image-to-video generation with bridge
+Panayotov, V., Chen, G., Povey, D., and Khudanpur, S.      models. arXiv preprint arXiv:2410.15371, 2024.
+  Librispeech: An asr corpus based on public domain au-
+  dio books. In 2015 IEEE International Conference on    Wightman, R. Pytorch image models. https://github.
+  Acoustics, Speech and Signal Processing (ICASSP), pp.    com/rwightman/pytorch-image-models,
+  5206–5210, 2015. doi: 10.1109/ICASSP.2015.7178964.      2019.
+
+Paperno, D., Kruszewski, G., Lazaridou, A., Pham, N.-Q.,   Wu, H., Zhang, E., Liao, L., Chen, C., Hou, J., Wang, A.,
+  Bernardi, R., Pezzelle, S., Baroni, M., Boleda, G., and      Sun, W., Yan, Q., and Lin, W. Exploring video quality
+  Fern´andez, R. The lambada dataset: Word prediction      assessment on user generated contents from aesthetic and
+  requiring a broad discourse context. In Proceedings of       technical perspectives. In Proceedings of the IEEE/CVF
+  the 54th Annual Meeting of the Association for Compu-       International Conference on Computer Vision, pp. 20144–
+   tational Linguistics (Volume 1: Long Papers), pp. 1525–      20154, 2023.
+  1534, 2016.
+                                                              Xi, H., Yang, S., Zhao, Y., Xu, C., Li, M., Li, X., Lin, Y., Cai,
+Salimans, T., Goodfellow, I., Zaremba, W., Cheung, V.,
+                                                                  H., Zhang, J., Li, D., et al. Sparse videogen: Accelerating
+  Radford, A., and Chen, X.  Improved techniques for
+                                                          video diffusion transformers with spatial-temporal spar-
+   training gans. Advances in neural information processing
+                                                                               sity. In International Conference on Machine Learning
+  systems, 29, 2016.
+                                                        (ICML), 2025.
+Shah, J., Bikshandi, G., Zhang, Y., Thakkar, V., Ramani, P.,
+  and Dao, T. Flashattention-3: Fast and accurate attention    Xiao, C., Zhang, P., Han, X., Xiao, G., Lin, Y., Zhang, Z.,
+  with asynchrony and low-precision. In The Thirty-eighth       Liu, Z., and Sun, M. Infllm: Training-free long-context
+  Annual Conference on Neural Information Processing       extrapolation for llms with an efficient context memory.
+  Systems, 2024.                                                In First Workshop on Long-Context Foundation Models@
+                                            ICML 2024, 2024a.
+Stability   AI.         Introducing   stable   diffusion
+   3.5.         https://stability.ai/news/    Xiao, G., Lin, J., Seznec, M., Wu, H., Demouth, J., and Han,
+  introducing-stable-diffusion-3-5, 2023.        S. Smoothquant: Accurate and efficient post-training
+                                                                quantization for large language models. In InternationalTeam,  G.   Mochi  1.   https://github.com/
+                                                        Conference on Machine Learning, pp. 38087–38099.  genmoai/models, 2024.
+                                            PMLR, 2023.
+Touvron, H., Martin, L., Stone, K., Albert, P., Almahairi,
+  A., Babaei, Y., Bashlykov, N., Batra, S., Bhargava, P.,    Xiao, G., Tian, Y., Chen, B., Han, S., and Lewis, M. Ef-
+  Bhosale, S., et al. Llama 2: Open foundation and fine-       ficient streaming language models with attention sinks.
+  tuned chat models.  arXiv preprint arXiv:2307.09288,      In The Twelfth International Conference on Learning
+  2023.                                                       Representations, 2024b.
+
+                                                12
+
+          SageAttention2: Efficient Attention with Thorough Outlier Smoothing and Per-thread INT4 Quantization
+
+Xu, J., Liu, X., Wu, Y., Tong, Y., Li, Q., Ding, M., Tang,    Zhang, P., Chen, Y., Su, R., Ding, H., Stoica, I., Liu, Z.,
+   J., and Dong, Y. Imagereward: Learning and evaluat-     and Zhang, H.  Fast video generation with sliding tile
+  ing human preferences for text-to-image generation. In       attention. arXiv preprint arXiv:2502.04507, 2025h.
+  Thirty-seventh Conference on Neural Information Pro-
+  cessing Systems, 2023.                                Zhang, P., Huang, H., Chen, Y., Lin, W., Liu, Z., Sto-
+                                                                         ica,  I., Xing, E. P., and Zhang, H.  Faster video dif-
+Yang, S., Xi, H., Zhao, Y., Li, M., Zhang, J., Cai, H., Lin, Y.,      fusion with trainable sparse attention.  arXiv preprint
+   Li, X., Xu, C., Peng, K., et al. Sparse videogen2: Accel-      arXiv:2505.13389, 2025i.
+   erate video generation with sparse attention via semantic-
+  aware permutation.  arXiv preprint arXiv:2505.18875,    Zhang, P., Wei, J., Zhang, J., Zhu, J., and Chen, J. Accurate
+  2025a.                                                           int8 training through dynamic block-level fallback. arXiv
+                                                                 preprint arXiv:2503.08040, 2025j.
+Yang, Z., Teng, J., Zheng, W., Ding, M., Huang, S., Xu,
+   J., Yang, Y., Hong, W., Zhang, X., Feng, G., et al.    Zhang, X., Chen, Y., Hu, S., Xu, Z., Chen, J., Hao, M., Han,
+  Cogvideox: Text-to-video diffusion models with an ex-      X., Thai, Z., Wang, S., Liu, Z., and Sun, M. ∞Bench:
+   pert transformer. In The Thirteenth International Confer-      Extending long context evaluation beyond 100K tokens.
+  ence on Learning Representations, 2025b.                    In Ku, L.-W., Martins, A., and Srikumar, V. (eds.), Pro-
+                                                            ceedings of the 62nd Annual Meeting of the Association
+Yu, W., Luo, M., Zhou, P., Si, C., Zhou, Y., Wang, X., Feng,       for Computational Linguistics (Volume 1: Long Papers),
+   J., and Yan, S. Metaformer is actually what you need       pp. 15262–15277, 2024.
+   for vision. In Proceedings of the IEEE/CVF conference
+  on computer vision and pattern recognition, pp. 10819–    Zhao, M., Zhu, H., Xiang, C., Zheng, K., Li, C., and
+  10829, 2022.                                          Zhu, J. Identifying and solving conditional image leak-
+                                                        age in image-to-video diffusion model. arXiv preprint
+Zhang, J., Huang, H., Zhang, P., Wei, J., Zhu, J., and Chen,      arXiv:2406.15735, 2024.
+   J. Sageattention2: Efficient attention with smoothing q
+  and per-thread quantization. 2025a.                     Zhao, M., He, G., Chen, Y., Zhu, H., Li, C., and Zhu, J.
+                                                                   Riflex: A free lunch for length extrapolation in video
+Zhang, J., Li, G., and Su, J. Sage: A framework of precise       diffusion transformers. arXiv preprint arXiv:2502.15894,
+   retrieval for rag. In 2025 IEEE 41st International Confer-      2025a.
+  ence on Data Engineering (ICDE), pp. 1388–1401. IEEE
+  Computer Society, 2025b.                             Zhao, T., Fang, T., Huang, H., Liu, E., Wan, R., Soedar-
+                                                             madji, W., Li, S., Lin, Z., Dai, G., Yan, S., Yang, H.,
+Zhang, J., Wei, J., Zhang, P., Chen, J., and Zhu, J. Sageatten-       et al. Vidit-q: Efficient and accurate quantization of dif-
+   tion: Accurate 8-bit attention for plug-and-play inference       fusion transformers for image and video generation. In
+   acceleration. In The International Conference on Learn-      International Conference on Learning Representations,
+  ing Representations, 2025c.                               2025b.
+
+Zhang, J., Wei, J., Zhang, P., Xu, X., Huang, H., Wang, H.,    Zheng, K., Lu, C., Chen, J., and Zhu, J. Dpm-solver-v3: Im-
+   Jiang, K., Zhu, J., and Chen, J. Sageattention3: Microscal-      proved diffusion ode solver with empirical model statis-
+  ing fp4 attention for inference and an exploration of 8-bit         tics. Advances in Neural Information Processing Systems,
+   training. arXiv preprint arXiv:2505.11594, 2025d.           36:55502–55542, 2023.
+
+Zhang, J., Xiang, C., Huang, H., Wei, J., Xi, H., Zhu, J., and    Zheng, K., Chen, Y., Mao, H., Liu, M.-Y., Zhu, J., and
+  Chen, J. Spargeattn: Accurate sparse attention accelerat-      Zhang, Q. Masked diffusion models are secretly time-
+  ing any model inference. In International Conference on       agnostic masked models and exploit inaccurate categori-
+  Machine Learning (ICML), 2025e.                             cal sampling. arXiv preprint arXiv:2409.02908, 2024a.
+
+Zhang, J., Xiang, C., Huang, H., Wei, J., Xi, H., Zhu, J.,    Zheng, K., He, G., Chen, J., Bao, F., and Zhu, J. Diffusion
+  and Chen, J. Spargeattn: Training-free sparse attention       bridge implicit models. arXiv preprint arXiv:2405.15885,
+  accelerating any model inference. 2025f.                   2024b.
+
+Zhang, J., Xu, X., Wei, J., Huang, H., Zhang, P., Chendong,    Zheng, K., Chen, Y., Chen, H., He, G., Liu, M.-Y., Zhu, J.,
+  X., Zhu, J., and Chen, J.  Sageattention2++: A more      and Zhang, Q. Direct discriminative optimization: Your
+   efficient implementation of sageattention2. arXiv preprint       likelihood-based visual generative model is secretly a gan
+  arXiv:2505.21136, 2025g.                                     discriminator. arXiv preprint arXiv:2503.01103, 2025.
+
+                                                13
+
+          SageAttention2: Efficient Attention with Thorough Outlier Smoothing and Per-thread INT4 Quantization
+
+Zheng, Z., Peng, X., Yang, T., Shen, C., Li, S., Liu, H.,
+  Zhou, Y., Li, T., and You, Y. Open-sora: Democratiz-
+  ing efficient video production for all.  arXiv preprint
+  arXiv:2412.20404, 2024c.
+
+
+
+
+
+                                                14
+
+          SageAttention2: Efficient Attention with Thorough Outlier Smoothing and Per-thread INT4 Quantization
+
+A. Appendix
+
+A.1. Visible Comparison Exmaples
+
+
+  Full precision Attention       SageAttention2-8b         SageAttention2-4b           SmoothAttn             HadmdAttn
+
+
+
+
+
+             Figure 8. Comparison examples from CogvideoX (2B), prompts are sampled from open-sora prompt sets.
+
+
+A.2. Additional Kernel Speed Comparison
+
+Fig. 10, 11, 12, 13, 14, 15, and 16 compare the speed of SageAttention2 against baselines using headdim=64 and
+headdim=128, both with and without Causal Mask (Vaswani, 2017), on RTX4090, L20, H100, and H20 GPUs.
+
+Table 9 summarizes the performance gain of different attention methods against baselines on various modern GPUs.
+
+
+                                Table 9. Speedup of different attention methods on various GPUs.
+
+            Method           3090     4090     A100     L40     L20     H100    H20
+
+            FlashAttention2         1.00       1.00       1.00       1.00      1.00       1.00       1.00
+            FlashAttention3        ✗       ✗       ✗       ✗       ✗        1.37       1.57
+         FlashAttention3 (fp8)      ✗       ✗       ✗       ✗       ✗        2.63       3.06
+           SageAttention1         1.97       1.96       1.37       1.45      1.24       1.53       1.52
+           SageAttention2        ✗        2.93      ✗        2.60      2.46       2.61       3.12
+
+
+                Table 10. An accuracy example on real tensors of CogvideoX model with or without smoothing V .
+                     Smooth V     Cos Sim ↑      Relative L1 ↓   RMSE ↓
+                        ✗         98.25%          0.1980         0.2387
+                ✓         99.75%          0.0406         0.0773
+
+A.3. Smoothing V
+
+As shown in Fig. 17, this strategy could enhance the accuracy of FP22 for values in ePV for the following reasons: Each
+row of eP spans a value range from 0 to 1, and each column of V in some models consistently features channel-wise biases
+that are exclusively positive or negative, for instance, ranging between 8 and 9 in CogvideoX. Consequently, the values
+of ePV could be quite large. However, the floating-point number representation range is not uniform—it is denser near
+zero. Therefore, by subtracting the mean −→Vm along the channel dimension from V , the values of     will be closer to                                                                                         ePV
+zero, resulting in a higher representational precision (see Fig. 17 for a visual demonstration). Additionally, to maintain
+the correctness of the attention computation, it is only necessary to add −→Vm to the final calculation of O: O = O + −→Vm.
+This is because the sum of each row of the   matrix equals 1, so  Vm = −→Vm. In other words, this method decomposes V                                              eP               eP−→
+into two parts: −→Vm and V . For V , it centers the values of each column around zero, which leads to the dot product result
+between a row from the quantized eP matrix and a column from the quantized V matrix being closer to zero. This makes the
+representation of FP22 more accurate. Meanwhile, −→Vm is retained in FP16 and is added to O at the end without causing a
+loss of precision for the −→Vm part.
+
+                                                15
+
+          SageAttention2: Efficient Attention with Thorough Outlier Smoothing and Per-thread INT4 Quantization
+
+                                              Mochi
+
+
+
+
+ Full-Precision
+
+
+
+
+
+ SageAttn2-8b
+
+
+
+
+
+FlashAttention3
+       (fp8)
+
+
+
+
+                                            HunyuanVideo
+
+
+
+  Full-Precision
+
+
+
+
+
+ SageAttn2-8b
+
+
+
+
+
+ FlashAttention3
+       (fp8)
+
+
+
+
+            Figure 9. A comparison example using SageAttn2-8b and FlashAttention3 on Mochi and HunyuanVideo.
+
+
+
+A.4. Experiment of Smoothing V
+
+Table 10 shows the attention accuracy on real tensors sampled from CogvideoX with and without smoothing V .  It
+demonstrates that smoothing V could improve the accuracy of SageAttention2 when quantizing Q, K to INT4 and
+eP, V to FP8. We find that smoothing V is generally effective for diffusion models (Zheng et al., 2023; 2024b;a; 2025; Zhao
+et al., 2024; 2025a; Wang et al., 2024).
+
+
+A.5. Theoretical Analysis of Smoothing
+In this section, we analyze the benefit of smoothing from a theoretical perspective. Let X ∈RN×d be N activation tokensof dimension d. Following (Dettmers et al., 2023), we suppose that an activation token follows an Gaussian distribution
+
+                                                16
+
+          SageAttention2: Efficient Attention with Thorough Outlier Smoothing and Per-thread INT4 Quantization
+
+               RTX4090, (Head dim = 64, causal = False)                        RTX4090, (Head dim = 64, causal = True)
+   800            Torch            FlashAttn2        SageAttn2-8b      800            Torch            FlashAttn2        SageAttn2-8b
+                  xformers        SageAttn1         SageAttn2-4b                     xformers        SageAttn1         SageAttn2-4b
+   600                                                         600
+                                                             449                                                  446                                                                        445                                                                                                                                                  436                                                                                                                                       434(TOPS)                                       420                            412                                                                                                                            406                                                           395                                                                      393                                                390                 389                                                                                                                                                386                                                                                                                                     384                                                                                                                 372                                                                                                      368                                                                                                                          360                                     360               334                                                          326                                    323                                                                                                                                              322                                               322   400                                                               400                                                                     320                                                                                                                                   315                         312348                                                                                                                        308                                                                                                             289322              273                                                                                         263298     246313
+                                                                                                                                            164                                                                                                                                           126Speed200   116143      125153      128                                  161      127167      123167      124167      200  8894174     106124      117150      123159      125162
+      26     22     28        OOM        OOM        OOM     9   7   8        OOM        OOM        OOM
+     0                                                           0          1K      2K      4K      8K      16K     32K            1K      2K      4K      8K      16K     32K
+                          Sequence Length                                            Sequence Length
+
+
+                Figure 10. Speed comparison between SageAttention2 and baselines (RTX4090, headdim=64).
+
+                   L20, (Head dim = 64, causal = False)                               L20, (Head dim = 64, causal = True)
+                   Torch            FlashAttn2        SageAttn2-8b                      Torch            FlashAttn2        SageAttn2-8b
+
+                                                                        263                                                             262                                                  259(TOPS)400           xformers        SageAttn1         SageAttn2-4b      400           xformers        SageAttn1         SageAttn2-4b                                       257                                                                                                                                                  254                                                                                                                                       250                            248                                                                                                                            245                                                                                                                 235                 230                                                                                                      218                                                                      205                                                           205                                                                                                                                                204                                                204                                                                                                                                     202                                     202                                                                                                                          199                          198                                                                                           192                                                                                                               192               190                                                                                                    178                                                                                         157                                                               200                                                                                                                                              144                                                                                                                                   143                                                                     143                                                          142                                               141                                    140                                                                                                                        139                         136                                                                                                             132              125                                                                                                                                            114                                                                   113                                                        113                                                                                                                                 113                                             113                                                                                                                       111                                                                                                            107                             90                                    90                      90112              89111                                           89                                                                                            88Speed200  90107                                                                                     87                                                                              86                                                                       84                                                               81101120                                                        788898
+      23     24     25                                          OOM        OOM        OOM     8   8   9        OOM        OOM        OOM
+     0                                                           0          1K      2K      4K      8K      16K     32K            1K      2K      4K      8K      16K     32K
+                          Sequence Length                                            Sequence Length
+
+
+                   Figure 11. Speed comparison between SageAttention2 and baselines (L20, headdim=64).
+
+                  L20, (Head dim = 128, causal = False)                              L20, (Head dim = 128, causal = True)
+                   Torch            FlashAttn2        SageAttn2-8b                      Torch            FlashAttn2        SageAttn2-8b
+                  xformers        SageAttn1         SageAttn2-4b                     xformers        SageAttn1         SageAttn2-4b
+                                                                                                                                                  273                                                                        273(TOPS)400                                                         400                                                             272                                                                                                                                       270                                                  269                                       265                                                                                                                            264                            262                                                                                                                 255                 249                                                                                                      238                                                                      217                                                                                                                                                217                                                           217                                                                                                                                     214                                                214                                     212                          209                                                                                                                          207                                                                                           207                                                                                                               201               201                                                                                                    188                                                                                         165                                                               200                                                                     138                                                                                                                                              137                                                          137                                               136                                                                                                                                   135                                    135                                                                                                                                            112                                                                                                                                 112                                                                   111                                                        111                                             111                                                                                                                       110132                                  110                       110130                                                                                                            108126            106120                                                                                                 104116                                                         9898Speed200                                           74                                    74                                                                                            74                             74                                                                                     73                      73                                                                              72              72                                                                       70       70                                                               67                                                        61                    48             45      41                                          OOM        OOM        OOM          15     16     16        OOM        OOM        OOM
+     0                                                           0          1K      2K      4K      8K      16K     32K            1K      2K      4K      8K      16K     32K
+                          Sequence Length                                            Sequence Length
+
+
+                  Figure 12. Speed comparison between SageAttention2 and baselines (L20, headdim=128).
+
+                  H100, Head Dim = 64, causal = False                            H100, Head Dim = 64, causal = True
+               Xformers          SageAttention1          FlashAttn3-fp8              Xformers          SageAttention1          FlashAttn3-fp8   1000                                                     1000
+    750                                                                        615606  750                                                             598604                                                  597599(TOPS)             FlashAttn2         FlashAttn3-fp16        SageAttn2-8b                FlashAttn2         FlashAttn3-fp16        SageAttn2-8b                                                                                                                                                 588599                                                                                                                                       564588                                       549567                                                                                                                            519548                                                                                                                  519                                                491                                                                      482                                                           474                                                                                                                                                467                   457                                     456                                                                                                                 452                          452498524                                                                                                       446                                                                                                                                              407                                                                                                                                   400450    500                                                            500                                                                    383                                                         381                                                                                                                        380430                                              374                                   359                                                                                                             349393                                                                                             331                                                                  303                                                        303                                                                                                                                            302                                                                                                  300330357                                             299                                  298                                                                                                                                 297                       290339                                                                                                                      288                                                                                                            274            268311355398                                                                                                 244Speed                                                                 142                                                      141                                                                                                                                           140                                           139                                139                                                                                                                                139                                                                                                                     135                     131                                                                                                          126    250 124                                                                                               118                                                            250 99181228190215
+      0                                                        0           1K      2K      4K      8K      16K     32K            1K      2K      4K      8K      16K     32K
+                           Sequence Length                                            Sequence Length
+
+
+                  Figure 13. Speed comparison between SageAttention2 and baselines (H100, headdim=64).
+
+N(µ, Σ2), where µ = (µ1, µ2, . . . , µd) and Σ2 is a diagonal matrix with Σ2 = diag(σ21, σ22, . . . , σ2d). Further, we suppose
+that different token Xi is i.i.d. sampled from the same distribution.
+
+Suppose the absolute maximum value in a quantization group (Hu et al., 2025; Zhang et al., 2025j) is M, and the bit width
+                                                                                                                                     2b  ,is b, then there are 2b quantization levels. Under the round-to-nearest strategy, the expected quantization error is 12 · 2Mwhich is proportional to the maximum absolute value in the quantization group. So a smaller absolute maximum value leads
+to smaller quantization error.
+
+                                                17
+
+          SageAttention2: Efficient Attention with Thorough Outlier Smoothing and Per-thread INT4 Quantization
+
+                 H100, Head Dim = 128, causal = False                           H100, Head Dim = 128, causal = True
+   1500       Xformers          SageAttention1          FlashAttn3-fp8  1500       Xformers          SageAttention1          FlashAttn3-fp8
+
+                                                  891900                                                             878871(TOPS)             FlashAttn2         FlashAttn3-fp16        SageAttn2-8b                FlashAttn2         FlashAttn3-fp16        SageAttn2-8b   1000                                                                        892882 1000                                       830852                                                                                                                                                 817861                                                                                                                             798                                                                                                                                       776838                            772807                                                                                                                  747                                                                                                                            707                                                                                                       627                 614676                                                                                                                                                590                                                                                                                                     576                                                                                                                                              506                                                                                                                                   498                                                                                                                        478546                                                                    518470                                                         517465                                              516459                                                                                                             453528595                                                                                             451                        471444                                   495441                                                                                                    495439              430410                                                                                                  400                       343                                                        339                                             339                                                                  339                                  339    500                                                            500                                                                                                                      330                                                                                                                                            329                                                                                                                                 328            319                                                                                                            307Speed                                                                                                 281                                                                                       310361263                                                                                      217                                181                                                      181                                                                 180                                                                                                                                           180                                           180                                                                                                                                177                     175                                                                                                                     174                                                                                                          169          166                                                                                               156                                                                                    134
+      0                                                        0           1K      2K      4K      8K      16K     32K            1K      2K      4K      8K      16K     32K
+                           Sequence Length                                            Sequence Length
+
+
+                 Figure 14. Speed comparison between SageAttention2 and baselines (H100, headdim=128).
+
+                  H20, Head Dim = 64, causal = False                              H20, Head Dim = 64, causal = True
+              Xformers          SageAttention1          FlashAttn3-fp8              Xformers          SageAttention1          FlashAttn3-fp8
+(TOPS)400        FlashAttn2         FlashAttn3-fp16        SageAttn2-8b   400        FlashAttn2         FlashAttn3-fp16        SageAttn2-8b                                                                                                                 250      247263      260269      270272                 232      238253      255261      271264      273266      277266                                                                                                      227      216                204                                                                                           185      184                                                                   145142    200                                                        145140                                             142140                                                                                                                                             142140                                                                                                                                  140136                                  141134                                                                                                                       137132                       137129                                                                                          122                                                                                                            130120            123118                                                                                                 117108Speed200                                           87                                    86                             86                      86                                                                                             86                                                                                     85              84                                                                              83                                                                       80       79                                                         9779                                                                74                                          57                                                                                            57                                   56                                                                                    56                            56                    56                                                                             56             55                                                                      54      53                                                              51                                                       4664
+     0                                                        0          1K      2K      4K      8K      16K     32K            1K      2K      4K      8K      16K     32K
+                          Sequence Length                                            Sequence Length
+
+
+                   Figure 15. Speed comparison between SageAttention2 and baselines (H20, headdim=64).
+
+                 H20, Head Dim = 128, causal = False                             H20, Head Dim = 128, causal = True
+              Xformers          SageAttention1          FlashAttn3-fp8              Xformers          SageAttention1          FlashAttn3-fp8
+(TOPS)400        FlashAttn2         FlashAttn3-fp16        SageAttn2-8b   400        FlashAttn2         FlashAttn3-fp16        SageAttn2-8b                 247      249266      266276      272279      275281      273279                                                                                                      238      224260      249272      264278      271281                218                                                                                           199      185
+                                                                                                                                             137141                                                        136140                                                                   136141    200                                                                                                                                  135140                                             135140                                                                                          134                                  134136                                                                                                                       132138                       129132                                                                                                            126133            119123                                                                                                 115124                                                         97108Speed200                                           90                                                                                             90                                    89                             89                                                                                     89                      89                                                                              87              87                                                                       84                                          63                                                                                            62                                                                                    62                                   62                            62                    62                                                                             61             61                                                                      60      5982                                                              5778                                                       5168
+     0                                                        0          1K      2K      4K      8K      16K     32K            1K      2K      4K      8K      16K     32K
+                          Sequence Length                                            Sequence Length
+
+
+                  Figure 16. Speed comparison between SageAttention2 and baselines (H20, headdim=128).
+
+
+
+
+
+             Figure 17. An example of dot product precison a row of eP and a column of V presented by FP22 data type.
+
+
+
+After smoothing, we have:
+
+                                          N
+                                                 Yij = Xij  X Xkj                                               (3)                          −1N
+                                                      k=1
+
+                                                18
+
+          SageAttention2: Efficient Attention with Thorough Outlier Smoothing and Per-thread INT4 Quantization
+
+and Yij also follows a Gaussian distribution. The mean and variance of Yij can be calculated as follows:
+
+                       N              N
+            E[Yij] = E[Xij]  X E[Xkj] = µj  X µj = 0                                                  (4)             −1N        −1N
+                             k=1                k=1
+
+                            N
+                                            1      (N                  1     (N          Var[Yij] = Var[N −1 Xij] +                                                                                       σ2j        (5)            X  Var[  Xkj] =   −1)22                                                            σ2j + (N        2 σ2j =   −1)               N            N      N         −1) N      N
+                                            k=1,k̸=i
+So Yij has a smaller mean and variance compared to Xij. Following the property of Gaussian distribution, we have:
+
+                                       P(|Yij| < ϵ) > P(|Xij| > ϵ), ∀ϵ > 0                                        (6)
+So the distribution of Xij is more concentrated toward 0 after smoothing. Then we know that
+
+                                         d                  d
+              P(absmax(Yi) < ϵ) = Y P(|Yij| < ϵ) > Y P(|Xij| > ϵ) = P(absmax(Xi) < ϵ)                (7)
+                                    j=1              j=1
+
+So this makes the distribution of absolute max value in a token more concentrated towards 0, leading to smaller quantization
+error.
+
+
+A.6. Per-Thread Quantization Formulation
+
+
+
+
+
+Figure 18. Memory layout of INT4/INT8 tensor core for accumulator matrix C and D in D = A ∗B + C among 32 threads (T0 ∼T31)
+in a warp. C and D is of shape 16x8. Each thread only holds 4 out of the 128 elements.
+
+
+To further clarify the per-thread quantization, we first introduce the INT4 MMA instruction of Tensor Core, and then give
+the formulation of per-thread quantization.
+
+Tensor cores, first introduced in NVIDIA’s Volta architecture, are specialized units designed for efficient matrix-multiply-
+and-accumulate (MMA) operations. Their usage significantly enhances computational efficiency and performance in AI
+and high-performance computing (HPC) workloads. Tensor cores compute small tiles of MMA operations, specifically
+D = A ∗B + C on a warp (32 contiguous threads) basis. Each thread in the warp holds a fragment of input matrices andwill get a fragment of output matrix as a computation result. The INT4 mma.m16n8k64 tensor core operation computes
+the product of a 16 × 64 INT4 matrix A and a 64 × 8 INT4 matrix B, both stored in registers. It accumulates the result
+into a 16 × 8 INT32 matrix C, also stored in registers, and returns the final product1matrix D, which has the same shape
+                                                                                    32 of the input and output data. Fig. 18(16 × 8), data type (INT32), and storage location (registers). Each thread holds onlyextracted from the PTX document (NVIDIA) shows the memory layout of matrix C and D among 32 threads in a warp.
+Each thread only holds 4 out of the 128 result elements.
+
+                                                19
+
+          SageAttention2: Efficient Attention with Thorough Outlier Smoothing and Per-thread INT4 Quantization
+
+
+                                           iδq =⌊(n ∗8 ∗cw/bq)⌋
+                                                     n ∈[0, N]                                        qi[iδq] ={8 × (n%8) + ⌊(n ∗cwbq )⌋∗bqcw },
+                                  δQ[iδq] =max(| Q[qi[iδq]] |)
+                                           7
+                                                 Q[qi[iδq]]
+                                     ˆQ[qi[iδq]] =
+                                               δQ[iδq]
+                                         iδk =⌊(n ∗4/bk)⌋                                                               (8)
+                                  kn[iδk] ={8 × (n%8) + ⌊n/bk⌋∗bk}∪
+                                    {8 × (n%8) + 1 + ⌊n/bk⌋∗bk}, n ∈[0, N]
+                                δK[iδk] =max(| K[kn[iδk]] |)
+                                           7
+                                           K[kn[iδk]]
+                                ˆK[kn[iδk]] =
+                                             δK[iδk]
+
+
+By ensuring results held by each thread share a common dequantization scale (belong to the same quantization group),
+we can avoid the overhead associated with per-token quantization. Leveraging this observation, we design per-thread
+quantization as formulated in Eq. 8, where cw is the count of GPU Warps, bq and bk are the block size of Q, K, and n is the
+token index of Q, K. For typical block size of bq = 128, bk = 64 and warp number cw = 4 (as used in FlashAttention2),
+each warp processes a tile of 32 query tokens and 64 key tokens. Query tokens i, 8 + i, 16 + i, 24 + i (i = 0, 1, · · · , 7) can
+be made into one quantization group and key tokens j, 1 + j, 8 + j, 9 + j, · · · , 56 + j, 57 + j (j = 0, 1, 2, 3) can be madeinto one quantization group, as visualized in Fig. 4. This design aligns with the memory layout of output matrix D of tensor
+core shown in Fig. 18, ensuring that each thread only needs one Q scale and one K scale for dequantization.
+
+As a result, this approach creates 32 quantization groups for Q (8 for each of the 4 warps) and 4 quantization groups for K
+in a 128x64 block, providing 32× and 4× finer granularity compared to per-block quantization for query tokens and keytokens, respectively. Table 6 and Table 15 show the accuracy gains by using per-thread quantization. Per-thread quantization
+achieves accuracy that closely matches per-token quantization, without introducing any kernel speed degradation (see
+Table 18 and 19).
+
+
+A.7. Datasets and Metrics in Experiments
+
+Datasets. Text-to-text models are evaluated on four zero-shot tasks: WikiText (Merity et al., 2022) to assess the model’s
+prediction confidence, LAMBADA (Paperno et al., 2016) evaluate contextual understanding, MMLU (Hendrycks et al.,
+2021b) for measuring knowledge across various subjects, and Longbench (Bai et al., 2024) for comprehensive assessment
+of long context understanding capabilities. Text-to-video models are evaluated using the open-sora (Zheng et al., 2024c)
+prompt sets. Text-to-image models are assessed on MJHQ-30K (Li et al., 2024). TIMM is evaluated on on three image
+datasets: ImageNet (Deng et al., 2009), ImageNet-Sketch (Sketch) (Wang et al., 2019), and ImageNet-Rendition (ImageNet-
+r) (Hendrycks et al., 2021a).
+
+End-to-end metrics. For text-to-text models, we use perplexity (ppl.) (Jelinek et al., 1977) for WikiText, Accuracy (Acc.)
+for LAMBADA and MMLU, and Longbench score (Bai et al., 2024). For text-to-video models, following Zhao et al.
+(2025b), we evaluate the quality of generated videos on five metrics: CLIPSIM and CLIP-Temp (CLIP-T) (Liu et al., 2024)
+to measure the text-video alignment; (VQA-a) and (VQA-t) to assess the video aesthetic and technical quality, respectively;
+and Flow-score (FScore) for temporal consistency (Wu et al., 2023). For text-to-image models, generated images are
+compared with the images in MJHQ-30K dataset in three aspects: FID (Heusel et al., 2017) and sFID (Salimans et al., 2016)
+for fidelity evaluation, Clipscore (CLIP) (Hessel et al., 2021) for text-image alignment, and ImageReward (IR) (Xu et al.,
+2023) for human preference. For TIMM, we use classification accuracy.
+
+Accuracy metrics. We use three metrics to assess the accuracy of quantized attention output O′ compared to atten-
+tion output in full-precision O: First, we flatten O′ and O into vectors in the shape of 1 × n. Then, Cosine similar-
+ity: CosSim = P OO′/pP O2pP O′2, Relative L1 distance: L1 = P |O −O′|/ P |O|, Root mean square error:
+
+                                                20
+
+          SageAttention2: Efficient Attention with Thorough Outlier Smoothing and Per-thread INT4 Quantization
+
+RMSE = p (1/n) P(O −O′)2.
+
+A.8. Kernel Benchmark Setup
+
+We benchmark kernel speed with a batch size of 4 and 32 attention heads across a variety of sequence lengths. Benchmarks
+are conducted using head dimensions of 64 and 128, both with and without Causal Mask (Vaswani, 2017). To generate input
+tensors for benchmarking, we follow standard practices adopted in prior works such as FlashAttention (Dao et al., 2022).
+For floating-point data types, inputs are drawn from a Gaussian distribution with mean 0 and standard deviation 1, while for
+integer data types, inputs are uniformly sampled within the representation range:[-128, 127] for INT8 and [-8, 7] for INT4.
+
+
+                                        Table 11. End-to-end metrics on Llama2 (7B).
+       Model          Attention           WikiText (Ppl.) ↓  Lambda (Acc.) ↑ MMLU (Acc.) ↑
+                            Full-Precision               5.823              0.886             0.439
+                   HadmdAttn               6.771              0.860             0.360
+                   SmoothAttn              6.717              0.867             0.392
+       Llama2
+                   SageAttention          5.824              0.887             0.439
+                   SageAttn2-4b           5.912              0.881             0.428
+                   SageAttn2-8b           5.828              0.886             0.438
+
+
+
+                                      Table 12. End-to-end metrics on CogvideoX (2B).
+    Model           Attention          CLIPSIM ↑   CLIP-T ↑  VQA-a ↑   VQA-t ↑   FScore ↑
+                        Full-Precision             0.1836       0.9975      77.605     75.360      3.006
+                HadmdAttn             0.1742       0.9877      29.780     23.985      0.499
+   CogvideoX    SmoothAttn            0.1741       0.9870      41.703     47.043      0.624
+        (2B)       SageAttention        0.1833       0.9976      76.997     71.360      2.988
+                SageAttn2-4b         0.1821       0.9973      77.368     74.906      2.603
+                SageAttn2-8b         0.1829       0.9977      76.532     74.281      2.941
+
+
+
+                                 Table 13. End-to-end metrics on an image classification model.
+     Model        Attention           ImageNet (Acc.) ↑    Sketch (Acc.) ↑    ImageNet-r (Acc.) ↑
+                      Full-Precision             84.79%            45.32%             59.55%
+               HadmdAttn              84.50%            44.89%             58.80%
+               SmoothAttn            84.40%            44.68%             58.73%
+     TIMM
+               SageAttention        84.74%           45.38%            59.95%
+               SageAttn2-4b         86.67%           45.24%            59.29%
+               SageAttn2-8b         84.79%           45.39%            59.57%
+
+
+
+Table 14. Comparison with FlashAttention3(fp8) on Llama-3-262k (8B) on InfiniBench (Zhang et al., 2024) (H100 GPU).
+
+    Attention         Eng.Sum  Eng.QA  Eng.MC  Code.Debug  Math.Find  Retr.PassKey  Retr.Num  Retr.KV   Avg.
+     Full-Precision         18.03      12.5      64.19       24.37        18.29         100.0        100.0        7.0     43.05
+   FlashAttn3-fp8   19.03     11.73     55.90       22.59        22.57         100.0        100.0        0.4     41.53
+   SageAttention2   18.17     12.46     64.19       25.63        17.43         100.0        100.0        6.6     43.06
+
+
+
+               Table 15. Worst accuracy across all layers of CogvideoX using different quantization granularities.
+                     Method      Cos Sim ↑      Relative L1 ↓    RMSE ↓
+                           Per-token       96.76%          0.1916          0.0775
+                            Per-thread      96.72%          0.1932          0.0776
+                           Per-block       90.68%          0.3615          0.1490
+                            Per-tensor      85.85%          0.4687          0.2261
+
+
+                                                21
+
+          SageAttention2: Efficient Attention with Thorough Outlier Smoothing and Per-thread INT4 Quantization
+
+              NIAH Llama-3-8B-262k            NIAH Llama-3-8B-262k w/ FlashAttn3-fp8      NIAH Llama-3-8B-262k w/ SageAttn2                                                      1.0                                                1.0                                                1.0             0.0                                                0.0                                                0.0
+           11.0                                             11.0                                             11.0
+                                                      0.8                                                0.8                                                0.8           22.0                                             22.0                                             22.0
+           33.0                                             33.0                                             33.0
+      (%)                                            0.6 (%)                                            0.6 (%)                                            0.6           44.0                                             44.0                                             44.0
+          Depth 56.0                                       0.4 Depth 56.0                                       0.4 Depth 56.0                                       0.4           67.0                                             67.0                                             67.0
+           78.0                                             78.0                                             78.0
+                                                      0.2                                                0.2                                                0.2           89.0                                             89.0                                             89.0
+         100.0                                          100.0                                          100.0
+                                                      0.0                                                0.0                                                0.0
+        6K38K70K102K134K166K198K230K262K          6K38K70K102K134K166K198K230K262K          6K38K70K102K134K166K198K230K262K
+                      Token Limit                                  Token Limit                                  Token Limit
+
+                   (a) Full Precision                     (b) FlashAttn3-fp8                  (c) SageAttention2
+                               Figure 19. Needle In A Haystack results on Llama-3-262k (8B).
+
+
+                    ×105 Quantized value without smoothing Q        Quantized value with smoothing Q
+
+                        3.0
+                        2.5
+                        2.0
+                        1.5                                                    Frequency
+                        1.0
+                        0.5
+                        0.0                                -7 -6 -5 -4 -3 -2 -1 0 1 2 3 4 5 6 7          -7 -6 -5 -4 -3 -2 -1 0 1 2 3 4 5 6 7
+
+                     Figure 20. An example of quantized value distribution of Q before and after smoothing Q.
+
+
+Table 16. Worst accuracy using different data types of (eP, V ) across all layers of a CogvideoX model, where (Q, K) are smoothed.
+                     Q, K       eP, V     Cos Sim ↑     Relative L1 ↓   RMSE ↓
+                             INT8      19.52%         0.9579         1.4483
+                         E5M2     94.94%         0.2327         0.2361
+                    INT4
+                       E4M3     96.70%         0.1956         0.0779
+                            FP16      96.76%         0.1916         0.0775
+
+
+                   Table 17. Worst accuracy across all layers of CogvideoX using different smooth methods.
+                        Method       CosSim ↑     Relative L1 ↓   RMSE ↓
+                         None          4.83%         0.9979         0.7784
+                    HadmdAttn       4.85%         0.9978         0.7785
+                    SmoothAttn      64.49%         0.9262         0.7204
+                     Smooth K       90.86%         0.3565         0.1464
+                     Smooth Q       93.10%         0.2989         0.2195
+                   SageAttn2-4b    96.71%        0.1956         0.0779
+
+
+A.9. Additional Experiments and Analysis
+
+Additional Results.  Table 11, 12 and 13 show results of SageAttention2 and other baselines on Llama2 (7B),
+CogvideoX (2B) and TIMM.
+
+Results of Super-Long Context. We further conduct experiments on super-long context using Llama-3-262k (8B)1 on
+
+  1https://huggingface.co/gradientai/Llama-3-8B-Instruct-262k
+
+
+                                                22
+
+          SageAttention2: Efficient Attention with Thorough Outlier Smoothing and Per-thread INT4 Quantization
+
+
+Table 18. Overhead of per-thread quantization, smoothing Q, and     Table 19. Comparison of different quantization granularities mea-
+two-level accumulation techniques measured on L20 GPU.           sured on L20 GPU, with QK⊤in INT4 and ePV in FP8.
+      Method                 TOPS                        Granularity      TOPS
+
+        Attention (INT4 + FP8)          284                             Per-tensor           286
+      + Per-thread quantization         283                            Per-block           284
+      + Two-level accumulation        283                             Per-thread          283
+      + Smoothing Q                 273                            Per-token           268
+
+
+
+InfiniBench (Zhang et al., 2024) and Needle-in-a-Haystack (NIAH) (Kamradt, 2023), with sequence lengths reaching up to
+262k tokens on an H100 GPU. Since Hopper GPUs lack native INT4 tensor core support, we use SageAttention2-8b
+for this evaluation. We compare it against FlashAttention3(fp8), ensuring both methods operate under the same bit width.
+Results are shown in Table 14 and Fig 19. SageAttention2 maintains model performance even under super-long
+context, while FlashAttention3(fp8) suffers from end-to-end accuracy degradation.
+
+Results of Audio Tasks. We evaluate Qwen2-Audio (7b) (Chu et al., 2024), a speech-to-text model, on the ASR task
+using the Librispeech (Panayotov et al., 2015) test split and measured its performance with the WER metric (Word Error
+Rate). As shown in Table 20, SageAttention2 consistently outperforms the baselines, highlighting its effectiveness in
+audio-related models and benchmarks.
+
+
+                                     Table 20. End-to-end metrics on Qwen2-Audio (7B).
+                   Model          Attention            Test-Clean ↓  Test-Dev ↓
+                                            Full-Precision             1.74          4.01
+                             HadmdAttn              1.77          4.05
+                             SmoothAttn            1.76          4.01
+                 Qwen2-Audio
+                             SageAttention        1.74          4.02
+                             SageAttn2-4b          1.73          3.99
+                             SageAttn2-8b          1.72          4.03
+
+
+
+
+
+                                                23

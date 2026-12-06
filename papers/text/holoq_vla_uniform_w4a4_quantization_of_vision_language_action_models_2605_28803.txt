@@ -1,0 +1,866 @@
+       HoloQ-VLA: Uniform W4A4 Quantization of Vision-Language-Action Models
+
+          Xinyu Wang1,6∗, Mingze Li2∗, Sicheng Lyu1,5,6∗, Dongxiu Liu3, Kaicheng Yang4, Ziyu Zhao1,
+                                   Yufei Cui1,5, Xiao-Wen Chang1, Peng Lu2†
+                  1McGill University   2Université de Montréal   3Beijing University of Posts and Telecommunications
+                             4Shanghai Jiao Tong University   5Mila – Quebec AI Institute   6SimpleWay.ai
+                        {xinyu.wang5,sicheng.lyu}@mail.mcgill.ca, mingzeli996@gmail.com, peng.lu@umontreal.ca
+
+
+
+                              Abstract                           models efficient enough for on-device deployment is therefore
+                                                                 an urgent and open problem.
+            Vision-Language-Action (VLA) models unify perception, rea-           Post-training quantization (PTQ) (Xiao et al. 2023; Lin
+             soning, and control in a single policy, but their multi-billion-                                                                                   et al. 2024a; Lin* et al. 2024; Wang et al. 2025; Chen et al.
+            parameter backbones and diffusion-based action heads make
+                                                                  2026; Wang et al. 2026) has become the standard recipe            on-device deployment prohibitively expensive. Low-bit post-
+                                                                                for compressing LLMs and VLMs without retraining. Yet              training quantization (PTQ) is the natural remedy, yet the diffu-
+             sion action head that emits continuous control signals is highly        a striking gap emerges when we survey existing work on
+              sensitive to it: a few weight and activation outliers are enough to     VLA efficiency: no prior method stably quantizes the full DiT
+              destabilize the head, so prior work leaves it at full precision or         action head of a VLA model at a uniform low-bit precision.2026
+                falls back to mixed-precision schemes, and uniformly quantiz-        This gap is a direct consequence of what the action head is.
+             ing the whole model to low bit-width remains an open challenge.        Unlike a language backbone, which predicts discrete tokens,
+        We present HoloQ-VLA, the first training-free PTQ framework         the diffusion action head emits continuous control signals
+               that compresses both the language backbone and the entire dif-        through an iterative denoising process and drives physicalAug
+             fusion action head to a uniform W4A4 precision, without any                                                                            actuators in a closed loop. A rounding error that is harmless
+             mixed-precision allocation. Instead of trading weight quality
+                                                            on a language benchmark turns into a control error that11      against activation quality, HoloQ-VLA targets the two outlier
+                                                          compounds across denoising steps and around the closed             sources with complementary transforms—a weight-adapted
+              rotation composed with an activation-dispersing Hadamard—         loop, amplified by contact forces and physical dynamics.
+           and further absorbs the dynamic-range drift that the action         The action head is therefore intrinsically far more sensitive
+            head exhibits across denoising steps. On LIBERO, HoloQ-VLA          to quantization than the discrete language model it is attached
+            compresses Pi-0.5 and GR00T-N1.5 to W4A4 with 98.0% and           to. Crucially, this sensitivity does not doom low-bit quantiza-
+          87.8% task success rates—matching or exceeding their FP16          tion: the failure that appears under uniform W4A4 stems from
+              references (97.1%, 87.0%)—while reducing the static memory        a specific, addressable cause. Suppressing weight outliers and[cs.CV]
+              footprint by 74.2%. Real-world manipulation experiments fur-        suppressing activation outliers pull in opposite directions, and
+              ther demonstrate that HoloQ-VLA maintains smooth, accurate                                                                    a single low-bit quantization mechanism cannot serve both
+              control robustly across diverse real-world scenarios.
+                                                                                     at once. Earlier VLA quantizers sidestep this by operating in
+                                                                          relaxed regimes—weight-only (W4A16) or 8-bit activations
+                       Introduction                     (W4A8)—that leave enough headroom for one-sided outlier
+                                                                         handling; uniform W4A4 removes that headroom and forces
+        Vision-Language-Action (VLA) models (Kim et al. 2024;                                                                           the conflict into the open. We address it by pairing two com-
+          Intelligence et al. 2025; Bjorck et al. 2025) unify visual per-                                                                  plementary transforms—a weight-adapted rotation and an
+          ception, language reasoning, and action generation within                                                                            activation-dispersing Hadamard—so that weight and activa-
+         a single policy, offering a promising path toward generalist                                                                                tion outliers are handled by different factors rather than traded
+         robot control. By inheriting pretrained backbones from large                                                                              against each other. We present HoloQ-VLA, the first training-
+         language models (LLMs) (Touvron et al. 2023; Yang et al.                                                                                free PTQ framework to compress both the language backbone
+         2025; OpenAI 2024) and vision-language models (VLMs) (Li                                                                and the entire DiT action head of a VLA model to a uniform
+           et al. 2022), VLA systems can parse natural-language instruc-                                              W4A4 precision—eliminating the need for mixed-precision
+           tions, reason over visual observations, and output executable                                                                              allocation altogether. Our contributions are threefold:
+          actions in one forward pass. However, this unification comesarXiv:2605.28803v3                                                                           1. We identify a previously-overlooked conflict between           at a steep cost: deploying a VLA policy on real robot hard-
+                                                                          weight- and activation-outlier suppression that surfaces        ware requires running a multi-billion-parameter language
+                                                                                    specifically in the uniform W4A4 regime, and show that        backbone alongside a diffusion-based action head (Chi et al.
+                                                                        this—rather than any inherent sensitivity of the action         2025) under tight latency and memory budgets. Making these
+                                                              head—is why quantizing the full language-and-action
+            ∗These authors contributed equally.                                   stack has been considered intractable.
+             †Corresponding author.                                             2. We address this conflict with a composite SVD·Hadamard
+
+   rotation whose two factors target the weight and the resid-                     Quantized Components     Precision
+   ual activation outliers respectively, and add a per-step
+                                                      LLM      Diffusion
+   activation scaling that absorbs the action head’s dynamic-        Method      Backbone  Action Head  Weight   Act.
+   range drift across denoising steps.
+                                                        QuantVLA    ✓       ✓†         4-bit     8-bit3. On the LIBERO benchmark (Liu et al. 2023), HoloQ-
+                                             QVLA      ✓       N/A        4-bit    16-bit  VLA compresses Pi-0.5 and GR00T-N1.5 to W4A4 with
+                                                                 ActQuant     ✓      ×          4-bit    16-bit   average task success rates of 98.0% and 87.8%, matching
+                                                      HoloQ-VLA   ✓      ✓         4-bit    4-bit   or exceeding their FP16 references (97.1% and 87.0%)
+   while reducing the static memory footprint by 74.2%,
+   and real-world bimanual manipulation confirms smooth,      Table 1: Quantization coverage and precision of representative
+   accurate control where prior W4A4 methods fail.        VLA PTQ methods. Under Quantized Components, ✓marks
+                                                           a component quantized to low bits, × marks a component
+               Related Work                              that is present but kept at FP16, and N/A marks a component
+                                                             absent in the target model (QVLA targets a discrete-action
+LLM quantization                                        VLA that has no diffusion action head). †QuantVLA quantizes
+The core challenge in LLM quantization is activation outliers:      only the action-head MLP and leaves its attention layers at
+a small number of channels carry disproportionately large val-     FP16. HoloQ-VLA is the only method to quantize the entire
+ues that dominate the quantization error. SmoothQuant (Xiao       diffusion action head, including its attention, and the only
+et al. 2023) handles this by rescaling activations against their      one to reach a uniform W4A4 precision.
+corresponding weights, pushing the quantization difficulty
+from activations to weights, which are easier to compress.
+Rotation-based methods—QuaRot (Ashkboos et al. 2024),       similar recent efforts address this gap by developing compres-
+FlatQuant (Sun et al. 2024), DuQuant (Lin et al. 2024a),      sion strategies explicitly tailored for the unique architectural
+OSTQuant (Hu et al. 2025)—take a different approach: they     and operational demands of embodied control. Specifically,
+apply orthogonal transformations to spread outliers evenly     Zhang et al. introduce a scale-calibrated post-training quanti-
+across channels before quantization, so no single dimension       zation framework that selectively quantizes both the language
+suffers excessive error. Weight-only schemes like AWQ (Lin      backbone and the diffusion transformer (DiT) action head
+et al. 2024b) and GPTQ (Frantar et al. 2022) sidestep activa-      to preserve operator schedules and control fidelity. Taking
+tion quantization entirely by compressing only the weights,      a complementary approach, Xu et al. (2026) highlight the
+which works well for memory-bound deployment but leaves     compounding execution errors caused by naive, uniform-
+compute-bound scenarios unaddressed.                              bit LLM quantization, proposing instead an action-centric,
+                                                            channel-wise bit allocation method that explicitly measures
+DiT quantization                                                      and minimizes action-space sensitivity. Collectively, these
+Unlike standard autoregressive language models, diffusion      works demonstrate that effectively compressing VLA systems
+transformers (DiTs) (Peebles and Xie 2023) exhibit highly       requires holistic, action-aware optimization rather than the
+dynamic activation statistics that fluctuate continuously across       direct transfer of language-centric techniques.
+the multi-step denoising process. Recognizing this severe       As summarized in Table 1, each prior method leaves the
+limitation, recent research has pivoted toward developing      hardest part untouched: QVLA targets a VLA with no diffu-
+bespoke, DiT-specific compression strategies. For example,      sion action head, while ActQuant (Akbari et al. 2026) keeps
+Li et al. (2024) addresses this temporal variance by absorbing       the diffusion action head at full precision; both are weight-
+prominent activation outliers through the addition of full-      only (W4A16, activations in FP16). QuantVLA reaches only
+precision, low-rank branches. Similarly, Zhao et al. (2024)      the action-head MLP at W4A8, leaving the attention layers
+introduces a granular, per-group dynamic quantization method       at FP16. Additionally, mismatched bit widths force lower-
+that adaptively captures and adjusts to the shifting activation       precision tensors to be upcast to the higher precision, negat-
+ranges at each specific timestep. The fundamental inadequacy      ing the performance benefits of quantization. HoloQ-VLA
+of directly transferring text-based techniques is systematically        is the only method to quantize both the language backbone
+formalized by the PTQ4DiT benchmark (Wu et al. 2024).     and the entire diffusion action head—including its attention
+Their extensive evaluations definitively show that off-the-      layers—at a uniform W4A4.
+shelf LLM quantization recipes degrade both the spatial and
+temporal consistencies of diffusion models.                                 Preliminaries
+VLA quantization                                     Vision Language Action (VLA) Model
+Progress in one component of a VLA system does not auto-    VLA models form a class of embodied systems that jointly
+matically transfer to others. For example, improvements in      process visual observations, interpret textual instructions, and
+quantization techniques for LLMs do not guarantee similar       generate action representations executable on physical robotic
+gains in multimodal or action-generation modules, and meth-      platforms operating in dynamic environments. Similar to mod-
+ods designed for one modality often fail to ensure efficient       els that map sensory inputs and prompts to action sequences,
+or stable behavior when applied to the full VLA pipeline.    VLAs integrate vision encoders (e.g., ViTs (Dosovitskiy
+QuantVLA (Zhang et al.), QVLA (Xu et al. 2026), and       et al. 2021)), language models (e.g., LLMs), and action-
+
+                    Original W                          RSVDW                       H W                                 (RSVDH) W
+           max/min = 26×,  = 9.9             max/min = 6×,  = 4.9             max/min = 19×,  = 7.0             max/min = 6×,  = 5.5
+       0
+
+
+      10        channel
+
+      20 Weights       Output
+      30
+
+         0    5    10   15   20   25   30   35   40     0    5    10   15   20   25   30   35   40     0    5    10   15   20   25   30   35   40     0    5    10   15   20   25   30   35   40
+                   Row norm                             Row norm                             Row norm                             Row norm
+                    Original X                              XRSVD                         XH                               XRSVDH
+        max/min = 20×, max|elem| = 13      max/min = 17×, max|elem| = 13      max/min = 1.5×, max|elem| = 3.0     max/min = 1.6×, max|elem| = 3.7
+      25                                                25                        RSVD from W             25                                                25
+                                                                          no guarantee for X
+     norm 2015                                                2015                                                2015                                                2015  Activations   10                                                10                                                10                                                10       Column 5                                                 5                                                 5                                                 5
+
+       0                                                 0                                                 0                                                 0
+           0     5     10    15    20    25    30         0     5     10    15    20    25    30         0     5     10    15    20    25    30         0     5     10    15    20    25    30
+                         Input channel                                   Input channel                                   Input channel                                   Input channel
+
+Figure 1: Per-channel distribution of weights (top) and activations (bottom) under four rotation settings. RSVD, adapted to W,
+reduces the weight-row-norm spread substantially (26× →6×, σ: 9.9 →4.9), whereas the data-independent H provides limited
+improvement (19×, σ=7.0). Conversely, H smooths activations (20× →1.5×) via incoherence (|(zH)k| ≈∥z∥2/√n), while
+RSVD, derived entirely from W, leaves activation outliers intact (20× →17×). The composite RSVDH inherits both strengths
+(weights: 6×, σ=5.5; activations: 1.6×). These panels visualize the deterministic Hadamard HC; the random signs D in the full
+transform DHC act as a worst-case incoherence safeguard against adversarially aligned inputs and are omitted here.
+
+
+generation modules or planners to produce task-conditioned      and activation-outliers with separate factors, and a per-step
+behaviors (e.g., DiTs). Their architectures typically extend       activation scaling, described in the subsection Per-step DiT
+multimodal fusion techniques established in vision–language       Activation Scaling Quantization, that absorbs the DiT-induced,
+models—such as cross-attention, concatenated embeddings,      timestep-dependent activation dynamic range.
+or token-level unification—to align sensory inputs, linguistic
+directives, and action representations within a unified control     Decoupling Weight and Activation Outliers via
+framework.                                        Operator Composition
+
+                                                             Rotation-based quantization exploits computational invari-Model Quantization
+                                                              ance: for a linear layer Y = XW and any orthogonal R
+Quantization maps full-precision parameters W to a low-   (RR⊤= I), we may write Y = (XR)(R⊤W) and quan-
+precision representation Wˆ = Q(W ) through a discrete        tize the rotated weights and activations without changing the
+transformation. The objective is to design a quantizer that       output. Per-channel low-bit quantization is accurate on an
+preserves model behavior under reduced precision. Consider      incoherent tensor—one in which no channel dominates, i.e.
+a weight matrix W from a linear layer Y = XW +b, where     maxk |zk| ≲∥z∥2/√Cin—and loses precision when outlier
+X denotes the activations. Uniform quantization computes      channels inflate the quantization step. A good R therefore
+a single scaling factor αW for the entire tensor and maps all     makes both weights and activations incoherent; under W4A4
+full-precision values to kw-bit integers Wq. The de-quantized      a single shared R must do so for both.
+weights are then recovered as Wˆ = αW Wq, yielding an ap-       But the rotations preferred by the two sides are generally
+proximation of the original computation, i.e., Y ≈ˆX Wˆ + b,       different: weight structure is exposed in its singular-vector
+                                                                       basis, whereas activation outliers are best dispersed by a flatwhere ˆX denotes the quantized activations. To accelerate                                                                      basis. A single shared rotation therefore cannot, in general,
+computation, modern commercial GPUs require both weights                                                                        attain both objectives.
+and activations to be quantized to the same bit width. Other-
+wise, if the bit widths differ, the lower-precision values must      Proposition 1 (Basis conflict under a single rotation). Let
+be upcast to match the higher-precision ones (or vice versa),  W ∈Rd×m, where d ≤m, be full row rank and have
+which negates the performance benefits of quantization.          singular value decomposition W = UΣV ⊤with distinct
+                                                               singular values σ1 >  · · · > σd > 0. Let R ∈Rd×d be
+                                                                orthogonal, and define X′ = XR and W ′ = R⊤W . Then:              Methodology
+We posit that VLA quantization is highly sensitive to outliers       1. (Weight diagonalization) The rows of W ′ are mutually
+in both weights and activations. We first show that a single         orthogonal if and only if R = UΠ for some signed
+rotation is insufficient to suppress both types of outliers         permutation Π.
+effectively. We then propose a composite rotation, described       2. (Activation flattening) For a single-channel outlier z =
+in the subsection Decoupling Weight and Activation Outliers          ej,
+via Operator Composition, that pairs a weight-adapted basis                                        1
+                                              ∥zR∥∞= max |Rjk| ≥ √  ,
+with an activation-dispersing Hadamard to target weight-                                  k           d
+
+   with equality if and only if row j of R is flat, i.e., |Rjk| =      matrix P satisfying PP⊤= I that reorders channels prior to   √
+   1/  d for all k.                                           block partitioning. We sort channels by descending weight
+                                                    row norm ∥Wj,:∥22 (the j-th input channel) and distributeConsequently, a single rotation attains both objectives only                                                    them across the K blocks in a zigzag order, such that each
+when the corresponding rows of U are flat. In general, the                                                           block receives channels of alternating high and low norms
+singular-vector basis preferred by the weights differs from                                                                    rather than a homogeneous range. This balances the energy
+the flat basis preferred for dispersing activation outliers,                                                                    distribution across blocks, preventing high-norm channels
+motivating separate rotations for the two sides.                                                        from concentrating within any single partition. The complete
+A proof is provided in the appendix.                              transformation is then:
+  Motivated by this observation, we propose a composite
+                                                                X′ =X P ˆR,                       (4)rotation strategy that targets weight and activation outliers
+respectively.                                          W′ =ˆR⊤P⊤W,                   (5)
+
+SVD rotation.  For the weight side we compute the SVD                                                      where P is determined solely by weight column norms,
+W = UΣV⊤and set RSVD = U. The rotated weight      without requiring activation statistics, to avoid overfitting to
+R⊤SVDW = ΣV⊤then has row norms exactly {σi}, so per-      the calibration distribution.
+channel weight energy is governed by the singular spectrum
+rather than by coordinate-dependent mixing—condition (1)      Per-step DiT Activation Scaling Quantization
+of Proposition 1. Being fit to W alone, however, U gives no
+                                                               Quantization is applied after the composite rotation, yieldingcontrol over the activations.
+                                                                   the rotated weight W′ and activation X′. Both are quantized
+Hadamard rotation.  For the activation side we com-      using symmetric uniform quantization. For a generic tensor
+pose RSVD with a randomized Hadamard transform H =    Z at bit-width k, let qmax = 2k−1 −1 and define the scale
+√Cin1 DHCin (D = diag(±1) random signs applied before the      and quantized representation as:
+Hadamard mixing, so that under the row-vector convention                                                                      max(|Z|)
+zH the signs randomize the input coordinates):                 ∆Z =                ,                             (6)
+                                                                         qmax
+         R = RSVD H = UH.                (1)                        j Z m
+                                            QZ = clamp  ∆Z   , −qmax, qmax  .        (7)
+H makes the activation channels incoherent (Ashkboos et al.
+2024): each rotated coordinate is sub-Gaussian with variance     The dequantized value is reconstructed as Q(Z) = ∆Z QZ.
+∥z∥22/Cin, so maxk|(zH)k| ≲∥z∥2 p log Cin/Cin with high      For weights, ∆W′ is computed per output channel at bit-
+probability—condition (2). Thus U reshapes the weight rows      width kw; for LLM backbone activations, ∆X′ is computed
+toward the singular spectrum while H diffuses the residual      per token at bit-width ka.
+activation outliers it leaves behind; Figure 1 confirms the        However, a single static scale is suboptimal for the DiT
+composite inherits both (6× on weights, 1.6× on activations),      action head, whose activation magnitudes vary substantially
+whereas either operator alone fixes only its own side (RSVD:      across denoising steps. We therefore introduce per-step ac-
+activations 17×; H: weights 19×). We stress that the com-       tivation calibration: a per-step, per-layer, per-channel scale
+posite is a heuristic rather than a simultaneous optimum:      table precomputed offline from calibration trajectories. For
+because H remixes the singular-vector rows, R = UH no       layer ℓ, step t, and channel j:
+longer exactly satisfies the weight-orthogonality condition of
+Proposition 1. It instead trades a small amount of weight-side                                                   ˆσ X′(ℓ)t,:,j
+                                                                                            ∆ℓ,t,j =               ,                  (8)
+structure for activation incoherence, and empirically improves                                qmax
+both sides relative to using either factor alone.
+                                                       where ˆσ(·) is a robust peak estimator. At inference, the scale
+Block-wise Implementation.  Nevertheless, directly instan-       for the current step is retrieved and the activation is quantized
+tiating R = RSVD · H as a dense Cin × Cin matrix is      via Eq. 7 with ∆ℓ,t,· in place of ∆Z. The low-bit linear
+computationally prohibitive and incurs substantial memory      operation is then:
+overhead. We instead approximate R in a block-wise manner:
+                                                  X′W′ ≈∆X′∆W′ QX′QW′.            (9)
+             ˆR = BlockDiag(R1, . . . , RK),           (2)
+         Rb = USVD(Wb) · Hc,                    (3)              Experiments and Results
+                                                               In this section, we describe our experimental setup andwhere each Wb is a contiguous row partition of W, c is the
+                                                                   report results on both simulation benchmarks and real-worldcorresponding row dimension of Wb, USVD is the matrix
+                                                              manipulation tasks, evaluated across two VLA model families.of left singular vectors. However, since each block rotation
+operates independently within its partition, outlier channels
+clustered within the same block remain jointly suppressed
+                                                  Experimental Settingsunder a single group scale, thus the magnitude of different
+blocks could have large difference. To avoid outliers concen-      Simulation Benchmark.  We evaluate HoloQ-VLA on two
+trate on some blocks, we utilize an orthogonal permutation       state-of-the-art VLA policies, OpenPI Pi-0.5 (Intelligence
+
+                                                 GR00T-N1.5                                Pi-0.5
+ Method       Precision  Quantization Setting
+                                         Goal  Spatial  Object Long  Average  Goal  Spatial  Object Long  Average
+
+ Full Precision   FP16   No quantization        86.0    92.0    92.0    76.0    86.5    98.5    99.0    97.5    93.5    97.1
+
+GPTQ      W4A16  w/o DiT attention      81.0    91.0    81.0    68.0    80.3    76.0    85.0    91.0    75.0    81.8
+AWQ       W4A16  w/o DiT attention      51.0    92.0    95.0    75.0    78.3    67.0    85.0    92.0    82.0    81.5
+ OmniQuant   W4A16  w/o DiT attention      86.0    90.0    68.0    76.0    80.0    74.0    85.0    94.0    78.0    82.8
+
+GPTQ      W4A16   Full quantization       49.0    43.0    73.0    60.0    56.3    10.0    15.0    39.0    0.0     16.0
+AWQ       W4A16   Full quantization       51.0    38.0    74.0    64.0    56.8    11.0     4.0     29.0    2.0     11.5
+ OmniQuant   W4A16   Full quantization       43.0    39.0    65.0    53.0    50.0    10.0     8.0     23.0    0.0     10.3
+
+ SmoothQuant  W4A8   Full quantization       89.0    82.0    94.0    80.0    86.3    96.0    99.0    98.0    94.0    96.8
+ DuQuant     W4A8   Full quantization       83.0    75.0    86.0    77.0    80.3    93.0    96.0    99.0    92.0    95.0
+ QuantVLA    W4A8   Full quantization       53.0    44.0    50.0    77.0    56.0    90.0    92.0    98.0    56.0    84.0
+ QuantVLA    W4A8   w/o DiT attention      90.0    96.0    92.0    74.0    88.0    98.0    98.5    98.0    96.0    97.6
+
+ SmoothQuant  W4A4   Full quantization       83.0    87.0    84.0    82.0    84.0    40.0    83.0    88.0    26.0    59.3
+ DuQuant     W4A4   Full quantization       62.0    66.0    74.0    78.0    70.0    94.0    96.0    99.0    88.0    94.3
+ QuantVLA    W4A4   Full quantization       63.0    71.0    71.0    74.0    69.8    80.0    94.0    98.0    56.0    82.0
+ QuantVLA    W4A4   w/o DiT attention      60.0    62.0    74.0    70.0    66.5    98.0    96.0    100.0   86.0    95.0
+
+ HoloQ-VLA   W4A4   Full quantization      91.0    86.0    92.0    82.0    87.8    100.0   99.0    97.0    96.0    98.0
+
+Table 2: Quantization performance comparison on LIBERO with calibration sample size n = 10. All numbers are success rates
+(%). “Full quantization” quantizes the language backbone and the entire DiT action head, while “w/o DiT attention” additionally
+excludes the DiT attention layers.
+
+
+et al. 2025) and GR00T-N1.5 (Bjorck et al. 2025), both employ-    We report the progress score averaged over 10 rollouts per
+ing a DiT-based action head that maps fused visual–language       task.
+features to action sequences. Using two widely-adopted VLA
+                                                       Implementation Details.  Unless otherwise stated, HoloQ-policies with different vision–language backbones lets us
+assess the generality of HoloQ-VLA across models rather    VLA is applied with a uniform W4A4 precision on all linear
+than specializing to a single architecture. Evaluation uses       layers across language backbone and DiT action head. Follow-
+the LIBERO (Liu et al. 2023) simulator with four task suites      ing the composite-rotation design described above, we use
+that target distinct capabilities: Spatial tests relational reason-      block-wise SVD·Hadamard rotation with block size 64 and a
+ing and precise placement, Object focuses on object-centric      zigzag weight-norm channel permutation. The LLM side uses
+grasping and manipulation, Goal measures instruction-to-     GPTQ-style weight quantization (block size 128, damping
+goal alignment, and Long examines temporal decomposition       ratio 0.01); the DiT side uses RTN with the per-step activa-
+                                                                    tion scale table calibrated over T = 8 Euler denoising steps.and control of accumulated error. We follow the standard
+LIBERO protocol and report success rates on each suite as      All scales are estimated from a small unlabeled calibration
+well as the four-suite average.                                     buffer of n = 10 trajectories and folded into dequantization
+                                                                           at inference time. All experiments are run on NVIDIA H100
+                                                    GPUs. Hyperparameters for HoloQ-VLA and all baselines are
+Real-World Experiments.  To verify the effectiveness of                                                                   detailed in the appendix subsection Key Hyperparameters.
+HoloQ-VLA on physical hardware, we evaluate on five biman-
+ual manipulation tasks of increasing difficulty: the relatively
+                                           Main Resultssimple Pick Cup, the intermediate Put Blocks and Put Fruit,
+and the more challenging long-horizon Put Flowers and Fold      Table 2 reports the simulation results on LIBERO under
+Towel. The experimental setup and task illustrations are shown       calibration sample size n = 10. We evaluate two representa-
+in Fig. 4. All experiments are conducted on a dual-arm ARX       tive VLA backbones, GR00T-N1.5 and Pi-0.5, and compare
+R5 platform equipped with two 6-DoF arms with parallel-    HoloQ-VLA with both weight-only and weight-activation
+jaw grippers and three RGB camera views. We use Pi-0.5    PTQ baselines. The results show that full-stack quantization is
+as the full-precision base model and compare two W4A4       substantially harder than selectively excluding DiT attention.
+quantization approaches: QuantVLA as the baseline and the     Under W4A16, excluding DiT attention keeps the average
+proposed HoloQ-VLA. Since each task consists of multiple      success rate around 78–80% on GR00T-N1.5 and 81–83% on
+sequential stages, we adopt a stage-wise progress score for       Pi-0.5, whereas quantizing the full stack causes a sharp drop,
+fine-grained evaluation; detailed scoring criteria are provided       especially on Pi-0.5 where GPTQ, AWQ, and OmniQuant fall
+in the appendix subsection Real-World Manipulation Tasks.       to 16.0%, 11.5%, and 10.3%, respectively. This confirms that
+
+                                                              Method                        Q-Layers   Footprint   Saving
+              FP16    QuantVLA (W4A8)    HoloQ-VLA (W4A4)
+                                                                 FP16 baseline                       0       5.41 GB     –
+     100    88  84                                        W4A16QuantVLAGPTQ(W4A8)(Frantar(Zhanget al.et2022)al.)      252108      2.002.38 GBGB   62.9%55.9%  score 75                                67.5                               QVLA                            288      1.82 GB   66.3%
+                                        57.5      55                                                                                                      49.6  51            ActQuant (4 bpw)                   288      1.81 GB   66.5%
+      50             45        42             38.5                        HoloQ-VLA (ours)                  414      1.39 GB   74.2%
+              26                                                  23    25                                                                       22.521    25                              17                                             16   Progress 25                                                           Table 3: Static memory footprint and memory savings on
+       0                                                            Pi-0.5. “Q-Layers” denotes the number of layers stored or
+           Cup   Blocks    Fruit  Flowers  Towel   Avg.          executed in quantized format.
+
+
+Figure 2: Real-world bimanual manipulation on the same
+                                                                    rated by the Open-Loop Action Analysis appendix subsection,
+Pi-0.5 policy under different quantizers (progress score, %).
+                                                      where HoloQ-VLA tracks the reference trajectories closely
+HoloQ-VLA at W4A4 matches the FP16 reference (average
+                                                           while QuantVLA produces frequent spikes across action
+51.0 vs. 49.6) and far surpasses QuantVLA, even though
+                                                             dimensions.
+QuantVLA runs at the more lenient W4A8 budget. Per-task
+scores are listed in Table 6 in the appendix subsection Real-
+                                                            Discussion and AnalysisWorld Manipulation Tasks.
+                                                               In this section, we present a comprehensive analysis com-
+                                                                    prising efficiency benchmarks, ablation studies of individual
+DiT attention is a major source of quantization sensitivity in      components, and an evaluation of the rotation method’s effect
+VLA models.                                          on quantization quality.
+   Despite this difficulty, HoloQ-VLA remains effective under
+the aggressive W4A4 full-quantization setting. On GR00T-    Memory Efficiency and Metadata Overhead
+N1.5, HoloQ-VLA achieves 87.8% average success rate,      Table 3 reports the static model footprint on Pi-0.5. Since all
+matching the FP16 reference performance of 87.0% and      methods store 4-bit weights, the footprint is governed by how
+outperforming W4A4 full-quantization baselines such as     many layers are quantized (“Q-Layers”): the saving grows
+SmoothQuant, DuQuant, and QuantVLA. On Pi-0.5, HoloQ-      monotonically with that count. QuantVLA quantizes only
+VLA achieves 98.0% average success rate, slightly exceeding       the 108 MLP layers and keeps attention in FP16 (55.9%),
+the FP16 reference of 97.1%. Compared with QuantVLA    GPTQ quantizes 252 (62.9%), and QVLA and ActQuant
+under W4A4 full quantization, HoloQ-VLA improves the      quantize 288 (66.3% and 66.5%). HoloQ-VLA quantizes all
+average success rate from 82.0% to 98.0%, with particularly     414 linear layers—including the DiT attention that the others
+large gains on the long-horizon suite (56.0% →96.0%). These       leave in FP16—yielding the smallest footprint, 1.39 GB, and
+results indicate that HoloQ-VLA can quantize the full VLA      the largest saving, 74.2% over the 5.41 GB FP16 model.
+stack, including the DiT attention layers, without sacrificing     The metadata HoloQ-VLA adds—block-wise SVD rotation
+task performance.                                                 matrices, zigzag permutation indices, and per-step activation
+   Overall, the simulation results demonstrate two key points.      scale tables—is small and already counted in this footprint.
+First, naively applying standard PTQ methods to the complete         Concretely, this metadata is asymptotically negligible rela-
+VLA model is unstable, especially when the action head       tive to the weights it accompanies. The block-wise rotation
+attention layers are included. Second, the proposed rotation       stores K orthogonal 64 × 64 blocks per layer, i.e. O(Cin · 64)
+and per-step calibration design substantially mitigates this       values, rather than the O(C2in) of a dense rotation; the zigzag
+failure mode, allowing W4A4 full-stack quantization to reach      permutation is a single length-Cin integer index vector; and
+or even surpass full-precision performance on both evaluated       the per-step scale table holds one scalar per (step, layer, chan-
+backbones.                                                              nel), amortized over the entire denoising trajectory. Summed
+                                                                  across the model these structures stay well under a few percent
+Real-world experiment results                               of the quantized weight bytes, which is why the HoloQ-VLA
+                                                                     footprint in Table 3 already subsumes them without erodingFigure 2 summarizes results on five real-world manipula-
+                                                                  the 74.2% saving.tion tasks (per-task scores in Table 6; task descriptions and
+scoring criteria in the appendix subsection Real-World Ma-
+                                                     Ablation Studynipulation Tasks). All three bars quantize the same Pi-0.5
+policy. At W4A4, HoloQ-VLA reaches an average progress      Table 4 ablates the two components under W4A4. First, a
+score of 51.0, slightly surpassing the FP16 reference (49.6),       single rotation is not enough: SVD alone drops the four-suite
+while QuantVLA—despite its more lenient W4A8 budget—      average to 79.25, below the 83.00 of no rotation, because it
+collapses to 25.0 with unreliable execution across multiple      balances the weight rows while leaving—and on Object even
+tasks. The two policies also differ qualitatively: QuantVLA      concentrating (90→73)—the activation outliers. Composing
+produces jerky end-effector trajectories that accumulate over          it with the Hadamard transform reverses this, raising the aver-
+long horizons into task failures, whereas HoloQ-VLA yields      age to 87.75 (+8.5 over SVD-only, +4.75 over no rotation)
+substantially smoother actions. This behavioral gap is corrobo-     and recovering Object to 92. Second, per-step scaling adds a
+
+Figure 3: Outlier suppression with QuantVLA (Zhang et al.) and our SVD-Hadamard. We visualize per-token, per-channel
+magnitudes |XR| for representative layers of GR00T-N1.5 (top) and Pi-0.5 (bottom). The four columns correspond to identity,
+channel permutation, single rotation, and SVD-Hadamard (left to right). The steady decline in annotated peak magnitudes
+shows that the Hadamard transform effectively diffuses residual outliers, allowing a narrower dynamic range for 4-bit activation
+quantization.
+
+
+further +2.0 on top of the composite rotation (85.75→87.75),         Rotation Matrix  PS  Goal   Spatial  Object  Long   4-avg
+concentrated on the long-horizon suite (+7 on Long), where        None        ×    84     82      90      76    83.00
+inter-step activation drift accumulates most.                       None       ✓    87     86      86      73    83.00
+                                                   SVD       ✓    87     82      73      75    79.25  Two aspects of this decomposition are worth highlighting.
+                                                               SVD·Hadamard  ×    93     83      92      75    85.75
+The composite rotation alone (85.75) already exceeds every                                                               SVD·Hadamard  ✓    91     86      92      82    87.75
+W4A4 baseline in Table 2, so the rotation—not the per-step
+scaling—is the primary driver of HoloQ-VLA’s accuracy,                                                           Table 4: Ablation study on the rotation matrix and per-step
+with per-step scaling acting as a targeted refinement rather                                                                   scaling strategy under the W4A4 setting. “PS” means applying
+than the main mechanism.                                                                    per-step scaling on DiT steps.
+  The trend holds at the layer level: on 10 sampled W4A4
+layers the Hadamard step lowers the output nMSE on 9/10
+(e.g., LLM.L02.q_proj: 0.139 →0.028) by diffusing
+the single-channel concentration that an SVD basis fitted
+on weights alone cannot remove. Notably, the one layer       expressive rotations: identity, channel permutation, a single ro-
+where the Hadamard step does not help is an extreme-outlier        tation, and the proposed SVD-Hadamard transform. The peak
+down_proj whose channel skew exceeds the within-block      magnitude, annotated in each panel, decreases monotonically
+mixing capacity—evidence that the composite addresses the       across the sequence of transformations for both architectures.
+common case while a small number of pathological layers      This consistent reduction demonstrates that the composite
+still benefit from the calibrated GPTQ pass we retain on the       rotation effectively diffuses residual outliers that persist af-
+LLM side; full breakdowns are provided in the appendix        ter the single rotation, thereby providing the dynamic-range
+subsections Effectiveness of the SVD-Hadamard Rotation and     headroom necessary for 4-bit activation quantization.
+Necessity of Per-Step Activation Scaling for DiT.
+                                                             Since the peak per-channel magnitude sets the per-token
+Smoothing Effect of Composite Rotation             A4 scale, this reduction translates directly into a smaller quan-
+Figure 3 illustrates outlier suppression via a single rota-       tization step and lower reconstruction error. The intermediate
+tion (Zhang et al.) compared to the proposed SVD-Hadamard      columns show why the composite is needed: channel permu-
+method. The figure presents per-channel and per-token mag-       tation only relocates the outliers and a single rotation merely
+nitude surfaces |X · R| for a representative layer in the       attenuates them, whereas the Hadamard tail redistributes the
+GR00T-N1.5 (top row) and Pi-0.5 (bottom row) models. The      energy the SVD basis leaves behind and removes the last
+surfaces are shown after the application of progressively more      concentrated spike.
+
+                Conclusion                           understanding and generation. In International conference
+                                                      on machine learning, 12888–12900. PMLR.We present HoloQ-VLA, the first training-free PTQ frame-
+work to uniformly quantize VLA models to W4A4, covering       Li, M.; Lin, Y.; Zhang, Z.; Cai, T.; Li, X.; Guo, J.; Xie, E.;
+both the language backbone and the DiT action head. The     Meng, C.; Zhu, J.-Y.; and Han, S. 2024. Svdquant: Absorbing
+framework combines SVD-Hadamard rotation with per-step       outliers by low-rank components for 4-bit diffusion models.
+activation calibration, matching or exceeding FP16 perfor-      arXiv preprint arXiv:2411.05007.
+mance on LIBERO while reducing the static memory footprint       Lin, H.; Xu, H.; Wu, Y.; Cui, J.; Zhang, Y.; Mou, L.; Song, L.;
+by 74.2%. Real-world bimanual experiments further validate      Sun, Z.; and Wei, Y. 2024a. Duquant: Distributing outliers via
+that fully W4A4-quantized VLAs can maintain smooth and      dual transformation makes stronger quantized llms. Advances
+reliable control.                                                     in Neural Information Processing Systems, 37: 87766–87800.
+                                                                Lin, J.; Tang, J.; Tang, H.; Yang, S.; Chen, W.-M.; Wang,
+                 References                           W.-C.; Xiao, G.; Dang, X.; Gan, C.; and Han, S. 2024b.
+                                                 Awq: Activation-aware weight quantization for on-deviceAkbari, A.; Akbari, A.; Eskandar, M.; Tan, Q.; Chen, Y.; Luo,
+                                                           llm compression and acceleration. Proceedings of machineJ.; Pangaribuan, B.; Zhang, L.; Dy, J.; Yuan, G.; et al. 2026.
+                                                               learning and systems, 6: 87–100.ActQuant: Sub-4-bit Action-Guided Quantization for Vision-
+Language-Action Models. arXiv preprint arXiv:2605.24011.      Lin*, Y.; Tang*, H.; Yang*, S.; Zhang, Z.; Xiao, G.; Gan,
+                                                                    C.; and Han, S. 2024. QServe: W4A8KV4 Quantization andAshkboos, S.; Mohtashami, A.; Croci, M. L.; Li, B.; Jaggi,
+                                                        System Co-design for Efficient LLM Serving. arXiv preprintM.; Alistarh, D.; Hoefler, T.; and Hensman, J. 2024. QuaRot:
+                                                             arXiv:2405.04532.Outlier-Free 4-Bit Inference in Rotated LLMs. arXiv preprint
+arXiv:2404.00456.                                              Liu, B.; Zhu, Y.; Gao, C.; Feng, Y.; Liu, Q.; Zhu, Y.; and
+                                                               Stone, P. 2023. Libero: Benchmarking knowledge transfer
+Bjorck, J.; Castañeda, F.; Cherniadev, N.; Da, X.; Ding, R.;
+                                                                       for lifelong robot learning. Advances in Neural Information
+Fan, L.; Fang, Y.; Fox, D.; Hu, F.; Huang, S.; et al. 2025.
+                                                            Processing Systems, 36: 44776–44791.
+Gr00t n1: An open foundation model for generalist humanoid
+                                                      OpenAI. 2024. GPT-4 Technical Report. arXiv:2303.08774.robots. arXiv preprint arXiv:2503.14734.
+                                                                   Peebles, W.; and Xie, S. 2023. Scalable diffusion models withChen, J.; Shabanzadeh, Y.; Crnčević, E.; Hoefler, T.; and
+                                                                   transformers. In Proceedings of the IEEE/CVF internationalAlistarh, D. 2026. The Geometry of LLM Quantization:
+                                                              conference on computer vision, 4195–4205.GPTQ as Babai’s Nearest Plane Algorithm. In The Fourteenth
+                                                          Shao, W.; Chen, M.; Zhang, Z.; Xu, P.; Zhao, L.; Li, Z.;International Conference on Learning Representations.
+                                                         Zhang, K.; Gao, P.; Qiao, Y.; and Luo, P. 2023. OmniQuant:
+Chi, C.; Xu, Z.; Feng, S.; Cousineau, E.; Du, Y.; Burchfiel, B.;
+                                                             Omnidirectionally Calibrated Quantization for Large Lan-
+Tedrake, R.; and Song, S. 2025. Diffusion policy: Visuomotor
+                                                        guage Models. In The Twelfth International Conference on
+policy learning via action diffusion. The International Journal
+                                                          Learning Representations.
+of Robotics Research, 44(10-11): 1684–1704.
+                                                            Sun, Y.; Liu, R.; Bai, H.; Bao, H.; Zhao, K.; Li, Y.; Hu, J.; Yu,
+Dosovitskiy, A.; Beyer, L.; Kolesnikov, A.; Weissenborn,                                                                 X.; Hou, L.; Yuan, C.; et al. 2024. Flatquant: Flatness matters
+D.; Zhai, X.; Unterthiner, T.; Dehghani, M.; Minderer, M.;                                                                       for llm quantization. arXiv preprint arXiv:2410.09426.
+Heigold, G.; Gelly, S.; Uszkoreit, J.; and Houlsby, N. 2021. An
+                                                            Touvron, H.; Martin, L.; Stone, K.; Albert, P.; Almahairi, A.;
+Image is Worth 16x16 Words: Transformers for Image Recog-
+                                                             Babaei, Y.; Bashlykov, N.; Batra, S.; Bhargava, P.; Bhosale,
+nition at Scale. In International Conference on Learning
+                                                                            S.; et al. 2023. Llama 2: Open foundation and fine-tuned chat
+Representations.
+                                                            models. arXiv preprint arXiv:2307.09288.
+Frantar, E.; Ashkboos, S.; Hoefler, T.; and Alistarh, D. 2022.                                                    Wang, X.; Nia, V. P.; Lu, P.; Huang, J.; Chang, X.-W.; Chen,
+Gptq: Accurate post-training quantization for generative pre-                                                                  B.; and Cui, Y. 2025. PoTPTQ: A Two-step Power-of-Two
+trained transformers. arXiv preprint arXiv:2210.17323.                                                                    Post-training for LLMs. arXiv preprint arXiv:2507.11959.
+Hu, X.; Cheng, Y.; Yang, D.; Xu, Z.; Yuan, Z.; Yu, J.; Xu,                                                    Wang, X.; Zhao, Z.; Lu, P.; Gu, Y.; and Chang, X.-W. 2026.
+C.; Jiang, Z.; and Zhou, S. 2025. Ostquant: Refining large                                             OJBKQ: Objective-Joint Babai-Klein Quantization. arXiv
+language model quantization with orthogonal and scaling                                                                  preprint arXiv:2602.08376.
+transformations for better distribution fitting. arXiv preprint                                                Wu, J.; Wang, H.; Shang, Y.; Shah, M.; and Yan, Y. 2024.
+arXiv:2501.13987.                                                                     Ptq4dit: Post-training quantization for diffusion transformers.
+Intelligence, P.; Black, K.; Brown, N.; Darpinian, J.; Dhabalia,     Advances in neural information processing systems, 37: 62732–
+K.; Driess, D.; Esmail, A.; Equi, M.; Finn, C.; Fusai, N.; et al.      62755.
+2025. π0.5: a Vision–Language–Action Model with Open-                                                              Xiao, G.; Lin, J.; Seznec, M.; Wu, H.; Demouth, J.; and Han,
+World Generalization. arXiv preprint arXiv:2504.16054.                                                                 S. 2023. Smoothquant: Accurate and efficient post-training
+Kim, M. J.; Pertsch, K.; Karamcheti, S.; Xiao, T.; Balakrishna,      quantization for large language models.  In International
+A.; Nair, S.; Rafailov, R.; Foster, E.; Lam, G.; Sanketi, P.;      conference on machine learning, 38087–38099. PMLR.
+et al. 2024. Openvla: An open-source vision-language-action      Xu, Y.; Yang, Y.; Fan, Z.; Liu, Y.; Li, Y.; Li, B.; and Zhang,
+model. arXiv preprint arXiv:2406.09246.                       Z. 2026. QVLA: Not All Channels Are Equal in Vision-
+Li, J.; Li, D.; Xiong, C.; and Hoi, S. 2022. Blip: Bootstrap-     Language-Action Model’s Quantization. In The Fourteenth
+ping language-image pre-training for unified vision-language       International Conference on Learning Representations.
+
+Yang, A.; Li, A.; Yang, B.; Zhang, B.; Hui, B.; Zheng, B.; and                    Appendix
+et al, B. Y. 2025. Qwen3 Technical Report. arXiv:2505.09388.
+                                                   Proof of Proposition 1
+Zhang, J.; Hsieh, Y.; Wan, Z.; Lin, H.; Wang, X.; Wang, Z.; Lei,
+                                                                Proof. For the weight side, we haveY.; and Zhang, M. ???? QuantVLA: Scale-Calibrated Post-
+Training Quantization for Vision-Language-Action Models.                          W ′W ′⊤= R⊤W W ⊤R = R⊤UΣ2U ⊤R.     (10)
+Zhao, T.; Fang, T.; Huang, H.; Liu, E.; Wan, R.; Soedar-
+madji, W.; Li, S.; Lin, Z.; Dai, G.; Yan, S.; et al. 2024.       The rows of W ′ are mutually orthogonal if and only if
+Vidit-q: Efficient and accurate quantization of diffusion trans-  W ′W ′⊤is diagonal. Because the eigenvalues σ21, . . . , σ2d are
+formers for image and video generation.  arXiv preprint        distinct, its orthonormal eigenbasis is unique up to sign and
+arXiv:2406.02540.                                            permutation. Therefore, W ′W ′⊤is diagonal if and only if
+                                  R⊤U is a signed permutation matrix, or equivalently,
+
+                                          R = UΠ.                    (11)
+
+                                                                        for some signed permutation matrix Π. Under such a
+                                                                      rotation, the row norms of W ′ are {σ1, . . . , σd} up to per-
+                                                               mutation.
+                                                             For the activation side, let z = ej. Then
+
+                                               zR = ejR = Rj,:.               (12)
+
+                                                              Since R is orthogonal, Rj,: has unit ℓ2 norm. Hence,
+
+                                                                   1 = ∥Rj,:∥22 ≤d∥Rj,:∥2∞,            (13)
+
+                                                         which gives
+
+                                                                                 1
+                                                 ∥zR∥∞≥ √  .                 (14)
+                                                                               d
+
+                                                                Equality holds if and only if every entry of row j has                                       √
+                                                         magnitude 1/  d.
+                                                       Combining the two parts, a weight-diagonalizing rotation
+                                                                                      is, by part (1), of the form R = UΠ. Fix a single-channel
+                                                                         outlier ej. By part (2), this rotation attains the activation lower                                     √
+                                                       bound 1/  d if and only if row j of R = UΠ is flat. Because
+                              Π is a signed permutation, right-multiplication by Π only
+                                                           permutes the columns of U and flips their signs; consequently
+                                                                  the row-j magnitudes are preserved as a multiset,
+
+                                                                                          d               d
+                                                                 |(UΠ)jk|  k=1 =  |Ujk|  k=1,        (15)
+
+                                                             so row j of UΠ is flat if and only if row j of U is flat. Hence
+                                                            a weight-diagonalizing rotation attains the activation bound
+                                                                         for ej if and only if row j of U is flat, and attains it for every
+                                                               single-channel outlier if and only if every row of U is flat,                                        √
+                                                                                           i.e., |Ujk| = 1/  d for all j, k.
+                                                             This  all-flat condition  is non-generic:  it forces every
+                                                          orthonormal row of U to spread its unit energy equally
+                                                             over  all d coordinates,√ and  fails as soon as some row
+                                                           has maxk |Ujk| > 1/  d. In particular, when the weights
+                                                               concentrate energy in a few channels, the corresponding
+                                                                               left singular vectors align with those coordinate axes, so
+                                 U  is close to a signed permutation,  its rows are spiky                                            √
+                                                   (maxk |Ujk| →1 ≫1/  d), and the weight-diagonalizing
+                                                                   rotation leaves the activation outlier essentially unmoved.
+                                                    Thus the singular-vector basis preferred by the weights and
+                                                                 the flat basis that disperses activation outliers coincide only
+                                                                   in the degenerate all-flat case, so in general the two sides
+                                                                  require different rotations.
+
+Description of Baselines and Benchmarks                 manipulation. As summarized in Table 7, each task is decom-
+                                                        posed into multiple sequential stages and evaluated using aBenchmark. We evaluate all methods on LIBERO (Liu
+                                                              progress score, enabling a fine-grained assessment of tasket al. 2023), a standard benchmark for VLA policy evaluation
+                                                               completion. Detailed scoring criteria are provided in Table 7.in robotic manipulation. LIBERO consists of four task suites:
+                                                             Table 6 lists the per-task progress scores plotted in Figure 2.
+ • Goal: goal-conditioned manipulation tasks that require
+   following language instructions.                                             Open-Loop Action Analysis
+ • Spatial: tasks emphasizing spatial relations and precise
+                                                             Figure 8 presents an open-loop comparison of the predicted   object placement.
+                                                                action trajectories on real-world tasks. The blue dashed
+ • Object: object-centric manipulation tasks involving object                                                               curves denote the proposed HoloQ-VLA, while the red curves
+   recognition and interaction.                                                            correspond to the baseline quantization method, QuantVLA.
+ • Long: long-horizon tasks requiring multiple sequential       Specifically, we feed observations from the dataset into
+   manipulation steps.                                          the model and visualize the predicted actions across all
+                                                    14 action dimensions. Although both quantized modelsWe report the success rate on each suite and the four-suite
+                                                              introduce prediction deviations relative to the ground truth,average.
+                                               HoloQ-VLA consistently generates action trajectories that
+Baselines.  We compare HoloQ-VLA against representative     more closely match the reference actions. As shown in the
+post-training quantization baselines:                                 figure, the baseline method occasionally produces noticeable
+ • GPTQ (Frantar et al. 2022): a second-order, layer-wise      spikes and abrupt deviations in several action dimensions,
+                                                                 indicating that quantization errors may be amplified into   weight quantization method that minimizes reconstruction
+                                                         extreme action outputs. In contrast, HoloQ-VLA yields   error using calibration activations.
+                                                           smoother and more consistent trajectories, suggesting that the
+ • AWQ (Lin et al. 2024b): an activation-aware weight quan-
+                                                          proposed quantization strategy better preserves the original
+    tization method that protects salient channels based on
+                                                                action distribution. Similar trends can also be observed in
+   activation statistics.
+                                                                the gripper action dimensions, where HoloQ-VLA exhibits
+ • OmniQuant (Shao et al. 2023): a PTQ method that opti-      smaller fluctuations and more stable predictions. Such
+   mizes clipping ranges and scaling factors through layer-     improvements are particularly important for closed-loop
+   wise reconstruction.                                        manipulation, as unstable action outputs may accumulate
+ • SmoothQuant (Xiao et al. 2023): a weight-activation      over time and result in jerky motions or inaccurate object
+   quantization method that migrates activation outliers into       interactions. We believe this observation partially explains
+   weights before quantization.                         why HoloQ-VLA achieves superior real-world manipulation
+ • DuQuant (Lin et  al. 2024a): a rotation-based PTQ      performance under the same W4A4 quantization setting.
+   method that improves low-bit weight-activation quan-
+    tization through distribution-aware transformations.
+                                                         Selection of Weight Quantization Solvers • QuantVLA (Zhang et al.): a VLA-specific quantization
+   baseline that combines low-bit quantization with VLA-      Figure 5 measures the layer-wise W4 weight-only output
+   oriented calibration components.                              error after the SVD-Hadamard rotation, with and without
+                                                        an additional GPTQ pass on the residual. Two observations
+Calibration and evaluation protocol.  For all quantization                                                                stand out.
+methods that require calibration data (including HoloQ-VLA
+                                                                               First, GPTQ unambiguously reduces the numerical per-
+and all baselines), we use the same unlabeled calibration
+                                                                      layer quantization error on both sides of both models. Across
+buffer for fairness. The buffer consists of 10 trajectories per
+                                                                                all 16 module-kind combinations on gr00t and Pi-0.5, SVD-
+task suite—one trajectory from each of the 10 tasks within
+                                                  Hadamard + GPTQ has a strictly lower bar than SVD-
+the suite, sampled from a single fixed initial state—collected
+                                                    Hadamard + RTN — roughly a 40-50% reduction in relative
+by rolling out the FP16 base model in simulation. We then
+                                                             output error on average, consistent with what GPTQ-style
+evaluate on 10 trials per task with initial states held out
+                                                               inter-column error compensation is supposed to deliver after
+from calibration, ensuring no overlap between calibration and
+                                                                    activation outliers have been spread by rotation.
+evaluation conditions. The success rates reported in Table 2
+                                                            Second, the absolute quantization difficulty after rotation
+are averaged across all tasks within each suite.
+                                                                              is asymmetric between the two sides. On the LLM side
+                                                                 (gr00t eagle, Pi-0.5 paligemma), even after SVD-HadamardKey Hyperparameters
+                                                                the relative error remains in the 0.07-0.13 range, with the
+Table 5 summarizes the configurations of all methods reported    LLM down_proj layers consistently the hardest — gr00t
+in the main LIBERO comparison (Table 2).                   LLM.L02/L05/L09.down_proj all sit above 0.10, reflecting
+                                                                  the residual outlier structure that survives Hadamard mixing.
+Real-World Manipulation Tasks                                           On the DiT/expert side (gr00t action head, Pi-0.5 expert),
+To evaluate HoloQ-VLA in real-world scenarios, we construct     SVD-Hadamard alone already brings most layers to 0.04-0.07;
+five manipulation tasks with varying levels of difficulty, rang-    GPTQ pushes them further down, but the absolute headroom
+ing from simple object placement to long-horizon bimanual    GPTQ can claim is much smaller than on the LLM side.
+
+                  Table 5: Key configurations of all methods reported in the main LIBERO comparison.
+
+
+ Method                        Setting       Key hyperparameters / runtime configuration
+
+ FP16                      FP16            Original full-precision model without quantization; used as the reference upper bound.
+
+ GPTQ (Frantar et al. 2022)     W4A16        Weight-only quantization with FP16 activations. Block size 128, damping ratio 0.01,
+                                                Hessian-aware layer-wise reconstruction. The input Hessian is estimated from the calibration
+                                                        activations.
+ AWQ (Lin et al. 2024b)       W4A16        Weight-only activation-aware quantization. Activation-based channel saliency, grid-based
+                                                    scale search with 20 candidates, maximum shrink ratio 0.5, and 512 sampled calibration
+                                                 tokens for clipping and scale search.
+ OmniQuant (Shao et al. 2023)   W4A16         Weight-only PTQ with optimized clipping and scaling parameters. Layer-wise reconstruction
+                                                with learnable quantization parameters, optimized with Adam at learning rate 5×10−3 for
+                                         200 iterations.
+
+ SmoothQuant (Xiao et al. 2023) W4A8 / W4A4  Weight-activation quantization with smoothing coefficient α = 0.5 and clipping threshold
+                                                 103. The per-channel smoothing scale is estimated from calibration activations and absorbed
+                                                        into the weight matrix before quantization. Activations are quantized to 8 or 4 bits according
+                                                      to the setting.
+ DuQuant (Lin et al. 2024a)    W4A8 / W4A4  Rotation-based weight-activation quantization. Block-wise rotation with block size 64, SVD-
+                                              based rotation, weight-energy channel permutation, and row-rotation restore. Activation
+                                                       calibration uses percentile p = 99.9 over calibration steps.
+ QuantVLA (Zhang et al.)     W4A4         VLA-specific quantization baseline built on DuQuant-style low-bit quantization, with
+                                         DuQuant defaults, ATM calibration, and Output-Head Boosting as proposed in the original
+                                                      paper. Following the released setting, DiT attention layers are kept in FP16 unless otherwise
+                                                   noted.
+
+ HoloQ-VLA             W4A4         Uniform W4A4 quantization across the LLM backbone and DiT action head. Rotation:
+                                                  block-wise SVD·Hadamard rotation with block size 64, preceded by a zigzag weight-norm
+                                                 channel permutation as described in Methodology. Solver: GPTQ-style weight quantization
+                                           on the LLM side (block size 128, damping ratio 0.01); plain RTN on the DiT side, motivated
+                                             by the appendix subsection Selection of Weight Quantization Solvers. Activation calibration:
+                                                       per-step, per-channel scale table calibrated over T = 8 Euler denoising steps on n = 10
+                                                 unlabeled calibration trajectories. All scales are folded into dequantization at inference.
+
+
+
+
+
+          (a) Pick Cup             (b) Put Blocks              (c) Put Fruit              (d) Put Flowers            (e) Fold Towel
+
+Figure 4: Experimental setup of the real-world manipulation tasks. (a) Pick Cup: move the plate to the center and place the cup
+onto it. (b) Put Blocks: place colored blocks into their matching plates. (c) Put Fruit: place the fruit into the designated container
+according to the language instruction. (d) Put Flowers: insert three flowers into a vase. (e) Fold Towel: pick up, flatten, fold, and
+place the towel back.
+
+
+  This per-side asymmetry maps directly onto what we       bias that interacts poorly with the per-step diffusion dynamics.
+observe end-to-end: adding GPTQ on the LLM side yields a     The figure therefore makes concrete the asymmetric design
+measurable LIBERO success gain, because rotation alone      choice underlying HoloQ-VLA: GPTQ is applied only on the
+does not eliminate the LLM down_proj difficulty and GPTQ’s    LLM side, while the DiT side retains plain RTN.
+column-wise compensation buys real precision back. On the
+DiT side, however, the same numerical improvement does not
+translate into a downstream score gain; We attribute this to the      Effectiveness of the SVD-Hadamard Rotation
+fact that, with the SVD-Hadamard rotation already producing
+                                                               Figure 6 quantifies the gain from adding the Hadamard tail tonear-uniform per-row column magnitudes on the DiT weights,
+                                                                   the per-block SVD rotation, measured on 10 sampled GR00TGPTQ’s inter-column error propagation has little structure
+                                                                   layers (5 LLM + 5 DiT) under a true W4A4 quantizationleft to exploit and instead introduces a calibration-dependent
+                                                            sweep. Two complementary metrics are reported: the left panel
+
+Figure 5: Per-component W4 weight quantization error across gr00t-N1.5 and Pi-0.5. Relative output error |XW ⊤−
+XR, Q(WR)⊤|F /|XW ⊤|F measured layer-by-layer for three weight pipelines: RTN with no rotation, SVD-Hadamard
+rotation + RTN, and SVD-Hadamard rotation + GPTQ. Activation quantization is excluded so the bars isolate the structural
+contribution of each weight-quant step.
+
+
+ Pi-0.5 Base  Cup Blocks  Fruit Flowers Towel Avg.    X · R, which sets the A4 scale on the heaviest rows and
+                                                                  therefore upper-bounds how much dynamic range A4 must
+ FP16         88.0   57.5   55.0    22.5    25.0  49.6                                                       accommodate. The two metrics agree closely.
+ QuantVLA   26.0   45.0   17.0    21.0    16.0  25.0
+ HoloQ-VLA  84.0   67.5   42.0    38.5    23.0  51.0                                                              For 9 of the 10 sampled layers, SVD-Hadamard yields both
+                                                                   the lowest layer-output nMSE and the lowest A4 scale ceiling,
+Table 6: Per-task real-world progress scores (%) for Figure 2:      with the gain over SVD-only often exceeding 2-5× — for
+the same Pi-0.5 policy under FP16, QuantVLA (W4A8), and      example, LLM.L02.q_proj drops from 0.139 (SVD-only) to
+HoloQ-VLA (W4A4).                                       0.028 (SVD-Hadamard), and DiT.L02.q_proj from 0.051 to
+                                                               0.019. This confirms the geometric intuition that an SVD basis
+                                                                               fitted block-by-block on the weight matrix does not, by itself,
+shows the end-to-end normalized MSE between the FP16      address activation-side outliers; the Hadamard mixing applied
+and the W4A4 layer output (what the downstream forward     on top spreads any residual single-channel concentration
+pass actually consumes), while the right panel shows the       across the 64 channels of the block, simultaneously lowering
+99th-percentile per-row maximum of the rotated activation      both the per-row dynamic range and the resulting W4A4
+
+    Task     Task Name     Task Description                           Scoring Criteria
+     ID
+
+      1         Pick Cup       Place a cup onto a plate using bimanual coor-  40 points are awarded for grasping the cup with the
+                                     dination.                                           right arm, 30 points for moving the plate to the center
+                                                                             with the left arm, 20 points for placing the cup onto
+                                                                                  the plate, and 10 points for returning both arms to
+                                                                                    the home position.
+
+      2         Put Blocks      Place four colored blocks into the plates with   25 points are awarded for each correctly matched
+                               matching colors.                                block, resulting in a maximum score of 100 points.
+
+      3         Put Fruit       Place the target fruit into the corresponding   40 points are awarded for grasping the target fruit, 50
+                                    container according to the language instruction.   points for placing it into the correct container, and 10
+                                                                                    points for returning both arms to the home position.
+
+      4        Put Flowers       Insert three flowers into a vase.                For each flower, 15 points are awarded for grasping
+                                                                     and 15 points for successful insertion. Completing
+                                                                                                    all three flowers yields 90 points, while returning
+                                                                             both arms to the home position yields an additional
+                                                                    10 points.
+
+      5        Fold Towel      Fold a towel and place it back to the designated   20 points are awarded for picking up the towel, 30
+                                      area.                                           points for flattening it, 30 points for completing the
+                                                                                      folding operation, and 20 points for placing the folded
+                                                                               towel back in the designated area.
+
+Table 7: Descriptions and progress-score criteria for the five real-world manipulation tasks. Each task is decomposed into multiple
+ stages, and the progress score is computed according to the completion of intermediate subtasks.
+
+
+reconstruction error.                                                 Batch  FP16 (ms)  Our Method W4A4 (ms)  Normalized  Speedup
+  The one revealing exception is LLM.L02.down_proj, a          1       77.08              75.12            0.97×     1.03×
+ layer with channel-skew on the order of 5 × 104. Here pure          8      459.29            320.49            0.70×     1.43×
+SVD is actively harmful: its nMSE inflates from 0.001 on         16     909.77            669.90            0.74×     1.36×
+raw to 0.148 — roughly two orders of magnitude worse         24     1365.08           1016.38           0.74×     1.34×
+— because the dominant SVD direction aligns with the
+                                                            Table 8: Real-quantized inference latency of Pi-0.5 on an outlier channel and concentrates rather than disperses  it.
+                                            NVIDIA RTX 4080 SUPER. All 252 target TransformerSVD-Hadamard restores partial sanity (0.056) but does
+                                                                       linear layers are executed using the W4A4 backend. Latencynot fully recover the raw baseline, indicating that for this               √                                                          measures one complete sample_actions call, includingextreme outlier the Hadamard  64 ≈8× attenuation is not
+                                                                  the vision–language prefix and ten denoising steps.enough on its own. The picture here is consistent with the
+per-(token,block) heatmap evidence (Figure 9) and explains
+why our final pipeline pairs the SVD-Hadamard rotation with
+ calibrated W-side GPTQ on the LLM, while the DiT side —       linear layers provides consistent end-to-end acceleration. The
+where rotation alone already pushes nMSE below the level at      improvement is modest at batch size 1, where small expert
+which inter-column compensation could help — uses plain      operations remain launch-bound, but increases to 1.43× at
+RTN.                                                          batch size 8 and remains above 1.3× at larger batches. These
+                                                                         results demonstrate that our uniform W4A4 quantization can
+                                                         be executed using real low-bit kernels and provides practical
+Real-Quantized W4A4 Inference                            acceleration without leaving selected Transformer layers in
+                                                                     floating-point precision.
+We further implement a real-quantized W4A4 inference back-
+end for Pi-0.5 using the native INT4 Tensor-Core kernels from
+                                                        Necessity of Per-Step Activation Scaling for DiTNunchaku (Li et al. 2024). Our backend quantizes all target
+Transformer linear layers, including the q, k, v, o, gate,      Figure 7 (left) plots the 99.9-percentile activation magnitude
+up, and down projections in both the 18-layer PaliGemma      across the 8 Euler denoising steps for four sampled DiT
+backbone and the 18-layer action expert. Weights are stored       layer kinds. We observe a sharp layer-type asymmetry:
+ in packed INT4 format, activations are dynamically quantized     attn1.to_q/k/v  (the QKV  projections  that follow
+ to INT4, and the matrix multiplications are executed by native     norm1) exhibit a monotonic 15–20% drop in q999 from step
+INT4×INT4 kernels rather than fake quantization.                  t = 0 (pure noise input) to step t = 7 (near-converged action
+  As shown in Table 8, fully quantizing the Transformer       signal), while ff.net[0] (the MLP projection following
+
+Figure 6: Per-layer W4A4 quantization quality on GR00T-N1.5. Left: normalized MSE between FP16 and W4A4 layer outputs.
+Right: 99th-percentile per-row max of rotated activations (sets the A4 scale ceiling). Bars compare raw, SVD-only, and
+SVD-Hadamard (A2-lite) rotation across 5 LLM + 5 DiT sampled layers. SVD-Hadamard yields the lowest nMSE and lowest
+scale ceiling on 9/10 layers. The single exception is LLM.L02.down_proj, whose extreme channel-skew (≈50000×) aligns with
+the SVD basis and is only partially mitigated by the within-block Hadamard mixing.
+
+
+norm3)  is essentially  flat (within 2%). The remaining     Quantization Error with Different Rotations
+attention  output (attn1.to_out)  and MLP  output
+                                                AI Tool Usage Statement(ff.net[2], down_proj) sit in between with 5–10%
+drift. The source-code structure of the DiT block explains this      During the preparation of this manuscript, the authors only
+asymmetry: norm1 is an AdaLayerNorm whose per-step      used AI tools for refining the language and presentation of
+scale and shift are functions of the timestep embedding t, so       the written text. All scientific content, experimental design,
+its output explicitly carries the time-conditioned magnitude       analysis, and conclusions were produced entirely by the
+into the QKV input; norm3 is a plain LayerNorm that       authors. The authors reviewed and edited all AI-assisted
+strips time-dependent magnitude variation away before the      output and take full responsibility for the final manuscript.
+MLP. The layers that benefit from per-step act_scale are
+exactly those that read a time-conditioned activation.
+
+  The right panel translates this distributional drift into a
+quantization cost. For each DiT layer × diffusion step, we
+measure the relative MSE of int4 symmetric quantization
+under (i) a step-specific per-channel scale (computed from
+that step’s own q999) and (ii) a single-bucket scale (the
+mean q999 over all 8 steps). Per-step MSE stays low and
+flat across the 8 steps; single-bucket MSE rises at the steps
+whose q999 deviates most from the across-step mean, with the
+shaded gap quantifying the wasted int4 budget. Aggregating
+across the 4 layer kinds × 3 depth samples × 8 steps gives
+a mean per-(layer, step) MSE gap of 2.5%, dominated by
+q_proj-style layers (gap up to 11%) and essentially zero for
+ff.net[0]. Compounded over the ∼16 DiT blocks and 8
+Euler steps of a single action prediction, this per-step waste
+maps empirically to an end-to-end loss of −2.0 pp 4-suite
+average and −7.0 pp on the long-horizon suite (with vs.
+without per-step scaling; rows 2 and 3 of Table 4), confirming
+that per-step act_scale is necessary in the W4A4 regime—
+and confirming that the necessity is concentrated on the
+post-AdaLayerNorm attention inputs rather than uniformly
+across all DiT linears.
+
+Figure 7: Necessity of per-step act_scale on the DiT side. Left: per-channel q999 across the 8 Euler denoising steps for four DiT
+layer kinds (normalized to t = 0). Right: int4 quantization MSE per step under a step-specific scale (circles) vs a single-bucket
+scale (squares); shaded area = waste from collapsing 8 step-scales into one. Time-conditioned magnitude drift only appears at
+layers reading the AdaLayerNorm output (attention QKV projections), and per-step scaling helps exactly those layers.
+
+Figure 8: Open-loop action trajectory comparison across all 14 action dimensions. The blue dashed curves denote HoloQ-VLA
+and the red curves denote QuantVLA. HoloQ-VLA generates trajectories that more closely match the ground-truth trajectories
+and exhibits fewer spikes, abrupt deviations, and extreme outputs. Such improved action stability may reduce control jitter during
+closed-loop execution, providing a plausible explanation for the superior real-world manipulation performance achieved by
+HoloQ-VLA.
+
+                             original                                  svd only                              svd hadamard
+                                                                                                                                                                                                                                0.05
+
+                                                                                                                                                                                                                                0.04
+
+                                                                                                                                                                                                                                0.03
+
+                                                                                                                                                                                                                                0.02
+
+                                                                                                                                                                                                                                0.01
+gr00t                                                                                                                                                                                                                          0.00
+                                                                                                                                                                                                                                0.06
+
+                                                                                                                                                                                                                                0.05
+
+                                                                                                                                                                                                                                0.04
+
+                                                                                                                                                                                                                                0.03
+
+                                                                                                                                                                                                                                0.02
+
+                                                                                                                                                                                                                                0.01
+
+                                                                                                                                                                                                                                0.00
+
+
+                                                                                                                                                                                                                                0.04
+
+
+                                                                                                                                                                                                                                0.03
+
+
+                                                                                                                                                                                                                                0.02
+
+
+                                                                                                                                                                                                                                0.01
+pi0.5                                                                                                                                                                                                                          0.000.06
+
+                                                                                                                                                                                                                                0.05
+
+                                                                                                                                                                                                                                0.04
+
+                                                                                                                                                                                                                                0.03
+
+                                                                                                                                                                                                                                0.02
+
+                                                                                                                                                                                                                                0.01
+
+                                                                                                                                                                                                                                0.00
+
+                    Figure 9: The quantization error with different rotation methods.

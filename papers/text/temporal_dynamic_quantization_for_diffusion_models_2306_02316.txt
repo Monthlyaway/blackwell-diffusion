@@ -1,0 +1,1290 @@
+           Temporal Dynamic Quantization for Diffusion Models
+
+
+
+
+                    Junhyuk So1∗  Jungwon Lee2∗  Daehyun Ahn3  Hyungjun Kim3  Eunhyeok Park1,2
+                                          1 Department of Computer Science and Engineering, POSTECH
+                                            2 Graduate School of Artificial and Intelligence, POSTECH
+                                                                 3 SqueezeBits. Inc
+2023                                            Abstract
+
+                          The diffusion model has gained popularity in vision applications due to its remark-
+                                 able generative performance and versatility. However, high storage and computationDec
+                            demands, resulting from the model size and iterative generation, hinder its use on
+11                       mobileeven in devices.8-bit precisionExistingduequantizationto the diffusiontechniquesmodel’sstruggleuniqueto maintainproperty performanceof temporal
+                                  variation in activation. We introduce a novel quantization method that dynamically
+                                 adjusts the quantization interval based on time step information, significantly im-
+                              proving output quality. Unlike conventional dynamic quantization techniques, our
+                             approach has no computational overhead during inference and is compatible with
+                              both post-training quantization (PTQ) and quantization-aware training (QAT). Our
+                                 extensive experiments demonstrate substantial improvements in output quality with[cs.CV]
+                                 the quantized diffusion model across various datasets.
+
+
+                1  Introduction
+
+                       Generative modeling is crucial in machine learning for applications such as image [1, 2, 3, 4, 5, 6, 7, 8],
+                      voice [9, 10], and text synthesis [11, 12, 13]. Diffusion models [3, 2, 4], which progressively refine
+                       input images through a denoising process involving hundreds of iterative inferences, have recently
+                      gained prominence due to their superior performance compared to alternatives like GANs [14].
+                     However, the high cost of diffusion models presents a significant barrier to their widespread adoption.
+                     These models have large sizes, often reaching several gigabytes, and demand enormous computation
+                       of iterative inferences for a single image generation. Consequently, executing diffusion models
+                   on resource-limited mobile devices is practically infeasible, thus most applications are currently
+                     implemented on expensive, high-performance servers.
+
+                   To fully exploit the potential of diffusion models, several methods to reduce the computational costarXiv:2306.02316v2               and memory requirement of diffusion models while preserving the generative performance have been
+                      proposed. For example, J. Song et al. [2] and L. Liu et al. [15] proposed a more efficient sampling
+                         scheduler, and T. Salimans & J. Ho proposed to reduce the number of sampling steps using knowledge
+                            distillation technique [16, 17]. As a result, high-fidelity images can be generated with fewer sampling
+                          steps, making the use of diffusion models more affordable and feasible. Despite these advancements,
+                        the denoising process of diffusion models still demands a substantial computational cost, necessitating
+                         further performance enhancements and model compression.
+
+                    While the majority of previous approaches have focused on reducing the number of sampling steps to
+                         accelerate the denoising process, it is also important to lighten the individual denoising steps. Since the
+                         single denoising step can be regarded as a conventional deep learning model inference, various model
+                     compression techniques can be used. Quantization is a widely used compression technique where
+                      both weights and activations are mapped to the low-precision domain. While advanced quantization
+                    schemes have been extensively studied for conventional Convolution Neural Networks (CNNs) and
+
+                          ∗Equal Contribution
+
+
+                        37th Conference on Neural Information Processing Systems (NeurIPS 2023).
+
+                 𝐅𝐨𝐰𝐫𝐚𝐝 𝐏𝐫𝐨𝐜𝐞𝐬𝐬 𝑞𝑥# 𝑥#$% = 𝑁(𝑥#;  1 −𝛽#𝑥#$%, 𝛽#𝐼)
+
+        𝒙𝟎 ~ 𝒑(𝒙)                                                     𝒙𝑻 ~ 𝑵(𝟎, 𝑰)
+
+
+                   𝐑𝐞𝐯𝐞𝐫𝐬𝐞 𝐏𝐫𝐨𝐜𝐞𝐬𝐬  𝑝" 𝑥#$%|𝑥# = 𝑁(𝑥#$%; 𝜇" 𝑥#, 𝑡, 𝜎#&𝐼)
+
+                Figure 1: The forward and reverse processes of diffusion models.
+
+
+language models, their application to diffusion models has shown significant performance degradation.
+Due to the unique property of diffusion models, such as the significant changes in the activation
+distribution throughout the iterative inferences, the output is heavily distorted as the activation bit-
+width decreases [18]. Existing quantization techniques, including both quantization-aware training
+(QAT) [19, 20, 21] and Post-training quantization (PTQ) [22, 23, 24, 25], are designed to address a
+specific distribution in existing DNNs, therefore cannot deal with time-variant activation distributions
+in diffusion models.
+
+To tackle the unique challenges of diffusion model quantization, we introduce a novel design called
+Temporal Dynamic Quantization (TDQ) module. The proposed TDQ module generates a time-
+dependent optimal quantization configuration that minimizes activation quantization errors. The
+strong benefit of the TDQ module is the seamless integration of the existing QAT and PTQ algorithms,
+where the TDQ module extends these algorithms to create a time-dependent optimal quantization
+configuration that minimizes activation quantization errors. Specifically, the module is designed to
+generate no additional computational overhead during inference, making it compatible with existing
+acceleration frameworks without requiring modifications. The TDQ module significantly improves
+quality over traditional quantization schemes by generating optimal quantization parameters at each
+time step while preserving the advantages of quantization.
+
+2  Backgrounds and Related Works
+
+2.1  Diffusion Model
+
+Diffusion models have been first introduced in 2015 [26] and revolutionized image generation
+by characterizing it as a sequential denoising process. As shown in Fig. 1, the forward diffusion
+process gradually transforms the image(x0) into a random data(xT ) which follows standard normal
+distribution by adding small Gaussian noise at each time step. The reverse diffusion process generates
+a clean image(x0) from a random data(xT ) by gradually removing noise from the data through
+iterative denoising steps. Therefore, a diffusion model learns the reverse process which is estimating
+the noise amount on a given noisy data at each time step(xt). The forward(q) and reverse(pθ) processes
+can be described as
+                           q(xt|xt−1) = N(xt; p 1 −βtxt−1, βtI),                           (1)
+                           pθ(xt−1|xt) = N(xt−1; µθ(xt, t), σ2t I),                           (2)
+where βt denotes the magnitude of Gaussian noise.
+
+[3] introduced a reparameterization trick for µθ and the corresponding loss function, which facilitates
+the training of diffusion models.
+
+                                  1           βt
+                          µθ(xt, t) = √αt (xt − √1 −¯αt ϵθ(xt, t))                          (3)
+                                 Lsimple = Et,x0,ϵ[||ϵ −ϵθ(xt, t)||]                          (4)
+
+While diffusion models can produce high-quality images, the iterative denoising process makes
+diffusion models difficult to be used for real-world scenarios. The early works on diffusion models
+such as DDPM [3] required hundreds to thousands of iterative inferences to generate single image,
+resulting extremely slow sampling speed. Therefore, numerous studies have been investigating
+algorithmic enhancements and various optimizations to boost performance, aiming to make diffusion
+
+
+                                       2
+
+models more efficient and suitable for real-world applications. DDIM [2] introduced an implicit
+probabilistic model that reinterprets the Markov process of the DDPM method achieving competitive
+image quality with one-tenth of denoising stpes. Distillation-based methods [16, 17] proposed to
+reduce the number of denoising steps using knowledge distillation techniques.
+
+On the other hand, to address the significant computational overhead associated with generating
+high-resolution images, [4] proposed a Latent Diffusion Model (LDM) where the diffusion model
+takes latent variables instead of images. Especially, the large-scale diffusion model (e.g., Stable
+Diffusion [4]) has leveraged LDM and learned from a large-scale dataset (LAION-Dataset [27]),
+enabling the creation of high-quality, high-resolution images conditioned on textual input.
+
+2.2  Quantization
+
+Quantization is a prominent neural network optimization technique that reduces storage requirements
+with low-precision representation and performance improvement when the corresponding low-
+precision acceleration is available. With b−bit precision, only 2b quantization levels are accessible,
+which considerably limits the degree of freedom of the quantized model compared to floating-point
+representation. Therefore, the final quality significantly varies depending on the tuning of quantization
+hyperparameters, such as the quantization interval or zero offset. To preserve the quality of output in
+low-precision, it is crucial to update the quantization parameters as well as the model parameters,
+taking into account the specific features and requirements of the target task.
+
+2.3  Quantization-aware Training and Post-training Quantization
+
+Quantization algorithms can be broadly categorized into two types: Quantization-Aware Training
+(QAT) [19, 28, 29, 20, 30] and Post-Training Quantization (PTQ) [23, 24, 25]. QAT applies additional
+training after introducing quantization operators, allowing the update of network parameters toward
+minimizing the final loss value considering the effect of the quantization operators. On the other hand,
+PTQ does not apply end-to-end forward/backward propagation after quantization. Instead, it focuses
+on reducing block-wise reconstruction errors induced by quantization. QAT typically outperforms
+PTQ in low-precision scenarios, but it may not always be applicable due to limitations such as the
+deficiencies of datasets, training pipelines, and resource constraints. Due to its practical usefulness,
+PTQ has been actively researched recently. In the literature of diffusion models, [18] introduced
+a dedicated 8-bit post-training quantization method, demonstrating high-fidelity image generation
+performance.
+
+On the other hand, while most QAT and PTQ algorithms focus on static quantization, recent research
+has highlighted the benefits of input-dependent dynamic quantization [31, 32, 33, 34]. Dynamic
+quantization enables the adjustment of quantization intervals based on the varying input-dependent
+distribution of activations, which has the potential to reduce quantization error. However, implement-
+ing these dynamic approaches often incur additional costs for extracting statistical information from
+activations, making it challenging to achieve performance improvements in practice. For instance,
+[35] pointed out that input-dependent activation functions can cause significant latency increases
+despite having relatively little computation.
+
+While a number of previous works proposed different methods to accelerate sampling process of
+diffusion models, there have been limited works tried to exploit dynamic nature of diffusion models. In
+this paper, we propose a novel quantization scheme for diffusion models which minimizes activation
+quantization errors by enabling the generation of suitable quantization interval based on the time step
+information, all without incurring additional inference costs.
+
+3  Temporal Dynamic Quantization
+
+3.1  Quantization Methods
+
+Before elaborating the proposed method, we define the quantization function used in our work. In
+this study, we focus on b−bit linear quantization, where the 2b possible quantization levels are evenly
+spaced. Linear quantization involves two key hyperparameters: the quantization interval s and the
+zero offset z. Given the full-precision data x, the quantized data ˆx can be calculated as follows:
+
+                                    ¯x = clip(⌊x/s⌉+ z, n, p),        ˆx = s · (¯x −z),                       (5)
+
+
+                                       3
+
+                            conv_in.0                                              up.1.upsample.conv.0   4
+                                                           200
+   2
+                                                           100
+   0
+                                                             0
+   2
+                                                           100
+   4
+    0   10   20   30   40   50   60   70   80   90          0   10   20   30   40   50   60   70   80   90
+                      T                                           T
+
+Figure 2: Evolution of Activation Distribution of Diffusion Model over Time Steps. Boxplot
+depicting the maximum and minimum values of activation for the DDIM model trained on the
+CIFAR-10 dataset across different time steps.
+
+               activation distribution                                 activation distribution
+     T=0                    T=100                  T=0                    T=100
+
+
+
+
+
+                        Truncation error is too high  Rounding error is too high
+
+          (a) The interval is calibrated at T=0                  (b) The interval is calibrated at T=100
+
+Figure 3: Limitation of Static Quantization for Diffusion Models. Assume that the activation
+distribution enlarges as time step progresses. (a) Large truncation error due to small quantization
+interval and (b) Large rounding error due to large quantization interval.
+
+
+where n(p) is the smallest(largest) quantization index, clip(·) is a clipping function and ⌊·⌉is a
+rounding function. For practical acceleration purposes, we utilize symmetric quantization for weights,
+where z = 0 and p = −n = 2(b−1) −1. On the other hand, for activation quantization, we assume
+asymmetric quantization with  z̸ = 0, n = 0, and p = 2b −1, which is a commonly adopted
+approach [36].
+
+
+3.2  Challenges of Diffusion Model Quantization
+
+The biggest challenge of quantizing diffusion models is to find optimal quantization parameters (s
+and z) for activation that minimize the quantization error. As shown in Fig. 2, activation distribution
+of diffusion models have a unique property due to the iterative denoising process, whose distribution
+highly varies depending on the time step (t) regardless of the layer index.
+
+Therefore, using static values for quantization parameters causes significant quantization error for
+different time steps, as shown in Fig. 3. Previous studies [37, 18] has also reported the dynamic
+property of activations in diffusion models and attempted to address it by sampling the calibration
+dataset across overall time frames. However, despite these efforts, these studies still relied on static
+parameters, resulting in sub-optimal convergence of minimizing quantization error. To tackle this
+problem fundamentally, it is crucial to enable the update of quantization parameters considering the
+dynamics in the input activation distribution.
+
+
+3.3  Implementation of TDQ Module
+
+To address the rapid changes in input activation, one easy way of think is input-dependent dynamic
+quantization. Previous studies have demonstrated that incorporating a quantization module that
+generates the quantization parameters based on input features such as minimum, maximum, and
+average values can lead to significant improvements in accuracy for specific applications [38, 32].
+According to our observation, as will be presented in the Appendix, our own implementation of
+input-dependent dynamic quantization offers notable quality improvement. However, the process of
+gathering statistics on the given activation introduces complex implementation and notable overhead
+[35]. Despite the potential of quality improvement, this approach may not be an attractive solution in
+practice.
+
+
+                                       4
+
+                   Dynamic Module                            Frequency Encoding TDQ Module
+                 𝜇 𝜎∇                                                                    MLP
+
+                               max  min
+
+
+                                                                                1
+                                            s                                                                                                           s
+                                                                                                                                                             Quantization                                                                                10                                                                                                                                              Quantization
+
+
+ Layer activation Training & inference Quantized Activation    T    Layer activation  Training Only   Quantized Activation
+
+               (a) Dynamic Quantization                     (b) Ours : Temporal Dynamic Quantization
+
+Figure 4: Overview of TDQ module. Comparison between (a) Input-dependent dynamic quantization,
+which requires activation statistics during both training and inference, and (b) the proposed TDQ
+module that enables cost-free inference based on pre-computed intervals.
+
+
+Instead, we propose a novel dynamic quantization that utilizes temporal information rather than input
+activation. One important observation we made is that when we measured the Pearson correlation
+between time steps and per-tensor activation variation, 62.1% of the layers exhibited moderate
+temporal dependence (|r| > 0.5), and 38.8% exhibited strong temporal dependence (|r| > 0.7). This
+implies that many layers in diffusion models indeed possess strong temporal dependence. Although
+the activation distribution might change based on the input data, the overall trends remain similar
+within the same time frame (see Fig 2). Therefore, we can determine the optimal interval based on
+the differences in time steps, leading to more reliable and robust quantization results
+
+Intuitively, we can employ a scalar quantization interval for each time step. However, this strategy
+falls short in capturing inter-temporal relationships and cannot be applied to scenarios where different
+time steps are used between training and inference. Instead, we propose using a learnable small
+network that predicts quantization interval by taking time step information. This strategy can evaluate
+activation alterations collectively across multiple timesteps, thereby making the learning process
+more stable and improving performance, as will be shown in Table 3.
+
+Fig. 4 (b) presents the overview of our idea, called TDQ module. In the TDQ module, the dynamic
+interval ˜s is generated based on the provided time step t as follows:
+
+                                  I = enc(t),    ˜s = f(I),                                    (6)
+
+where enc(·) represents the encoding function of the time step, which will be described in Section
+3.4. Here, I is the encoded feature, and f(·) signifies the generator module function.
+
+In our approach, the TDQ module is attached to each quantization operator, and the independent
+dynamic quantization interval is generated based on the given time step. As illustrated in the Fig.
+4, the generator is implemented by simply stacking multiple linear layers with a softplus function
+to constrain the data range to non-negative value. Please note that all components of the generator
+are differentiable. As a result, during the PTQ or QAT process, the interval can be updated toward
+minimizing quantization error using gradient descent.
+
+For instance, when employing a well-known QAT algorithm such as LSQ [29], the static interval
+can be substituted by the output of the TDQ module. The quantization function from Eq. 5 is then
+modified as follows:
+                                    ¯x = clip(⌊x/˜s⌉+ z, n, p),        ˆx = ˜s · (¯x −z).                       (7)
+
+When we use a straight-through estimator [39], the gradient can propagate through the learnable
+parameters of the generator. These parameters are then updated via iterative gradient descent, with
+the goal of minimizing the final task loss. The same pipeline can be applied to PTQ algorithms that
+utilize local gradient of minimizing reconstruction error [23, 24]. Consequently, the TDQ module is
+easily applicable to both QAT and PTQ schemes.
+
+However, unlike input-dependent dynamic quantization, the TDQ module enables cost-free inference.
+After the PTQ or QAT process, the time-dependent interval can be pre-computed offline, and during
+inference, we can utilize the pre-computed value. In addition, the pre-computed interval provides
+
+
+                                       5
+
+a strong advantage by enabling the seamless integration of TDQ module on existing frameworks
+without modifications.
+
+3.4  Engineering Details
+
+We conducted a series of experiments to enhance the stability and effectiveness of the TDQ mod-
+ule, and figured out that several engineering improvements play a key role in achieving reliable
+results. This section provides a detailed description of these improvements and their impact on the
+performance of the TDQ module.
+
+Frequency Encoding of Time Step  Feeding the time step directly to the generator results in
+inferior convergence quality. This is primarily due to the well-known low-frequency inductive bias
+of neural networks [40, 41]. If the time step is directly input to the generator, it tends to produce an
+interval that barely changes regardless of the time step. To mitigate this low-frequency bias, we use
+geometric Fourier encoding for time step [42, 43], as described in Eq. 6.
+
+                           t            t             t            t                t            t
+  I = enc(t) = (sin(       ), cos(       ), sin(       ), cos(       ), ..., sin(       ), cos(      )),  (8)
+                       t0/dmax       t0/dmax       t2/dmax       t2/dmax          td/dmax       td/dmax
+
+where t is the current time step, d is the dimension of encoding vector, and I is the encoded vector.
+This encoding approach allows the TDQ module to accommodate high-frequency dynamics of time
+step. In this paper, we set tmax as 10000, empirically.
+
+Initialization of TDQ Module  Proper initialization of quantization interval is crucial, as incorrect
+initialization can lead to instability in QAT or PTQ processes. Existing quantization techniques only
+need to initialize the static step value, but we need to initialize the TDQ module’s output to the
+desired value. To achieve this, we utilize He initialization [44] for the weights and set the bias of
+the TDQ module (MLP)’s last linear layer to the desired value. Given that the input to the MLP
+(geometric Fourier encoding) can be treated as a random variable with a mean of zero, the output of
+the He-initialized MLP will also have a mean of zero. Thus, we can control the mean of the MLP
+output to a desired value via bias adjustment. After extracting 1000 samples for the entire time step,
+we initialized the quantization interval to minimize the overall error and then conducted an update to
+allow adaptation to each time step.
+
+4  Experimental Setup
+
+In order to demonstrate the superior performance of TDQ, we conducted tests using two different
+models: DDIM [2], a pixel space diffusion model, and LDM [4], a latent space diffusion model.
+For the DDIM experiments, we utilized the CIFAR-10 dataset [45] (32x32), while for the LDM
+experiments, we employed the LSUN Churches dataset [46] (256x256). This allowed us to showcase
+the effectiveness of the proposed method in both low and high-resolution image generation scenarios.
+We applied PTQ and QAT to both models. However, it is important to note that while the latent
+diffusion model consists of a VAE and a diffusion model, we focused on quantizing the diffusion
+model and did not perform quantization on the VAE component.
+
+In the absence of prior QAT studies for the diffusion model, we experimented with well-known
+static quantization methods, i.e., PACT [19], LSQ [29], and NIPQ [30] as baselines. Our idea is
+integrated on top of LSQ, by replacing the static interval as an output of TDQ module. We also
+provide additional experiments of TDQ integration with other methods in the Appendix. Per-layer
+quantization was applied to activations and weights of all convolutional and linear layers, including
+the activation of the attention layer. The models were trained for 200K iterations on CIFAR-10 and
+LSUN-churches, with respective batch sizes of 128 and 32. The learning rate schedule was consistent
+with the full precision model.
+
+In PTQ, we used PTQ4DM [18], a state-of-the-art study, as a baseline for extensive analysis. For a
+fair comparison, we mirrored the experimental settings of PTQ4DM but modified the activation quan-
+tization operator with a TDQ module for dynamic quantization interval generation. Like PTQ4DM,
+we used per-channel asymmetric quantization for weight and per-tensor asymmetric quantization
+for activation. The weight quantization range was determined by per-channel minimum/maximum
+values, and the activation quantization range was trained via gradient descent to minimize blockwise
+
+
+                                       6
+
+      Table 1: QAT results of diffusion models. N/A represents the failure of convergence.
+                                              FID ↓/ IS ↑
+  (CIFAR-10)    Methods    W8A8     W4A8     W8A4     W4A4     W3A3
+            PACT [19]   18.43 / 7.62   22.09 / 7.55   68.58 / 5.93   51.92 / 6.41  N/A / N/A
+            LSQ [29]    3.87 / 9.62    4.53 / 9.38     6.2 / 9.56      7.3 / 9.45    7.63 / 9.38
+  DDIM [2]
+            NIPQ [30]    3.91 / 9.49    13.08 / 9.7    6.36 / 9.59    30.73 / 8.94  N/A / N/A
+                 Ours      3.77 / 9.58    4.13 / 9.59    4.56 / 9.64    4.48 / 9.76    6.48 / 9.26
+
+                                                 FID ↓
+   (Churches)    Methods    W8A8     W4A8     W8A4     W4A4     W3A3
+            PACT [19]       9.20          9.94          8.59         10.35        12.95
+            LSQ [29]     N/A          4.92          5.08          5.06         7.21
+  LDM [4]
+            NIPQ [30]       4.12          7.22          4.68          9.13       N/A
+                 Ours         3.87          4.04          4.86          4.64         6.57
+
+
+
+
+Table 2: PTQ results of diffusion models. FP represents the output of the full-precision checkpoint.
+                                                 FID ↓/ IS ↑
+        (CIFAR-10)     Methods     W8A8     W8A7      W8A6        FP
+                     Min-Max       8.73 / 9    34.61 / 8.28   332.15 / 1.47
+       DDIM [2]   PTQ4DM [18]   6.15 / 8.84    6.2 / 8.83     22.43 / 8.77    5.59 / 8.94
+                         Ours        5.99 / 8.85    5.8 / 8.82     5.71 / 8.84
+
+                                                   FID ↓
+          (Churches)      Methods     W8A8     W8A6      W8A5        FP
+                     Min-Max        4.34        103.15        269.05
+      LDM [4]   PTQ4DM [18]      3.97         4.26           7.06          4.04
+                         Ours          3.89         4.24           4.85
+
+
+
+
+reconstruction loss, as in methods like BRECQ [24]. Quantization was applied to all layers, but
+in the LDM PTQ experiment, the activation of the attention matrix was not quantized. Following
+PTQ4DM’s approach, we used a calibration set of 5120 samples for PTQ, consisting of 256 images
+with 20 random time steps selected per image.
+
+To measure the performance of the models, we used Fréchet Inception Distance (FID) [47] and
+Inception Score (IS) [48] for CIFAR-10, and FID for LSUN-churches. For evaluation, we generated
+50,000 images using QAT with DDIM 200 step sampling, and 50,000 images using PTQ with DDIM
+100 steps. In the case of QAT, we selected 5 checkpoints with the lowest validation loss and reported
+the scores from the best performing models.
+
+All of experiments were conducted on the high performance servers having 4xA100 GPUs and
+8xRTX3090 GPUs with PyTorch [49] 2.0 framework. The source code is available at https:
+//github.com/ECoLab-POSTECH/TDQ_NeurIPS2023. Besides, we use the notation WxAy to rep-
+resent x-bit weight & y-bit activation quantization for brevity.
+
+
+
+
+
+Figure 5: Visualization of W4A4 QAT results, DDIM on CIFAR-10 dataset, (Up) Ours (Down) LSQ
+
+
+                                       7
+
+Figure 6: Visualization of W8A6 PTQ results, DDIM on CIFAR-10 dataset, (Up) Ours (Down)
+PTQ4DM
+
+
+
+
+
+Figure 7: Visualization of W8A5 PTQ results, LDM on LSUN-churches dataset, (Up) Ours (Down)
+PTQ4DM
+
+
+
+5  Results
+
+
+5.1  Quality Analysis after QAT and PTQ
+
+
+Table 1 compares the TDQ module with existing static quantization methods. As the activation bit
+decreases, all static quantization methods show inferior quality, while our approach shows consistent
+output. TDQ module gives substantial quality improvement even in 8-bit, and the benefit becomes
+even large in 4-bit precision, showing negligible quality degradation to full-precision output. TDQ
+achieves these benefits by efficiently allocating the limited activation quantization levels.
+
+Besides, NIPQ was introduced to address the instability of the straight-through estimator by applying
+pseudo quantization based on artificial noise. However, the noise of NIPQ is indistinguishable from
+the input noise, hindering the diffusion model’s convergence. Additional efforts are required to exploit
+the benefit of PQN-based QAT for diffusion models.
+
+Table 2 presents PTQ comparison of TDQ module against existing static PTQ schemes. The Min-
+Max method represents a naive linear quantization approach where the range is determined by the
+minimum and maximum values of the target tensor. The experiments demonstrate that while all
+baselines maintain a good level of FID when the activation bit is high, they experience significant
+performance degradation as the activation bit decreases. In contrast, TDQ exhibits only a slight level
+of FID degradation, indicating that the TDQ module is a robust methodology that performs well in
+both QAT and PTQ scenarios.
+
+Fig. 5 to 7 visualize the generated images of quantized diffusion models. Our method consistently
+outperforms other quantization techniques in producing images with high-fidelity within the same
+bit-width configuration. Figs. 5 and 6 further illustrate this, as conventional QAT and PTQ produce
+blurred and unrecognizable images, whereas our method generates realistic images. The integration
+of temporal information in activation quantization is shown to be highly effective in maintaining the
+perceptual quality of the output.
+
+
+                                       8
+
+                  W8A4                               W4A4    20                                            25
+                                         LSQ                                            LSQ
+                                              Ours                                                 Ours    16                                            20                                              FP                                                   FP
+ FID 12                                              FID 15
+     8                                            10
+
+     4                                             5
+       10    25        50                 100        10    25        50                 100
+                    DDIM Steps                                   DDIM Steps
+
+Figure 8: Number of sampling step vs FID. Comparison between the proposed method and conven-
+tional QAT when reducing the inference time step from 100 to 10.
+
+
+      Input_blocks.4.0.in_layers.2.act_func   Input_blocks.1.0.out_layers.3.act_func  Output_blocks.0.0.in_layers.2.act_func Output_blocks.0.0.out_layers.3.act_func
+     0.184                                    0.122 0.094                                    0.029 0.205                                    0.082 0.331                                    0.193
+
+     0.174                                    0.118 0.078                                    0.026 0.196                                    0.080 0.315                                    0.180var
+ size
+     0.164                                    0.114 0.062                                    0.022 0.187                                    0.078 0.299                                    0.168
+ step     0.153                                    0.110 0.046                                    0.019 0.177                                    0.076 0.283                                    0.155activation
+
+     0.143                                    0.106 0.030                                    0.016 0.168                                    0.074 0.267                                    0.143
+           0      50     100    150    200            0      50     100    150    200            0      50     100    150    200            0      50     100    150    200
+     Input_blocks.10.0.in_layers.2.act_func   Middle_block.0.out_layers.3.act_func      Middle_block.1.attention.qsym2         Output_blocks.2.1.op.act_func
+     0.152                                    0.080 0.375                                    0.173 0.375                                    0.304 1.181                                    38.49
+
+     0.148                                    0.078 0.361                                    0.151 0.360                                    0.291 1.113                                    29.53var
+ size
+     0.144                                    0.076 0.348                                    0.130 0.345                                    0.279 1.045                                    20.58
+ step     0.140                                    0.074 0.334                                    0.109 0.330                                    0.266 0.977                                    11.62activation
+
+     0.136                                    0.072 0.320                                    0.088 0.315                                    0.253 0.909                                     2.66
+           0      50     100    150    200            0      50     100    150    200            0      50     100    150    200            0      50     100    150    200
+                Time                          Time                          Time                          Time
+
+Figure 9: Output dynamics of TDQ module. Visualization of the generated interval versus the
+variation of input activation.
+
+
+5.2  Generalization Performance of TDQ Module
+
+This section presents the experimental results on the performance of the TDQ module for fast-forward
+inference. Training is carried out to fully encompass all time steps from 1 to 1000, however, inference
+can be executed with fewer time steps (between 50 to 100) for enhanced performance. This changes
+the distribution of the time steps during training/testing, thus, the TDQ module’s generation requires
+good generalization abilities.
+
+Fig. 8 displays the FID measurement for the DDIM model quantized by the LSQ algorithm for both
+W8A4 and W4A4 configurations. The time step gradually decreases from 100 to 10 during inference.
+As depicted, LSQ’s performance significantly deteriorates as the number of time step decreases,
+whereas our method’s performance declines similarly to the full-precision baseline. This experiment
+demonstrates that the TDQ module functions effectively even when the sampling time step varies.
+
+5.3  Ablation Studies of TDQ module
+
+To investigate the output dynamics of the TDQ module, we visualized the updates of the dynamic
+interval in relation to time steps (Fig. 9). The interval, trained using W4A4 LSQ on DDIM, demon-
+strates a tendency to change in alignment with activation variations. However, this pattern is not
+consistently observed across all layers. The inconsistencies could potentially indicate that the TDQ
+module is attempting to generate an interval that minimizes the final loss value, as LSQ adjusts the
+quantization interval accordingly.
+
+To offer a more comprehensive analysis of the advantages of the TDQ module, we conducted a
+comparison with input-dependent dynamic quantization methods and performed an ablation study on
+the TDQ module. As depicted in Table 4, TDQ achieves superior performance compared to dynamic
+
+
+                                       9
+
+Table 3: Learning quantization interval directly for each time step. The notation SN means that
+there are total of N learnable quantization interval that cover 1000 / N time steps uniformly.
+                                              FID ↓
+       (QAT)          Bit-width  Ours   LSQ(S1)   S10   S50   S100   S1000
+                 W4A4     4.48      7.30     4.75   5.17   4.88    5.53
+  DDIM[2]-CIFAR10
+                 W3A3     6.48      7.63     8.89   6.92   6.82    9.94
+
+                 W4A4     4.64      5.06     5.17   5.07   4.78    5.10
+  LDM[4]-Churches
+                 W3A3     6.57      7.21     6.70   6.47   6.64    6.86
+
+
+
+quantization, even without directly utilizing the layer’s distribution information. We also investigated
+the effect of the number of layers within the TDQ module on performance. The results demonstrate
+that the output quality becomes substantially consistent when the number of layers exceeds 4. Based
+on these findings, we have empirically selected 4 layers of MLP, considering a balance of performance
+and complexity.
+
+We also conducted experiments to compare the performance   Table 4: Ablation on TDQ module
+of TDQ with a configuration where the per-time quantization
+intervals are directly learned. As presented in Table 3, while    method               FID↓
+the concept of directly learning the quantization interval for                                                        FP32                     3.56
+each time step and using a shared quantization interval across
+multiple time steps can enhance output quality compared to      Static Quant (LSQ)        7.3
+the baseline (S1), TDQ continues to exhibit superior output    Dynamic Quant (max)     6.30
+quality and offers greater versatility. The success of TDQ lies                                           TDQ (2 layer)             5.18
+in its ability to facilitate continuous and stable learning of the                                           TDQ (4 layer)             4.48
+quantization interval while taking into account the evolution   TDQ (8 layer)             4.88
+of the activation distribution over neighboring time steps.
+
+
+6  Discussion
+
+In this section, we discuss additional intuitions and limitations. While many layers exhibit strong
+temporal dependency, approximately 30% of the layers still do not show such correlations. These
+layers are primarily located in the middle block of the U-Net and are heavily influenced by their
+instance-wise semantic information. Moreover, we observed that the LDM model [4] has fewer
+temporal dependencies and thus demonstrates fewer performance improvements. However, it’s
+crucial to emphasize that even in these cases, the TDQ module ensures convergence, resulting in
+consistent outputs across time steps. This alignment guarantees that the output quality remains
+comparable to that of existing PTQ/QAT algorithms, even in scenarios where temporal dependencies
+might be less.
+
+
+7  Conclusion
+
+
+In this paper, we explore the challenge of activation quantization in the diffusion model, specifically
+the dynamics of activation across time steps, and show that existing static quantization methods
+fall short of effectively addressing this issue. We introduce the TDQ module, seamlessly integrated
+into both QAT and PTQ, while enhancing the output quality significantly based on the dynamic
+quantization interval generation. Since our approach can be implemented without any overhead during
+inference, we expect our study to help improve performance while preserving quality in low-bit
+diffusion models for mobile and edge devices.
+
+
+Acknowledgements
+
+
+This work was supported by IITP grant funded by the Korea government (MSIT, No.2019-0-01906,
+No.2021-0-00105, and No.2021-0-00310).
+
+
+                                       10
+
+References
+
+ [1] Minguk Kang, Jun-Yan Zhu, Richard Zhang, Jaesik Park, Eli Shechtman, Sylvain Paris, and
+     Taesung Park. Scaling up gans for text-to-image synthesis, 2023.
+
+ [2] Jiaming Song, Chenlin Meng, and Stefano Ermon. Denoising diffusion implicit models. Inter-
+     national Conference on Learning Representations ICLR, 2021.
+
+ [3] Jonathan Ho, Ajay Jain, and Pieter Abbeel. Denoising diffusion probabilistic models, 2020.
+
+ [4] Robin Rombach, Andreas Blattmann, Dominik Lorenz, Patrick Esser, and Björn Ommer. High-
+     resolution image synthesis with latent diffusion models. In Proceedings of the IEEE/CVF
+     Conference on Computer Vision and Pattern Recognition, pages 10684–10695, 2022.
+
+ [5] Jonathan Ho and Tim Salimans.    Classifier-free diffusion guidance.   arXiv preprint
+     arXiv:2207.12598, 2022.
+
+ [6] Chitwan Saharia, William Chan, Saurabh Saxena, Lala Li, Jay Whang, Emily L Denton,
+    Kamyar Ghasemipour, Raphael Gontijo Lopes, Burcu Karagol Ayan, Tim Salimans, et al.
+      Photorealistic text-to-image diffusion models with deep language understanding. Advances in
+     Neural Information Processing Systems, 35:36479–36494, 2022.
+
+ [7] Yang Song and Stefano Ermon.  Generative modeling by estimating gradients of the data
+      distribution. Advances in neural information processing systems, 32, 2019.
+
+ [8] Yang Song, Jascha Sohl-Dickstein, Diederik P Kingma, Abhishek Kumar, Stefano Ermon, and
+    Ben Poole. Score-based generative modeling through stochastic differential equations. arXiv
+     preprint arXiv:2011.13456, 2020.
+
+ [9] Jonathan Shen, Ruoming Pang, Ron J Weiss, Mike Schuster, Navdeep Jaitly, Zongheng Yang,
+     Zhifeng Chen, Yu Zhang, Yuxuan Wang, Rj Skerrv-Ryan, et al.  Natural tts synthesis by
+     conditioning wavenet on mel spectrogram predictions. In 2018 IEEE international conference
+    on acoustics, speech and signal processing (ICASSP), pages 4779–4783. IEEE, 2018.
+
+[10] Yi Ren, Chenxu Hu, Xu Tan, Tao Qin, Sheng Zhao, Zhou Zhao, and Tie-Yan Liu. Fastspeech
+     2: Fast and high-quality end-to-end text to speech. In International Conference on Learning
+     Representations, 2021.
+
+[11] Tom Brown, Benjamin Mann, Nick Ryder, Melanie Subbiah, Jared D Kaplan, Prafulla Dhariwal,
+     Arvind Neelakantan, Pranav Shyam, Girish Sastry, Amanda Askell, et al. Language models are
+     few-shot learners. Advances in neural information processing systems, 33:1877–1901, 2020.
+
+[12] Susan Zhang, Stephen Roller, Naman Goyal, Mikel Artetxe, Moya Chen, Shuohui Chen, Christo-
+     pher Dewan, Mona Diab, Xian Li, Xi Victoria Lin, et al. Opt: Open pre-trained transformer
+     language models. arXiv preprint arXiv:2205.01068, 2022.
+
+[13] Hugo Touvron, Thibaut Lavril, Gautier Izacard, Xavier Martinet, Marie-Anne Lachaux, Timo-
+     thée Lacroix, Baptiste Rozière, Naman Goyal, Eric Hambro, Faisal Azhar, Aurelien Rodriguez,
+    Armand Joulin, Edouard Grave, and Guillaume Lample. Llama: Open and efficient foundation
+     language models, 2023.
+
+[14] Prafulla Dhariwal and Alex Nichol. Diffusion models beat gans on image synthesis, 2021.
+
+[15] Luping Liu, Yi Ren, Zhijie Lin, and Zhou Zhao. Pseudo numerical methods for diffusion models
+    on manifolds. In International Conference on Learning Representations, 2022.
+
+[16] Tim Salimans and Jonathan Ho. Progressive distillation for fast sampling of diffusion models.
+     In International Conference on Learning Representations, 2022.
+
+[17] Chenlin Meng, Ruiqi Gao, Diederik P Kingma, Stefano Ermon, Jonathan Ho, and Tim Salimans.
+    On distillation of guided diffusion models. In NeurIPS 2022 Workshop on Score-Based Methods,
+     2022.
+
+[18] Yuzhang Shang, Zhihang Yuan, Bin Xie, Bingzhe Wu, and Yan Yan. Post-training quantization
+    on diffusion models, 2023.
+
+[19] Jungwook Choi, Zhuo Wang, Swagath Venkataramani, Pierce I-Jen Chuang, Vijayalakshmi
+     Srinivasan, and Kailash Gopalakrishnan. PACT: parameterized clipping activation for quantized
+     neural networks. CoRR, abs/1805.06085, 2018.
+
+
+                                       11
+
+[20] Yash Bhalgat, Jinwon Lee, Markus Nagel, Tijmen Blankevoort, and Nojun Kwak. LSQ+:
+     improving low-bit quantization through learnable offsets and better initialization. Conference
+    on Computer Vision and Pattern Recognition (CVPR), 2020.
+
+[21] Eunhyeok Park and Sungjoo Yoo. PROFIT: A novel training method for sub-4-bit mobilenet
+     models. European Conference on Computer Vision (ECCV), 2020.
+
+[22] Markus Nagel, Mart van Baalen, Tijmen Blankevoort, and Max Welling. Data-free quantization
+     through weight equalization and bias correction. In Proceedings of the IEEE/CVF International
+     Conference on Computer Vision, pages 1325–1334, 2019.
+
+[23] Markus Nagel, Rana Ali Amjad, Mart Van Baalen, Christos Louizos, and Tijmen Blankevoort.
+    Up or down? adaptive rounding for post-training quantization. In International Conference on
+    Machine Learning, pages 7197–7206. PMLR, 2020.
+
+[24] Yuhang Li, Ruihao Gong, Xu Tan, Yang Yang, Peng Hu, Qi Zhang, Fengwei Yu, Wei Wang,
+     and Shi Gu. Brecq: Pushing the limit of post-training quantization by block reconstruction. In
+     International Conference on Learning Representations, 2021.
+
+[25] Xiuying Wei, Ruihao Gong, Yuhang Li, Xianglong Liu, and Fengwei Yu. Qdrop: Randomly
+     dropping quantization for extremely low-bit post-training quantization. In International Confer-
+     ence on Learning Representations, 2022.
+
+[26] Jascha Sohl-Dickstein, Eric Weiss, Niru Maheswaranathan, and Surya Ganguli. Deep unsuper-
+     vised learning using nonequilibrium thermodynamics. In International Conference on Machine
+     Learning, pages 2256–2265. PMLR, 2015.
+
+[27] Christoph Schuhmann, Romain Beaumont, Richard Vencu, Cade W Gordon, Ross Wightman,
+    Mehdi Cherti, Theo Coombes, Aarush Katta, Clayton Mullis, Mitchell Wortsman, et al. Laion-
+     5b: An open large-scale dataset for training next generation image-text models. In Thirty-sixth
+     Conference on Neural Information Processing Systems Datasets and Benchmarks Track, 2022.
+
+[28] Sangil Jung, Changyong Son, Seohyung Lee, JinWoo Son, Jae-Joon Han, Youngjun Kwak,
+    Sung Ju Hwang, and Changkyu Choi. Learning to quantize deep networks by optimizing
+     quantization intervals with task loss. Conference on Computer Vision and Pattern Recognition,
+    (CVPR), 2019.
+
+[29] Steven K. Esser, Jeffrey L. McKinstry, Deepika Bablani, Rathinakumar Appuswamy, and
+    Dharmendra S. Modha. Learned step size quantization. International Conference on Learning
+     Representations (ICLR), 2020.
+
+[30] Juncheol Shin, Junhyuk So, Sein Park, Seungyeop Kang, Sungjoo Yoo, and Eunhyeok Park.
+     Nipq: Noise proxy-based integrated pseudo-quantization. In Proceedings of the IEEE/CVF
+     Conference on Computer Vision and Pattern Recognition (CVPR), pages 3852–3861, June 2023.
+
+[31] Yunshan Zhong, Mingbao Lin, Xunchao Li, Ke Li, Yunhang Shen, Fei Chao, Yongjian Wu, and
+    Rongrong Ji. Dynamic dual trainable bounds for ultra-low precision super-resolution networks.
+     arXiv preprint arXiv:2203.03844, 2022.
+
+[32] Changhun Lee, Hyungjun Kim, Eunhyeok Park, and Jae-Joon Kim. Insta-bnn: Binary neu-
+      ral network with instance-aware threshold. In Proceedings of the IEEE/CVF International
+     Conference on Computer Vision, pages 17325–17334, 2023.
+
+[33] Cheeun Hong, Sungyong Baik, Heewon Kim, Seungjun Nah, and Kyoung Mu Lee. Cadyq:
+     Content-aware dynamic quantization for image super-resolution. In Computer Vision–ECCV
+     2022: 17th European Conference, Tel Aviv, Israel, October 23–27, 2022, Proceedings, Part VII,
+     pages 367–383. Springer, 2022.
+
+[34] Zhenhua Liu, Yunhe Wang, Kai Han, Siwei Ma, and Wen Gao. Instance-aware dynamic neural
+     network quantization. In Proceedings of the IEEE/CVF Conference on Computer Vision and
+     Pattern Recognition, pages 12434–12443, 2022.
+
+[35] Pavan Kumar Anasosalu Vasu, James Gabriel, Jeff Zhu, Oncel Tuzel, and Anurag Ranjan.
+     Mobileone: An improved one millisecond mobile backbone. In Proceedings of the IEEE/CVF
+     Conference on Computer Vision and Pattern Recognition, pages 7907–7917, 2023.
+
+[36] Andrew Tulloch and Yangqing Jia. Quantization and training of neural networks for efficient
+     integer-arithmetic-only inference. Conference on Computer Vision and Pattern Recognition
+    (CVPR), 2018.
+
+
+                                       12
+
+[37] Xiuyu Li, Long Lian, Yijiang Liu, Huanrui Yang, Zhen Dong, Daniel Kang, Shanghang Zhang,
+     and Kurt Keutzer. Q-diffusion: Quantizing diffusion models, 2023.
+[38] Zhewei Yao, Reza Yazdani Aminabadi, Minjia Zhang, Xiaoxia Wu, Conglong Li, and Yuxiong
+     He. Zeroquant: Efficient and affordable post-training quantization for large-scale transformers.
+    Advances in Neural Information Processing Systems, 35:27168–27183, 2022.
+[39] Yoshua Bengio, Nicholas Léonard, and Aaron Courville. Estimating or propagating gradients
+     through stochastic neurons for conditional computation. arXiv preprint arXiv:1308.3432, 2013.
+[40] Nasim Rahaman, Aristide Baratin, Devansh Arpit, Felix Draxler, Min Lin, Fred Hamprecht,
+    Yoshua Bengio, and Aaron Courville. On the spectral bias of neural networks. In International
+     Conference on Machine Learning, pages 5301–5310. PMLR, 2019.
+[41] Matthew Tancik, Pratul Srinivasan, Ben Mildenhall, Sara Fridovich-Keil, Nithin Raghavan,
+     Utkarsh Singhal, Ravi Ramamoorthi, Jonathan Barron, and Ren Ng.  Fourier features let
+     networks learn high frequency functions in low dimensional domains. Advances in Neural
+     Information Processing Systems, 33:7537–7547, 2020.
+[42] Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszkoreit, Llion Jones, Aidan N Gomez,
+     Łukasz Kaiser, and Illia Polosukhin. Attention is all you need. Advances in neural information
+     processing systems, 30, 2017.
+[43] Ben Mildenhall, Pratul P Srinivasan, Matthew Tancik, Jonathan T Barron, Ravi Ramamoorthi,
+     and Ren Ng. Nerf: Representing scenes as neural radiance fields for view synthesis. Communi-
+     cations of the ACM, 65(1):99–106, 2021.
+[44] Kaiming He, Xiangyu Zhang, Shaoqing Ren, and Jian Sun.  Delving deep into rectifiers:
+     Surpassing human-level performance on imagenet classification. In Proceedings of the IEEE
+     international conference on computer vision, pages 1026–1034, 2015.
+[45] Alex Krizhevsky, Geoffrey Hinton, et al. Learning multiple layers of features from tiny images.
+     Citeseer, 2009.
+[46] Fisher Yu, Ari Seff, Yinda Zhang, Shuran Song, Thomas Funkhouser, and Jianxiong Xiao. Lsun:
+     Construction of a large-scale image dataset using deep learning with humans in the loop. arXiv
+     preprint arXiv:1506.03365, 2015.
+[47] Martin Heusel, Hubert Ramsauer, Thomas Unterthiner, Bernhard Nessler, and Sepp Hochreiter.
+    Gans trained by a two time-scale update rule converge to a local nash equilibrium. Advances in
+     neural information processing systems, 30, 2017.
+[48] Tim Salimans, Ian Goodfellow, Wojciech Zaremba, Vicki Cheung, Alec Radford, and Xi Chen.
+     Improved techniques for training gans. Advances in neural information processing systems, 29,
+     2016.
+[49] Adam Paszke, Sam Gross, Francisco Massa, Adam Lerer, James Bradbury, Gregory Chanan,
+     Trevor Killeen, Zeming Lin, Natalia Gimelshein, Luca Antiga, et al. Pytorch: An imperative
+      style, high-performance deep learning library. Advances in neural information processing
+     systems, 32, 2019.
+[50] Yefei He, Luping Liu, Jing Liu, Weijia Wu, Hong Zhou, and Bohan Zhuang. Ptqd: Accurate
+      post-training quantization for diffusion models. arXiv preprint arXiv:2305.10657, 2023.
+
+
+
+
+
+                                       13
+
+                       Appendix
+
+
+
+S-I  Introduction
+
+In this Appendix, we present the results of the experiments mentioned in the paper, along with
+additional experiments. The following items are provided:
+
+        • A comparison between Dynamic Quantization and TDQ in Section S-II.
+        • Ablation study on time step encoding in Section S-III.
+        • Detailed TDQ Module architecture in Section S-IV.
+        • Comparison with multiple quantization interval directly on PTQ in Section S-V.
+        • Integration of TDQ with various QAT schemes in Section S-VI.
+        • Various experiments about robustness of the TDQ Module in Section S-VII.
+        • Detailed experimental results on the Output dynamics of the TDQ module in Section S-VIII.
+        • Detailed experimental results on the Evolution of Activation Distribution in Section S-IX.
+        • Various non-cherry-picked results of generated images in Section S-X.
+
+
+    Table S1: Dynamic Quantization vs TDQ
+
+   method                FID   IS           Table S2: Time step encoding ablation
+
+   FP32                      3.56   9.53       Time embedding        FID   IS
+    Static Quantization(LSQ)   7.3    9.45      No preprocess (T=1,2,...)  N/A  N/A
+                                              Normalize                5.03   9.49     (a) Dynamic Quantization   6.21   9.11
+                                           random fourier            4.76   9.53    (b) + Generator            5.49   9.81
+                                                 frequency encoding        4.48   9.76     (c) + Time information      4.96   9.4
+  TDQ                      4.48   9.76
+
+
+S-II  Dynamic Quantization VS TDQ
+
+In Table S1, we compare the performance of Dynamic Quantization and TDQ on CIFAR-10
+DDIM W4A4 QAT. In the implementation of Dynamic Quantization, three approaches were com-
+pared: (a) determining the quantization interval for each layer dynamically using the formula
+s = x.abs().max()/(n_lv), (b) passing layer statistics information (Min, Max, Mean, Var) to
+a trainable generator for interval generation, and (c) combining these statistics with time information
+for interval generation.
+
+Notably, the results demonstrate that TDQ achieves superior performance compared to Dynamic
+Quantization, even without direct utilization of the layer’s distribution information. Moreover, it is
+observed that when time information and distribution information are used together, the performance
+is better when utilizing time information alone. We believe that this is because directly using the
+distribution information of each layer to determine the quantization interval can result in suboptimal
+performance due to the sensitivity of the generated intervals to rapid changes in the layer’s distribution,
+such as outlier data.
+
+S-III  Ablation Study of Time Step Encoding
+
+In this section, an ablation study was conducted on the time step encoding, which serves as the input
+for the TDQ module. Table S2 presents the ablation study on the methods for encoding time step
+information into an TDQ module. The experiment is conducted on CIFAR-10 DDIM W4A4 QAT.
+As observed from the table, when no preprocessing is applied, the training becomes infeasible due
+
+
+                                       14
+
+to significant differences in values. Training stabilizes when normalization is applied; however, it is
+noted that encoding techniques such as frequency encoding or random Fourier encoding result in
+improved performance by incorporating high-frequency inductive biases. Although Random Fourier
+encoding exhibits slightly superior performance, it introduces additional training costs. Hence, a
+simpler and deterministic frequency encoding approach was employed.
+
+S-IV TDQ Module Architecture
+
+
+                        Layer     Dim
+                            Linear     128 x 64
+                    ReLU            -
+                            Linear     64 x 64
+                    ReLU            -
+                            Linear     64 x 64
+                    ReLU            -
+                        Dropout       (0.2)
+                            Linear      64 x 1
+                            Softplus           -
+
+                       Table S3: Overview of TDQ Module architecture
+
+
+As shown in Table S3, TDQ module consists of a carefully designed 4-layer MLP with ReLU
+activation. The module takes time embedding as input and has 4 hidden layer with 64 dimensions.
+One dropout layer is included before the last linear layer to prevent overfitting. In our experiments,
+we used a dropout ratio of 0.2. For the last layer, we constrain the output to produce positive values
+using Softplus function, since the quantization interval is always positive.
+
+S-V  Leaning Multiple Quantization Interval Directly on PTQ
+
+
+
+     Table S4: Performance comparison with learning multiple quantization interval on PTQ
+
+  FID↓            TDQ   TDQthin  S1 [37]  S2      S4      S10    S20
+
+  Churches-LDM W4A8   44.88    28.74      76.36   N/A     33.19    37.63   29.87
+
+  Churches-LDM W4A6   120.53   55.27      158.07   193.11   185.19   72.37   47.39
+
+  ImageNet-LDM W4A6   41.23    16.96      47.26   N/A     85.11    21.71   17.38
+
+
+In this section, we compare with strategy that learn quantization interval directly and Q-Diffusion(S1)
+[37] in PTQ setting. We borrow codebase from PTQD [50] for this experiment. For brevity, the
+notation SN signifies that there are a total of N learnable quantization interval parameters that cover
+1000 / N time steps uniformly. In Table S4, while the standard TDQ module yielded a notable
+performance boost over S1, it lagged behind configurations such as S20. Our investigations revealed
+that the default TDQ module was prone to overfitting due to two primary reasons: 1) Training the
+MLP with a limited calibration dataset (typically 256 samples) proves challenging. 2) The relatively
+brief training iteration, typically 5000 in BRCEQ [24], finds it hard to filter out the high-frequency
+component present in frequency-encoded input features. To mitigate these constraints, we introduced
+
+
+                                       15
+
+a streamlined version of TDQ, referred to as TDQthin. This refined module uses a 3-layer MLP
+with a mere 16 hidden dimensions and omits the frequency encoding for time steps. Notably, this
+adaptation showcased results that either surpassed or matched the best performances observed in the
+SN experiments.
+
+S-VI  Integration of TDQ with various QAT schemes
+
+In this section, we show the potential of the integration of TDQ with other existing QAT methods
+other than LSQ. Experiments were conducted on DDIM CIFAR-10 with 200 steps of sampling. As
+shown in Table S5, NIPQ [30], DuQ [21], and QIL [28] show significant performance improvements
+when combined with TDQ. On the other hand, PACT shows a performance degradation when used
+with TDQ. This is due to the fact that PACT uses L2 regularization to learn quantization intervals,
+rather than reducing quantization errors.
+
+
+                           Table S5: TDQ with other QAT methods
+
+             FID↓     PACT [19]   NIPQ [30]  DuQ [21]   QIL [28]
+
+                 baseline    51.92        30.73        7.88        9.85
+
+           +TDQ     74.56        24.27        4.46        7.51
+
+
+S-VII  Robustness of the TDQ Module
+
+In this section, we evaluate the robustness of TDQ module for training. Firstly, we perform three trials
+with distinct random seeds for both DDIM CIFAR-10 QAT and LDM churches QAT. As shown in
+Table S6, TDQ consistently outperforms conventional QAT methods, indicating its enhanced stability.
+Furthermore, an intriguing observation across various trials is the convergence of quantization
+intervals. In Fig. S1, these intervals tended to approach nearly identical values at each time step. This
+consistency further underlines TDQ’s robustness. In Table S7, TDQ exhibits comparable accuracy
+across different random initialization methods, except for Gaussian initialization. These results
+indicate that TDQ module is relatively insensitive to other design choices.
+
+
+                         Table S6: Experiment on three distinct seeds
+
+                          CIFAR-10                     Churches
+        FID↓
+              DDIM W4A4  DDIM W3A3  LDM W4A4  LDM W3A3
+
+      LSQ [29]    7.13 ± 0.79      8.34 ± 0.71      5.30 ± 0.04     7.14 ± 0.07
+
+      TDQ        4.71 ± 0.16      6.67 ± 0.19      4.92 ± 0.28     6.83 ± 0.11
+
+
+
+                             Table S7: TDQ Weight Initialzation
+
+            FID↓           He (Default)   Gaussian   Zero    Xavier
+
+            CIFAR-10 W4A4    4.48             Fail         4.98    4.90
+
+
+
+
+
+                                       16
+
+               Figure S1: Learned interval of TDQ with Different Random seeds
+
+            input_blocks.1.0.out_layers.3.act_func.tdq_module                    input_blocks.2.0.in_layers.2.act_func.tdq_module                        input_blocks.3.0.op.act_func.tdq_module
+              Seed 0                                                0.14      Seed 0                                                0.34      Seed 0
+              Seed 1                                                                 Seed 1                                                                 Seed 1
+   0.10      Seed 2                                                                 Seed 2                                                0.32      Seed 2
+                                                                  0.12
+size0.08                                                                          size                                                                               size0.30
+                                                                  0.10
+Step0.06                                                                          Step                                                                               Step0.28
+                                                                  0.08                                                           0.26
+   0.04
+                                                                                                                                 0.24
+                                                                  0.06
+        0       200      400      600      800     1000          0       200      400      600      800     1000          0       200      400      600      800     1000
+                             Timestep                                                     Timestep                                                     Timestep
+            output_blocks.4.0.out_layers.3.act_func.tdq_module                 output_blocks.5.0.out_layers.3.act_func.tdq_module                output_blocks.7.0.emb_layers.1.act_func.tdq_module
+              Seed 0                                                0.27                                                      Seed 0      0.5      Seed 0
+   0.26      Seed                  1
+              Seed                  2                                                0.26                                                      SeedSeed 12                SeedSeed 12   0.25                                                                  0.25                                                              0.4
+   0.24
+size0.23                                                                          size0.24                                                                          size0.3
+Step0.22                                                                          Step0.23                                                                          Step
+                                                                                                                                       0.2
+   0.21                                                           0.22
+   0.20                                                           0.21                                                              0.1
+   0.19                                                                  0.20
+        0       200      400      600      800     1000          0       200      400      600      800     1000         0       200      400      600      800     1000
+                             Timestep                                                     Timestep                                                    Timestep
+
+
+
+S-VIII  Output dynamics of TDQ module
+
+In this section, we provide dynamics of TDQ module in more different layers and models. In Fig.
+S2, S3, the blue curve represents the quantization interval for each time step, while the red curve
+illustrates the fluctuations in the magnitudes of the activations over each time step. As expected, the
+ideal behavior is for the quantization interval to expand as the variance amplifies. This expansion
+ensures that quantization errors are minimized. For many layers, this desired behavior is evident.
+For instance, Input_blocks.1.0.emb_layers.1.act_func in Fig. S2 clearly demonstrates this pattern.
+However, certain layers, such as Middle_block.0.out_layers.3.act_func don’t exhibit a pronounced
+effect. This discrepancy arises primarily due to the combination of significant variations in data and
+the layer’s low temporal dependency. In scenarios like these, the output from TDQ tends to stabilize,
+converging to a specific value. This behavior mirrors that of LSQ, where the quantization interval
+becomes essentially constant.
+
+S-IX  Evolution of Activation Distribution
+
+In Fig. S4, we demonstrate the different layer’s temporal evolutions of the activation distribution
+trained on the CIFAR-10 DDIM model and text-conditioned Stable Diffusion.
+
+In the DDIM model, we can observe that most layers possess temporal dependencies, especially
+showing high temporal dependency in input and output blocks. However, layers located in the middle
+block of the U-Net are heavily influenced by their instance-wise semantic information and thus have
+less temporal dependency and higher variance.
+
+In Stable Diffusion, we extracted 12 images for three distinct text-prompts from Stable-Diffusion and
+depicted their activation distributions in Fig. S5. As revealed by the figure, input distributions display
+minor variations depending on text conditions. However, the feature map’s overall trends seem to be
+more reliant on time than the specific text condition. Thus, we have found that our method can be
+applied to text-conditioned scenarios such as Stable-Diffusion without hindrance. The extension of
+the TDQ Module to cater to text conditioning presents an intriguing aspect and points to a promising
+avenue for future research.
+
+
+
+
+
+                                       17
+
+    Input_blocks.1.0.emb_layers.1.act_func    Input_blocks.1.0.in_layers.2.act_func     Input_blocks.1.0.out_layers.3.act_func   Input_blocks.10.0.emb_layers.1.act_func   Input_blocks.10.0.in_layers.2.act_func   Input_blocks.10.0.out_layers.3.act_func
+   0.151                    0.164  0.121                    0.069  0.094                    0.029  0.344                    0.164  0.152                    0.080  0.295                    0.179
+   0.121                    0.123  0.109                    0.067  0.078                    0.026  0.264                    0.123  0.148                    0.078  0.290                    0.169var
+size
+   0.091                    0.082  0.097                    0.065  0.062                    0.022  0.183                    0.082  0.144                    0.076  0.285                    0.160
+step   0.061                    0.042  0.085                    0.062  0.046                    0.019  0.103                    0.042  0.140                    0.074  0.280                    0.150activation
+   0.031                    0.001  0.073                    0.060  0.030                    0.016  0.023                    0.001  0.136                    0.072  0.275                    0.141
+        0     100    200            0     100    200            0     100    200            0     100    200            0     100    200            0     100    200
+    Input_blocks.11.0.emb_layers.1.act_func   Input_blocks.11.0.in_layers.2.act_func   Input_blocks.11.0.out_layers.3.act_func   Input_blocks.2.0.emb_layers.1.act_func    Input_blocks.2.0.in_layers.2.act_func     Input_blocks.2.0.out_layers.3.act_func
+   0.211                    0.164  0.160                    0.086  0.326                    0.160  0.177                    0.164  0.141                    0.074  0.086                    0.045
+   0.164                    0.123  0.155                    0.083  0.317                    0.147  0.139                    0.123  0.125                    0.069  0.078                    0.037var
+size
+   0.117                    0.082  0.150                    0.080  0.308                    0.133  0.100                    0.082  0.108                    0.064  0.071                    0.030
+step   0.070                    0.042  0.144                    0.078  0.298                    0.120  0.062                    0.042  0.091                    0.059  0.064                    0.022activation
+   0.023                    0.001  0.139                    0.075  0.289                    0.106  0.024                    0.001  0.075                    0.054  0.056                    0.015
+        0     100    200            0     100    200            0     100    200            0     100    200            0     100    200            0     100    200
+     Middle_block.0.emb_layers.1.act_func     Middle_block.0.out_layers.3.act_func        Middle_block.1.attention.qsym2          Middle_block.1.proj_out.act_func       Middle_block.2.emb_layers.1.act_func     Middle_block.2.out_layers.3.act_func
+   0.145                    0.164  0.375                    0.173  0.375                    0.304  0.296                    0.108  0.146                    0.164  0.381                    0.146
+   0.114                    0.123  0.361                    0.151  0.360                    0.291  0.287                    0.091  0.115                    0.123  0.369                    0.134var
+size
+   0.084                    0.082  0.348                    0.130  0.345                    0.279  0.277                    0.074  0.085                    0.082  0.357                    0.121
+step   0.054                    0.042  0.334                    0.109  0.330                    0.266  0.267                    0.056  0.054                    0.042  0.346                    0.109activation
+   0.023                    0.001  0.320                    0.088  0.315                    0.253  0.258                    0.039  0.023                    0.001  0.334                    0.097
+        0     100    200            0     100    200            0     100    200            0     100    200            0     100    200            0     100    200
+    Output_blocks.8.0.out_layers.3.act_func Output_blocks.8.0.skip_connection.act_func   Output_blocks.8.1.attention.qsym1       Output_blocks.8.1.attention.qsym2       Output_blocks.8.1.attention.qsym3       Output_blocks.8.1.proj_out.act_func
+   0.263                    0.112  1.424                   11.328 0.382                    0.768  0.200                    0.792  0.625                    1.502  0.273                    0.540
+   0.244                    0.105  1.362                   10.764 0.339                    0.686  0.171                    0.698  0.578                    1.445  0.255                    0.492var
+size
+   0.225                    0.097  1.300                   10.200 0.296                    0.605  0.142                    0.603  0.531                    1.389  0.237                    0.443
+step   0.206                    0.090  1.238                    9.636  0.253                    0.523  0.113                    0.509  0.483                    1.333  0.219                    0.394activation
+   0.187                    0.082  1.176                    9.072  0.210                    0.442  0.084                    0.415  0.436                    1.276  0.201                    0.346
+        0     100    200            0     100    200            0     100    200            0     100    200            0     100    200            0     100    200
+        Output_blocks.8.1.qkv.act_func           Output_blocks.8.2.op.act_func      Output_blocks.9.0.emb_layers.1.act_func  Output_blocks.9.0.in_layers.2.act_func   Output_blocks.9.0.out_layers.3.act_func Output_blocks.9.0.skip_connection.act_func
+   0.210                    0.200  2.421                    28.53  0.197                    0.164  0.158                    0.070  0.152                    0.074  0.121                   1584.0
+   0.203                    0.195  2.261                    25.40  0.157                    0.123  0.148                    0.067  0.136                    0.063  0.112                   1348.0var
+size
+   0.197                    0.190  2.101                    22.26  0.116                    0.082  0.137                    0.065  0.120                    0.051  0.103                   1112.1
+step   0.191                    0.185  1.942                    19.13  0.075                    0.042  0.127                    0.062  0.104                    0.040  0.094                    876.2  activation
+   0.184                    0.180  1.782                    15.99  0.035                    0.001  0.117                    0.060  0.089                    0.028  0.085                    640.2
+        0     100    200            0     100    200            0     100    200            0     100    200            0     100    200            0     100    200
+              Time                       Time                       Time                       Time                       Time                       Time
+
+                      Figure S2: DDIM CIFAR-10 TDQ output dyanmics
+
+
+
+     Input_blocks.1.0.emb_layers.1.act_func    Input_blocks.1.0.in_layers.2.act_func     Input_blocks.1.0.out_layers.3.act_func      Input_blocks.1.1.attention.qsym1         Input_blocks.1.1.attention.qsym2         Input_blocks.1.1.attention.qsym3
+   0.097                     0.096 0.165                     0.149 0.224                     0.644 0.559                     2.290 0.511                     1.822 0.533                     1.332
+   0.081                     0.074 0.149                     0.148 0.183                     0.489 0.499                     1.926 0.433                     1.553 0.433                     1.285var
+size
+   0.064                     0.051 0.133                     0.147 0.143                     0.334 0.439                     1.562 0.356                     1.285 0.334                     1.239
+step   0.048                     0.029 0.117                     0.146 0.103                     0.179 0.379                     1.198 0.279                     1.016 0.234                     1.192activation
+   0.031                     0.006 0.100                     0.144 0.062                     0.024 0.318                     0.834 0.201                     0.747 0.134                     1.145
+         0      100     200           0      100     200           0      100     200           0      100     200           0      100     200           0      100     200
+        Input_blocks.1.1.proj_out.act_func          Input_blocks.1.1.qkv.act_func       Input_blocks.10.0.emb_layers.1.act_func   Input_blocks.10.0.in_layers.2.act_func   Input_blocks.10.0.out_layers.3.act_func Input_blocks.10.0.skip_connection.act_func
+   0.303                     0.455 0.404                     0.832 0.067                     0.096 0.228                     0.162 0.385                     0.174 0.846                     2.310
+   0.245                     0.350 0.388                     0.824 0.057                     0.074 0.214                     0.160 0.372                     0.160 0.775                     2.137var
+size
+   0.187                     0.245 0.373                     0.816 0.047                     0.051 0.200                     0.158 0.359                     0.146 0.705                     1.964
+step   0.129                     0.140 0.357                     0.807 0.037                     0.029 0.186                     0.157 0.346                     0.131 0.634                     1.790activation
+   0.071                     0.035 0.342                     0.799 0.027                     0.006 0.172                     0.155 0.333                     0.117 0.564                     1.617
+         0      100     200           0      100     200           0      100     200           0      100     200           0      100     200           0      100     200
+      Middle_block.0.emb_layers.1.act_func     Middle_block.0.out_layers.3.act_func        Middle_block.1.attention.qsym2          Middle_block.1.proj_out.act_func       Middle_block.2.emb_layers.1.act_func     Middle_block.2.out_layers.3.act_func
+   0.111                     0.096 0.039                     0.013 0.281                     0.133 0.005                     0.072 0.108                     0.096 0.027                     0.014
+   0.109                     0.074 0.037                     0.011 0.277                     0.130 0.004                     0.063 0.106                     0.074 0.025                     0.012var
+size
+   0.108                     0.051 0.035                     0.008 0.273                     0.126 0.003                     0.053 0.105                     0.051 0.023                     0.010
+step   0.107                     0.029 0.033                     0.006 0.269                     0.123 0.001                     0.044 0.104                     0.029 0.021                     0.008activation
+   0.105                     0.006 0.031                     0.004 0.265                     0.119 0.000                     0.035 0.102                     0.006 0.020                     0.007
+         0      100     200           0      100     200           0      100     200           0      100     200           0      100     200           0      100     200
+    Output_blocks.8.2.emb_layers.1.act_func  Output_blocks.8.2.in_layers.2.act_func   Output_blocks.8.2.out_layers.3.act_func  Output_blocks.9.0.emb_layers.1.act_func  Output_blocks.9.0.in_layers.2.act_func   Output_blocks.9.0.out_layers.3.act_func
+   0.072                     0.096 0.203                     0.158 0.429                     0.239 0.084                     0.096 0.241                     0.147 0.385                     0.190
+   0.063                     0.074 0.195                     0.154 0.414                     0.195 0.072                     0.074 0.225                     0.144 0.363                     0.162var
+size
+   0.054                     0.051 0.186                     0.149 0.400                     0.152 0.060                     0.051 0.209                     0.140 0.341                     0.134
+step   0.045                     0.029 0.177                     0.145 0.386                     0.108 0.048                     0.029 0.194                     0.137 0.319                     0.106activation
+   0.036                     0.006 0.168                     0.140 0.372                     0.064 0.036                     0.006 0.178                     0.133 0.296                     0.078
+         0      100     200           0      100     200           0      100     200           0      100     200           0      100     200           0      100     200
+   Output_blocks.9.0.skip_connection.act_func   Output_blocks.9.1.attention.qsym1       Output_blocks.9.1.attention.qsym2       Output_blocks.9.1.attention.qsym3       Output_blocks.9.1.proj_out.act_func        Output_blocks.9.1.qkv.act_func
+   0.900                     5.413 0.522                     1.754 0.364                     1.834 0.571                     1.668 0.383                     0.598 0.390                     0.832
+   0.852                     5.026 0.489                     1.571 0.321                     1.631 0.537                     1.458 0.346                     0.498 0.355                     0.821var
+size
+   0.804                     4.639 0.457                     1.389 0.277                     1.427 0.503                     1.247 0.308                     0.398 0.321                     0.810
+step   0.756                     4.252 0.424                     1.206 0.234                     1.224 0.468                     1.037 0.271                     0.297 0.286                     0.798activation
+   0.709                     3.865 0.391                     1.023 0.190                     1.021 0.434                     0.826 0.233                     0.197 0.251                     0.787
+         0      100     200           0      100     200           0      100     200           0      100     200           0      100     200           0      100     200
+              Time                       Time                       Time                       Time                       Time                       Time
+
+                    Figure S3: LDM LSUN-churches TDQ output dyanmics
+
+
+
+
+
+                                       18
+
+                       down.1.attn.0.k.0                                           down.1.attn.0.proj_out.0
+                                                         5
+ 2
+
+                                                         0
+ 0
+
+                                                         5
+ 2
+   0   10   20   30   40   50   60   70   80   90          0   10   20   30   40   50   60   70   80   90
+                     T                                          T
+                   mid.block_1.conv1.0                                                                                        up.0.block.2.nin_shortcut.0
+                                                           400
+6
+                                                           200
+4
+                                                             0
+2
+                                                           200
+0
+ 0   10   20   30   40   50   60   70   80   90            0   10   20   30   40   50   60   70   80   90
+                    T                                             T
+                       up.1.attn.2.proj_out.0                                        up.2.block.0.conv2.0 10
+  5                                                   10
+
+  0                                                       5
+  5
+                                                       0 10    0   10   20   30   40   50   60   70   80   90        0   10   20   30   40   50   60   70   80   90
+                      T                                        T
+
+          Figure S4: Temporal Evolution of Activation Distribution (DDIM CIFAR-10)
+
+
+
+          input_blocks.2.1.transformer_blocks.0.ff.net.2.act_func                     middle_block.0.in_layers.2.act_func                   output_blocks.7.1.transformer_blocks.0.attn1.to_out.0.act_func
+     15                                                                                                                   6
+                                                              8
+     10                                                                                                                   4
+      5                                                       6                                                           2
+      0                                                       4                                                           0
+      5                                                                                                                   2
+                                                              2
+     10                                                                                                                   4
+     15                                                       0                                                           6
+        0        10        20        30        40               0         10        20        30        40                 0         10        20        30        40
+                              T                                                      T                                                       T
+
+                                        (a) prompt "a puppy wearing a hat"
+
+          input_blocks.2.1.transformer_blocks.0.ff.net.2.act_func                     middle_block.0.in_layers.2.act_func                   output_blocks.7.1.transformer_blocks.0.attn1.to_out.0.act_func
+     15                                                                                                                   6
+                                                              8
+     10                                                                                                                   4
+      5                                                       6                                                           2
+      0                                                       4                                                           0
+                                                                                                                          2
+      5                                                       2
+                                                                                                                          4
+     10
+                                                              0                                                           6
+        0        10        20        30        40               0         10        20        30        40                 0         10        20        30        40
+                              T                                                      T                                                       T
+
+                           (b) prompt "a photograph of an astronaut riding a horse"
+
+          input_blocks.2.1.transformer_blocks.0.ff.net.2.act_func                     middle_block.0.in_layers.2.act_func                   output_blocks.7.1.transformer_blocks.0.attn1.to_out.0.act_func
+     20                                                                                                                   6
+                                                              8
+                                                                                                                          4
+     10                                                       6                                                           2
+      0                                                       4                                                           0
+                                                                                                                          2
+                                                              2
+     10                                                                                                                   4
+                                                              0                                                           6
+        0        10        20        30        40               0         10        20        30        40                 0         10        20        30        40
+                              T                                                      T                                                       T
+
+                                        (c) prompt "a cat drinking a coffee"
+
+  Figure S5: Text-Conditioned Temporal Evolution of Activation Distribution (Stable Diffusion)
+
+
+
+
+
+                                      19
+
+S-X  Random Sampling Results
+
+In this section, we provide our non-cherry-picked generated images using TDQ, under 4 different
+bitwidth setting(W8A8, W8A4, W4A8, W4A4). Results are shown in the Fig. S6, S7, S8, S9
+
+
+
+
+
+        Figure S6: QAT CIFAR-10 Random Sampled Images W8A8 (Left) W8A4 (Right)
+
+
+
+
+
+        Figure S7: QAT CIFAR-10 Random Sampled Images W4A8 (Left), W4A4 (Right)
+
+
+
+
+
+                                       20
+
+Figure S8: QAT LSUN Random Sampled Images W8A8 (Left) W8A4 (Right)
+
+
+
+
+
+Figure S9: QAT LSUN Random Sampled Images W4A8 (Left), W4A4 (Right)
+
+
+
+
+
+                               21

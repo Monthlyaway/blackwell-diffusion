@@ -1,0 +1,573 @@
+       Under review as a conference paper at ICLR 2026
+
+
+000  QUANT-DLLM: POST-TRAINING EXTREME LOW-BIT001
+
+002    QUANTIZATION FOR DIFFUSION LARGE LANGUAGE
+003
+004  MODELS
+005
+006
+       Anonymous authors
+007
+         Paper under double-blind review
+008
+009
+010
+011
+012   CONTENTS
+013
+014   A  First-order DAQ                                                             2
+015
+016
+     B  K-order DAQ                                                                3
+017
+018        B.1  Algorithmic Process of K-order DAQ    .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .    3
+
+019
+020   C  Justification for the Data-aware Frobenius Proxy                                  6
+021
+           C.1  The Challenge: Parameter Coupling in RSR  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .    6
+022
+023        C.2  The Solution: Data-aware Objective Reformulation (DOR)   .  .  .  .  .  .  .  .  .  .  .  .  .    6
+024
+025   D  Masked-diffusion decoding                                                    6
+026
+027
+     E  Detailed Experiments Settings                                                  7
+028
+029        E.1  Settings for LLaDA Models    .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .    7
+030        E.2  Settings for Dream Models  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .    7
+031
+032
+      F  More Experiments                                                           8
+033
+034         F.1   Effectiveness of MCS on Baseline Methods   .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .  .    8
+035
+036
+
+037
+038
+039
+040
+041
+
+042
+043
+044
+045
+046
+047
+
+048
+049
+050
+051
+052
+053
+
+
+
+                                              1
+
+       Under review as a conference paper at ICLR 2026
+
+
+
+054   A  FIRST-ORDER DAQ
+055
+
+056
+       The First-order Data-aware Any-order Quantizer (DAQ) aims to find a 1-bit approximation of a weight
+057     matrix by minimizing a quantization error that is weighted by the importance of each parameter. This
+058    method acknowledges that not all weights contribute equally to the model’s performance and thus
+059      prioritizes the fidelity of more salient weights during quantization.
+060
+       The objective function, consistent with the main text, is to minimize the weighted Frobenius norm of
+061
+         the quantization error:
+062                                                                  2
+                          L = Λ ⊙(W  W)                                      (1)063                      −c  F
+064    where W ∈Rn×m is the full-precision weight matrix, Λ ∈Rn×m is the importance mask derived
+065    from calibration data, and ⊙denotes the Hadamard (element-wise) product. The quantized weight
+066     matrix, W, is parameterized as follows:       c
+067
+068               W = (αr(αc)⊤) ⊙B                                    (2)                   c
+069        Here, αr ∈Rn and αc ∈Rm are the row and column scaling factor vectors, respectively, and
+070   B ∈{−1, +1}n×m is the binary matrix.
+071
+072    The complete algorithm for the first-order DAQ is detailed in Algorithm 1. The process consists of
+         three main stages: initialization, iterative refinement of scaling factors, and an optional re-rounding073
+        of the binary matrix.
+074
+075      1. Initialization  The algorithm begins by establishing an initial approximation of the full-precision
+076     weights W. This involves initializing the binary matrix B and the scaling factors αr and αc.
+077      First, the binary matrix B is determined by the sign of the original weights, capturing their funda-
+078     mental polarity:
+079                       B = sign(W)                                         (3)
+080
+        Next, inspired by ARB-LLM, the row and column scaling factors are initialized to approximate the
+081
+        magnitude of the weights. The row scaling factor αr is initialized as the mean absolute value of each
+082
+        row:
+083                                           1
+                                   αr =   |W| 1m                                       (4)
+084                        m
+085    where |W| is the element-wise absolute value of W and 1m is an all-ones vector of size m. Subse-
+086     quently, the column scaling factor αc is initialized based on the row-scaled weights:
+087
+                                           1
+088                               αc =  |W|⊤(αr)◦−1                                    (5)
+089                                 n
+090    where (αr)◦−1 denotes the element-wise inverse of αr. This initialization provides a reasonable
+091      starting point for the subsequent iterative optimization.
+092
+         2. RSR  Following initialization, the algorithm enters an iterative loop to refine the scaling factors
+093    αr and αc for a total of T rounds using the Row-column Successive Re-scaling (RSR) procedure.
+094     Within each iteration, we alternately update the scaling factors. Let Λ2 = Λ ⊙Λ be the element-wise
+095     square of the importance mask.
+096
+       The update αr function solves ∇αrL = 0 and updates the entire αr vector in closed form:097
+098                    αr ← (Λ2 ⊙W ⊙B)αc ⊘ Λ2(αc ⊙αc) + ε1n                      (6)
+099
+100    where ⊘denotes element-wise division and ε is a small constant for numerical stability.
+101      Similarly, the update αc function solves ∇αcL = 0 using the newly updated αr:
+102
+103                  αc ← (Λ2 ⊙W ⊙B)⊤αr ⊘ (Λ2)⊤(αr ⊙αr) + ε1m                  (7)
+104     This alternating update process monotonically decreases the data-aware objective function L, pro-
+105
+         gressively improving the approximation of the quantized matrix W.
+106                            c
+107      3. Optional Re-rounding of B  After updating the scaling factors in an iteration, the binary matrix
+    B can be optionally re-evaluated. While holding B fixed during iterations simplifies optimization,
+
+
+                                              2
+
+       Under review as a conference paper at ICLR 2026
+
+
+
+
+
+108
+       Algorithm 1 DAQ1: First-order Data-aware Quantizer
+109
+110     func DAQ1(W, Z, T, λ, ε)                    func update αr(X,   B,    αc,   Λ,    ε)
+111    Input W ∈Rn×m, Z ∈Rn×m, T ∈N, λ > 1,
+        ε > 0                                                     1: Λ(2) := Λ ⊙Λ112
+       Output Wˆ ∈Rn×m, αr ∈Rn, αc ∈Rm,    2: u := (Λ(2) ⊙X ⊙B) αc113
+    B ∈{±1}n×m114                                                                  3: v := Λ(2) (α◦2c ) + ε 1n
+           1: Λ := build importance mask(Z, λ)            4: return u ⊘v115
+           2: αr, αc, B := binary rc init(W)
+116
+           3: for t = 1, 2, . . . , T do
+117           4:   αr ←update αr(W, B, αc, Λ, ε)       func update αc(X,   B,    αr,   Λ,    ε)
+118        5:   αc ←update αc(W, B, αr, Λ, ε)
+119        6:    optional B ←sign(W)                        1: Λ(2) := Λ ⊙Λ
+120        7: end for                                              2: u := (Λ(2) ⊙X ⊙B)⊤αr
+121        8: Wˆ := (αrα⊤c ) ⊙B                               3: v := (Λ(2))⊤(α◦2r ) + ε 1m
+122        9: return W,ˆ  αr, αc, B                              4: return u ⊘v
+123
+        func binary rc init(W)
+124
+           1: B := sign(W)                           func build importance mask(Z, λ)
+125                 1                                          µ                                                     :=                                                         σ                                                                    := std(Z)           2:              :=                                                       mean(Z),         αr               |W| 1m                                   1:           m126
+                                                                      2:                       M                                                      :=                                                                         I |Z −µ| >                                                              3σ           3:             :=         αc                    1 |W|⊤(αr)◦−1                n127
+           4: return αr, αc, B                                   3: return 1n×m + (λ −1) M
+128
+129
+130     re-rounding it can sometimes further reduce quantization error. The optimal binary matrix that
+131     minimizes the objective is determined by the sign of the weights:
+132
+                         B ←sign(W)                                        (8)133
+134     In practice, for the first-order case, this optional step simply re-aligns the binary matrix with the
+135     original weights, reinforcing the initial structure. This is particularly useful if the iterative scaling
+136     process causes a significant shift in the reconstructed magnitudes.
+137
+138   B  K-ORDER DAQ
+139
+140    To further enhance the representational capacity of the quantizer under a fixed bit-budget, the DAQ
+141    framework is extended to a K-order representation. This approach approximates the full-precision
+142     weight matrix W as a sum of K distinct first-order components. Each component consists of its
+143    own binary matrix B(k) and a corresponding pair of row-column scaling factors, α(k)r  and α(k)c   . The
+144     K-order quantized weight matrix W is formulated as:                 c
+145
+                             K
+146
+              Wˆ = X  α(k)r  (α(k)c )⊤  ⊙B(k)                               (9)
+147
+                                       k=1
+148
+       The optimization for this K-order representation is performed through a greedy, iterative process,149
+        as detailed in Algorithm 2. The procedure can be broken down into three primary stages: greedy
+150
+          initialization, iterative refinement of all components, and a final update of the binary matrices.
+151
+152
+       B.1  ALGORITHMIC PROCESS OF K-ORDER DAQ
+153
+154     1. Greedy Initialization  The algorithm begins with a greedy, stage-wise construction of the K
+155     components. This process iteratively fits a new first-order component to the residual error from the
+156     previous stages. For k = 1, 2, . . . , K:
+157
+158            1. Compute Current Residual Matrix: The residual matrix R(k) is the difference between
+159              the original weights and the sum of all previously initialized components.
+160                                          k−1
+161                               R(k) = W − X   α(q)r  (α(q)c )⊤  ⊙B(q)                   (10)
+                                               q=1
+
+
+                                              3
+
+       Under review as a conference paper at ICLR 2026
+
+
+
+
+
+162                For the first iteration (k = 1), the residual is the full-precision weight matrix itself, R(1) =
+163        W.
+164
+                2. Initialize the k-th Component: The binary rc init function is called on the current
+165
+                  residual to obtain the initial parameters for the k-th component.
+166
+167                                  α(k)r   , α(k)c   , B(k) := binary rc init(R(k))                   (11)
+168           The internal operations of this function are:
+169
+170                                      B(k) = sign(R(k))                                   (12)
+171                                        α(k)r = m1 |R(k)| 1m                                 (13)
+172                                                      1
+                                           α(k)c = n |R(k)|⊤(α(k)r  )◦−1                          (14)173
+174     This greedy procedure provides a strong starting point for the joint optimization phase.
+175
+         2. Joint RSR  After initializing all K components, the algorithm enters a main iterative loop176
+         to jointly refine all parameters for T rounds. In each round, the algorithm cycles through every
+177
+       component k = 1, . . . , K and refines its scaling factors while keeping all other components fixed.
+178
+        For each component k:
+179
+180            1. Compute Partial Residual Matrix: The partial residual R(k) is calculated by subtracting
+181                  all components except the k-th one from the original weights. This isolates the target for the
+182              current component’s optimization.
+183
+                                 R(k) = W − X   α(q)r  (α(q)c )⊤  ⊙B(q)                   (15)184
+                                                             q̸=k
+185
+186            2. Update Row and Column Scaling Factors: The RSR procedure is applied to find the
+187             optimal scaling factors for the k-th component that best approximate the partial residual
+188             R(k). Let Λ2 = Λ ⊙Λ.
+189                           h                      i   h                     i                       α(k)r ← (Λ2 ⊙R(k) ⊙B(k))α(k)c  ⊘ Λ2(α(k)c  ⊙α(k)c  ) + ε1n            (16)190
+191                    α(k)c ← h (Λ2 ⊙R(k) ⊙B(k))⊤α(k)r  i ⊘ h (Λ2)⊤(α(k)r  ⊙α(k)r  ) + ε1m i     (17)
+192
+
+193
+        This process allows the parameters of all components to be jointly optimized to minimize the overall
+194     quantization error L.
+195
+         3. Update of Binary Matrices  After the iterative refinement of the scaling factors within a round,196
+197     the binary matrices {B(k)}Kk=1 are jointly updated. Since the binary values are discrete, this is solved
+         via an exhaustive search for each weight position (i, j).198
+199            1. Construct Scale Vector: For each position (i, j), a vector sij ∈RK is constructed,
+200              containing the scaling products from all K components.
+201
+202                                   (α(1)r,i )(α(1)c,j ) 
+                                                                                                    (18)203                                                      sij =                                            ...204                                                                                                                          
+                                                  (α(K)r,i )(α(K)c,j )205
+206            2. Minimal-Error Search: The update B function finds the optimal binary vector bij ∈
+207           {−1, +1}K that minimizes the reconstruction error for Wij.
+208
+209                                        bij = arg   min    Wij −s⊤ijb                       (19)                                               b∈{−1,+1}K
+210
+211           The elements of the resulting vector bij = [b1, . . . , bK]⊤are then used to update the
+                corresponding entries in the binary matrices:212
+213                                        (B(k))ij ←bk,   for k = 1, . . . , K                       (20)
+214
+215     This step ensures that the binary carriers are optimally aligned with the refined scaling factors after
+        each round of optimization.
+
+
+                                              4
+
+       Under review as a conference paper at ICLR 2026
+
+
+
+
+
+216
+217
+
+218
+219
+220
+221
+222
+223
+
+224
+225
+226
+227
+228    Algorithm 2 DAQ: Data-aware any-order Quantizer
+229
+230     func DAQ(W, Z, K, T, λ)                     func binary rc init(X)
+231       Input W, Z ∈Rn×m, K, T ∈N, λ > 1             1: αr ←1m |X| 1m
+       Output
+232                                                                      2: αc ←1n |X|⊤diag(αr)−1 1n
+               K                                        3: B ←sign(X)233
+     Wˆ = X  α(k)r  α(k)⊤c    ⊙B(k)             4: return αr, αc, B234
+                    k=1                              func update αr(X,B,αc,Λ)235           1: Λ := build importance mask(Z, λ)
+236           2: Wˆ := 0n×m                                        1: u ←(Λ2 ⊙X ⊙B) αc
+237                                                                  2: v ←(Λ2 diagαc) αc + ε 1n           3: for k = 1, 2, . . . , K do
+238                                                                  3: return u ⊘v           4:  R ←W −ˆW
+239                                                    func update αc(X,B,αr,Λ)           5:   α(k)r   , α(k)c   , B(k) ←binary rc init(R)
+240                    ⊤                            1: u ←(Λ2 ⊙X ⊙B)⊤αr           6:    S(k) ←α(k)r   α(k)c241                                                                  2: v ←(Λ2)⊤ diag(αr) αr + ε 1m
+242        7: Wˆ ←ˆW + S(k) ⊙B(k)                       3: return u ⊘v
+           8: end for243                                                      func update B W, {α(k)r }Kk=1, {α(k)c }Kk=1           9: for t = 1, 2, . . . , T do
+244
+         10:    for k = 1, 2, . . . , K do                         1: for i = 1, . . . , n do
+245
+         11:    W\kˆ ←Pq̸=k  S(q) ⊙B(q)                2:    for j = 1, . . . , m do  K246
+                                                                                    r  )i(α(k)c  )j k=1247      12:     R(k) ←W −ˆW\k                          3:      s ←  (α(k)
+                                                                      4:    b ←search Wij, s248      13:     α(k)r  ←update αr(R(k), B(k), α(k)c   , Λ)
+                                                                      5:      for k = 1, . . . , K do
+249
+         14:     α(k)c  ←update αc(R(k), B(k), α(k)r   , Λ)  6:        (B(k))ij ←bk250                                                                      7:     end for                        ⊤
+251      15:      S(k) ←α(k)r   α(k)c                              8:   end for
+252      16:   end for                                           9: end for
+253         {B(k)}Kk=1 ←                               10: return {B(k)}Kk=1
+254         17:   update B W, {α(k)r }Kk=1, {α(k)c }Kk=1     func build importance mask(Z, λ)
+255                                                                  1: µ ←mean(Z),  σ ←std(Z)
+256      18: Wˆ ←PKk=1 S(k) ⊙B(k)                                                                      2: M ←I |Z −µ| > 3σ
+257      19: end for
+         20: return Wˆ                                            3: return 1n×m + (λ −1) M258
+259
+260
+261
+262
+263
+
+264
+265
+266
+267
+268
+269
+
+
+
+                                              5
+
+       Under review as a conference paper at ICLR 2026
+
+
+
+270   C  JUSTIFICATION FOR THE DATA-AWARE FROBENIUS PROXY
+271
+272     In our Quant-dLLM framework, the ideal objective is to directly minimize the quantization error on
+273     the layer’s output. This is captured by the data-aware objective L2, which utilizes the second-moment
+274     matrix SMCS computed from the calibration data generated by our Masked Calibration Simulation
+275    (MCS) method:
+276                         L2 = Tr (W −cW) SMCS (W −cW)⊤                         (21)
+277    While this objective is theoretically superior, its direct optimization with our separable row-column
+278    (RC) scaling, W = (αr(αc)⊤) ⊙B, is computationally intractable. This section justifies our use of
+279        c        a tractable proxy.
+280
+281    C.1  THE CHALLENGE: PARAMETER COUPLING IN RSR
+282
+283    The primary difficulty arises from parameter coupling when attempting to derive an update rule
+284      for the column scaling factors αc within our Row-column Successive Re-scaling (RSR) algorithm.
+285    When we take the partial derivative of L2 with respect to a single column scaling factor, αc,t, and set
+286        it to zero, the resulting equation for αc,t remains dependent on all other column scaling factors αc,k
+       (where k̸ = t).287
+288     This coupling is illustrated by the conceptual structure of the resulting equation:
+289                           n      m           n      m
+                   ∂L2
+290               ∝ X α2r,iB2it X Stkαc,k − X αr,iBit X WikSkt = 0             (22)
+291                      ∂αc,t    i=1       k=1           i=1       k=1
+292    The term Pmk=1 Stkαc,k clearly demonstrates the problem: due to the non-diagonal nature of the
+293    SMCS matrix (where Stk can be non-zero for  t̸ = k), the optimal value for αc,t is part of a sys-
+294    tem of linear equations involving the entire vector αc. Solving this dense system at each step is
+295     computationally prohibitive for a PTQ method.
+296
+297    C.2  THE SOLUTION: DATA-AWARE OBJECTIVE REFORMULATION (DOR)
+298
+299    To overcome this challenge, we introduced the Data-aware Objective Reformulation (DOR) in the
+       main paper. DOR serves as a bridge, creating a computationally efficient yet effective proxy for the300
+         intractable L2 objective. By analyzing the importance matrix Z derived from SMCS, DOR constructs301
+        a sparse importance mask Λ.
+302
+303     This allows us to optimize the data-aware Frobenius proxy:
+304
+                                                                                                    (23)                                                           F305                                bLΛ(αr, αc) = Λ ⊙(W −ˆW) 2
+        This objective successfully retains the critical data-dependent information (by up-weighting salient306
+        elements) while being structurally suitable for our efficient, closed-form RSR updates.
+307
+308
+309   D  MASKED-DIFFUSION DECODING
+310
+311    Gaussian masked diffusion (MDM).  For a continuous input x and a binary mask r ∈{0, 1}L,
+312    we perturb only the masked coordinates to obtain xt and train a noise predictor εθ(xt, r, t) with the
+313     standard denoising objective
+                                                                    2
+314                LMDM = Ex, r, ε, t  ε −εθ(xt, r, t)  2,   ε ∼N(0, I).                 (24)
+315
+316     Absorbing-state discrete variant.  For token sequences y ∈{e1, . . . , eK}L with absorbing token
+317  M (one-hot m) and a monotone visibility schedule αt ∈[0, 1] (we use a linear schedule by default),
+318     the forward corruption is
+319                                  q(yt | y) = Cat αt y + (1 −αt) m  .                         (25)
+320
+       Decoding proceeds from t=1 to t=0 in T steps. Let πθ(yt) = softmax fθ(yt) and 0 ≤s < t ≤1321
+322     with s, t ∈{0, T1 , . . . , 1}. Define
+323                                        αs −αt
+                                                λs|t =         ∈[0, 1].                               (26)
+                                            1 −αt
+
+
+                                              6
+
+       Under review as a conference paper at ICLR 2026
+
+
+
+
+
+324
+       Then each position i evolves by the copy/denoise rule
+325
+326     copy:   y(i)t̸ = M ⇒y(i)s = y(i)t  ,     denoise:   y(i)t = M ⇒y(i)s ∼(1 −λs|t) m + λs|t πθ(yt).
+327                                                                                                 (27)
+328     In practice we perform parallel position updates.  Optional heuristics (e.g., blockwise semi-
+329     autoregressive ordering, confidence-based remasking) can be added without changing Eqs. equa-
+330      tion 25–equation 27.
+331
+332   E  DETAILED EXPERIMENTS SETTINGS
+333
+334    Our evaluation is conducted using a framework adapted from the lm-evaluation-harness,
+335      tailored for diffusion language models. As mentioned in the main text, our benchmarks are grouped
+336      into three categories: general-knowledge QA, mathematical and scientific reasoning, and code gener-
+337      ation. The specific settings for each model family are detailed below. For all code generation tasks,
+338     the HF ALLOW CODE EVAL=1 environment variable is set to enable execution-based evaluation.
+339
+340    E.1  SETTINGS FOR LLADA MODELS
+341
+342     For the LLaDA model series (LLaDA-8B-Base, LLaDA-8B-Instruct, and LLaDA-1.5), we apply a
+         consistent set of hyperparameters for each evaluation task to ensure a fair comparison.343
+344
+       General-knowledge QA.  For tasks based on conditional likelihood estimation, we use 128 Monte345
+        Carlo samples (mcnum = 128) unless specified otherwise. The task-specific settings are as follows:346
+347              • MMLU: We use a 5-shot setting with a Classifier-Free Guidance (CFG) scale of 0.0. For
+348             our ablation runs, mcnum was set to 1 for faster evaluation.
+349
+                  • WinoGrande: We use a 5-shot setting with a CFG scale of 0.0.
+350
+351              • HellaSwag, ARC-Easy, ARC-Challenge: These are evaluated in a 0-shot setting with a
+352         CFG scale of 0.5.
+353              • PIQA: This is evaluated in a 0-shot setting with a CFG scale of 0.5.
+354
+355    Mathematical & Scientific Reasoning and Code Generation.  For tasks requiring conditional
+356     generation, the settings are configured to balance performance and generation quality.
+357
+358              • GSM8K: We employ diffusion semi-autoregressive sampling by setting genlength = 256
+               and a blocklength = 32, with 256 denoising steps. This approach is effective for complex,359
+                  multi-step reasoning.
+360
+361              • BBH: This task is evaluated with standard parallel decoding, where genlength, steps, and
+362              blocklength are all set to 128.
+363              • GPQA: This task is evaluated as a likelihood estimation problem in a 0-shot setting, with a
+364             batch size of 1, mcnum = 128, and a CFG scale of 0.5.
+365              • HumanEval & MBPP: Both code generation tasks are evaluated with standard parallel
+366             decoding, where genlength, steps, and blocklength are all set to 128.
+367
+368    E.2  SETTINGS FOR DREAM MODELS
+369
+370     For the Dream model series (Dream-7B-Base and Dream-7B-Instruct), a similar evaluation protocol
+371      is followed to maintain consistency. The primary difference is in the number of few-shot examples
+372      for some tasks, as detailed in the evaluation script.
+373
+374    General-knowledge QA.  Like the LLaDA series, these tasks are evaluated using 128 Monte Carlo
+375     samples. The few-shot settings are as follows:
+376
+                  • MMLU, WinoGrande: Evaluated in a 5-shot setting.
+377
+                  • ARC-Easy, ARC-Challenge, HellaSwag, PIQA: All evaluated in a 0-shot setting.
+
+
+                                              7
+
+       Under review as a conference paper at ICLR 2026
+
+
+
+
+378             Table 1: Effectiveness of MCS on previous methods. We report MMLU in 5 shots.
+379                        ((a)) LLaDA-8B-Base                                       ((b)) Dream-7B-Base
+380
+          Model       MCS  Method  MMLU(5) ↑        Model       MCS  Method  MMLU(5) ↑
+381
+                         ✗   GPTQ        34.75                         ✗   GPTQ        23.84
+382                 ✓   GPTQ        36.75                   ✓   GPTQ        24.08
+383
+          LLaDA-8B-Base    ✗   GPTAQ       34.73           Dream-7B-Base    ✗   GPTAQ       23.90
+384                 ✓   GPTAQ       37.92                   ✓   GPTAQ       24.68
+385                      ✗   Slim-LLM     47.98                         ✗   Slim-LLM     25.54
+386                 ✓   Slim-LLM     50.11                   ✓   Slim-LLM     26.01
+387
+388
+389
+390    Mathematical & Scientific Reasoning and Code Generation.  For generative tasks, the Dream
+       models are evaluated using the same general protocol as LLaDA.391
+
+392
+393   F  MORE EXPERIMENTS
+394
+395     F.1  EFFECTIVENESS OF MCS ON BASELINE METHODS
+396
+397    To demonstrate the general applicability of our Masked Calibration Simulation (MCS), we investigate
+398       its effectiveness when applied to existing state-of-the-art (SOTA) post-training quantization methods.
+     We integrate MCS into the calibration stage of GPTQ, GPTAQ, and Slim-LLM, and evaluate the399
+        impact on MMLU 5-shot accuracy for the LLaDA-8B-Base and Dream-7B-Base models. The results
+400
+         are presented in Table 1.
+401
+402    As shown in Table 1(a), applying MCS consistently improves the performance of all baseline methods
+403    on LLaDA-8B-Base. Specifically, the MMLU score for GPTQ increases from 34.75% to 36.75%,
+404     and GPTAQ sees a significant boost from 34.73% to 37.92%. Similarly, the performance of the strong
+         baseline, Slim-LLM, is enhanced from 47.98% to 50.11%.405
+406   A similar trend is observed on the Dream-7B-Base model, as detailed in Table 1(b). While the
+407     improvements are more modest on this model, MCS still provides consistent gains across the board.
+408     For instance, GPTAQ’s accuracy rises from 23.90% to 24.68%, and Slim-LLM’s score improves from
+409    25.54% to 26.01%.
+410    These results strongly indicate that MCS is not limited to our DAQ framework but serves as a
+411     valuable, standalone module for quantizing dLLMs. By aligning the calibration data distribution with
+412     the model’s native diffusion-denoising process, MCS effectively reduces the calibration-inference
+413    mismatch and boosts the performance of various PTQ techniques.
+414
+
+415
+416
+417
+418
+419
+
+420
+421
+422
+423
+424
+425
+
+426
+427
+428
+429
+430
+431
+
+
+
+                                              8

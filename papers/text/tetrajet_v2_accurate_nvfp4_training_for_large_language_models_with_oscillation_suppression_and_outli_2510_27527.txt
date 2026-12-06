@@ -1,0 +1,1306 @@
+             TetraJet-v2: Accurate NVFP4 Training for Large Language Models
+                    with Oscillation Suppression and Outlier Control
+
+
+
+            Yuxiang Chen 1 2 Yifan Liu 1 Xiaoming Xu 1 Pengle Zhang 1 Michael Beyer 3 Martin Rapp 3 Jun Zhu 1
+                                                               Jianfei Chen 1
+
+
+                         Abstract                             prohibitively expensive. Leveraging low-precision computa-
+                                                                           tions has emerged as a powerful means to reduce the com-              Large Language Models (LLMs) training is pro-
+                 hibitively expensive,  driving  interest in low-         putational resources and memory requirements for training
+                                                                      neural networks. This is achieved by performing both the                precision fully-quantized training (FQT). While2026
+               novel 4-bit formats like NVFP4 offer substantial        forward and the backward pass with quantized tensors (i.e.,
+                efficiency gains, achieving near-lossless training          activations, weights, and gradients), which can be computed
+                                                         more efficiently on modern hardware, resulting in higher                  at such low precision remains challenging. We
+                                                                     throughput. Training using 16-bit floating-point formatsMay         introduce TetraJet-v2, an end-to-end 4-bit FQT
+             method that leverages NVFP4 for activations,        such as FP16 (Narang et al., 2017) or BF16 (Kalamkar
+                                                                                 et al., 2019), as well as 8-bit formats such as FP8 (Liu11         weights and gradients in all linear layers. We iden-
+                                                                                 et al., 2024; Peng et al., 2023) is increasingly mature and                  tify two critical issues hindering low-precision
+         LLM training: weight oscillation and outliers.        has reached commercial deployment (Liu et al., 2024), and
+                                                                       these efforts are enabled in part by modern hardware sup-            To address them, we propose: 1) an unbiased
+               double-block quantization method for NVFP4 lin-          port, such as FP8 on NVIDIA Hopper (Choquette, 2023).
+                ear layers with practically optimal convergence         Recently, microscaling formats for 4-bit representations,[cs.LG]          in LLM training, 2) OsciReset, the first effective        such as MXFP4 (Rouhani et al., 2023) and NVFP4 (Alvarez
+               algorithm to suppress LLMs’ weight oscillation          et al., 2025), have been introduced into modern hardware,
+                bottleneck, and 3) OutControl, a mix-precision           e.g., NVIDIA Blackwell architecture (Tirumala & Wong,
+               algorithm to retain outlier accuracy. TetraJet-v2         2024). Unlike traditional low-precision formats that apply a
+              outperforms prior methods on FP4 pre-training          single global scaling factor to an entire tensor, microscaling
+                 for LLMs across models up to 370M parameters         formats assign separate scaling factors to smaller groups of
+                trained up to 212B tokens, reducing the perfor-        values (e.g., 32 for MXFP4 and 16 for NVFP4). This fine-
+             mance gap to BF16 by an average of 51.3% while         grained quantization significantly reduces quantization error,
+               enabling 1.67× end-to-end speedup over FP8.1           especially for tensors containing outlier elements, with a
+                                                                               slight increase in control complexity at runtime. Among
+                                                                        these formats, NVFP4 stands out as the most accurate FP4
+          1. Introduction                                                                      format, delivering up to 3× higher compute performance
+         Large language models (LLMs) have drastically grown in    and 2× lower memory usage compared to MXFP8 (NVIDIA
+           size in recent years, reaching several hundred billions of     et al., 2025), greatly improving training efficiency.arXiv:2510.27527v3    parameters (Guo et al., 2025) and are trained on trillions    Prior work on post-training quantization has demonstrated
+           of tokens (Grattafiori et al., 2024). At such scales, the                                                                              that LLMs can maintain their original task performance
+           cost of pre-training a single state-of-the-art model can ex-                                                               even at low-precision (e.g., 4-bit (Ashkboos et al., 2024)).
+          ceed 100 million US dollars (Maslej et al., 2025), which is                                                             However, achieving stable end-to-end 4-bit training has
+                                                                 proven more challenging. Early attempts at fully quantized               1Dept. of Comp.  Sci. and Tech., Institute for AI, BNRist
+            Center, THBI Lab, Tsinghua-Bosch Joint ML Center, Tsinghua     4-bit training suffered from severe performance degrada-
+            University 2Zhili College, Tsinghua University 3Bosch AI Re-    tion (Sun et al., 2020; Chmiel et al., 2023; Xi et al., 2023).
+            search, Renningen, Germany. Correspondence to: Jianfei Chen   More recently, FP4 pre-training work adopts the modern
+           <jianfeic@tsinghua.edu.cn>.                                                                      data format MXFP4/NVFP4, and combines several tech-
+                                  rd                                     niques trying to mitigate outlier and instability problems in           Proceedings of the 43   International Conference on Machine
+           Learning, Seoul, South Korea. PMLR 306, 2026. Copyright 2026    quantization training, such as Hadamard Rotation (Tseng
+          by the author(s).                                                      et al., 2025; Castro et al., 2025), and differentiable gradient
+              1Code: https://github.com/thu-ml/TetraJet-v2-NVFP4Training
+
+
+                                                         1
+
+              TetraJet-v2: Accurate NVFP4 Training for LLMs with Oscillation Suppression and Outlier Control
+
+estimation (Wang et al., 2025). In particular, NVIDIA’s          controlling outliers in both the forward and backward.
+NVFP4 pre-training recipe (NVIDIA et al., 2025) demon-
+                                                                            • Extensive evaluation of fully NVFP4 pre-training on
+strates the practical feasibility of large-scale FP4 training by
+                                              OLMo-2 (up to 370M params, 212B tokens), narrow-
+leveraging techniques such as 2D weight quantization and
+                                                               ing the performance gap to full precision by 51.3%.
+Hadamard transforms. However, their approach is not fully
+                                                        With all proposed methods integrated, our CUDA ker-
+4-bit, as a subset of Transformer blocks is kept in BF16
+                                                                    nels achieve an end-to-end speedup 1.67× over FP8.
+throughout training to maintain stability. Moreover, the de-
+sign of their linear layers is not yet optimal for fully FP4
+                                                           Conflict of Interest Disclosure  The authors declare no
+training. As a result, fully FP4 training methods remain not
+                                                                  financial or other substantive conflicts of interest.
+comparable to high-precision training in our experiments,
+and the challenging optimization problems lying in the FP4
+training remain unsolved.                                 2. TetraJet-v2’s NVFP4 Linear Layer Design
+
+In this work, we find that the performance gap between     2.1. Preliminary
+fully low-bit training and high-precision training cannot be
+                                       NVFP4 Format  Each floating-point (FP) number con-
+explained by quantization error alone, but is also caused
+                                                                        sists of a sign-bit, exponent-bits, and mantissa-bits. An
+by optimization issues introduced by low-precision training.
+                                          FP format is written as ExMy if it has x exponent-bits,
+Specifically, we identify two major effects that critically
+                                                    and y mantissa-bits.  The most common 4-bit floating-
+hinder fully FP4 training: 1) Weight oscillation, the domi-
+                                                            point (FP4) is E2M1, whose values are FP4Values =
+nant failure mode in FP4 training, where small updates to
+                                                           {0, ±0.5, ±1, ±1.5, ±2, ±3, ±4, ±6}.
+high-precision master weights repeatedly flip their quantized
+representations between adjacent bins. This phenomenon   To represent a matrix in FP4 precision, we need additional
+severely disrupts optimization and leads to substantial degra-    scaling factors to scale the numerical range to [−6, 6]. The
+dation in downstream performance (Nagel et al., 2022).   MXFP4 and NVFP4 formats achieve this by partitioning
+2) Outlier features, where few channels in activations have    each matrix into groups of 32 and 16 elements, respectively,
+massive magnitudes that lead to high dynamic ranges that    and they use an 8-bit scaling factor for each group to scale
+FP4 cannot represent accurately, which exacerbates opti-    the elements. Specifically, MXFP4 uses an unsigned E8M0
+mization difficulty under low precision (Sun et al., 2024).      scaling factor, while NVFP4 utilizes the more precise E4M3
+                                                               scaling factor. Given the finer-grained group shape and the
+In this paper, we propose TetraJet-v2, a novel low-precision
+                                                more precise scaling format of NVFP4, we select NVFP4
+training method for LLMs that explicitly targets the opti-
+                                                             as our training format.
+mization challenges of fully FP4 training. Compared to
+TetraJet (Chen et al., 2025b), which focuses on MXFP4
+                                                     Quantization  To quantize a high-precision (e.g., BF16)
+training for Vision Transformers, our work targets NVFP4
+                                                         matrix to NVFP4, we need to compute the 8-bit scaling
+LLM training and systematically addresses the dominant
+                                                                factor S for each group and 4-bit E2M1 value Pi for eachoptimization failures, weight oscillation, and outlier sen-
+                                                     group element Xi. For any group of high-precision val-sitivity. We employ NVFP4 for activations, weights, and
+                                                        ues {Xi}15i=0, we map each Xi to a FP4 values as follows,gradients of all linear layers, enabling an evaluation of fully
+                                                    where roundFP4 can be deterministic or stochastic.NVFP4 training under modern hardware support. We intro-
+duce targeted algorithmic methods that stabilize fully FP4             Pi = roundFP4 (Xi/S) ,  Xi ≈Pi · S
+optimization and substantially narrow the performance gap
+                                      We adopt Deterministic Rounding (Round-To-Nearest,to high-precision training. We further implement efficient
+                                             RTN) in forward to minimize quantization error:kernels for our methods, observing only minimal overhead.
+In summary, our contributions are as follows:                   roundFP4,D(x) = arg minq∈FP4Values{|x −q|}
+                                      We use Stochastic Rounding (Courbariaux et al., 2015) in
+   • An unbiased double-block quantization method for                                                   backward to ensure unbiased estimation of gradients. For
+   NVFP4 linear layers with unbiased gradient estimation,                                                    any −6 ≤x ≤6 we can find two consecutive FP4 values
+    and the currently optimal fully-FP4 configuration com-                                                                 q1, q2 ∈FP4Values, such that q1 ≤x < q2. We round
+    bined with Random Hadamard Transform (RHT) for                                            x to either q1 or q2 with probability by generating ξ ∼
+     the LLM training scenario through extensive ablations.                                                 Uniform −q2−q12    , q2−q12     :
+   • OsciReset, which is the first algorithm to resolve                                             (                                                                                              q1, x + ξ ≤q1+q22    LLMs’ weight oscillation problem, a primary source          roundFP4,S(x) =
+     of training instability for low-precision models.                                        q2,  otherwise
+   • OutControl, which further enhances performance by    Stochastic rounding is unbiased: Eξ[roundFP4,S(x)] = x.
+
+                                                2
+
+              TetraJet-v2: Accurate NVFP4 Training for LLMs with Oscillation Suppression and Outlier Control
+
+2.2. Double-Block Quantization to NVFP4 formats            1. The alignment of tensors in forward and backward:
+                                                                   In the computation of dW, the correct gradient should
+However, the range of the 8-bit E4M3 scaling factor of
+                                                         be computed upon bX rather than X to align withNVFP4 is only [−448, 448]. This is too small to represent
+                                                                  the forward.  Therefore, we choose to estimate bXlarge values, so values Xi should be scaled into [−448 ×                                                             while NVIDIA et al. (2025) estimates X in backward.
+6, 448 × 6] before quantization with the NVFP4-quantizer.
+Following the numerical limitation of NVFP4, we add a       2. The unbiasedness from stochastic rounding: We
+1 × 128-outer-block outside the 1 × 16-inner-block. For an         adopt stochastic rounding to achieve unbiased estima-
+outer-block {Xi}127i=0, we need to scale values to [−448 ×          tion in backward, while NVIDIA et al. (2025) chooses
+6, +448×6] with a global scale factor Sglobal, and then cast         deterministic rounding for X in the backward, which
+to NVFP4 with group quantization for each inner-block:        may lead to bias in gradient expectation.
+
+                              max16k+15i=16k    SglobalXi            3. The block shape of weights: We choose a more accu-         max127i=0 |Xi|
+ Sglobal =                    , Sblockk =                               ,           rate 1 × 16 shape, while NVIDIA et al. (2025) adopts
+           448 × 6                    6
+                                                       16 × 16 as weight group shape. Our non-square block
+                        Xi
+     Pi = roundFP4                                       ,                 shape needs alignment for W, so W rather than W is
+                         Sglobal × Sblock⌊i/16⌋                    c  c                                                               unbiasedly estimated in the computation of dX.
+   Xi ≈Pi × Sglobal × Sblock⌊i/16⌋.
+                                                Our design ensures the unbiasedness of gradients esti-
+In this way, we can not only satisfy the numerical needs
+                                                      mation according to a similar analysis in TetraJet (Chen
+but also avoid computing the maximum absolute value on a
+                                                                     et al., 2025b), theoretically ensuring the convergence of
+full tensor. This is more hardware-friendly and also more
+                                       SGD (Chen et al., 2020). This results in better performance
+accurate compared to NVIDIA et al. (2025), where a per-
+                                                                  in the NVFP4 training compared to previous work. We show
+tensor second quantization scaling is used. In Sec. D.1, we
+                                                              the superiority of our design in Sec. 5.2.
+demonstrate that our finer outer-block scaling yields better
+performance through experiments.
+                                                        3. OsciReset: Oscillation Suppression Through
+2.3. NVFP4 Linear Layers with Unbiased Gradients        Resetting Master Weights
+
+The forward/backward pass of a linear layer with input X     3.1. Oscillation Phenomenon in LLMs Pre-training
+and weight W can be demonstrated as:
+                                                      Although the unbiased gradient makes NVFP4 training fea-
+Y = X × W⊤,  dX = dY × W, dW = dY⊤× X      sible, the optimization of low-precision weights is not the
+                                                  same as that of high-precision weights. In the final stage of
+To accelerate training, we need to compute all three matrix                                                            low-precision training, the learning rate (LR) drops to near
+multiplications (MMs) in linear layers with FP4. To achieve                                                                 zero, so the model can quickly descend to a local minimum
+this, our method quantizes the six input matrices of the                                                                 for convergence. However, we found that when the master
+three MMs to NVFP4, following TetraJet’s design for MXFP4                                                        weights converge as the LR is approaching zero, there are
+linear layer (Chen et al., 2025b), which can be formulated                                                                                   still drastic changes among the quantized weights. This
+as:                                                phenomenon is weight oscillation, which widely exists in
+                                                           quantized training.
+ Y = bX × W⊤,d   bX := Q(1)D (X), W⊤:=d    Q(2)D (W⊤)
+                                                To demonstrate this phenomenon, we plot the distribution
+ dX = Q(3)S (dY) × Q(4)S Wc   ,                            of latent weight w/s for linear weight parameters during
+                                          NVFP4 training, where s is w’s quantization scaling factor.
+dW = Q(5)S  dY⊤ × Q(6)S   bX                         According to Fig. 1a, there is a growing number of latent
+                                                        weights lying close to the quantization decision threshold.
+where X ∈RN×D, W ∈RC×D, Y ∈RN×C, W :=
+                     c           It means that more and more weights are prone to switching
+W⊤⊤d   , and dX, dY, dW are the input/output/weight gra-    quantization value. This trend explains the drastic changes
+dient matrices respectively referring to ∇XL, ∇YL, ∇WL    the quantized model exhibits at the end of training.
+(L is the loss function), and QD/S represents the determin-
+                                                      For example, q1 = 0, q2 = 0.5 are two FP4 values. The
+istic/stochastic rounding. To meet the acceleration need of                                       q1+q2
+                                                                   latent weights near the threshold    2  = 0.25 wouldMMs, the group shape of Q(1), Q(3), Q(5) should be 1 × 16
+                                                     be sensitive to small perturbations.  Assume w/s ∈
+and Q(2), Q(4), Q(6) should be 16 × 1.
+                                                              (0.25, 0.25 + ε), where ε is a small number. The corre-
+Our linear layer design has three major differences com-    sponding quantized weight is q2 = 0.5. Even a tiny gradient
+pared to NVIDIA’s training recipe (NVIDIA et al., 2025):     step could make w/s jump to w/s ∈(0.25 −ε, 0.25), re-
+
+                                                3
+
+              TetraJet-v2: Accurate NVFP4 Training for LLMs with Oscillation Suppression and Outlier Control
+
+            Trained 12B Tokens     Trained 60B Tokens     Trained 100B Tokens     Algorithm 1 OscillationSuppress(θ, distM, distQ, τosci)
+             (LR  3 × 10 4)       (LR  1.25 × 10 4)        (LR  3 × 10 5)
+    60000       Quant Thresholds                                         Input: θ: model parameters;
+                                                                                             τosci: oscillation risk threshold;
+    40000                                                          distM, distQ: oscillation statistics.  Count
+    20000                                                Output: Modified parameters θ
+                                                               for i-th Element wi in Quantized Parameters of θ do
+        0            6  4  2 0  2  4  6     6  4  2 0  2  4  6     6  4  2 0  2  4  6           Calculate OsciRisk: OsciRisk(wi) ←distQ(wi)distM(wi)                                            Latent Weight w/s
+                                                         Get Quantization Information:
+(a)  Distribution  of  latent  weight w/s  in OLMo2-150M               wFP4,i ←Quantized FP4 Value of wi
+blocks.11.att proj without oscillation suppression.                     scalei ←Scaling Factor of wi
+                           Trajectory of the Latent Weight (w/s)                               if OsciRisk(wi) ≥τosci then
+     0.251                                                                 Identify wi as an oscillating weight;
+ w/s 0.250                                                          Reset wi to the bin center: wi ←wFP4,i · scalei
+                                                                                            Quantization Threshold         end if
+     0.249
+                                                   end for                            Trajectory of the FP4 Weight ( w/s )
+       0.5                                                 Return: θ
+     w/s
+       0.0
+          0   10  20  30  40  50  60  70  80  90  100 110 120 130 140 150
+                                         step
+                                                The risk of oscillation can be defined as OsciRisk(w) =
+ (b) Trajectory of an oscillating weight near the end of training.     distQ(w)/distM(w). A larger OsciRisk(w) indicates that
+                                                               the weight element w oscillates because its quantized weight
+    Figure 1. Weight oscillation behavior in NVFP4 training.
+                                                                          is switching frequently (distQ(w) is relatively large) but
+                                                                               its master weight is moving in small steps (distM(w) is
+                                                                    relatively small).sulting in a giant leap to q1 = 0, and vice versa. This process
+can frequently repeat for the weights near the threshold. In    For larger-scale, we provide a novel memory-efficient im-
+Fig. 1b, we can see a trajectory of an oscillating weight —    plementation by tracking only the top-5% weights closest
+the latent value w/s is always near and frequently crossing     to thresholds (adds ∼0.6 Bytes/param). We store an index
+the threshold q1+q22  = 0.25, so the quantized values switch    along with four subset-tracking states (previous master/quan-
+frequently between q1 = 0 and q2 = 0.5.                       tized weight and accumulated distance). This maintains effi-
+                                                         cacy because weights far from thresholds rarely oscillate. InIf we want to reach a low-bit model ultimately, the oscilla-
+                                                                 distributed training, the states are naturally sharded acrosstion phenomenon needs to be addressed, for the oscillating
+                                               GPUs, further reducing the per-device memory footprint.weights cannot converge well to a determined quantized
+                                      We represent the detailed calculation process in Alg. 2 &value and will become a potential detriment to the global
+                                                          Alg. 3 and more analysis in Appendix C.optimization. Therefore, we aim to identify the specific
+elements responsible for oscillations during LLM training,
+and apply additional mechanisms to suppress oscillations,    3.3. Reducing Oscillation by Resetting Master Weights
+thereby improving the overall optimization performance.                                                           After identifying those special elements prone to oscilla-
+                                                                     tion, we would stabilize them for improving convergence.
+3.2. Identifying Oscillating Weights                       This is a challenging task, because suppressing oscillation
+                                                  would likely harm global optimization, which is why pre-Following the previous oscillation detection method (Chen
+                                                         vious methods for Vision Transformers cannot generalizeet al., 2025b) for Vision Transformers, we identify weight
+                                                          well to LLM (as shown in Sec. 5.2). We need a methodoscillation through tracking the optimization trajectory of
+                                                                to effectively stabilize the oscillation, and meanwhile, toeach weight element. During our tracking in an interval
+                                                          maintain a good optimization for all the parameters.t = 0, 1, 2, . . . , T0, we record the optimization distance of
+master weights and quantized weights, respectively, for each   Our novel stabilization method solves this problem by sim-
+weight element:                                             ply resetting the oscillating weight to the center of the quan-
+                                                                    tization bin where it is lying, which is Alg. 1.
+                       T0
+       distM(w) = X |w(t) −w(t−1)|,            We adopt this algorithm when the learning rate decays to a
+                     t=1                                        relatively low value and oscillation problems emerge. The
+                       T0                                   algorithm has the following effects:
+        distQ(w) = X |Q(w(t)) −Q(w(t−1))|
+                     t=1                                              • The quantized weights are not affected right after the
+
+                                                4
+
+              TetraJet-v2: Accurate NVFP4 Training for LLMs with Oscillation Suppression and Outlier Control
+
+
+
+
+
+Figure 2. Activation magnitudes of MLP input at layer 10 for different GSM8K samples across OLMo2-370M training checkpoints at
+different steps. Outliers consistently appear in specific channels.
+
+
+     master weights are reset, ensuring no performance   Hd(d = 2k, k ∈Z+) is an orthogonal matrix defined by
+     degradation from the resetting.
+                                                            1  1   1            1  Hd  Hd
+   •  If there is not such resetting, oscillating elements would      H2 = √                 ,  H2d = √                                                             2  1  −1            2 Hd  −Hd
+    keep fluctuating between two fixed bins, so resetting
+    can provide more chances to be optimized to other
+                                                                     Intuitively, Hadamard rotation makes the distribution of a
+     values. This is better than freezing, which results in
+                                                              tensor more even, mitigating large outliers. In practice, we
+     these parameters never being updated in the future.
+                                                        use a block Hadamard Hn = diag{Hd, Hd, · · · , Hd} ∈
+                                           Rn×n (d ∈{16, 32, · · · }, d|n) instead of a full Hadamard
+In this way, the oscillating weights can be reset to follow a                                                          matrix to avoid heavy computation (Xi et al., 2023).
+new optimization trajectory less prone to oscillation, reach-
+ing an improved model performance. Combining the sup-
+pression algorithm, the refined trainer OsciReset can be   Random Hadamard Transformation  To control the
+implemented as Alg. 4 in Appendix C.                        quantization variance in the backward pass, we follow Tseng
+                                                                     et al. (2025) and apply a Random Hadamard Transforma-
+Prior methods on weight oscillation mainly target Vision                                                                tion (RHT). The RHT performs a random sign flipping
+Transformers, require careful hyper-parameter tuning, and                                                          before Hadamard Transformation: A′ ←ASnHn, where
+may only apply to fine-tuning from full-precision check-                                             Sn ∈diag{±1}n is randomly generated. Applying RHT
+points (Nagel et al., 2022; Liu et al., 2023; Chen et al.,                                                           simultaneously to both operands of a matrix multiplication
+2025b). Our method, in contrast, is simple and directly                                                      (MM) results in an equivalent result since Hn and Sn are or-
+applicable to LLM pre-training from scratch with minimal                                                           thogonal: ABT = (ASnHn)(BSnHn)T . Therefore, we
+tuning. We further show in the Appendix C.2 that it intro-                                                      can alleviate matrices’ outliers through RHT before low-
+duces negligible latency and memory overhead.                                                              precision MM as: ABT ≈Q(ASnHn)Q(BSnHn)T .
+
+4. OutControl: Outlier Control for Activation                                          Our Design: Apply RHT to dX and dW Computation
+  and Gradients                               As described in Sec. 2.3, there are one MM in the forward and
+                                                  two MMs in the backward of a linear layer. Practically, weLarge outliers are widely present in the activations and
+                                                          apply RHT for the two MMs in backward, the computation ofgradients of LLMs, but are harmful for quantization. Due
+                                    dX and dW. This design is based on our empirical findingsto the presence of outliers which results in excessively large
+                                                             (Sec. 5.2). We do not adopt the Hadamard transformationscaling factors, small numbers in the quantization group
+                                                                in the forward pass like Castro et al. (2025) because wewould be scaled down near zero, and cannot be represented
+                                                           observe that Hadamard transformation to the forward pass isaccurately through low-precision formats like FP4.
+                                                         harmful for the optimization. We believe that the additional
+                                                                error from RHT exceeds the outlier reduction effect in the
+4.1. Random Hadamard Transformation for Quantized
+                                                          forward. Moreover, while NVIDIA et al. (2025) suggests
+    Backpropagation
+                                      RHT brings benefits only for dW, our experiments yield a
+Hadamard Matrix A common way to reduce outliers     different insight that RHT would improve both computation
+is performing orthogonal rotation on the tensors with the    of dX and dW. Therefore, we apply RHT to all MMs in
+Hadamard matrix (Halko et al., 2011). Hadamard matrix    backward passes in NVFP4 linear layers.
+
+                                                5
+
+              TetraJet-v2: Accurate NVFP4 Training for LLMs with Oscillation Suppression and Outlier Control
+
+Table 1. Training and validation perplexity of OLMo2 pre-training with different FP4 training methods. The 70M / 150M / 370M models
+are trained from scratch with 52B / 107B / 212B tokens.
+
+                                           TRAIN PPL         VALIDATION PPL
+
+               METHODS \ OLMO2-SIZE   70M  150M  370M  70M  150M  370M
+
+                BF16                      35.95   26.38   18.70   45.27   33.49   23.70
+
+                QUARTET                   40.77   29.25   20.76   51.23   36.89   26.16
+
+               NVIDIA                   40.50   29.18   20.75   50.94   36.73   26.20
+
+                 TETRAJET-V2-BASE (OURS)   39.26   28.39   20.23   49.33   35.88   25.50
+
+                 TETRAJET-V2-FULL (OURS)   38.08   27.58   19.89   47.75   34.95   25.11
+
+
+4.2. Precision Retaining for Activation Outliers            aligned activation used in backward pass, and W A¯ :=                                             c
+                                                        Q(2)D (W⊤A)⊤,¯  WAc  := WA represents the aligned weight.Besides adopting RHT in the backward pass to improve the
+                                                   Here the precision of WA can be either high precisiongradient calculation, we observe that RHT performs poorly
+                                                        (e.g.,FP8,BF16) or FP4 (to produce a fully FP4-weightedin the forward pass compared to without RHT as described
+                                                          model). The high-precision multiplications are in red color.above. To overcome this limitation and further boost per-
+formance, we introduce a method based on retaining the   As mentioned above, our outlier selection for X is offline,
+precision of certain outliers in activations.                     since outlier patterns are consistent across inputs and steps.
+                                                         This consistency enables us to statically select outlier chan-We note that the most obvious outlier pattern in activations
+                                                              nels at the starting stage of training, removing the needis structural. This means that a small number of activation
+                                                                for dynamic adjustments for each input batch or trainingchannels consistently exhibit much larger variance (higher
+                                                                     step. Besides, this consistency stabilizes the model structurenorms) than others across different inputs and training steps,
+                                                  by fixing the selected channels and aligns the model foras shown in Fig. 2, echoing observations in Xiao et al.
+                                                              inference with training. Compared to previous outlier selec-(2023). Therefore, we can leverage this fixed structural pat-
+                                                                tion methods like Wang et al. (2025), which require input-tern to statically select these persistent outlier channels and
+                                                                 specific dynamic adjustments, our static selection methodretain them in higher precision (e.g., FP8, BF16). More-
+                                                               incurs minimal computational overhead in maintaining out-over, for backward pass, we further combine it with the
+                                                                            lier structure.RHT technique to further control outliers beyond selected
+channels, ensuring additional gradient accuracy.
+                                                        5. Experiments
+This method is inspired by LLM.int8() (Dettmers et al.,
+2022), a PTQ technique that identifies and retains acti-    5.1. Pre-Training LLMs with NVFP4
+vation outlier channels during inference.  However, un-
+                                              Model and Data Settings  Based on the official open-like LLM.int8(), our method applies to the fully low-
+                                                         source code base of OLMo2, we pretrained OLMo2 mod-precision training, simultaneously improving the accuracy
+                                                                   els (OLMo et al., 2024) with 70M, 150M, and 370M pa-of forward and backward passes.
+                                                             rameters3, from scratch for 52B, 107B, and 212B tokens
+In detail, we identify the outlier index set A by accumulating     respectively, on the open-sourced OLMo-2-Mix-1124
+the activation ℓ2-norms over a brief calibration window (e.g.,    dataset4. We adopt the AdamW optimizer (Loshchilov &
+50 steps) triggered early in training (e.g., at 1% progress).    Hutter, 2019) with a cosine-decay learning-rate scheduler
+Based on the accumulated statistics, we select the top p%    with warm-up for all pre-training. The details of the models
+channels as A and use A¯ for the complement indices. Typ-   and training recipes are listed in Appendix B.1.
+ically, we choose p = 10% in FP8 formats. The forward
+and backward passes are then computed as follows:
+                                       NVFP4 Algorithm Settings  Following prior work (Xi
+   Y = Q(1)D (X:, A)¯ × Q(2)D (W⊤A)¯ + X:,A × W⊤A           et al., 2023), we focus on evaluating the quantization algo-
+                                                          rithm for the linear layers, and quantize activation, weight,
+   dX = Q(3)S (dYSCHC)  × Q(4)S  H⊤CS⊤C Wc   ,       and gradients to achieve Fully Quantized Training (FQT).
+                                                        For a fair comparison, we enforce a strict fully 4-bit setting
+                                 A¯   ,     where all linear layers in Transformer (Vaswani et al., 2017) dW:, A¯ = Q(5)S  dY⊤SNHN × Q(6)S  H⊤NS⊤N bX:,
+ dW:,A = dY⊤× bX:,A                                           2https://github.com/allenai/OLMo
+                                                              3The number of parameters here is excluding embeddings.
+Here bX:,      A¯ := Q(1)D (X:, A),¯    bX:,A := X:,A represents the        4https://huggingface.co/datasets/allenai/olmo-mix-1124
+
+                                                6
+
+              TetraJet-v2: Accurate NVFP4 Training for LLMs with Oscillation Suppression and Outlier Control
+
+     Table 2. Performance on downstream tasks of OLMo-2 370M trained for 212B tokens with different FP4 training methods.
+
+                     ARC-e ARC-c BoolQ CQA Hella. MMLU OBQA PIQA SIQA Wino.               Pile     Methods                                                                         Avg.↑Wiki.
+                                   acc↑     acc n↑    acc↑   acc n↑  acc n↑   acc n↑    acc n↑   acc n↑  acc n↑   acc↑         PPL↓  PPL↓
+
+    BF16                 55.96   28.43  54.49  36.60 43.30  25.85   33.40  68.66 42.78  51.86 44.13 16.86 12.21
+
+      Quartet                53.04   27.43  56.54  34.23 39.89  24.12   32.20  67.25 42.32  50.91 42.79 19.03 13.53
+
+    NVIDIA               52.11  26.76  56.48  34.72 39.81  25.10   31.20  65.99  44.11  51.46 42.77 19.06 13.52
+
+      TetraJet-v2-base (ours)  54.56   27.75  59.32  35.38 40.53  23.75   31.00  67.57 42.89  51.32  43.41 18.52 13.16
+
+      TetraJet-v2-full (ours)   54.74   24.75  59.23  37.18 41.11  26.08   31.60  66.59 43.65  51.06 43.60 18.06 12.81
+
+
+    32
+                                                     Quartet                                                                 TJ-v2-base+OC
+                                                   NVIDIA                                                              TJ-v2-base+OC+Q-EMA                                                                 40                                   TJ-v2-base+OC+Dampen    30                                                 TJ-v2-base
+                                                   TJ-v2-base+OC                                                           TJ-v2-base+OC+Freeze
+                                                TJ-v2-base+OC+OR                                                      TJ-v2-base+OC+OR(Ours)    Perplexity                                                                                                                                                                                                                                          Perplexity38    28                                        BF16
+
+    26                                                                                                                                                                                                                                          Validation36    Validation
+
+    24
+                                                                 34      40B        80B       120B       160B       200B               40B    50B    60B    70B    80B    90B   100B
+                                Tokens                                                                Tokens
+
+Figure 3.  Validation loss curve of OLMo2-370M with 212B     Figure 4.  Validation loss curve of OLMo2-150M with 107B
+tokens for comparing different methods. (TJ-v2: training method     tokens for different oscillation suppressing techniques. We set
+TetraJet-v2; OC: OutControl; OR: OsciReset)                           Tstart ≈65B for all methods to begin suppressing oscillation.
+
+
+blocks are quantized. We apply this standard even to the    the highest average performance among all FP4 methods.
+NVIDIA baseline (NVIDIA et al., 2025) (originally mixed-
+precision) to evaluate robustness under full quantization.       5.2. Ablation Studies
+
+We compared our method with recent state-of-the-art ap-    5.2.1. BASIC NVFP4 LINEAR LAYER SETTING
+proaches: MXFP4 training method Quartet (Castro et al.,
+2025), and NVIDIA’s NVFP4 training recipe (NVIDIA   We conducted detailed experiments on how to select the
+                                                               quantization block size, whether to use aligned activation ˆXet al., 2025). For our methods, we used two training recipes
+                                                      and stochastic rounding to yield unbiased gradients, and thefor a clearer comparison: (1) TetraJet-v2-base: combines
+our NVFP4 layer with RHT in backward; (2) TetraJet-v2-    effect of the Hadamard Transform on each MM. We show
+                                                                the detailed results in Appendix D.1. As a result, our NVFP4full: adds oscillation suppression (OsciReset) and outlier
+                                                                  linear surpasses NVIDIA’s NVFP4 design (NVIDIA et al.,controlling (OutControl) over TetraJet-v2-base.
+                                                     2025) with a more refined scaling method and unbiased
+                                                              gradient estimation.
+Results We present the training perplexity (PPL) (aver-
+aged on the last 50 steps) and the validation PPL on the    5.2.2. IMPROVEMENT OF OSCILLATION SUPPRESSION
+C4 dataset (Dodge et al., 2021) in Tab. 1. We observe that        AND OUTLIER CONTROL
+TetraJet-v2-full reaches the lowest PPL, further closing the
+                                               The Combination of Methods  We show in the validationgap to high-precision training. For the downstream eval-
+                                                                  loss curve in Fig. 3 that our methods OsciReset and OutCon-uation, we reported the results in Tab. 2 on the following
+                                                                        trol can be finely combined. From the figure, we see thatbenchmarks: ARC (Clark et al., 2018), BoolQ (Clark et al.,
+                                                   OutControl can improve accuracy throughout the training2019), Commonsense QA (CQA) (Talmor et al., 2019), Hel-
+                                                              process, and the oscillation suppression algorithm OsciRe-laswag (Zellers et al., 2019), MMLU (Hendrycks et al.,
+                                                                set could effectively alleviate oscillation at Tstart ≈150B2020), Open Book QA (OBQA) (Mihaylov et al., 2018),
+                                                          tokens to bring additional enhancement.PIQA (Bisk et al., 2020), SocialIQA (SIQA) (Sap et al.,
+2019), and Winogrande (Sakaguchi et al., 2021). We also
+report the validation PPL on Wikitext-103 (Merity et al.,    Ablations on Oscillation Suppression  The difficulty of
+2016) and Pile (Gao et al., 2020). TetraJet-v2-full reaches    suppressing oscillation in LLMs lies in simultaneously con-
+
+                                                7
+
+              TetraJet-v2: Accurate NVFP4 Training for LLMs with Oscillation Suppression and Outlier Control
+
+
+                                                                                27
+     TE-fp8 22.5     60.1              111.8          194.45 ms                                                                                             TJ-v2-full (FP4xFP4)
+                                                                                                                                                                                                     TJ-v2-full  FP4xFP6
+                                                                                26                                                                    TJ-v2-full  FP6xFP6 TJ-v2-base 22.3 25.2      63.5     110.95 ms                                                                                                                 Perplexity                                                 BF16
+                                                                  Non-linear                 25
+                                                                  Linear Forward
+   TJ-v2-full 22.3  28.8      65.1     116.22 ms        Linear Backward                                                                                                                                                                                                                                                                                                   Validation 24
+               0             50            100            150            200  Latency (ms)
+                                                                                    100B     120B     140B     160B     180B     200B
+                                                                                                                            TokensFigure 5. End-to-end latency of a Transformer Layer. We test
+on an RTX 5090 with MicroBatchSize=4, SeqLen=1 024,
+and Hidden=16 384.  (TE: TransformerEngine, TJ: TetraJet,    Figure 6.  Validation Perplexity for the precision switch on
+Non-linear: other components like norm and self-attention.)    OLMo2-370M. (We start suppressing oscillation at Tstart ≈150B,
+                                                                so the curve drops for TJ-v2-full, TJ-v2: TetraJet-v2)
+
+Table  3.    Loss decompo-     Table  4.     Loss  decom-
+sition   for   quantizers  on     position  for  modules  on
+OLMo2-370M    for  52B    OLMo2-370M    for  52B     5.4. Further Studies and Discussions
+tokens.                            tokens.
+                                                     Loss Decomposition  After developing our accurate train-
+   Settings          PPL   ∆PPL          Settings         PPL   ∆PPL
+                                                           ing method TetraJet-v2-full, with weight oscillation reduc-
+  BF16                 24.06       0           Quant All          24.89       0
+                                                                tion and outlier controlling, we would like to know which
+  Only fwd.X          24.50   +0.44         w/o qkv           24.74   −0.15
+  Only fwd.W          24.28   +0.22         w/o attn.out     24.73   −0.16      quantizer harms the most to the final accuracy, that is, which
+  Only bwd.dX        24.13   +0.07        w/o mlp.ffn1     24.60   −0.29     component of the computation in the forward/backward pass
+  Only bwd.dW        24.05   −0.01        w/o mlp.ffn2     24.54   −0.35      of the linear layer is most sensitive to the quantization. Also,
+  Only bwd.dX+dW    24.27   +0.21          All BF16          24.06   −0.83    we want to discover which component in the Transformer
+  Quant All             24.89   +0.83                                 block is the most sensitive.
+
+                                                            In Tab. 3, we find that in the forward pass, the activation
+                                                    would take the most responsibility for the accuracy loss after
+trolling the oscillating weights and maintaining the effect
+                                           we adopt weight oscillation. When we only quantize one
+of global optimization. We tested several prior methods
+                                                            of the computations of dX or dW in backpropagation, it
+that work on Vision Transformers with tuned hyperpa-
+                                                    seems lossless. However, if we combine both quantization
+rameters: (1) “Q-EMA” (Chen et al., 2025b) that adopts
+                                                                   for gradients, the error would accumulate, leading to a larger
+EMA to smooth weight quantization; (2) “Freeze” (Nagel
+                                                          accuracy loss. Finally, we conclude that the backward pass
+et al., 2022) that tracks weight oscillation frequency and
+                                                                           is similarly important as the weight quantization, and the
+freezes oscillating weights to the running average; (3)
+                                                                   activation quantization would be the most crucial bottleneck.“Dampen” (Nagel et al., 2022) that adds λ∥W −Q(W)∥2
+to the loss to encourage weights to move away from thresh-    In Tab. 4, linear modules in MLP yields higher sensitivity
+olds. In Fig. 4, they all present severe detriment to the final    than those in Attentions. And mlp.ffn2 is more sensitive
+performance, and only our method OsciReset consistently     to quantization, which may be attributed to the larger outliers
+maintains a substantial improvement to the optimization of    brought by SwiGLU (Zhang et al., 2025). We hope the
+LLMs. In Appendix D.2, we further prove our effectiveness    conclusions could inspire future works on low-precision
+by measuring the decrease in the ratio of oscillating weights.    training on how to further improve the performance. We left
+                                                              the decomposition experiments on varying model/data size
+Ablations on Outlier Selection   Finally, we validate the     to future work.
+effectiveness of the outlier selection method OutControl. In
+Appendix D.2, we show our static choice of the channels is
+                                                         Precision Switching in Final Stage  Since fully FP4 ×
+effective and improves both the forward and backward.
+                                          FP4 training remains challenging to be lossless, we ex-
+                                                             plore the accuracy benefits of increasing bit-width (e.g.,
+5.3. Efficiency Results                                          FP6 × FP4, FP6 × FP6), despite their limited mainstream
+We implement CUDA kernels for TetraJet-v2 and evalu-   hardware support. Here, we simulate a fully FP6 × FP4
+ate the performance on a Transformer layer on RTX5090.    linear layer as follows:
+As shown in Fig. 5, our method accelerates linear layers
+by 1.94× (TetraJet-v2-base) and 1.83× (TetraJet-v2-full)                              Y = bX × W⊤,d  bX := QFP6D  (X), W⊤:=d   QFP4D  (W⊤)in both forward and backward passes, compared to Trans-
+formerEngine FP8 (NVIDIA, 2024). This translates into   dX = QFP6S  (dY) × QFP4S  Wc   ,
+an end-to-end speedup of 1.75× and 1.67×, respectively.
+Detailed efficiency results are provided in Appendix G.                             dW = QFP4S   dY⊤ × QFP6S     bX
+
+                                                 8
+
+              TetraJet-v2: Accurate NVFP4 Training for LLMs with Oscillation Suppression and Outlier Control
+
+In Fig. 6, we find that a substantial improvement can be     factor, and we emphasize that it is an implementation detail
+achieved if we just switch to FP6 × FP4 in the last 50B     rather than a main contribution of our work.
+tokens of OLMo2-370M training; also, switching to FP6 ×
+                                                The rationale behind our design is that: larger per-tensor
+FP6 could bring considerable improvement. We suggest
+                                                             scaling needs a global reduction to get the full-tensor
+that the FP6 × FP4 training format, though not yet the focus
+                                              absmax, while outer-block (128) scaling can fuse local
+of current mainstream hardware and algorithms, can offer
+                                             max into the quantization kernel (avoiding a full extra scan).
+substantial improvement.
+                                                        For larger-LLM future work, it is possible to explore larger
+                                                              granularity (e.g., per-row) to balance scale-overhead and
+6. Discussion, Conclusion and Limitations         runtime efficiency.
+
+6.1. Discussion
+
+Major Difference to TetraJet (Chen et al., 2025b) for
+Vision Transformers.   Firstly, we propose a novel solution
+                                             The  Effectiveness  of Hadamard Transform  (HT).
+to weight oscillation in LLMs (OsciReset). This method
+                                                          Egiazarian et al. (2025); Chen et al. (2025a) find that the
+needs little tuning and is effective for LLM pre-training
+                                                                rotation may hurt NVFP4 quantization and can reduce
+while previous methods fail to transfer to LLMs, and it
+                                         NVFP4 quality (e.g., lower quantization signal-to-noise ra-
+addresses a unique optimization challenge in low-precision
+                                                                             tio), which is consistent with our forward-pass degradation
+training that is completely orthogonal to outlier control.
+                                                                         result. Our work analyzes backward quantization separately
+Additionally, we successfully identify the optimal fully-FP4
+                                                    and finds that, despite forward degradation, Random HT
+configuration combined with RHT for the LLM training
+                                               (RHT) improves both dW and dX computation with un-
+scenario through rigorous derivation and ablations, whilst
+                                                          biased gradients, and this finding differs from that from
+TetraJet is only validated on Vision Transformers (ViTs).
+                                          NVIDIA et al. (2025) after we adopt a strictly unbiased
+Moreover, our evaluation for LLM training on a massive    backward pass. However, the effectiveness of HT/RHT
+data scale (500 ∼600 token-per-parameter ratio) makes     is still under exploration in other LLM architectures (e.g.,
+optimization significantly harder and provides a reliable   MoE) or larger-scale training scenarios.
+benchmark.  In this challenging setting, correctly apply-
+ing these insights, such as fixing activation misalignment     6.2. Conclusion
+to ensure unbiasedness, and extending outlier retention to
+                                                             In this work, we propose TetraJet-v2, an end-to-end fully-both forward and backward passes, is critical for long-term
+                                                         quantized NVFP4 training recipe for LLMs. Our experi-convergence when given a large amount of data.
+                                                    ments demonstrate that our unbiased double-block quanti-
+                                                                 zation, weight oscillation reduction, and outlier precision
+Why Oscillation-Mitigation Methods from ViTs Do Not
+                                                                control methods enable stable and accurate 4-bit training by
+Transfer Well to LLMs?   (1) Differences in data/opti-
+                                                             solving oscillation and outlier bottlenecks, and consistently
+mization behavior.  Image samples only provide a sin-
+                                                       outperform previous methods, offering significant advan-
+gle class label, resulting in a sparse supervision density.
+                                                            tages for bridging the performance gap to full-precision
+A typical ViT-Base trained on ImageNet for 300 epochs
+                                                                 training while maintaining practical speedup.
+only reaches a Target-TPP (Tokens-Per-Parameter) of ∼4.5.
+Moreover, image-classification models can fit even ran-
+                                                                    6.3. Limitations
+dom labels (Zhang et al., 2016), suggesting optimization
+behavior that differs substantially from long-horizon, token-   Due to limited compute resources, our experiments focus
+level LLM training (> 500 TPP). Therefore, oscillation-   on OLMo-2 models with sizes up to 370M parameters and
+mitigation methods designed for ViTs may no longer be    data scales up to 212B tokens. We hope that future work
+effective for LLM stability. (2) Previous ViT methods have    will enable more efficient training of larger-scale LLMs /
+inherent flaws for long-term training. Previous methods     larger amount of data with efficient algorithms, and explore
+harm global optimization or block weights from being opti-   on more LLM architectures.
+mized further. As shown in paper Fig. 4, their losses would
+rebound severely after only ∼5B tokens.
+                                        Acknowledgement
+
+The Design of Double-Block Scaling in NVFP4 Quantiza-    This work was supported by the Fundamental and Interdis-
+tion.  The limited numerical range of the NVFP4’s E4M3     ciplinary Disciplines Breakthrough Plan of the Ministry of
+scaling factor ([−448, 448]) raises the need of a second scal-    Education of China (No. JYB2025XDXM101); the NSFC
+ing factor for tensor quantization. The design in this work is     Projects (Nos. 62595773, 62376131, 62550004, 92270001).
+to adopt a 1 × 128-sized outer block with an FP32 scaling    J.Z is also supported by the XPlorer Prize.
+
+                                                9
+
+              TetraJet-v2: Accurate NVFP4 Training for LLMs with Oscillation Suppression and Outlier Control
+
+Impact Statement                                 Chen, M., Wu, M., Jin, H., Yuan, Z., Liu, J., Zhang, C.,
+                                                                    Li, Y., Huang, J., Ma, J., Xue, Z., et al.  Int vs fp: A
+This work improves the efficiency of low-precision LLM                                                          comprehensive study of fine-grained low-bit quantization
+training, which may help reduce the hardware cost and en-                                                                formats. arXiv preprint arXiv:2510.25602, 2025a.
+ergy consumption of large-scale pre-training, thereby mak-
+ing foundation model research more accessible and lower-   Chen, Y., Xi, H., Zhu, J., and Chen, J. Oscillation-reduced
+ing its carbon footprint. At the same time, improving the    MXFP4 training for vision transformers. In Singh, A.,
+efficiency of model training may also lower the barrier to       Fazel, M., Hsu, D., Lacoste-Julien, S., Berkenkamp, F.,
+developing and deploying powerful language models, which      Maharaj, T., Wagstaff, K., and Zhu, J. (eds.), Proceedings
+could facilitate harmful uses such as automated misinfor-       of the 42nd International Conference on Machine Learn-
+mation, spam generation, or misuse at scale. We believe       ing, volume 267 of Proceedings of Machine Learning
+these risks should be mitigated through responsible release       Research, pp. 9400–9414. PMLR, 13–19 Jul 2025b. URL
+practices, usage policies, and continued research on model       https://proceedings.mlr.press/v267/chen25bu.html.
+safety and governance.
+                                                      Chmiel, B., Banner, R., Hoffer, E., Ben-Yaacov, H., and
+                                                           Soudry, D. Accurate neural training with 4-bit matrix
+References                                                     multiplications at standard formats. In The Eleventh Inter-
+Alvarez, E., Almog, O., Chung, E., Layton, S., Stosic, D.,      national Conference on Learning Representations, 2023.
+  Krashinsky, R., and Aubrey, K. Introducing NVFP4 for    URL https://openreview.net/forum?id=yTbNYYcopd.
+   efficient and accurate low-precision inference. Technical                                                          Choquette, J. NVIDIA Hopper H100 GPU: Scaling perfor-
+   report, NVIDIA, 2025. URL https://developer.nvidia.c                                                       mance. IEEE Micro, 43(3):9–17, 2023.
+  om/blog/introducing-nvfp4-for-efficient-and-accurate-l
+  ow-precision-inference.                                    Clark, C., Lee, K., Chang, M.-W., Kwiatkowski, T., Collins,
+                                                        M., and Toutanova, K. Boolq: Exploring the surprising
+Ashkboos,  S., Mohtashami, A., Croci, M. L., Li, B.,
+                                                                       difficulty of natural yes/no questions.  arXiv preprint
+  Cameron, P., Jaggi, M., Alistarh, D., Hoefler, T., and
+                                                           arXiv:1905.10044, 2019.
+  Hensman, J. Quarot: Outlier-free 4-bit inference in ro-
+   tated llms. In Globerson, A., Mackey, L., Belgrave, D.,    Clark, P., Cowhey, I., Etzioni, O., Khot, T., Sabharwal, A.,
+  Fan, A., Paquet, U., Tomczak, J., and Zhang, C. (eds.),      Schoenick, C., and Tafjord, O. Think you have solved
+  Advances in Neural Information Processing Systems, vol-      question answering? try arc, the ai2 reasoning challenge.
+  ume 37, pp. 100213–100240. Curran Associates, Inc.,      arXiv preprint arXiv:1803.05457, 2018.
+  2024. URL https://proceedings.neurips.cc/paper files/p
+                                                   Cook, J., Guo, J., Xiao, G., Lin, Y., and Han, S.  Four  aper/2024/file/b5b939436789f76f08b9d0da5e81af7c-P
+                                                             over six: More accurate nvfp4 quantization with adaptive  aper-Conference.pdf.
+                                                            block scaling, 2026. URL https://arxiv.org/abs/2512.020
+Bisk, Y., Zellers, R., Gao, J., Choi, Y., et al. Piqa: Reasoning       10.
+  about physical commonsense in natural language. In Pro-
+  ceedings of the AAAI conference on artificial intelligence,    Courbariaux, M., Bengio, Y., and David, J.-P. Binarycon-
+  volume 34, pp. 7432–7439, 2020.                               nect: Training deep neural networks with binary weights
+                                                           during propagations. Advances in neural information
+Cao, H., Chen, M., Yang, Y., Huang, R., Dong, F., Zhou,      processing systems, 28, 2015.
+   J., Chen, A., Dong, M., Wang, Y., Hou, J., Cheng, Y.,
+  Wu, F., Yang, F., Lu, T., Gu, N., and Shang, L. Metis:   Dao, T. Flashattention-2: Faster attention with better paral-
+  Training llms with fp4 quantization, 2025. URL https:       lelism and work partitioning. In The Twelfth International
+  //arxiv.org/abs/2509.00404.                               Conference on Learning Representations, 2024. URL
+                                                           https://openreview.net/forum?id=mZn2Xyh9Ec.
+Castro, R. L., Panferov, A., Tabesh, R., Chen, J., Sieber-
+   ling, O., Nikdan, M., Ashkboos, S., and Alistarh, D.    Dettmers, T., Lewis, M., Belkada, Y., and Zettlemoyer, L.
+  Quartet: Native FP4 training can be optimal for large       Llm.int8(): 8-bit matrix multiplication for transformers
+  language models.  In ES-FoMo III: 3rd Workshop on        at scale. In Proceedings of the 36th International Confer-
+   Efficient Systems for Foundation Models, 2025. URL      ence on Neural Information Processing Systems, NIPS
+  https://openreview.net/forum?id=D26IHAROH5.              ’22, Red Hook, NY, USA, 2022. Curran Associates Inc.
+                                              ISBN 9781713871088.
+Chen, J., Gai, Y., Yao, Z., Mahoney, M. W., and Gonzalez,
+   J. E. A statistical framework for low-bitwidth training of    Dodge, J., Sap, M., Marasovi´c, A., Agnew, W., Ilharco,
+  deep neural networks. Advances in neural information       G., Groeneveld, D., Mitchell, M., and Gardner, M.
+  processing systems, 33:883–894, 2020.                   Documenting large webtext corpora: A case study on
+
+                                                10
+
+             TetraJet-v2: Accurate NVFP4 Training for LLMs with Oscillation Suppression and Outlier Control
+
+  the colossal clean crawled corpus.  In Moens, M.-F.,    Liu, Z., Zhao, C., Fedorov, I., Soran, B., Choudhary, D., Kr-
+  Huang, X., Specia, L., and Yih, S. W.-t. (eds.), Pro-      ishnamoorthi, R., Chandra, V., Tian, Y., and Blankevoort,
+  ceedings of the 2021 Conference on Empirical Meth-       T. Spinquant: LLM quantization with learned rotations.
+  ods in Natural Language Processing, pp. 1286–1305,      In The Thirteenth International Conference on Learning
+  Online and Punta Cana, Dominican Republic, Novem-      Representations, 2025. URL https://openreview.net/for
+  ber 2021. Association for Computational Linguistics.     um?id=ogO6DGE6FZ.
+   doi: 10.18653/v1/2021.emnlp-main.98. URL https:
+  //aclanthology.org/2021.emnlp-main.98/.                  Loshchilov, I. and Hutter, F. Decoupled weight decay reg-
+                                                                    ularization.  In International Conference on Learning
+Egiazarian, V., Castro, R. L., Kuznedelev, D., Panferov, A.,      Representations, 2019. URL https://openreview.net/for
+   Kurtic, E., Pandit, S., Marques, A., Kurtz, M., Ashkboos,     um?id=Bkg6RiCqY7.
+   S., Hoefler, T., et al. Bridging the gap between promise
+  and performance for microscaling fp4 quantization. arXiv    Maslej, N., Fattorini, L., Perrault, R., Gil, Y., Parli, V.,
+  preprint arXiv:2509.23202, 2025.                            Kariuki, N., Capstick, E., Reuel, A., Brynjolfsson, E.,
+                                                        Etchemendy, J., et al. Artificial intelligence index report
+Gao, L., Biderman, S., Black, S., Golding, L., Hoppe, T.,
+                                                          2025. arXiv preprint arXiv:2504.07139, 2025.
+   Foster, C., Phang, J., He, H., Thite, A., Nabeshima, N.,
+   Presser, S., and Leahy, C. The pile: An 800gb dataset                                                            Merity, S., Xiong, C., Bradbury, J., and Socher, R. Pointer
+  of diverse text for language modeling, 2020. URL https:                                                                    sentinel mixture models, 2016.
+  //arxiv.org/abs/2101.00027.
+                                                        Mihaylov, T., Clark, P., Khot, T., and Sabharwal, A. Can a
+Grattafiori, A., Dubey, A., Jauhri, A., Pandey, A., Kadian,
+                                                                         suit of armor conduct electricity? a new dataset for open
+  A., Al-Dahle, A., Letman, A., Mathur, A., Schelten, A.,
+                                                    book question answering. In Proceedings of the 2018
+  Vaughan, A., et al. The Llama 3 herd of models. arXiv
+                                                         Conference on Empirical Methods in Natural Language
+  preprint arXiv:2407.21783, 2024.
+                                                              Processing, pp. 2381–2391, 2018.
+Guo, D., Yang, D., Zhang, H., Song, J., Zhang, R., Xu, R.,
+                                                        Nagel,  M.,  Fournarakis,  M.,  Bondarenko,  Y.,  and  Zhu, Q., Ma, S., Wang, P., Bi, X., et al. DeepSeek-R1:
+                                                              Blankevoort, T. Overcoming oscillations in quantization-   Incentivizing reasoning capability in LLMs via reinforce-
+                                                        aware training. In International Conference on Machine  ment learning, 2025.
+                                                            Learning, pp. 16318–16330. PMLR, 2022.
+Halko, N., Martinsson, P.-G., and Tropp, J. A.  Finding
+   structure with randomness: Probabilistic algorithms for    Narang, S., Diamos, G., Elsen, E., Micikevicius, P., Alben,
+  constructing approximate matrix decompositions. SIAM         J., Garcia, D., Ginsburg, B., Houston, M., Kuchaiev, O.,
+  review, 53(2):217–288, 2011.                              Venkatesh, G., et al. Mixed precision training. In Int.
+                                                            Conf. on Learning Representation, 2017.
+Hendrycks, D., Burns, C., Basart, S., Zou, A., Mazeika,
+  M., Song, D., and Steinhardt,  J.   Measuring mas-   NVIDIA. Transformer engine, 2024. URL https://github.c
+  sive multitask language understanding. arXiv preprint      om/NVIDIA/TransformerEngine. Accessed: 2025-01-30.
+  arXiv:2009.03300, 2020.
+                                              NVIDIA, Abecassis,  F., Agrusa, A., Ahn, D., Alben,
+Kalamkar, D. D., Mudigere, D., Mellempudi, N., Das, D.,                                                                                       J., Alborghetti, S., Andersch, M., Arayandi, S., Bjor-
+  Banerjee, K., Avancha, S., Vooturi, D. T., Jammala-                                                                               lin, A., Blakeman, A., Briones, E., et al.   Pretrain-
+  madaka, N., Huang,  J., Yuen, H., Yang,  J., Park,  J.,                                                             ing large language models with nvfp4. arXiv preprint
+  Heinecke, A., Georganas, E., Srinivasan, S., Kundu,                                                           arXiv:2509.25149, 2025.
+  A., Smelyanskiy, M., Kaul, B., and Dubey,  P.  A
+  study of bfloat16 for deep learning training.  CoRR,   OLMo, T., Walsh, P., Soldaini, L., Groeneveld, D., Lo, K.,
+  abs/1905.12322, 2019. URL http://arxiv.org/abs/19      Arora, S., Bhagia, A., Gu, Y., Huang, S., Jordan, M.,
+  05.12322.                                              Lambert, N., Schwenk, D., Tafjord, O., Anderson, T.,
+                                                           Atkinson, D., Brahman, F., Clark, C., Dasigi, P., Dziri,Liu, A., Feng, B., Xue, B., Wang, B., Wu, B., Lu, C., Zhao,
+                                                               N., Guerquin, M., Ivison, H., Koh, P. W., Liu, J., Malik,   C., Deng, C., Zhang, C., Ruan, C., et al. Deepseek-v3
+                                                                         S., Merrill, W., Miranda, L. J. V., Morrison, J., Murray,   technical report. arXiv preprint arXiv:2412.19437, 2024.
+                                                                          T., Nam, C., Pyatkin, V., Rangapur, A., Schmitz, M.,
+Liu, S.-Y., Liu, Z., and Cheng, K.-T.  Oscillation-free      Skjonsberg, S., Wadden, D., Wilhelm, C., Wilson, M.,
+  quantization for low-bit vision transformers.  In Inter-      Zettlemoyer, L., Farhadi, A., Smith, N. A., and Hajishirzi,
+  national Conference on Machine Learning, pp. 21813–     H. 2 olmo 2 furious, 2024. URL https://arxiv.org/abs/25
+  21824. PMLR, 2023.                                      01.00656.
+
+                                                11
+
+             TetraJet-v2: Accurate NVFP4 Training for LLMs with Oscillation Suppression and Outlier Control
+
+Peng, H., Wu, K., Wei, Y., Zhao, G., Yang, Y., Liu, Z.,    Vaswani, A., Shazeer, N., Parmar, N., Uszkoreit, J., Jones,
+  Xiong, Y., Yang, Z., Ni, B., Hu,  J., et al.  Fp8-lm:       L., Gomez, A. N., Kaiser, L. u., and Polosukhin, I. At-
+  Training fp8 large language models.  arXiv preprint       tention is All you Need. In Guyon, I., Luxburg, U. V.,
+  arXiv:2310.18313, 2023.                                 Bengio, S., Wallach, H., Fergus, R., Vishwanathan, S.,
+                                                      and Garnett, R. (eds.), Advances in Neural Information
+Qiu, Z., Wang, Z., Zheng, B., Huang, Z., Wen, K., Yang, S.,      Processing Systems, volume 30. Curran Associates, Inc.,
+  Men, R., Yu, L., Huang, F., Huang, S., et al. Gated atten-      2017. URL https://proceedings.neurips.cc/paper files/p
+   tion for large language models: Non-linearity, sparsity,      aper/2017/file/3f5ee243547dee91fbd053c1c4a845aa-P
+  and attention-sink-free. arXiv preprint arXiv:2505.06708,       aper.pdf.
+  2025.
+                                                Wang, R., Gong, Y., Liu, X., Zhao, G., Yang, Z., Guo, B.,
+Rouhani, B. D., Zhao, R., More, A., Hall, M., Khodamoradi,      Zha, Z.-J., and Cheng, P.  Optimizing large language
+  A., Deng, S., Choudhary, D., Cornea, M., Dellinger, E.,     model training using FP4 quantization.  In Singh, A.,
+  Denolf, K., et al. Microscaling data formats for deep       Fazel, M., Hsu, D., Lacoste-Julien, S., Berkenkamp, F.,
+   learning. arXiv preprint arXiv:2310.10537, 2023.            Maharaj, T., Wagstaff, K., and Zhu, J. (eds.), Proceed-
+                                                              ings of the 42nd International Conference on Machine
+Sakaguchi, K., Bras, R. L., Bhagavatula, C., and Choi, Y.      Learning, volume 267 of Proceedings of Machine Learn-
+  Winogrande: an adversarial winograd schema challenge       ing Research, pp. 62937–62957. PMLR, 13–19 Jul 2025.
+   at scale. volume 64, pp. 99–106, New York, NY, USA,    URL https://proceedings.mlr.press/v267/wang25ae.html.
+  August 2021. Association for Computing Machinery. doi:
+                                                            Xi, H., Li, C., Chen, J., and Zhu, J. Training transform-
+  10.1145/3474381. URL https://doi.org/10.1145/3474381.
+                                                                   ers with 4-bit integers. Advances in Neural Information
+                                                            Processing Systems, 36:49146–49168, 2023.Sap, M., Rashkin, H., Chen, D., LeBras, R., and Choi, Y.
+   Socialiqa: Commonsense reasoning about social interac-                                                           Xiao, G., Lin, J., Seznec, M., Wu, H., Demouth, J., and Han,
+   tions. arXiv preprint arXiv:1904.09728, 2019.                                                                S. SmoothQuant: Accurate and efficient post-training
+                                                                 quantization for large language models. In Proceedings of
+Sun, M., Chen, X., Kolter, J. Z., and Liu, Z.  Massive                                                                 the 40th International Conference on Machine Learning,
+   activations in large language models.  arXiv preprint                                                          2023.
+  arXiv:2402.17762, 2024.
+                                                         Xiao, G., Tian, Y., Chen, B., Han, S., and Lewis, M. Effi-
+Sun, X., Wang, N., Chen, C.-Y., Ni, J., Agrawal, A., Cui, X.,       cient streaming language models with attention sinks. In
+  Venkataramani, S., El Maghraoui, K., Srinivasan, V. V.,     The Twelfth International Conference on Learning Repre-
+  and Gopalakrishnan, K. Ultra-low precision 4-bit training       sentations, 2024. URL https://openreview.net/forum?id=
+  of deep neural networks. Advances in Neural Information     NG7sS51zVF.
+  Processing Systems, 33:1796–1807, 2020.
+                                                                  Zellers, R., Holtzman, A., Bisk, Y., Farhadi, A., and Choi,
+Talmor, A., Herzig, J., Lourie, N., and Berant, J. Com-      Y. Hellaswag: Can a machine really finish your sentence?
+  monsenseqa: A question answering challenge targeting       In Proceedings of the 57th Annual Meeting of the Asso-
+  commonsense knowledge. In Proceedings of the 2019       ciation for Computational Linguistics. Association for
+  Conference of the North American Chapter of the Associ-      Computational Linguistics, 2019.
+  ation for Computational Linguistics: Human Language
+                                                     Zhang, B. and Sennrich, R. Root mean square layer nor-
+  Technologies, Volume 1 (Long and Short Papers), pp.
+                                                               malization. Advances in neural information processing
+  4149–4158, 2019.
+                                                                systems, 32, 2019.
+
+Tirumala, A. and Wong, R. NVIDIA Blackwell platform:    Zhang, C., Bengio, S., Hardt, M., Recht, B., and Vinyals, O.
+  Advancing generative AI and accelerated computing.      Understanding deep learning requires rethinking general-
+  2024.                                                              ization. arXiv preprint arXiv:1611.03530, 2016.
+
+Tseng, A., Yu, T., and Park, Y. Training llms with mxfp4.    Zhang, P., Wei, J., Zhang, J., Zhu, J., and Chen, J. Accurate
+  In Li, Y., Mandt, S., Agrawal, S., and Khan, E. (eds.),       int8 training through dynamic block-level fallback, 2025.
+  Proceedings of The 28th International Conference on    URL https://arxiv.org/abs/2503.08040.
+   Artificial Intelligence and Statistics, volume 258 of Pro-
+  ceedings of Machine Learning Research, pp. 1630–1638.
+  PMLR, 03–05 May 2025. URL https://proceedings.mlr.
+  press/v258/tseng25a.html.
+
+                                                12
+
+              TetraJet-v2: Accurate NVFP4 Training for LLMs with Oscillation Suppression and Outlier Control
+
+A. Related Works
+
+Low-Precision Training  Prior work on neural network quantization focused mainly on optimizations that improve
+inference efficiency of models after training. To this end, post-training quantization (PTQ) and quantization-aware
+training (QAT) methods only quantize the forward pass. In contrast, fully quantized training (FQT) aims at improving the
+computational efficiency during training by quantizing activations, weights, and gradients in the forward and backward pass.
+The limited dynamic range of 4-bit data types leads to increasing errors and thus numerical instabilities such that multiple
+methods are leveraged simultaneously to reduce the loss gap between full precision training and FQT. Low-precision training
+recipes typically use a combination of fine-grained quantization with microscaling data formats, stochastic rounding for
+unbiased gradient estimates, and outlier compensation strategies such as random Hadamard transforms or clamping to
+reduce their effect on quantization (Rouhani et al., 2023; NVIDIA et al., 2025; Tseng et al., 2025; Castro et al., 2025; Wang
+et al., 2025). More recently, some works explore structure-aware and scale-aware approaches, including preserving low-rank
+components (Cao et al., 2025) and refining quantization scale design for NVFP4 (Cook et al., 2026). While these approaches
+improve representational accuracy, they do not address optimization challenges that are unique to fully low-bit training. In
+contrast, our work focuses on mitigating optimization issues such as weight oscillation, which are largely orthogonal to the
+methods proposed in prior work.
+
+Weight Oscillation Problem  Prior work on weight oscillation focuses on convolutional and Transformer-based neural
+networks in the vision domain and mainly targets QAT, i.e., when fine-tuning a full-precision checkpoint (Nagel et al., 2022;
+Liu et al., 2023; Chen et al., 2025b). In Nagel et al. (2022) two methods are introduced that address the oscillation during
+QAT. First, a regularization term that aims at dampening oscillating weights, effectively encouraging them to be closer to the
+center of a quantization bin. Second, oscillating weights are frozen during QAT. For pre-training this approach is not ideal
+as these weights will no longer be updated, which limits their contribution toward optimizing the training loss. Recent work
+on training vision Transformers with MXFP4 introduced the two methods Q-EMA and Q-Ramping, which aim at limiting
+the magnitude and frequency of updates for oscillating weights (Chen et al., 2025b). Using an exponential moving average
+(EMA) for weight update steps has been shown to reduce oscillation of weights and the impact thereof on the model’s task
+performance. Further, by adapting the update frequency and using a higher gradient accumulation step, Q-Ramping can
+effectively reduce the oscillation problem. In this work we expand upon Chen et al. (2025b) and introduce a novel method
+that addresses weight oscillation during low-precision (pre-)training of LLMs that requires little tuning of hyperparameters.
+
+Outlier Control  Several works tried to mitigate outliers with architectural changes, such as gated attention (Qiu et al.,
+2025) or attention sinks (Xiao et al., 2024). However, these methods cannot fully mitigate outliers, and their quantization
+remains an open challenge to be addressed at the algorithm level. The introduction of highly fine-grained block-wise
+quantization addresses outlier features to some extent, since large values only affect the quantization of a smaller subset of
+values. In Dettmers et al. (2022), matrix multiplications with outliers features are handled separately in the forward pass.
+Products involving outliers are computed with higher precision (e.g., FP16), products for remaining values are performed
+with quantized low-precision 8-bit integer multiplication kernels. Several recent works use random or learned rotations
+to transform features into a more favorable space that can be quantized easily (Ashkboos et al., 2024; Liu et al., 2025).
+However, with the transition from PTQ to FQT, the challenge of accurately quantizing outliers has shifted from post-training
+deployment-related optimizations to pre-training. Recent work on NVFP4 pre-training of LLMs integrates prior methods
+that have previously mainly been used for PTQ optimization, such as Hadamard transforms for end-to-end low-precision
+pre-training (NVIDIA et al., 2025; Tseng et al., 2025; Castro et al., 2025).
+
+
+
+
+
+                                                13
+
+             TetraJet-v2: Accurate NVFP4 Training for LLMs with Oscillation Suppression and Outlier Control
+
+B. Details for Reproducing Pre-Training Results of TetraJet-v2
+
+B.1. Hyperparameters for Model
+
+                          Table 5. Model Hyperparameters in Sec. 5.1: Pre-Training LLMs with NVFP4.
+
+             Model                     OLMo2-70M  OLMo2-150M  OLMo2-370M
+
+              # Parameters (non-embedding)       72,368,640     147,886,848     371,262,464
+
+              # Parameters (all)                  123,748,864    224,957,184     474,022,912
+
+              Hidden Size                         512           768           1024
+
+              # Heads                             8            12            16
+
+              # Layers                             8            12            16
+
+              # MLP Hidden Size                  2048          3072          8192
+
+              Vocab Size                                       100278
+
+              Sequence Length (N)                               4096
+
+               Batch Size (BS)                                   1024
+
+               Optimizer                             AdamW
+
+               Learning Rate Scheduler                    Cosine Decay with Warm-up
+
+              Weight Decay                                             0.1
+           Max Learning Rate (LR)            4 × 10−4      3 × 10−4       3 × 10−4
+
+              # Trained Steps                     12500         25500         50500
+
+              # Warm-up Tokens                   1 B           8 B            8 B
+
+              # Trained Tokens (=Steps×BS×N)      52 B         107 B          212 B
+
+
+
+B.2. Hyperparameters for NVFP4 Training Techniques
+
+                                   Table 6. Hyperparameters for NVFP4 Training Techniques.
+
+            Technique    Hyperparameters              OLMo2-70M  OLMo2-150M  OLMo2-370M
+
+         RHT        Hadamard Block Size                                 16
+
+                         Tmax: total number of training steps      12500         25500          50500
+                                Tstart: suppression start step            8000         15000          35000
+
+             OsciReset      Tperiod: suppression period length                        200
+                                  Taccu: accumulated steps                               50
+                                       τosci: oscillation risk threshold                           8
+
+                              Outlier Compute Type                              FP8
+             OutControl
+                              Outlier Selected Ratio                          10%
+
+
+
+
+
+                                                14
+
+              TetraJet-v2: Accurate NVFP4 Training for LLMs with Oscillation Suppression and Outlier Control
+
+C. Detailed Implementation and Analysis of Oscillation Suppression
+
+C.1. Detailed Implementations of OsciReset Algorithms in Sec. 3
+
+
+Algorithm 2 UpdateOscillationStats(θ, t0)
+  Input: θ: model parameters; t0: step in a period.
+  Output: DM, DQ: updated oscillation statistics.
+  Data: DM, DQ: accumulated statistics; W′: weight snapshots.
+   if t0 = 0 then
+     for k-th quantized weight matrix Wk in θ do
+         Initialize: DM,k ←0, DQ,k ←0
+       Build record: W′k ←Wk
+    end for
+   else
+     for k-th quantized weight matrix Wk in θ do
+      Compute Q(Wk) via FP4 quant-dequant
+      Update statistics:
+         DM,k ←DM,k + |Wk −W′k|
+         DQ,k ←DQ,k + |Q(Wk) −Q(W′k)|
+      Update record: W′k ←Wk
+    end for
+  end if
+  Return: DM, DQ
+  Note: DM/Q are the tensor-wise aggregation of element-wise statistics distM/Q(wi) over all elements wi ∈W.
+
+
+
+Algorithm 3 UpdateOscillationStats MemoryEfficient(θ, t0, psample)
+
+  Input: θ: model parameters; t0: step in a period; psample: sampling ratio (e.g., 5 ∼10%).
+  Output:  idx, eDM, eDQ: sampled sensitive indices and accumulated distances on idx.
+  Data:  idx, eDM, eDQ; W′g M, W′g Q: master / quantized snapshots on idx.
+  Note: binwidth(·) returns the quantization bin width corresponding to an FP4 value.
+   if t0 = 0 then
+     for k-th quantized weight matrix Wk in θ do
+      Compute Q(Wk) via FP4 quant-dequant
+      Compute sensitivity score: sk = |Wk −Q(Wk)|/binwidth(Q(Wk))
+       Select idxk as the indices of the top-psample% elements in sk
+         Initialize eDM,k ←0, eDQ,k ←0
+      Record snapshots: W′g M,k ←Wk[idxk], W′g Q,k ←Q(Wk)[idxk]
+    end for
+   else
+     for k-th quantized weight matrix Wk in θ do
+      Compute Q(Wk) via FP4 quant-dequant
+       Extract tracked subset: WM,k ←Wk[idxk], WQ,k ←Q(Wk)[idxk]             f        f
+      Update distances:
+           eDM,k ←eDM,k + |fWM,k −gW′ M,k|
+            eDQ,k ←eDQ,k + |fWQ,k −gW′ Q,k|
+
+                                              Q,k      Update snapshots: W′g M,k ←fWM,k, W′g                  ←fWQ,k
+    end for
+  end if
+  Return: idx, eDM, eDQ
+
+
+                                                15
+
+              TetraJet-v2: Accurate NVFP4 Training for LLMs with Oscillation Suppression and Outlier Control
+
+Algorithm 4 Trainer with Periodic Oscillation Suppression through Resetting (OsciReset)
+  Input: θ: initialized model parameters; D: batched data;
+         Tmax: total number of training steps; Tstart: suppression start step;
+            Tperiod: suppression period length; Taccu: steps for oscillation detection;
+             τosci: oscillation risk threshold;
+          psample (optional): sampling ratio for memory-efficient statistics.
+  Output: Updated parameters θT
+   for t ←1 to Tmax do
+    Compute batch loss: L(θ, Di)
+    Compute gradients: ∇θL
+    Update parameters: θ ←OptimizerStep(θ, ∇θ)
+       if t ≥Tstart then
+          if t mod Tperiod ≤Taccu then
+         distM, distQ ←UpdateOscillationStats(θ, t mod Tperiod)
+         or UpdateOscillationStats MemoryEfficient(θ, t mod Tperiod, psample)
+      end if
+          if t mod Tperiod = Taccu + 1 then
+          OscillationSuppress(θ, distM, distQ, τosci)  // OscillationSuppress is implemented in Alg. 1
+      end if
+    end if
+  end for
+  Return: θ.
+
+
+
+C.2. Overhead & Memory Efficiency Analysis
+
+Overhead of Resetting Weights  We only do Alg. 1 every Tperiod = 200 steps, which adds only ∼0.4s per 200 steps of
+150M-OLMo2 training (on 8× RTX5090), less than 0.06% of the total training time.
+
+
+Memory Efficiency  In our 150M model, OsciReset introduces only around 3% memory overhead when tracking all
+parameters using Alg. 2. For larger-scale training, we further provide a memory-efficient variant Alg. 3 that tracks only the
+top-5% weights closest to quantization thresholds (adding ∼0.6 Bytes per parameter). The key intuition is that weights far
+from quantization decision boundaries rarely switch quantization bins, and therefore rarely oscillate.
+
+As shown in Tab. 7, restricting tracking to near-threshold parameters preserves the statistical behavior of oscillation while
+substantially reducing memory cost. Empirically, this approximation has negligible impact on model quality. In distributed
+training, these tracking states are naturally sharded across GPUs, further reducing per-device memory overhead without
+additional communication cost.
+
+                       Table 7. Memory usage and validation perplexity (PPL) of different implementations.
+
+                                       Track Ratio  Mem (Bytes/param)   150M-Val. PPL
+
+                       w/o OsciReset               -                        -                 35.54
+                        Naive             100%          ∼6.0               34.95
+                          Memory-efficient     5%           ∼0.6               35.03
+
+
+
+C.3. Discussion on Oscillation-Quantization Error Relationship
+
+We further examine the relationship between the harmful oscillators (denoted as set A) and weights with high quantization
+errors (i.e., those far from the quantization-bin centers, denoted as set B) in the final stage of training OLMo-2-150M, with
+the goal of understanding their overlap and distinguishing their roles in optimization.
+
+(1) Oscillators largely exhibit high quantization error (A ⊂B). We analyzed the < 5% identified harmful oscillators and
+found that ∼70% of them are located far from the quantization-bin centers (distance > 0.8 × bin radius). This observation
+validates the rationale behind OsciReset: by resetting the master weight to perfectly align with the quantized weight, we
+
+                                                16
+
+              TetraJet-v2: Accurate NVFP4 Training for LLMs with Oscillation Suppression and Outlier Control
+
+simultaneously (1) eliminate their high quantization errors, (2) instantly mitigate the oscillation risk, and (3) provide them
+with a new, effective optimization trajectory.
+
+This statistical insight also explains why our memory-efficient implementation Alg. 3 works well, because oscillating
+weights are mostly far from the bin-center. Moreover, since OsciReset is applied periodically (e.g., every ∼200 steps), even
+if a few oscillating weights are missed in the current step, they will be captured and suppressed in subsequent cycles. This
+ensures the method maintains full efficacy with minimal overhead.
+
+(2) High quantization error does not imply oscillation (B̸ ⊂A). Among all weights with high quantization errors
+(distance > 0.8× radius), only ∼15% exhibit dynamic oscillation. The remaining weights are either relatively stable (e.g.,
+their quantized values are already determined in later training stages) or possess determined gradients consistently updating
+in one direction, rather than oscillating back and forth. Therefore, simply resetting based on quantization error would disrupt
+normal optimization. Explicitly identifying the oscillating subset is necessary to target only the truly “harmful” weights.
+
+D. Detailed Results for Ablation Studies
+
+D.1. NVFP4 Linear Layer Design
+
+The Scaling Style of NVFP4 Quantization  As described in Sec. 2, we set an outer-block scaling outside NVFP4’s
+micro-block to satisfy the numerical constraints, and our finer outer-block is more accurate; we adopt 1 × 16 group shape
+for W rather than 16 × 16 in (NVIDIA et al., 2025). In Tab. 8a, we reveal that both of our settings are better. We find that
+the per-tensor outer scaling would be detrimental, while the 1 × 128 outer scaling or per-row scaling would be similarly
+more accurate. Furthermore, 1 × 16 group shape outperforms 16 × 16 for weight quantization.
+
+The Unbiasedness of Gradient Estimation  In Tab. 8b, we demonstrate the effectiveness of our more refined designs in
+unbiased backpropagation of NVFP4 linear layer compared to NVIDIA et al. (2025). We surpass NVIDIA et al. (2025)
+through the alignment of bX in forward/backward and the stochastic rounding, as described in Sec. 2.
+
+The Effect of Hadamard Transform  We find that applying Hadamard Transformation (HT) for forward is harmful, while
+for the backward is beneficial. Moreover, while NVIDIA et al. (2025) suggests RHT brings benefits only for dW, we see
+in Tab. 8c that under our unbiased linear framework, the Random Hadamard Transformation (RHT) would improve both
+computations of dX and dW.
+
+In conclusion, our NVFP4 linear surpasses NVIDIA’s NVFP4 design (NVIDIA et al., 2025) with a more refined scaling
+method and unbiased gradient estimation as suggested in Sec. 2.
+
+Table 8. Ablation study on OLMo2-150M model for NVFP4 linear layer design. We reported training PPL averaged on the last 50 steps.
+(a) Ablation on block-size settings trained for 52B tokens based on TetraJet-v2-base. (b) Ablation on the unbiasedness of gradients
+trained for 52B tokens. (StoQ.: stochastic quantization in dW compute) (c) Ablation on Hadamard Transform trained for 107B tokens.
+(Fwd.: adopt HT in forward; dX/dW: adopt RHT in dX/dW computation of backpropagation)
+
+                       (a)                                               (b)                                            (c)
+
+     Outer-Block Size        PPL           Method            PPL           Fwd.  dX  dW  PPL
+     Per-Tensor                 31.75          NVIDIA               32.42        ✓    ✗    ✗    28.89
+    Per-Row                  31.58            w/o   align and StoQ.   31.80           ✗    ✗    ✗    28.67
+    1 × 128                   31.49                                                      bX                             ✗    ✗   ✓    28.47
+                                             w/o bX align            31.78           ✗   ✓   ✓    28.42     Weight-Inner-Block Size  PPL               TetraJet-v2-base         31.49
+
+    16 × 16                   31.74
+    1 × 16                    31.49
+
+
+
+D.2. Oscillation Suppression and Outlier Selection
+
+The Effectiveness of Oscillation Suppression  To prove our method OsciReset truly reduced the oscillation, we compute
+the metric OsciRisk(w) defined in Sec. 3.2 to identify the proportion of oscillation weights throughout the training process.
+In Fig. 7, there would be a drastic increase of oscillation weights if we do not suppress them, and we can observe a substantial
+decay to the oscillation when applying OsciReset, which confirms the effect of our method.
+
+                                                17
+
+              TetraJet-v2: Accurate NVFP4 Training for LLMs with Oscillation Suppression and Outlier Control
+
+Insensitivity to OsciReset Hyperparameters  We further examine the sensitivity of OsciReset to two practical hyperpa-
+rameters on OLMo-2-150M trained with 107B tokens: the oscillation threshold τosci and the suppression starting point Tstart.
+As shown in Tab. 9 and 10, OsciReset is generally insensitive to these choices. Specifically, we uniformly set τosci = 8
+and Tstart ≈60% · Tmax across all model sizes (70M to 370M) and data scales in our experiments. This consistency
+demonstrates the strong scalability and robustness of this empirical choice.
+
+           Table 9. Insensitivity to oscillation identifying threshold τosci on OLMo-2-150M with 107B tokens of training.
+
+                                   τosci       Baseline (w/o OsciReset)    4      8      12     16
+
+                               Val. PPL            35.54            34.99   34.95   35.00   35.01
+
+
+             Table 10. Insensitivity to suppression starting point Tstart on OLMo-2-150M with 107B tokens of training.
+
+                                      Tstart (Tokens)  No Suppression  ∼40B  ∼60B  ∼80B
+
+                                    Val. PPL             35.54        34.99   34.95   35.08
+
+
+Ablations on Outlier Selection  In Tab. 11, we show that our static choice of the channels is effective by comparing it
+with randomly selecting channels to retain precision. Besides, our outlier controlling method improves both the forward and
+backward pass, which ensures the improvement in fully NVFP4 training with forward and backward both quantized.
+
+Figure 7.  Change of oscillation proportion with/without OsciReset on     Table 11. Ablation on 150M model for OutControl
+OLMo2-150M. A weight w is counted as oscillating if OsciRisk(w) > 16.     (Fwd./Bwd.: applied in forward/backward).
+         (%) 10          TJ-v2-full w/o OsciReset                                         Fwd.   Bwd.   PPL
+            9          TJ-v2-full w/ OsciReset                                      ✗     ✗     31.49
+            8                                            ✓     ✗     31.41                                Proportion 7                                            ✓    ✓     31.28
+            6
+                                                                                             Selection Style   PPL                   Weight 5
+            4                                                               None       31.49
+            3                                                            Random      31.47                                   Oscillation 2                                                                            Largest norms   31.28
+              0B    20B    40B    60B    80B    100B
+                                    Tokens
+
+
+E. More FP4 Baselines Results
+
+To better contextualize our method relative to recent low-bit training methods, we expand the evaluation to include three
+additional recent SOTA baselines (Wang et al., 2025; Tseng et al., 2025; Cook et al., 2026). For fairness, we adopt fully-FP4
+settings whenever applicable. Tab. 12 shows that TetraJet-v2 consistently outperforms all compared methods, establishing a
+stronger empirical distinction from existing approaches.
+
+Table 12. Expanded comparison on validation perplexity. We adopt fully-FP4 settings for fairness whenever applicable. Lower is better.
+
+                 Methods                      70M (52B tokens)  150M (107B tokens)
+
+                 BF16                                          45.27                33.49
+                Wang et al. (2025) (FP4)                        97.22                82.96
+                   Tseng et al. (2025) (MXFP4)                     51.17                37.18
+                   FourOverSix (Cook et al., 2026) (NVFP4)         50.99                36.65
+                     Quartet (MXFP4)                               51.23                36.89
+                NVIDIA (NVFP4)                              50.94                36.73
+                      TetraJet-v2-base (Ours, NVFP4)                  49.33                35.88
+                        TetraJet-v2-full (Ours, NVFP4)                  47.75                34.95
+
+
+
+
+                                                18
+
+              TetraJet-v2: Accurate NVFP4 Training for LLMs with Oscillation Suppression and Outlier Control
+
+F. Compatibility with Muon
+
+We additionally evaluate TetraJet-v2 with Muon to verify that our method is not tied to a particular optimizer. This is
+important because TetraJet-v2 operates at the quantization level, and its effect should therefore be largely orthogonal to the
+optimizer choice. Tab. 13 confirms this expectation. TetraJet-v2 consistently improves over the NVIDIA baseline under
+Muon, with TetraJet-v2-full achieving the best validation perplexity among all 4-bit methods.
+
+          Table 13. Performance with Muon on OLMo-2-70M and OLMo-2-150M trained with 52B tokens. Lower is better.
+
+                          Method               70M-Val. PPL   150M-Val. PPL
+
+                         NVIDIA                    50.77            40.67
+                                   TetraJet-v2-base (Ours)       49.81            39.63
+                                      TetraJet-v2-full (Ours)        47.57            38.73
+                          BF16                       45.11            37.56
+
+
+G. Detailed Efficiency Results for TetraJet-v2
+
+G.1. Latency Overhead of Finer-Grained Weight Scaling Scheme (1×16 vs 16×16)
+
+We report the end-to-end overhead of our 1×16 weight scaling scheme on a single-layer Transformer block based on
+TetraJet-v2-base on RTX 5090. Compared with the 16×16 baseline, the average overhead is only 2.49% across all evaluated
+hidden sizes and sequence lengths (Tab. 14). This is a controlled comparison that changes only the weight quantization
+recipe; moreover, the 16×16 baseline is particularly efficient since its backward pass does not require weight re-quantization.
+Nevertheless, our finer-grained scheme adds only minimal overhead.
+
+      Table 14. Transformer block End-to-end overhead ratio (%) against the 16×16 recipe on RTX 5090 (MicroBatchSize=8).
+
+                               Hidden Size \ SeqLen   1024    2048    4096
+
+                                 2048                 0.98%   1.11%   1.01%
+                                 4096                 3.10%   2.91%   2.16%
+                                 8192                 4.48%   3.87%   2.83%
+
+
+G.2. Speedup of a Single Linear Layer
+
+To validate the performance of our linear layer and overhead, we test the throughput on a single linear layer. It is noteworthy
+that these performance gains are achieved even when accounting for the full overhead, including quantization/de-quantization
+for all methods and the Random Hadamard Transform specifically required by the TetraJet-v2 variants. As shown in Fig. 8,
+TetraJet-v2-full exhibits slightly lower throughput than the base version due to its mix-precision design (p = 10% activation
+channels are turned into FP8 in both forward and backward), yet it still maintains a substantial lead over the FP8 baseline.
+
+                                          TransformerEngine-FP8          TetraJet-v2-base           TetraJet-v2-full
+                       Linear Forward                Linear Backward                Linear Overall
+                                             845 873                             865 891                             858 885
+                                                                           769                 800                     759                                                                                 812 830                       766   798 820                                             772 799
+                                 620                                                                     638   723                           632   708                                       679                 600
+                                                                     597                                                                                                        591                                 578                                                               468                                                                                 412 427           457                                                                                                                     410 428                                             407 428                                       (RTX5090)           436
+                 400                     367                                 371                                 370
+                                 303
+                          TFLOPS 200 124     361100                         128     360   252                  126     360   267
+                                                       93      42                          74      52                    52
+                   0  10                                   5                                   6
+                1024  2048  4096  8192 1638424576   1024  2048  4096  8192 1638424576   1024  2048  4096  8192 1638424576
+                                                                  Matrix Dimension (M = N = K)
+
+Figure 8. Computational throughput (TFLOPS) of a Linear layer across various matrix dimensions (M = N = K) on RTX 5090 (CUDA
+Version=12.8). All benchmarks account for the full overhead, like quantization, de-quantization, and Hadamard Transform.
+
+
+
+                                                19
+
+              TetraJet-v2: Accurate NVFP4 Training for LLMs with Oscillation Suppression and Outlier Control
+
+G.3. End-to-end Speedup on a Complete Transformer Layer
+
+We implement a full Transformer block with FlashAttention-2 (Dao, 2024) and apply efficient RMSNorm (Zhang & Sennrich,
+2019) implementation from TransformerEngine (TE) (NVIDIA, 2024). We fix MicroBatchSize = 4 and SeqLen = 1024.
+In Fig. 9, as the HiddenSize scales from 4096 to 16 384, the proportion of time consumed by linear layers increases
+significantly. Since our methods primarily accelerate the linear operations, the overall speedup becomes more pronounced in
+larger models. Specifically, at Hidden Size = 16 384, TetraJet-v2-base (TJ-v2-base) achieved a 1.75× speedup. Even with
+the accuracy retained by keeping p = 10% activation channels in FP8, TetraJet-v2-full (TJ-v2-full) still provides a 1.67×
+speedup over the baseline, demonstrating the robustness of our approach for large-scale Transformer architectures.
+
+
+                   Hidden Size=4096                                       Hidden Size=8192                                      Hidden Size=16384
+     TE-fp8    3.3       3.9             7.2          14.40 ms            TE-fp8   7.3      15.4               28.3           50.95 ms         TE-fp8 22.5     60.1              111.8          194.45 ms
+
+ TJ-v2-base    3.1     2.0       5.0       10.21 ms                      TJ-v2-base   7.3   6.5       17.0      30.85 ms                        TJ-v2-base 22.3 25.2      63.5     110.95 ms
+                                                                                                                                                                                                                                             Non-linear
+                                                                                                                                                                                                                                             Linear Forward
+   TJ-v2-full    3.2     2.6         5.4       11.20 ms                        TJ-v2-full   7.3    8.1        17.7       33.09 ms                            TJ-v2-full 22.3  28.8      65.1      116.22 ms       Linear Backward
+                0.0        2.5        5.0        7.5       10.0       12.5       15.0    Latency (ms)               0          10          20          30          40          50    Latency (ms)               0              50             100            150            200 Latency (ms)
+
+Figure 9. Latency breakdown of a complete Transformer block on RTX 5090 (CUDA Version=12.8) across various Hidden Sizes
+(MicroBatchSize = 4 and SeqLen = 1024). The total latency is decomposed into Non-linear (including FlashAttention-2, RMSNorm,
+and activations), Linear Forward, and Linear Backward components.
+
+We provide more detailed results on more MicroBatchSize and SeqLen in Tab. 15.
+
+Table 15. End-to-end speedup ratio of a complete Transformer block against TE-FP8 under different MicroBatchSize(BS) and SeqLen.
+
+                     (a) Hidden Size= 8192                                               (b) Hidden Size= 16384
+
+
+                 BS=2           BS=4           BS=8                             BS=1           BS=2           BS=3
+   SeqLen       2048     4096     2048     4096     2048     4096            SeqLen       1024     2048     1024     2048     1024     2048
+
+   TJ-v2-base   1.58×   1.49×   1.53×   1.49×   1.53×   1.49×             TJ-v2-base   1.87×   1.74×   1.83×   1.67×   1.75×   1.66×
+   TJ-v2-full    1.48×   1.40×   1.44×   1.41×   1.43×   1.39×              TJ-v2-full    1.79×   1.66×   1.73×   1.59×   1.66×   1.57×
+
+
+G.4. Full-Model End-to-End Speedup
+
+To better assess the practical system-level benefit, we further report the end-to-end speedup on full Llama2-structured
+models against TransformerEngine-FP8 (TE-FP8). These results in Tab. 16 show that our method preserves clear end-to-end
+speedup beyond single-layer microbenchmarks, at the scale of full models.
+
+We also note that truly comprehensive system-level acceleration depends on many other framework components, such as
+communication, data loading, runtime scheduling, optimizer states, and other overheads. Our current work focuses on
+accelerating the model’s forward and backward computation, so we report the corresponding forward/backward end-to-end
+speedup here. We hope future high-performance systems research can further optimize the remaining framework components
+and address the full-stack acceleration problem more comprehensively.
+
+             Table 16. End-to-end speedup against TransformerEngine-FP8 (TE-FP8) on full Llama2-structured models.
+
+            Model      Device      Ours-base Fwd   Ours-base Bwd   Ours-full Fwd   Ours-full Bwd
+
+            2B      RTX 5090        1.58×          1.65×          1.39×          1.61×
+            7B    RTX 6000 Pro       1.82×          1.67×          1.53×          1.60×
+
+
+
+
+
+                                                20

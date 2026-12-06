@@ -1,0 +1,1450 @@
+   RobuQ: Pushing DiTs to W1.58A2 via Robust Activation Quantization
+
+
+
+Kaicheng Yang 1 * Xun Zhang 1 * Haotong Qin 2 Yucheng Lin 1 Kaisen Yang 3 Xianglong Yan 1 Yulun Zhang 1 †
+
+
+                 Abstract
+     Diffusion Transformers (DiTs) have emerged as a
+     powerful backbone for image generation, offering
+     superior scalability over U-Nets. However, their
+     practical deployment is hindered by significant
+     computational costs. While Quantization-Aware
+     Training (QAT) shows promise, its application
+     to DiTs is challenged by the high sensitivity and
+    complex distributions of activations. Identifying
+     activation quantization as the primary bottleneck
+     for low-bit settings, we propose RobuQ, a system-
+      atic QAT framework. We first establish a strong
+     ternary weight (W1.58A4) baseline.  Building
+    on this, we introduce RobustQuantizer, which
+      utilizes the Hadamard transform to convert un-
+    known per-token distributions into normal distri-
+     butions. Furthermore, we propose AMPN, the
+      first Activation-only Mixed-Precision Network
+     pipeline, applying ternary weights globally while
+     allocating layer-specific activation precisions to
+     eliminate information bottlenecks. Extensive ex-
+     periments demonstrate that RobuQ achieves state-
+     of-the-art performance on ImageNet-1K, repre-
+     senting the first stable image generation with
+     activations quantized to an average of 2 bits.
+    Code is available at https://github.com/
+    racoonykc/RobuQ.                                                                 Figure 1. RobuQ enables DiTs to generate competitive results at
+                                                                 ultra-low bit setting. We select 256×256 images from W1.58A3
+1. Introduction                                             quantized DiT-XL/2 trained on ImageNet-1K.
+
+Recent advances in quantization-aware training (QAT) have     tectures and the complex distribution of activation values.
+revealed a fundamental asymmetry between weight and    While prior studies have shown that ternary quantization
+activation quantization in deep neural networks (Zheng    of weights can achieve nearly lossless accuracy (Ma et al.,
+et al., 2025; Feng et al., 2025a; Wang et al., 2025b; He    2024), activation quantization remains substantially more
+et al., 2024b). In particular, diffusion transformer (DiT)    difficult—especially for large-scale datasets like ImageNet-
+models (Peebles & Xie, 2023), which have demonstrated   1K (Russakovsky et al., 2015), where the lowest reported
+strong performance in generative tasks, present unique chal-    activation bit-width is still 4 bits (Feng et al., 2025b). This
+lenges for efficient quantization due to their deep archi-    highlights an opportunity to further reduce activation pre-
+                                                                cision in DiT models without sacrificing generative quality
+  *Equal contribution 1Shanghai Jiao Tong University, Shang-                                                                    greatly.
+hai, China 2ETH Z¨urich, Zurich, Switzerland 3Tsinghua Univer-
+sity, Beijing, China.  Correspondence to: Yulun Zhang† <yu-    In this work, we focus on the quantization of DiT mod-
+lun100@gmail.com>.                                                                    els and conduct a systematic analysis to identify activation
+                      rd                                       quantization as the principal challenge in ultra-low bit set-Proceedings of the 43   International Conference on Machine
+Learning, Seoul, South Korea. PMLR 306, 2026. Copyright 2026     tings.  Building on this observation, we first establish a
+by the author(s).                                              strong W1.58A4 DiT quantization baseline. We then theo-
+
+                                                1
+
+                     RobuQ: Pushing DiTs to W1.58A2 via Robust Activation Quantization
+
+retically demonstrate that, under our modeling assumptions,    2. Related Works
+the Hadamard transform can consistently project diverse     2.1. Diffusion Transformers
+and irregular activation distributions in DiT into a standard    Diffusion Models (DMs) have demonstrated impressive gen-
+normal form. Exploiting this property, we propose the Ro-    erative capabilities across a wide range of tasks (Chen et al.,
+bustQuantizer including the construction of an advanced    2020; Hu et al., 2022; Rombach et al., 2022; Chen et al.,
+W1.58A4 baseline, the Hadamard transform and the robust    2023; He et al., 2023; Li et al., 2023b;a; Liu et al., 2024;
+per-token Gauss quantizer, thereby enabling highly efficient    Li et al., 2024; He et al., 2024a; Ho et al., 2020; Zhao
+and distribution-agnostic quantization in both uniform and     et al., 2024b; Peebles & Xie, 2023). Recent research has
+non-uniform quantization.                                  focused on replacing the conventional U-Net (Ronneberger
+                                                                     et al., 2015) backbone with Transformer-based (Vaswani
+Mixed-precision quantization has recently emerged as a
+                                                                     et al., 2017) architectures to build more powerful genera-
+promising strategy to overcome the limitations of uniform
+                                                                    tive models (Croitoru et al., 2023; Rombach et al., 2022;
+ultra-low-bit quantization (Feng et al., 2025a; Zhao et al.,
+                                                Yang et al., 2023). Among these, Diffusion Transformers
+2024a; Kim et al., 2025; Feng et al., 2025b). We introduce
+                                                         (DiTs) (Peebles & Xie, 2023) has achieved remarkable per-
+the first activation-only mixed-precision quantization net-
+                                                      formance in image generation, exhibiting strong scalability
+work (AMPN) for DiT, and explore activation bit-width
+                                                    and significant potential for broader applications. Despite
+allocation strategies within this framework at ultra-low bit
+                                                                                its exceptional performance, DiT still demands substantial
+setting. Using AMPN, we achieve SOTA image generation
+                                                           computational resources, including high memory usage and
+on ImageNet at an ultra-low precision of W1.58A3 (as seen
+                                                          processing power, to generate high-quality images, which
+in Fig. 1), while maintaining stable performance without
+                                                                    significantly hinders its applicability in resource-constrained
+collapse at the even lower bit-width of W1.58A2. Extensive
+                                                                scenarios.
+experiments on both unconditional and conditional genera-
+                                                                    2.2. Quantizationtion tasks demonstrate our method’s superior performance
+                                                          Quantization techniques (K Esser et al., 2019; Lv et al.,over SOTA techniques.
+                                                       2024; Zhang et al., 2024; Zhou et al., 2016) compress andOur main contributions are summarized as follows:
+                                                                accelerate neural networks by reducing the numerical preci-
+   • Through comprehensive study, we identify activation    sion of weights and activations (e.g., from 32-bit floating-
+     quantization as the central bottleneck for DiTs to    point to 1–8-bit integers). However, applying quantization
+     achieve ultra-low bit quantization. Building upon re-    to generative tasks presents unique challenges due to the
+     cent work, we establish a strong baseline for ternary    dynamic temporal nature of the diffusion process and the
+    weight quantization with a W1.58A4 DiT model,   complex spatial structures involved (Chen et al., 2024; He
+     achieved through the integration of an SVD-initialized     et al., 2024b).
+     low-rank branch and Hadamard transform.
+                                                 To further improve the efficiency of neural network quanti-
+   • We first theoretically demonstrate that the widely used     zation, recent research has explored even lower bit-width
+    Hadamard transform, under our modeling assumptions,    regimes, such as ternarization (three-value quantization) (Lu
+    can convert arbitrary activation distributions in DiT     et al., 2024; Ma et al., 2024; Wang et al., 2025a) and extreme
+    models to a per-token normal distribution. Leveraging    low-bit quantization (e.g., 1-bit, 2-bit) (Zheng et al., 2024;
+      this property, our RobustQuantizer supports both uni-    2025; Zhao et al., 2026b;a). These approaches significantly
+    form and non-uniform quantization, achieving SOTA    reduce both memory footprint and computational complex-
+    performance on W1.58A4.                                        ity, but they typically struggle to maintain sufficient model
+                                                           expressiveness and high generation quality, especially in
+   • We introduce AMPN, the  first DiT quantization
+                                                               the context of large generative models that require intricate
+    scheme to focus exclusively on activation-only mixed-
+                                                                representations.
+     precision, and conduct a thorough exploration of activa-
+     tion bit-width allocation. Our method achieves SOTA   To address information loss caused by aggressive quan-
+    performance at W1.58A3 and, furthermore, maintains     tization, orthogonal transformations and decomposition-
+     stable training without collapse at an ultra-low bit set-    based compensation have been introduced into quantization
+     ting of W1.58A2.                                         pipelines (Hu et al., 2025; Lin et al., 2025; Ashkboos et al.,
+                                                       2024; Liu et al., 2025b; Xu et al., 2026). By decorrelating
+   • Extensive evaluations across unconditional generation
+                                                        weights or activations before quantization (e.g., via SVD,
+    and conditional generation with DiT demonstrate that
+                                                    Hadamard, or other orthogonal transforms), these methods
+     our quantization framework RobuQ, including Ro-
+                                                                  redistribute quantization errors and better preserve infor-
+     bustQuantizer and AMPN, consistently surpasses previ-
+                                                         mation, enabling more accurate low-bit quantization for
+     ous SOTA methods in both efficiency and performance,
+                                                             generative models.
+     significantly advancing the feasibility of DiTs under
+     resource constraints.
+
+                                                2
+
+                     RobuQ: Pushing DiTs to W1.58A2 via Robust Activation Quantization
+
+               RobustQuantizer                             Activation-only Mixed Precision Network
+                                     FP                                                         �o�����                                                                              ����������                �  �� ⨂                A2  A2  A2  A2            A2  A3  A1  A2 ���     Hadamard      ��
+      Transform
+
+                                                     ​Narrow bottleneck              Robust activation path ���                             Quantized��                ⨂                ��                                                      ������    ����
+            Per-token Gauss Quantizer                Dynamic Program             Collect QAT Loss
+                                                                             FP                         trainablefrozen                                                                                     ∆��−�      ∆��        ∆��+�             1                                                          A2                                                                                                  ��−�          ��          ��+�                                                                             FP     �                ��           ����                ��                                                             �−�           �       �+ �                 × 1000�����                                                         �� �−� � + ∆��(��) →�� � �+ ∆��·��                                       ∆��(� ���)
+                                   Figure 2. Overall Framework of Our Quantization Pipeline.  �(0, ��2)     �(0,1)     ����(�(0,1))
+
+Moreover, mixed-precision quantization has emerged as         varied activation distributions across different layers
+an effective strategy to balance efficiency and perfor-       and tokens (Zhao et al., 2025a), posing a significant
+mance (Feng et al., 2025a; Zhao et al., 2024a; Kim et al.,         challenge due to the lack of a unified quantizer.
+2025; Feng et al., 2025b). Instead of assigning a uniform        • Issue 3: Potential Activation Bit-width Bottlenecks.
+bit-width to all layers or modules, mixed-precision methods      We find the existence of specific layers within DiT mod-
+allocate higher precision to sensitive components and lower          els that are particularly sensitive to activation bit-width
+precision elsewhere, either through heuristic rules or data-        compression, which fundamentally prevents further
+driven optimization. This technique enhances quantization         quantization to lower activation bit-widths.
+robustness and overall performance.                       Based on the above issues, it becomes necessary to conduct
+                                                        a dedicated study on ultra-low-bit activation quantization3. Method
+                                                                 for DiT models. Our goal is to address the unique distribu-3.1. Analysis
+                                                                 tional and architectural challenges of DiT, and to develop
+Empirical evidence indicates that DiT models (Peebles &
+                                                                    strategies that maximize compression while preserving gen-
+Xie, 2023) exhibit inferior performance in the low bit-width
+                                                                 erative fidelity. Such targeted investigation is essential not
+regime compared to U-Net-based (Ronneberger et al., 2015)
+                                                        only for reducing deployment costs but also for pushing
+LDM models (Rombach et al., 2022). Currently, DiT quan-
+                                                             the practical boundaries of DiT quantization into regimes
+tization is often limited to a W4A4 configuration (Liu &
+                                                            previously thought unattainable.
+Zhang, 2024; Wu et al., 2024; Hwang et al., 2025; Chen
+et al., 2025), whereas LDM-class models have advanced     3.2. RobustQuantizer
+to W1A4 and even W1A1 precedents (Zheng et al., 2024;    3.2.1. BASELINE
+2025). This significant gap motivates a thorough investiga-    Building upon the successful W1.58A4 configuration of
+tion into activation quantization for DiTs. We identify three    BitNetv2 (Wang et al., 2025a), we establish it as our initial
+key challenges that hinder effective low-bit-width activation     baseline. Specifically, we apply a Hadamard transforma-
+quantization in DiT models:                                   tion (Yarlagadda & Hershey, 1993), a type of orthogonal
+   • Issue 1: Lack of QAT Exploration for Ultra-low-bit    transformation to the proj and fc2 layers within the DiT mod-
+     Configurations. Existing methods have primarily fo-    ules. The Hadamard transformation is applied to both the
+    cused on Post-Training Quantization (PTQ) (He et al.,    weights and activations, where W ←HW and X ←HX.
+    2024b; Wang et al., 2025b), without a thorough investi-    Here, the Hadamard matrix of order n is defined recursively:
+     gation into the boundaries of activation bit-width under
+     the Quantization-Aware Training (QAT) framework.                       1  Hn  Hn
+                                          H1 = 1  ,  H2n = √                (n ≥1).  (1)
+    Compared with PTQ, QAT can explicitly optimize                        2  Hn −Hn
+    model parameters during training to compensate for
+     quantization errors, thereby offering a more promising   We adopt two distinct strategies for weight and activation
+    and effective route to stable ultra-low-bit deployment.     quantization.  For weight quantization Qw(·), we use a
+   • Issue 2: Diverse and Complex Activation Distribu-    channel-wise ternarization quantizer based on the princi-
+     tions. Unlike other architectures, DiTs exhibit highly    ples of BitNetV2. This maps the FP weights W to discrete
+
+                                                3
+
+                     RobuQ: Pushing DiTs to W1.58A2 via Robust Activation Quantization
+
+         Unknown Distribution                   Cosine Similarity                   Normal Distribution
+
+                                                                                                                                                                                            2       𝜎132 = 0.0041, 𝑝𝑟𝑜𝑗                       𝜎162 = 0.0051, 𝑝𝑟𝑜𝑗                                                                                                                  𝜎13                                                                                                                                                                                             2 ==0.0041,0.0041𝑝𝑟𝑜𝑗                         𝜎162 = 0.0051, 𝑝𝑟𝑜𝑗                                                                                                                                                                                     𝜎13
+                                                                                                 -wise
+
+
+
+       𝜎1922 ：0.1746, 𝑞𝑘𝑣                       𝜎2352 ：0.1268, 𝑞𝑘𝑣                                                                                                                      𝜎1922 ：0.1746, 𝑞𝑘𝑣                         𝜎2352 ：0.1268, 𝑞𝑘𝑣    Token-wise                                                                                                                                        Channel                                                                                                                                         Token-wise
+
+                                               NMI=0.0097
+
+
+                                                    Central Limit Theorem
+
+
+                                  Hadamard Transform Between Channels
+
+             𝑋𝑡~𝒫𝑡(𝜇𝑡, 𝜎𝑡2)               𝑌= 𝑋𝐻𝑐                        𝑌𝑡~𝒩(0, 𝜎𝑡2)
+Figure 3. Illustration of how the Hadamard transforms per-token unknown distributions (left) into a known per-token normal distribution
+(right). Average NMI is computed across different channels.
+values per channel, as shown in the following equation:         is also derived from the transformed weights WH:
+
+                W              W Q = Qw(WH −AB) = Qw(Wres).       (5)     Qw(W) = α · RoundClip(      −1, 1),      (2)                            γ + ϵ,
+                                     1                   The original weight W is then approximated as follows:
+where α =  mean(|W|), γ = mn Pi,j |Wij|, and ϵ
+is a small constant to avoid division by zero.  The  W = (AB + Wres)H⊤≈ABH⊤+ Qw(Wres)H⊤.
+RoundClip function is defined as RoundClip(x, a, b) =                                                                                                                           (6)
+min(max(round(x), a), b). For activation quantization, we
+employ a straightforward per-token min–max quantization    During the forward pass, the input X is passed through a
+strategy to determine the scaling range. The quantized value   Hadamard transform and then into the QG, as shown in
+Qx(x) for an activation tensor x is computed as:             Eq. 8. QG refers to the Per-token Gauss Quantizer intro-
+                                                    duced in Section 3.2.4. The final output is the sum of the
+                  jx k                             outputs from the FP low-rank branch and the main quan-       Qx(x) = clamp    + λ, 0, 2b −1   ,       (3)
+                          δ                                 tized branch. Although BitNetv2 restricted the Hadamard
+           max(x)−min(x)                                   transform to proj and fc2 layers, extending it to all layers, as
+where δ =     2b−1       is the scaling factor, b is the bit-   we do here, stabilizes activation distributions and mitigates
+                                      j min(x)                                            k     residual imbalances.width, ⌊·⌋denotes the floor operation, and λ = −                                                           δ
+is the zero-point that enables asymmetric quantization.
+                                                             3.2.3. HADAMARD TRANSFORM CREATES A
+                                                   PER-TOKEN NORMAL DISTRIBUTION3.2.2. ENHANCED BASELINE WITH INTEGRATED
+     TECHNIQUES                          We argue that the Hadamard transform provides more than
+                                                        simple activation smoothing (Kolb et al., 2023):  it con-Next, we turn our attention to other state-of-the-art methods.
+                                                                 verts per-token activations from arbitrary distributions intoBy drawing on techniques from SVD-Quant (Li et al., 2025)
+                                                                predictable, approximately normal ones. This property, vi-and BiMaCoSR (Liu et al., 2025a), we introduce a SVD-
+                                                              sualized in Fig. 3, motivates our RobustQuantizer.initialized low-rank matrix branch for compensation, which
+operates in FP. As illustrated in Fig. 2 (left), the initialization    Formally, consider the input X ∈RT ×C. We have observed
+process begins with the FP weights W. First, a Hadamard    the following three properties:
+transform is applied to W. Then, a truncated SVD is per-
+                                                                               (i) Token-wise: Activations across tokens within a layerformed on the transformed matrix to construct the low-rank
+                                                           share a distribution shape but differ in mean and variance,approximation, which is subsequently factorized into A and
+                                                      and these distributions vary significantly across layers, lead-B. The decomposition is as follows:
+                                                            ing to quantization errors.
+       WH ≈AB = UrΣrV rT .              (4)      (ii) Channel-wise: Channels are nearly independent, with
+                                                   low normalized mutual information (NMI), which is a key
+Here, H denotes the Hadamard matrix. The matrices Ur, Σr,
+                                                            property to satisfy the CLT assumptions (Gnedenko & Kol-
+and Vr are obtained by retaining the top r = 16 dominant
+                                                     mogorov, 1954).
+singular values and their corresponding singular vectors.
+The main quantized weight matrix W Q in the lower branch      (iii) Hadamard Matrix Property:  The normalized
+
+                                                4
+
+                      RobuQ: Pushing DiTs to W1.58A2 via Robust Activation Quantization
+
+   5e-3                                                        PTQ                                                 step1step10                                                             QAT                                               step100
+                                                                                                                                                                        step1000
+
+   4e-3
+                     Hard to PTQ, easy to QAT
+Loss3e-3                                                                                                 Loss
+                                         Hard to PTQ, hard to QAT                      0k       1k
+   2e-3
+
+
+    0
+                                                                                   25k  50k  75k  100k
+                                     Block Index                                                   Training Steps
+ Figure 4. An illustration of why PTQ sensitivity metrics fail for ultra-low-bit QAT mixed-precision. Left: Visualization of accuracy loss
+ for different linear layers with W1.58A2 quantization under PTQ and QAT (1,000 training steps). Right: Mixed-precision configurations
+ derived from more QAT steps achieve a worse initial loss but a better final convergence loss.
+                     √
+Hadamard matrix HC has entries of ±1/  C, which en-    3.3. Activation-only Mixed-Precision Network
+ sures an equal variance across the resulting transformed    3.3.1. NAIVE PIPELINE DESIGN
+ channels in one token. Thus, per-token activations Xt =   We design a simple activation-only mixed-precision net-
+(Xt,1, . . . , Xt,C), with Xt,c ∼Pt,c(µt,c, σ2t,c), become      work (AMPN) pipeline to alleviate bottlenecks caused
+                                                  by uniform bit-width quantization, as shown in Fig. 2
+                      C                                   (right).  All weights are fixed to ternary (W1.58), while
+               Var(Yt,c) = C1 X σ2t,j ≜σ2t .            (7)    each activation layer ℓ∈{1, . . . , L} selects a bit-width
+                          j=1                bℓ∈B = {1, 2, 3, 4}. The goal is to minimize accuracy
+By the Generalized CLT, Yt converges to N(0, σ2t ), i.e., an     loss under a target average activation bit-width Btgt.
+ identically distributed Gaussian for each token. This insight                                                 To build a layer-wise sensitivity profile, we randomly sam-
+ provides a principled theoretical foundation for achieving                                                                ple 1,000 validation examples across timesteps and compute
+ robust and effective per-token quantization. Further infor-                                                               the mean loss gap ∆Lℓ(bl) between the quantized and full-
+ mation can be found in Appendix A.                                                              precision models at bit-width b. This metric enables a fast
+                                                            estimation of per-layer degradation. We then formulate
+ 3.2.4. FROM HADAMARD NORMALIZATION TO
+                                                                       bit allocation as a Dynamic Programming (DP) problem,
+      PER-TOKEN GAUSS QUANTIZATION
+                                                     where the objective is to minimize total loss under a resource
+ Building upon our prior analysis of how the Hadamard    budget. Here, wℓis the layer-wise weight that adjusts the
+ transform produces a per-token normal distribution, we now    bitwidth contribution of each layer according to its FLOPs
+ design the Per-token Gauss Quantizer QG(·) to maximally    proportion in DiT-Block (e.g., the wℓof mlp.fc1 is 1.334).
+ leverage this property. We present two versions of our quan-
+                                          Among these layers, certain components are fixed for sta- tizer, a uniform and a non-uniform variant. The complete
+                                                                         bility: the attention scores are quantized to 8 bits, and the process involves per token normalization using dynamically
+                                              adaLN layer to 4 bits, due to their high sensitivity yet neg- computed mean and variance and quantization with a pre-
+                                                                     ligible FLOPs cost (together accounting for about 2–3% computed optimal quantizer as shown in Fig. 2 (left lower).
+                                                            of the total block computation). The optimization can beWe obtain this optimal quantizer, denoted as Qopt, by using
+ the Lloyd-Max algorithm. The complete quantization and    written as
+ dequantization process for an activation vector x can be
+ expressed as:                                            L                  L
+                                                                            1
+                                                min X ∆Lℓ(bℓ)   s.t.  X wℓbℓ≤Btgt,  (10)                       Hx
+       x ≈QG(x) = σt · HT · Qopt             .       (8)      {bℓ∈B} ℓ=1                 Wtot ℓ=1
+                                        σt
+
+ Therefore, the forward of the quantized and low-rank FP
+ branches can be expressed as:                           where Wtot = PLℓ=1 wℓis the total FLOPs. We solve this
+                              Hx                with DP. Let DP[ℓ][w] be the minimal cumulative loss after
+  Wx ≈ABHx + Qw(Wres) · Qopt  σt    · σt .   (9)    assigning bits to the first ℓlayers with accumulated weighted
+           | {zFP  }    |            quantized{z          }           cost w. For the purpose of discretization, each individual
+
+                                                 5
+
+                     RobuQ: Pushing DiTs to W1.58A2 via Robust Activation Quantization
+
+              W1.58A4                   W1.58A3         W1.58A2
+
+
+                                                                                                                                                                                                             Score
+                                                                                                                                                                                                                                                                                                                                                                                 Inception
+
+
+
+
+
+   RobuQ
+              Baseline  BitNetv2  BinaryDM    RobuQ   Baseline  RobuQ   Baseline            GFLOPs  w/o AMP
+Figure 5. Visualization of the performance and efficiency of RobuQ and comparative approaches. Left: Our proposed RobuQ and baseline
+significantly outperform previous methods on W1.58A4. Middle: RobuQ maintains stable generation under A3 and A2 compared to
+collapsed baseline. Right: The RobuQ series achieve higher Inception Scores under the same FLOPs.
+
+layer’s FLOPs and the target budget can be written as          errors. Specifically, we trained for 1, 10, 100, and 1,000
+             j   wℓ k         j     k                steps, using the same learning rate as standard training. Our
+     ∆wℓ= β   dp   ,   B = β Btgt  ,     (11)    findings revealed that while schemes with fewer training
+         W tot                                                                 steps (such as 1 and 10 steps) initially exhibited lower quan-
+where β is a resolution factor controlling granularity (e.g.    tization errors, those trained with more steps (such as 1,000
+β =1,000) and W totdp = Pℓ∈Ldp wℓis the FLOPs of layers     steps) achieved a significantly lower final convergence loss,
+optimized by DP. The recurrence relation is formally defined    as shown in Fig. 4 (right). This aligns with our hypoth-
+as follows,                                                       esis that additional QAT steps allow the model to better
+                                                               adjust to the quantization process, gradually improving its
+              (DP[ℓ][w + ∆wℓ· bℓ],  )
+DP[ℓ][w + ∆wℓ· bℓ] = min                                            ,   performance and robustness over time.
+                       DP[ℓ−1][w] + ∆Lℓ(bℓ)
+                                                        4. Experiments
+                bℓ∈B.                                  4.1. Setup
+                                                     (12)                                                         Datasets and Evaluation Metrics. We evaluate pre-trained
+                                                               class-conditional DiT-XL/2 models at 256×256 resolutionWe initialize DP[0][0] = 0 and DP[0][w > 0] = +∞. The
+                                                    on ImageNet-1K (Russakovsky et al., 2015) and FFHQ (Kar-optimal cost can be formulated as
+                                                                ras et al., 2019). The DDPM solver (Ho et al., 2020) with
+        w⋆= arg min  DP[L][w],           (13)   250 sampling steps is employed for the generation process.
+                  0≤w≤B
+                                                      For all methods under evaluation, we uniformly sample a
+from which the optimal allocation {b⋆ℓ} is recovered by     total of 10,000 generated images for both the ImageNet-
+backtracking through the solution space.              1K 256×256 and FFHQ 256×256 benchmarks. We use
+3.3.2. ULTRA-LOW-BIT QAT                               four metrics to assess generated image quality: Fr´echet In-
+Mixed-precision methods (Feng et al., 2025a; Zhao et al.,    ception Distance (FID) (Heusel et al., 2017), spatial FID
+2024a; Kim et al., 2025; Feng et al., 2025b) have tradition-    (sFID) (Salimans et al., 2016; Nash et al., 2021), Inception
+ally employed PTQ to collect parameters, as they are often    Score (IS) (Salimans et al., 2016; Barratt & Sharma, 2018),
+applied in mid-bit configurations. However, our work tar-   and Precision, all computed using the ADM toolkit (Dhari-
+gets ultra-low-bit quantization under the QAT framework. In    wal & Nichol, 2021).
+this setting, even if a layer exhibits large quantization errors
+                                            Compared Methods.  We primarily benchmark our
+during PTQ, the model can still compensate for these errors
+                                            RobuQ series against state-of-the-art ultra-low-bit QAT ap-
+during training, making QAT more adaptable, as shown in
+                                                             proaches, including BitNetv2 (Wang et al., 2025a) and Bina-
+Fig. 4 (left). On the other hand, a low quantization error
+                                          ryDM (Zheng et al., 2025), alongside our constructed strong
+observed in PTQ does not necessarily ensure a consistent
+                                                                baselines (Ashkboos et al., 2024; Li et al., 2025). To ensure a
+or further reduction in quantization errors during the subse-
+                                                                           fair comparison, we align the training configurations across
+quent QAT process.
+                                                                           all QAT methods. In addition, to further investigate the
+To investigate this, we explored training the quantized layers     intrinsic robustness of our proposed quantizer, we also pro-
+for different numbers of steps while collecting quantization    vide a brief analysis under the calibration-free W4A4 PTQ
+
+
+                                                6
+
+                     RobuQ: Pushing DiTs to W1.58A2 via Robust Activation Quantization
+
+                  Table 1. Performance on ImageNet-1K 256×256 and FFHQ 256×256 under different settings.
+              Setting            Method           Bit-width (W/A)     IS↑     FID↓    sFID↓    Precision↑
+                            FP                 32/32         239.50     6.62     21.10      0.7849
+                           BinaryDM†              1.58/4         25.63     62.91     38.28      0.3765
+                                  Bitnetv2                1.58/4         44.32     41.59     34.09      0.5002
+                                  Baseline                1.58/4         95.07     20.82     27.53      0.6152
+                    RobuQ (w/o AMP)          1.58/4        103.24    17.97     26.95      0.6577
+                                  Baseline                1.58/3         51.31     40.23     35.64      0.4946          ImageNet
+                    RobuQ (w/o AMP)          1.58/3         83.84     24.44     29.18      0.6001
+            steps= 50                        RobuQ                1.58/3         93.75     21.40     26.99      0.6190
+            cfg = 1.5                                  Baseline                1.58/2         10.63    120.49    62.29      0.2091
+                    RobuQ (w/o AMP)          1.58/2         45.65     43.31     38.89      0.4917
+                        RobuQ                1.58/2         66.74     30.30     30.66      0.5680
+                            FP                 32/32         478.35    19.11     21.61      0.9298
+                           BinaryDM†              1.58/4        115.52    17.08     23.15      0.7230
+                                  Bitnetv2                1.58/4        196.78    11.69     21.44      0.8370
+                                  Baseline                1.58/4        342.07    12.82     20.05      0.9092
+                    RobuQ (w/o AMP)          1.58/4        349.22    12.64     19.69      0.9186
+                                  Baseline                1.58/3        254.92    10.83     21.68      0.8585          ImageNet
+                    RobuQ (w/o AMP)          1.58/3        325.56    12.31     19.94      0.9053
+            steps= 50                        RobuQ                1.58/3        342.94    12.71     19.87      0.9129
+            cfg = 4.0                                  Baseline                1.58/2         20.65     75.02     35.81      0.2812
+                    RobuQ (w/o AMP)          1.58/2        200.00    11.97     21.73      0.8188
+                        RobuQ                1.58/2        273.58    11.06     21.57      0.8751
+                            FP                 32/32         479.72    19.67     22.94      0.9301
+                           BinaryDM†              1.58/4        124.78    15.50     21.66      0.7575
+                                  Bitnetv2                1.58/4        206.28    11.72     20.62      0.8591
+                                  Baseline                1.58/4        344.43    13.92     20.75      0.9167
+                    RobuQ (w/o AMP)          1.58/4        348.40    13.82     20.32      0.9225
+                                  Baseline                1.58/3        271.27    11.55     20.76      0.8876          ImageNet
+                    RobuQ (w/o AMP)          1.58/3        333.62    13.65     20.75      0.9180
+           steps= 150                        RobuQ                1.58/3        342.73    14.27     20.63      0.9247
+            cfg = 4.0                                  Baseline                1.58/2         23.22     68.04     30.84      0.2999
+                    RobuQ (w/o AMP)          1.58/2        220.47    11.17     20.10      0.8573
+                        RobuQ                1.58/2        281.73    11.86     21.94      0.8922
+                            FP                 32/32        N/A     11.71     28.88      0.7526
+                                  Bitnetv2                1.58/4       N/A     66.55     64.49      0.3499
+                                  Baseline                1.58/4       N/A     34.32     44.37      0.5771
+         FFHQ       RobuQ (w/o AMP)          1.58/4       N/A      25.62    37.15      0.6228
+                                  Baseline                1.58/3       N/A     35.11     43.07      0.5988            steps= 50
+                        RobuQ                1.58/3       N/A     28.11     38.43      0.6128          Uncondition
+                                  Baseline                1.58/2       N/A     59.50     62.58      0.4159
+                        RobuQ                1.58/2       N/A     38.13     42.29      0.5568
+  † For fairness, we swapped BinaryDM’s binarization for ternarization.
+setting, comparing it with SoTA methods like QueST (Wang     4.2. Main Result
+et al., 2025b), PTQ4DiT (Wu et al., 2024), Q-DiT (Chen   As presented in Table 1, our RobuQ demonstrates com-
+et al., 2025) and SVDQuant (Li et al., 2025).                 prehensive superiority in the ultra-low-bit regime. On
+                                                  ImageNet-1K 256×256 (cfg=1.5) and FFHQ (uncondi-Training and Quantization Details. All experiments are
+                                                                     tional), RobuQ consistently outperforms strong baselinesconducted with PyTorch (Paszke et al., 2019) on a single
+                                                      and competing methods like BinaryDM and BitNetv2 acrossNVIDIA RTX A6000-48GB GPU. For all QAT methods,
+                                                                            all bit-width configurations.we use the AdamW optimizer (Loshchilov & Hutter, 2019)
+(learning rate=10−5, weight decay=0) with a batch size of 8    Notably, our method achieves exceptional performance even
+and train for 350k iterations. We keep the embedding and     at extremely low bit-widths: our W1.58A2 model achieves
+final layer in full precision across all methods, and maintain    an FID of 30.30, which is significantly better than Bina-
+8-bit precision for activation-activation matrix multiplica-   ryDM (FID 62.91) and BitNetv2 (FID 41.59) operating at
+tion operations, as they constitute a small fraction of the    higher precision (W1.58A4). This result strongly validates
+computation and exhibit high sensitivity to quantization.    that our RobustQuantizer effectively mitigates the quantiza-
+This single-GPU setting is used for fair comparison across     tion noise in low-bit diffusion models. When employing a
+methods, while Sec. 4.7 further reports an 8-GPU QAT study    higher guidance scale (cfg=4.0), our method maintains the
+to probe the performance under a larger training budget.       best metric scores, although we observe that FID exhibits an
+
+
+                                                7
+
+                     RobuQ: Pushing DiTs to W1.58A2 via Robust Activation Quantization
+
+                       Table 2. Ablation studies on ImageNet-1K 256×256. Timesteps are 50 and cfg is 1.5.
+            Method          IS↑  FID↓sFID↓Precision↑            Method          IS↑  FID↓sFID↓Precision↑
+
+             BitNetv2         44.32 41.59  34.09   0.5002                Baseline         95.07  20.82  27.53   0.6152
+           + LRB          68.82 29.59  31.35   0.5807       +Non-uniform Quantizer  96.19  20.33  27.52   0.6262
+     + LRB + All Hadamard 95.07 20.82  27.53   0.6152        +Uniform Quantizer   103.24 17.97  26.95   0.6577
+                 (a) Baseline construction at W1.58A4.                        (b) Per-token Gauss Quantizer at W1.58A4.
+
+         QAT-step          Method          IS↑      FID↓      sFID↓       Precision↑       Training-time↓
+
+         N/A           RobustQuantizer    45.65      43.31       38.89        0.4917           126.0h
+
+            1                               50.67      41.06       34.58        0.5028         3.1h+126.0h
+           10                               52.12      39.01       32.50        0.5092         3.7h+126.0h
+           100         +AMP          56.31      37.45       32.61        0.5097         9.5h+126.0h
+           500                              57.93      36.57       33.46        0.5213        36.0h+126.0h
+           1,000                             66.74      30.30       30.66        0.5680        78.5h+126.0h
+           1,500                             66.23      30.56       30.23        0.5701        121.0h+126.0h
+
+                          (c) AMPN at W1.58A2. Training-time comprises metric collection and actual training.
+                   Table 3. Inference efficiency of our proposed RobuQ of DiT-XL/2 on ImageNet-1K 256×256.
+   cfg=4.0 step=50     FP       QueST     BinaryDM      Bitnetv2       Baseline      RobuQ      RobuQ      RobuQ
+
+  W/A               32/32          4/4          1.58/4         1.58/4         1.58/4         1.58/4         1.58/3         1.58/2
+   Size (MB) ↓         2,575.4       341.22       148.13        148.13        194.75        194.75        194.75        194.75
+  FLOPs (G) ↓        114.52        14.94         8.04           8.04          10.07         10.07          8.34           6.61
+  IS↑/ Precision ↑478.35/0.9298 42.07/0.2651 115.52/0.7230 196.78/0.8370 342.07/0.9092 349.22/0.9186 344.29/0.9083 273.58/0.8751
+
+atypical trend across all quantized methods compared to FP    comparisons in Fig. 5 (right) further corroborate these re-
+baselines. Overall, RobuQ establishes a new state-of-the-art     sults. More details are provided in Appendix C.
+for ternary weight quantization.
+                                                                    4.5. Zero-Shot Capability in W4A4 PTQ4.3. Ablation Study
+Baseline Construction. Table 2a validates our baseline    Although primarily tailored for QAT, RobustQuantizer also
+design. Introducing a low-rank branch (LRB) to BitNetv2    works as a calibration-free W4A4 PTQ method. As shown
+reduces FID from 41.59 to 29.59. Applying Hadamard     in Table 4, it achieves the best FID with per-channel gran-
+transformation to all linear layers further lowers FID to     ularity, matching the accuracy of fine-grained SVDQuant
+20.82, confirming the necessity of these components for    while avoiding calibration data.
+stable low-bit training.
+                                                                    4.6. Additional Evaluation on Fast-Generation ModelsPer-token Gauss Quantizer. As shown in Table 2b, while
+the non-uniform quantizer offers marginal gains over the   To examine whether RobuQ remains effective beyond stan-
+baseline, the uniform quantizer significantly boosts IS to    dard multi-step DiT sampling, we further evaluate it on
+103.24 and lowers FID to 17.97.  Its superior robustness     representative fast-generation settings. As shown in Table 5,
+to approximation errors and ease of deployment make it   W4A4 PTQ changes FLUX-Schnell FID only from 18.40 to
+the optimal choice for our framework; we provide a deeper    18.57 under 4-step text-to-image generation. We also extend
+theoretical comparison and additional experiments on larger   RobuQ to α-Flow, a one/two-step generative model, where
+models in Appendix D.2.                       W4A4 PTQ closely matches full precision at NFE=1 (2.59
+                                                                 vs. 2.58) and W1.58A4 QAT remains stable at NFE=1/2.
+QAT Steps in AMP. Table 2c analyzes the impact of met-                                                      These results indicate that low-bit quantization and few-step
+ric collection steps. FID improves consistently with more                                                      sampling are complementary: RobuQ reduces the cost of
+steps, plateauing around 1,000 steps (FID 30.30). Since                                                         each model evaluation, while fast-generation models reduce
+increasing to 1,500 steps yields negligible gains at a signif-                                                              the number of evaluations.
+icant computational cost, we adopt 1,000 steps as the best
+efficiency-accuracy trade-off.                                                                    4.7. Scaling QAT and FID-50k Evaluation
+4.4. Efficiency Analysis                       We further scale QAT to 8 GPUs for W1.58A4/A3/A2
+Table 3 demonstrates  that RobuQ  achieves  the  best    with batch size 256, learning rate 10−4, and 100k train-
+efficiency-accuracy trade-off.   Notably, our RobuQ at    ing steps. As shown in Table 6, this setting reaches 4.55
+W1.58A2 surpasses BinaryDM and Bitnetv2 at W1.58A4,   FID at W1.58A4 without AMP and keeps A3/A2 below 10
+while providing a 17.3× theoretical speedup and a 13.2×    FID. Notably, these ultra-low-bit DiT results require only
+compression ratio compared to the FP model. The visual    about 1.5 days of training, which is encouraging for practical
+
+
+                                                8
+
+                     RobuQ: Pushing DiTs to W1.58A2 via Robust Activation Quantization
+
+
+
+
+
+Figure 6. RobuQ enables DiTs to generate competitive results at ultra-low bit settings. We show 256×256 samples from the
+W1.58A2 quantized model trained on ImageNet-1K.
+
+Table 4. Performance comparison under W4A4 PTQ on ImageNet-    Table 6. FID-50k (cfg = 1.5) result of 8-GPU QAT on ImageNet-
+1K 256×256 (steps=50, cfg=4.0).                             1K.
+
+     Method       Granularity  Calib.  FID↓  Precision↑          Setting          W/A   FID↓   sFID↓    IS↑
+                                                     FP                  32/32    3.71    7.85    242.21    FP (32/32)             -            -    19.11    0.9298
+                                                   RobuQ (w/o AMP)   1.58/4    4.55    7.26    194.96
+     QueST        Channel   ✓    84.20    0.2651                                                   RobuQ               1.58/3    5.04    7.85    187.27
+    SVDQuant      Channel   ✓   282.19   0.0098        RobuQ               1.58/2    8.47    10.24   145.90
+    SVDQuant     Group=64  ✓    16.35    0.9087
+ RobustQuantizer  Channel    ✗    16.13    0.9291       speedup is still below the theoretical weighted-FLOPs reduc-
+                                                                      tion, especially for smaller DiT-XL/2 matrix shapes where
+Table 5. Additional evaluation on fast-generation models. FLUX-    packing and transformation overheads take a larger fraction
+Schnell is evaluated on MJHQ with 4 sampling steps, while α-Flow    of runtime. Our deployment stack also focuses on uniform
+is evaluated on ImageNet-1K with one or two function evaluations                                              W1.58A4 execution; dedicated mixed-precision A2/A3 ker-
+(NFE).
+                                                                nels remain future work. We expect further gains from fused
+ Model / Method     W/A  FID↓FIDNFE=1 ↓FIDNFE=2 ↓      operators that jointly handle Hadamard transformation, per-
+ FLUX-Schnell FP     32/32  18.40        -               -         token scaling, activation packing, low-bit GEMM, and the
+ FLUX-Schnell + Ours   4/4   18.57        -               -           auxiliary low-rank branch.
+
+ α-Flow-XL/2 FP      32/32     -       2.58        2.15
+                                                        6. Conclusion α-Flow-XL/2 + Ours    4/4      -       2.59        2.23
+                                        We revisit quantization for Diffusion Transformers and iden- α-Flow-XL/2 + Ours   1.58/4     -       6.01        5.89
+                                                                        tify activations as the key bottleneck for ultra-low-bit de-
+                                                         ployment. Building on a strong W1.58A4 baseline with anlow-bit diffusion training.
+                                                           SVD-initialized low-rank branch and all-layer Hadamard
+5. Limitations and Future Work                    mixing, we show that the Hadamard transform effectively
+RobuQ reduces theoretical computation and memory, but    regularizes per-token activation distributions and enables
+end-to-end acceleration still depends on low-bit kernels and    a distribution-agnostic RobustQuantizer. Combined with a
+hardware backends (Zhao et al., 2025b).  In our current    hardware-friendly uniform implementation and activation-
+implementation, ternary weights are unpacked to an int4    only mixed precision, RobuQ achieves stable training, im-
+backend, and the online Hadamard transform is fused only    proves generation quality, and establishes new state-of-the-
+for non-absorbable projection layers. Thus, the measured     art results for quantized DiTs, reaching W1.58A2.
+
+                                                9
+
+                     RobuQ: Pushing DiTs to W1.58A2 via Robust Activation Quantization
+
+Acknowledgments                                    Dhariwal, P. and Nichol, A. Diffusion models beat gans on
+                                                      image synthesis. In NeurIPS, 2021.
+This work is supported by the National Natural Science
+Foundation of China (62501386, 625B1024), CCF-Tencent    Feng, W., Qin, H., Yang, C., An, Z., Huang, L., Diao,
+Rhino-Bird Open Research Fund, and CAAI-Tencent Rhino-       B., Wang, F., Tao, R., Xu, Y., and Magno, M. Mpq-
+Bird Open Research Fund. This work is also sponsored by     dm: Mixed precision quantization for extremely low bit
+Al Hundred Schools Program and is carried out using the       diffusion models. In AAAI, 2025a.
+Ascend AI technology stack.
+                                                       Feng, W., Yang, C., Qin, H., Li, Y., Li, X., An, Z., Huang,
+                                                                         L., Diao, B., Zhuang, F., Magno, M., Xu, Y., Tian, Y., and
+Impact Statement                                    Huang, T. Mpq-dmv2: Flexible residual mixed precision
+                                                               quantization for low-bit diffusion models with temporalThis paper presents work whose goal is to advance the field
+                                                                            distillation. In arXiv preprint arXiv:2507.04290, 2025b.of Machine Learning. There are many potential societal
+consequences of our work, none which we feel must be                                                            Fino, B. and Algazi, V.  Unified matrix treatment of the
+specifically highlighted here.                                                                        fast walsh–hadamard transform. IEEE Transactions on
+                                                         Computers, 1976.
+References
+                                                     Gnedenko, B. V. and Kolmogorov, A. N. Limit Distributions
+Ashkboos,  S., Mohtashami, A., Croci, M. L., Li, B.,       for Sums of Independent Random Variables. 1954.
+  Cameron, P., Jaggi, M., Alistarh, D., Hoefler, T., and
+                                                     He, C., Fang, C., Zhang, Y., Li, K., Tang, L., You, C.,  Hensman, J. Quarot: Outlier-free 4-bit inference in ro-
+                                                           Xiao, F., Guo, Z., and Li, X.  Reti-diff: Illumination   tated llms. In NeurIPS, 2024.
+                                                            degradation image restoration with retinex-based latent
+Barratt, S. and Sharma, R. A note on the inception score. In       diffusion model. arXiv preprint arXiv:2311.11638, 2023.
+  ICML Workshop, 2018.
+                                                     He, C., Shen, Y., Fang, C., Xiao, F., Tang, L., Zhang, Y.,
+Billingsley, P. Probability and Measure. 1995.                Zuo, W., Guo, Z., and Li, X. Diffusion models in low-
+                                                                      level vision: A survey. arXiv preprint arXiv:2406.11138,
+Bobkov, S. G. Refinements of berry–esseen inequalities
+                                                           2024a.
+   in terms of lyapunov coefficients.  Journal of Fourier
+  Analysis and Applications, 2023.                       He, Y., Liu, J., Wu, W., Zhou, H., and Zhuang, B.  Ef-
+                                                                ficientdm:  Efficient quantization-aware fine-tuning of
+Canonne, C. L. A short note on an inequality between kl
+                                                                low-bit diffusion models. In ICLR, 2024b.
+  and tv. arXiv:2202.07198, 2022.
+                                                         Heusel, M., Ransauer, H., Unterhiner, T., Nessler, B., and
+Chen, L., Meng, Y., Tang, C., Ma, X., Jiang, J., Wang, X.,
+                                                               Hochreiter, S. Gans trained by a two time-scale update
+  Wang, Z., and Zhu, W.  Q-dit: Accurate post-training
+                                                                  rule converge to a local nash equilibrium. In NeurIPS,
+   quantization for diffusion transformers. In CVPR, 2025.
+                                                           2017.
+Chen, N., Zhang, Y., Zen, H., Weiss, R. J., Norouzi, M., and
+                                                   Ho, J. and Salimans, T. Classifier-free diffusion guidance.
+  Chan, W. Wavegrad: Estimating gradients for waveform
+                                                           arXiv:2207.12598, 2022.
+   generation. In ICLR, 2020.
+                                                   Ho, J., Jain, A., and Abbeel, P. Denoising diffusion proba-
+Chen, Z., Zhang, Y., Liu, D., Xia, B., Gu, J., Kong, L., and
+                                                                             bilistic models. In NeurIPS, 2020.
+  Yuan, X.  Hierarchical integration diffusion model for
+   realistic image deblurring. In NeurIPS, 2023.            Hu, S., Chen, L., Wu, P., Li, H., Yan, J., and Tao, D. St-p3:
+                                                           End-to-end vision-based autonomous driving via spatial-
+Chen, Z., Qin, H., Guo, Y., Su, X., Yuan, X., Kong, L., and
+                                                           temporal feature learning. In ECCV, 2022.
+  Zhang, Y. Binarized diffusion model for image super-
+   resolution. In NeurIPS, 2024.                         Hu, X., Cheng, Y., Yang, D., Xu, Z., Yuan, Z., Yu, J., Xu,
+                                                                  C., Jiang, Z., and Zhou, S.  Ostquant: Refining largeCover, T. M. and Thomas, J. A. Elements of Information
+                                                            language model quantization with orthogonal and scaling  Theory. 2006.
+                                                              transformations for better distribution fitting. In ICLR,
+Croitoru, F.-A., Hondru, V., Ionescu, R. T., and Shah, M.      2025.
+  Diffusion models in vision: A survey. TPAMI, 2023.
+                                                Hwang, Y., Lee, H., and Kang, J. Tq-dit: Efficient time-
+Csisz´ar, I. and K¨orner, J.  Information Theory: Coding      aware quantization for diffusion transformers. In arXiv
+  Theorems for Discrete Memoryless Systems. 2011.             preprint arXiv:2502.04056, 2025.
+
+                                                10
+
+                     RobuQ: Pushing DiTs to W1.58A2 via Robust Activation Quantization
+
+Jaynes, E. T. Information theory and statistical mechanics.    Liu, Z., Zhao, C., Fedorov, I., Soran, B., Choudhary, D., Kr-
+  1957.                                                       ishnamoorthi, R., Chandra, V., Tian, Y., and Blankevoort,
+                                                                    T. Spinquant: Llm quantization with learned rotations. In
+K Esser, S., L McKinstry, J., Bablani, D., Appuswamy, R.,                                                      ICLR, 2025b.
+  and S Modha, D. Learned step size quantization. In ICLR,
+  2019.                                                    Loshchilov, I. and Hutter, F. Decoupled weight decay regu-
+                                                                        larization. In ICLR, 2019.
+Karras, T., Laine, S., and Aila, T. A style-based genera-
+   tor architecture for generative adversarial networks. In                                                       Lu, X., Zhou, A., Lin, Z., Liu, Qi adn Xu, Y., Zhang, R.,
+  CVPR, 2019.                                                       Yang, X., Yan, J., Gao, P., and Li, H.  Terdit: Ternary
+                                                                 diffusion models with transformers. In arXiv preprintKim, D., Hwang, J., Oh, C., and Park, J.  Mixdit: Ac-
+                                                           arXiv:2405.14854, 2024.  celerating image diffusion transformer inference with
+  mixed-precision mx quantization.  In arXiv preprint
+                                                         Lv, C., Chen, H., Guo, J., Ding, Y., and Liu, X. Ptq4sam:
+  arXiv:2504.08398, 2025.
+                                                                 Post-training quantization for segment anything.   In
+Kolb, C., M¨uller, C. L., Bisch, B., and R¨ugamer, D. Smooth-     CVPR, 2024.
+  ing the edges: Smooth optimization for sparse regular-
+                                                         Lyons, R. and Zumbrun, K. A calculus proof of the cram´er–   ization using hadamard overparametrization. In arXiv
+                                                     wold theorem. Proceedings of the American Mathemati-  preprint arXiv:2307.03571, 2023.
+                                                                 cal Society, 2017. arXiv:1607.03206.
+Labs,  B.  F.    Flux.1.    2024.   URL https://
+  blackforestlabs.ai.                          Ma, S., Wang, H., Ma, L., Wang, Lei adn Wang, W., Huang,
+                                                                         S., Dong, L., Wang, R., Xue, J., and Wei, F. The era of
+Li, M., Lin, Y., Zhang, Z., Cai, T., Li, X., Guo, J., Xie, E.,       1-bit llms: All large language models are in 1.58 bits. In
+  Meng, C., Zhu, J.-Y., and Han, S. Svdquant: Absorb-      arXiv preprint arXiv:2402.17764, 2024.
+  ing outliers by low-rank components for 4-bit diffusion
+  models. In ICLR, 2025.                               Nash, C., Menick, J., Dieleman, S., and Battaglia, P. W.
+                                                           Generating images with sparse representations. In arXiv
+Li, Y., Xiong, H., Kong, L., Sun, Z., Chen, H., Wang, S., and                                                                 preprint arXiv:2103.03841, 2021.
+  Yin, D. Mpgraf: a modular and pre-trained graphformer
+   for learning to rank at web-scale. In ICDM, 2023a.         Paszke, A., Gross, S., Massa, F., Lerer, A., Bradbury, J.,
+                                                        Chanan, G., Killeen, T., Lin, Z., Gimelshein, N., Antiga,
+Li, Y., Xiong, H., Kong, L., Zhang, R., Xu, F., Chen, G.,
+                                                                        L., et al. Pytorch: An imperative style, high-performance
+  and Li, M. Mhrr: Moocs recommender service with meta
+                                                        deep learning library. In NeurIPS, 2019.
+   hierarchical reinforced ranking. TSC, 2023b.
+                                                            Peebles, W. and Xie, S.  Scalable diffusion models withLi, Y., Wang, H., Jin, Q., Hu, J., Chemerys, P., Fu, Y., Wang,
+                                                                transformers. In ICCV, 2023.   Y., Tulyakov, S., and Ren, J. Snapfusion: Text-to-image
+  diffusion model on mobile devices within two seconds.                                                              Petersen, K. B. and Pedersen, M. S. The matrix cookbook,
+  In NeurIPS, 2024.                                                          2012.
+
+Lin, H., Xu, H., Wu, Y., Cui, J., Zhang, Y., Mou, L., Song,
+                                                 Rombach, R., Blattmann, A., Lorenz, D., Esser, P., and
+   L., Sun, Z., and Wei, Y. Duquant: Distributing outliers
+                                                Ommer, B. High-resolution image synthesis with latent
+  via dual transformation makes stronger quantized llms.
+                                                                  diffusion models. In CVPR, 2022.
+  In NeurIPS, 2025.
+
+                                                         Ronneberger, O., Fischer, P., and Brox, T. U-net: Convolu-Liu, C., Wu, H., Zhong, Y., Zhang, X., Wang, Y., and Xie,
+                                                                    tional networks for biomedical image segmentation. In  W. Intelligent grimm-open-ended visual storytelling via
+                                                  MICCAI, 2015.   latent diffusion models. In CVPR, 2024.
+
+Liu, K., Yang, K., Chen, Z., Li, Z., Guo, Y., Li, W., Kong,    Russakovsky, O., Deng, J., Su, H., Krause, J., Satheesh,
+   L., and Zhang, Y. Bimacosr: Binary one-step diffusion        S., Ma, S., Huang, Z., Karpathy, A., Khosla, A., Bern-
+  model leveraging flexible matrix compression for real        stein, M., et al. Imagenet large scale visual recognition
+   super-resolution. In ICML, 2025a.                            challenge. IJCV, 2015.
+
+Liu, W. and Zhang, S. Q. Hq-dit: Efficient diffusion trans-    Salimans, T., Goodfellow, I., Zaremba, W., Cheung, V.,
+  former with fp4 hybrid quantization. In arXiv preprint      Radford, A., and Chen, X.  Improved techniques for
+  arXiv:2405.19751, 2024.                                       training gans. In NeurIPS, 2016.
+
+                                                11
+
+                     RobuQ: Pushing DiTs to W1.58A2 via Robust Activation Quantization
+
+Vaswani, A., Shazeer, N., Parmar, N., Uszkoreit, J., Jones,      adaptive truncation for ultra-low-bit LLMs quantization.
+   L., Gomez, A. N., Kaiser, Ł., and Polosukhin, I. Attention       In AAAI, 2026a.
+   is all you need. In NeurIPS, 2017.
+                                                        Zhao, Z., Xu, Z., and Yang, D. BWLA: Breaking the barrier
+Wang, H., Ma, S., and Wei, F.  Bitnet v2: Native 4-bit       of W1AX post-training quantization for LLMs. In ACL,
+   activations with hadamard transformation for 1-bit llms.      2026b.
+  In arXiv preprint arXiv:2504.18415, 2025a.
+                                                     Zheng, X., Liu, X., Bian, Y., Ma, X., Zhang, Y., Wang,
+Wang, H., Shang, Y., Yuan, Z., Wu, J., and Yan, Y. Quest:         J., Guo, J., and Qin, H.  Bidm: Pushing the limit of
+  Low-bit diffusion model quantization via efficient selec-      quantization for diffusion models. In NeurIPS, 2024.
+   tive finetuning. In ICCV, 2025b.
+                                                     Zheng, X., Liu, X., Qin, H., Ma, X., Zhang, M., Hao, H.,
+Wu, J., Wang, H., Shang, Y., Shah, M., and Yan, Y. Ptq4dit:     Wang, J., Zhao, Z., Guo, J., and Magno, M. Binarydm:
+   Post-training quantization for diffusion transformers. In      Accurate weight binarization for efficient diffusion mod-
+  NeurIPS, 2024.                                                        els. In ICLR, 2025.
+
+Xu, Z., Zhao, Z., Hu, X., Chen, Z., and Yang, D. KBVQ-   Zhou, S., Wu, Y., Ni, Z., Zhou, X., Wen, H., and Zou, Y.
+  MoE: KLT-guided SVD with bias-corrected vector quan-      Dorefa-net: Training low bitwidth convolutional neural
+   tization for MoE large language models. In ICLR, 2026.      networks with low bitwidth gradients. ICLR, 2016.
+
+Yang, L., Zhang, Z., Song, Y., Hong, S., Xu, R., Zhao, Y.,
+  Zhang, W., Cui, B., and Yang, M.-H. Diffusion models:
+ A comprehensive survey of methods and applications. In
+ ACM Computing Surveys, 2023.
+
+Yarlagadda, R. and Hershey, J. Hadamard Matrix Analysis
+  and Synthesis: With Applications to Communications and
+  Signal/Image Processing. 1993.
+
+Zhang, Y., Qin, H., Zhao, Z., Liu, X., Danelljan, M., and
+  Yu, F.  Flexible residual binarization for image super-
+   resolution. In ICML, 2024.
+
+Zhao, T., Ning, X., Fang, T., Liu, E., Huang, G., Lin, Z.,
+  Shengen, Y., Dai, G., and Wang, Y. Mixdq: Memory-
+   efficient few-step text-to-image diffusion models with
+  metric-decoupled mixed precision quantization. In ECCV,
+  2024a.
+
+Zhao, T., Fang, T., Huang, H., Liu, E., Wan, R., Soedarmadji,
+  W., Li, S., Lin, Z., Dai, G., Yan, S., Yang, H., Nong, X.,
+  and Wang, Y. Vidit-q: Efficient and accurate quantization
+  of diffusion transformers for image and video generation.
+  In ICLR, 2025a.
+
+Zhao, W., Wang, H., Zhou, J., and Lu, J. Dc-solver: Improv-
+  ing predictor-corrector diffusion sampler via dynamic
+  compensation. In arXiv preprint arXiv:2409.03755, 2024,
+  2024b.
+
+Zhao, Z., Li, H., Liu, F., Lu, Y., Wang, Z., Yang, T., Jiang,
+   L., and Guan, H. QUARK: Quantization-enabled cir-
+   cuit sharing for transformer acceleration by exploiting
+  common patterns in nonlinear operations.  In ICCAD,
+  2025b.
+
+Zhao, Z., Liu, F., Wang, J., Guan, C., Wang, Z., Jiang, L.,
+  and Guan, H. SpecQuant: Spectral decomposition and
+
+                                                12
+
+                     RobuQ: Pushing DiTs to W1.58A2 via Robust Activation Quantization
+
+Contents of Appendix
+
+
+
+A  Formal Proof: Hadamard Transform Produces Approximately Normal Coordinates
+
+    A.1  Exact Second-Moment Identities
+
+    A.2  Central Limit Theorem and Asymptotic Independence
+
+    A.3  Off-Diagonal Covariance Decay
+
+    A.4  Quantitative Closeness to a Product Gaussian
+
+    A.5  Quantization and Mean-Squared Error
+
+
+B  Activation Mixed Precision Network Pipeline
+
+
+C  Efficiency Analysis and Deployment
+
+    C.1  FLOPs and Memory Breakdown in DiT-XL/2 Model
+
+    C.2  Calculate FLOPs of RobuQ W1.58A4 Model
+
+    C.3   Integration of the Hadamard Transform
+
+    C.4  Deployment
+
+
+D  Additional Analysis
+
+    D.1  Ablation Study on SVD Rank
+
+    D.2  Comparison of Uniform and Non-Uniform Quantizers
+
+    D.3  Mixed-Precision Analysis
+
+    D.4  Visualization Results Comparisons
+
+
+
+
+
+                                                13
+
+                     RobuQ: Pushing DiTs to W1.58A2 via Robust Activation Quantization
+
+A. Formal Proof: Hadamard Transform Produces Approximately Normal Per-Token
+   Coordinates
+
+Notation aligned with the main text. Let a single token’s activation vector be denoted by x ∈RC (token index t suppressed
+for clarity). We use the normalized Hadamard transform (Yarlagadda & Hershey, 1993)
+
+                  H ∈ ± √1  C×C,   H⊤H = HH⊤= IC,                                (14)                                 C
+
+and define the transformed coordinates y = Hx. For channel j, set
+
+                                µj = E[xj],    ˜xj := xj −µj,  σ2j = Var(xj),                                (15)
+
+and define the per-token average variance
+                                             C
+                                                1
+                                         σ2t := X σ2j .                                              (16)
+                                  C
+                                                       j=1
+
+                                     √1                                                                                                        , so thatWe also write the Hadamard coefficients as a(c)j  := Hcj = ±                                            C
+
+
+                                   C
+                                        yc = X a(c)j  xj,     c = 1, . . . , C.                                     (17)
+                                           j=1
+
+
+A.1. Exact Second-Moment Identities
+
+By linearity and orthogonality (distribution-free), for each coordinate c,
+
+
+                       C
+                      E[yc] = X a(c)j  µj,                                                                        (18)
+                            j=1
+
+                       C              C
+                                        1
+                  Var(yc) = X(a(c)j  )2σ2j = X σ2j = σ2t ,                                                 (19)                            C
+                            j=1               j=1
+
+                       C               C
+                                          1
+              Cov(yc, yc′) = X a(c)j  a(c′)j  σ2j = X s(c,c′)j   σ2j ,    s(c,c′)j   := sign(HcjHc′j) ∈{±1}.           (20)                             C
+                            j=1                 j=1
+
+Equation 19 shows exact variance equalization across transformed channels; (20) expresses off-diagonals as signed averages
+of per-channel variances.
+
+
+A.2. Central Limit Theorem and Asymptotic Independence
+
+Assumptions (A1–A3).
+
+   • (A1) The centered variables ˜xj are independent (or weakly dependent in a manner admitting triangular-array CLTs (Gne-
+    denko & Kolmogorov, 1954)).
+
+   • (A2) There exists κ > 0 with supj E[|˜xj|2+κ] < ∞; in particular supj E[|˜xj|3] ≤M3 < ∞.
+
+   • (A3) No adversarial alignment of {µj}, {σ2j } with Hadamard sign patterns (practically, variance deviations are not
+     aligned with a single Hadamard row/column).
+
+Univariate CLT (Berry–Esseen).  Fix c and consider the triangular-array terms ξ(C)j  := a(c)j   ˜xj. Their variance sum is
+
+
+                                C            C
+                                  s2C = X Var(ξ(C)j   ) = X(a(c)j  )2σ2j = σ2t .                                (21)
+                                       j=1              j=1
+
+                                                14
+
+                     RobuQ: Pushing DiTs to W1.58A2 via Robust Activation Quantization
+          √
+Because |a(c)j   | = 1/  C,
+                           C                C
+                                               1          X E[|ξ(C)j   |3] =  X E[|˜xj|3] ≤M3√   .                                (22)                                             C3/2
+                                 j=1                                                      j=1         C
+
+Berry–Esseen for non-identical summands yields an absolute constant KBE such that
+
+                      PCj=1 ξ(C)j                 M3                            sup Pr       ≤x −Φ(x) ≤KBE√     .                              (23)
+                            x∈R          σt                     σ3t C
+
+Thus each  scalar coordinate  (after centering and normalization) converges  to N(0, 1) with Kolmogorov  error
+O(C−1/2) (Bobkov, 2023).
+
+Finite-Dimensional Gaussian Convergence.  For fixed indices c1, . . . , cm (with m independent of C) and any λ ∈Rm,
+
+                        m  PCj=1 a(cr)j    ˜xj     1  C  m
+                      LC(λ) := X λr        = X X λra(cr)j     ˜xj,                        (24)
+                                                  σt          σt                                   r=1                      j=1  r=1
+
+where the inner coefficients are O(C−1/2) uniformly in j. Standard Lyapunov/Lindeberg conditions hold, implying
+
+                                    LC(λ) d−→N  0, λ⊤Λλ  ,                                          (25)
+
+with limit covariance Λ determined by (20). By Cram´er–Wold, (yc1, . . . , ycm) converges to a multivariate Gaussian whose
+diagonal entries equal σ2t (Billingsley, 1995; Lyons & Zumbrun, 2017).
+
+A.3. Off-Diagonal Covariance Decay and Asymptotic Independence
+
+Write variance deviations δj := σ2j −σ2t . From (20),
+
+
+                                              C
+                                                  1
+                                      Cov(yc, yc′) = X s(c,c′)j     δj.                                       (26)                                   C
+                                                        j=1
+
+Orthogonality of Hadamard rows implies near-cancellation of the ±1 signs in the average; two practical sufficient conditions
+ensuring Cov(yc, yc′) →0 as C →∞are:
+
+   • Uniform small deviations: maxj |δj| →0 ⇒|Cov(yc, yc′)| ≤maxj |δj| →0.
+
+   • ℓ2-small deviations: letting w(c,c′) = (s(c,c′)1     , . . . , s(c,c′)C    ),
+
+                             1                   √                 |Cov(yc, yc′)| =    ⟨δ, w(c,c′)⟩ ≤∥δ∥2√    ,  ⇒∥δ∥2 = o( C) =⇒Cov(yc, yc′) →0.         (27)
+                    C           C
+
+Combined with the finite-dimensional CLT, this yields asymptotic joint Gaussianity with diagonal covariance σ2t Im; hence
+the transformed coordinates become asymptotically independent Gaussians.
+
+
+A.4. Quantitative Closeness to a Product Gaussian: KL and TV Bounds
+
+Let Σm be the covariance of (yc1, . . . , ycm) and decompose
+
+                            Σm = σ2t Im + Em,                                            (28)
+
+where Em has zeros on the diagonal and off-diagonals eij = Cov(yci, ycj). Then
+
+                KL N(µm, Σm) N(µm, σ2t Im) = −12 ln det Im + σ−2t Em  .                       (29)
+
+                                                15
+
+                     RobuQ: Pushing DiTs to W1.58A2 via Robust Activation Quantization
+
+If ∥σ−2t Em∥op < 12 (Petersen & Pedersen, 2012), expand ln det(I + A) to obtain
+
+                       KL =  14σ−4t ∥Em∥2F + O ∥Em∥3F /σ6t  .                                  (30)
+
+                            √
+Using ∥Em∥2F ≤m(m −1) maxi̸=j e2ij and |eij| ≤∥δ∥2/ C from Section A.3,
+
+                                             m2∥δ∥22
+                            KL = O                   .                                           (31)
+                                   C σ4t
+
+                         q 1
+By Pinsker (Csisz´ar & K¨orner, 2011; Canonne, 2022), TV ≤    2 KL, hence
+
+                                   m ∥δ∥2
+                  TV N(µm, Σm), N(µm, σ2t Im) = O √           .                             (32)
+                                             C σ2t
+
+The total deviation of the true law of (yc1, . . . , ycm) from a product Gaussian equals the multivariate non-Gaussianity error
+(Berry–Esseen/Bentkus type, O(C−1/2)) plus (32). Thus, for fixed m,
+
+                                m ∥δ∥2
+                                         TVtotal = O C−1/2 + O √           ,                                   (33)
+                                         C σ2t
+
+                        √
+which vanishes at rate O(C−1/2) when ∥δ∥2 = o(  C).
+
+A.5. Quantization and Mean-Squared Error
+
+Under the mean-squared error (MSE) metric, applying the Hadamard transform for quantization does not change the final
+quantization error. This conclusion follows from the orthogonality of the Hadamard matrix (after normalization).
+
+Let the activation vector be X, and the transformed vector be Y = HX. If we quantize Y to get Q(Y ) and then recover the
+vector via the inverse transform, the resulting vector is Xrec = H⊤Q(Y ) = H⊤Q(HX).
+
+The MSE of the quantization error is:
+
+                    MSE = E[∥X −Xrec∥22] = E[∥X −H⊤Q(HX)∥22]                             (34)
+
+
+Since an orthogonal transform preserves the Euclidean norm (length) of a vector, we have:
+
+        MSE = E[∥H(X −H⊤Q(HX))∥22] = E[∥HX −HH⊤Q(HX)∥22] = E[∥HX −Q(HX)∥22]         (35)
+
+This shows that MSE = E[∥Y −Q(Y )∥22]. This identity demonstrates that the mean-squared error of quantizing the original
+vector X is identical to the mean-squared error of quantizing the transformed vector Y . This means our objective can shift
+from “how to quantize X” to “how to quantize Y .”
+
+As proven in this document, the coordinates of Y are approximately Gaussian and nearly independent. This provides a great
+convenience for designing a quantizer. We can now transform a complex multivariate quantization problem into quantizing a
+series of approximately independent Gaussian variables.
+
+The Gaussian distribution has the highest entropy among all continuous distributions with a given variance (Cover &
+Thomas, 2006; Jaynes, 1957). From an information-theoretic perspective, this means it contains the maximum randomness
+or “uncertainty.” Therefore, for a given number of quantization bits, quantizing a Gaussian distribution is the “most difficult”
+task and typically results in the largest quantization error. Our method effectively prepares for this “worst-case” scenario.
+
+By designing a quantizer optimized for the Gaussian distribution, we ensure that the quantization scheme is robust and
+effective for the Hadamard-transformed activations under the MSE metric.
+
+                                                16
+
+                     RobuQ: Pushing DiTs to W1.58A2 via Robust Activation Quantization
+
+
+   Fundamental Insight: Distribution-Agnostic Quantization via Whitening
+
+
+   Core Idea:We note that a lot existing quantization works focus on observing data distributions to extract prior
+   knowledge and design corresponding quantizers, but what if we erase prior knowledge instead?
+
+   The RobustQuantizer Paradigm:
+
+        • No Prior Assumptions: Instead of modeling input statistics, we use random orthogonal projections to actively
+        transform inputs into the worst-case distribution – Gaussian noise
+
+        • Embracing the Hardest Case: While N(0, 1) has minimal information (maximum entropy), its perfect known-
+        ness allows pre-computing optimal quantization parameters
+
+        • Theoretical Guarantee: This establishes a rigorous lower-bound for quantization performance without requiring
+        any prior knowledge about input distributions
+
+   Future Work:
+
+         Exploring alternative transformation methods to other known distributions and investigating their trade-
+          offs between information preservation and quantization efficiency will be our key focus for future work.
+
+
+B. Activation Mixed Precision Network Pipeline
+We summarize the AMPN pipeline succinctly and provide compact pseudocode for the major algorithmic components. Here,
+L is the number of activation layers, bℓ∈B = {1, 2, 3, 4} is the chosen activation bit-width for layer ℓ, weights are frozen
+to ternary (W1.58), and wℓdenotes the FLOPs-based cost weight for layer ℓwith Wtot = Pℓwℓ. For a single-layer QAT
+run let ∆Lℓ(bl) = Lℓ,bl −LFP be the validation loss gap after short training; the constrained objective is
+
+
+                               L                  L
+                                                   1
+                          min X ∆Lℓ(bℓ)   s.t.  X wℓbℓ≤Btgt.                               (36)
+                                       {bℓ}                  Wtot
+                                     ℓ=1                     ℓ=1
+
+
+The pipeline is as follows:
+
+
+  1. Run Algorithm 1 to obtain the QAT-based sensitivity table ∆Lℓ(bl). This involves briefly training each layer individually
+      at a given bit-width while all other layers are frozen in FP.
+
+  2. Generate the optimal bit-width allocation Cdp by running Algorithm 2 with the sensitivity table from the previous step.
+
+  3. Train the selected allocation Cdp end-to-end with a full QAT schedule.
+
+
+Algorithm 1 QAT-based Sensitivity Profiling
+Require: FP model M, validation pool Vpool, training data Dtrain, bit set B, short QAT steps Tshort
+Ensure: sensitivity table ∆Lℓ(bl) for all ℓ, bl
+  1: LFP ←Eval(M, Vpool)
+  2: for each layer ℓ= 1, . . . , L do
+  3:    for each bl ∈B do
+  4:   Mq ←Copy(M)
+  5:      Quantize layer ℓof Mq to bl bits.
+  6:      Freeze parameters of all layers ℓ′̸ = ℓin Mq.
+  7:      Train Mq for Tshort steps on Dtrain.
+  8:       Lℓ,bl ←Eval(Mq, Vpool).
+  9:     ∆Lℓ(bl) ←Lℓ,bl −LFP.
+10:   end for
+11: end for∆Lℓ(bl)
+
+                                                17
+
+                     RobuQ: Pushing DiTs to W1.58A2 via Robust Activation Quantization
+
+Algorithm 2 Discretized DP for Bit-Width Allocation
+
+Require: sensitivity table ∆Lℓ(bl) for ℓ∈Ldp, layer costs wℓ, resolution β, target Btgt
+Ensure: DP-optimal allocation Cdp on Ldp
+  1: Compute total DP cost W totdp ←Pℓ∈Ldp wℓ
+  2: for each ℓ∈Ldp do
+                            j   wℓ k  3:    Discretize layer cost: ∆wℓ← β   dp
+                      W tot
+  4: end for
+  5: Discretize target budget: B ← β Btgt
+  6: Initialize DP[0 . . . |Ldp|][0 . . . B] ←+∞; DP[0][0] ←0
+  7: for i = 1 to |Ldp| do
+  8:   Let ℓbe the i-th layer in Ldp
+  9:    for w = 0 to B do
+10:      for each bl ∈B do
+11:       w′ ←w + ∆wℓ· bl
+12:           if w′ ≤B then
+13:          DP[i][w′] ←min(DP[i][w′], DP[i −1][w] + ∆Lℓ(bl))
+14:       end if
+15:     end for
+16:   end for
+17: end for
+18: Backtrack from arg minw≤B DP[|Ldp|][w] to recover allocation Cdp. Cdp
+
+                   Embedding                      DiT Blocks                      Final Layer
+
+                                   𝑋𝑒𝑚𝑏𝑒𝑑𝑑𝑖𝑛𝑔
+            𝑥4×32×32                                            𝐴𝑡𝑡𝑒𝑛𝑡𝑖𝑜𝑛                𝑀𝐿𝑃                                            𝐹𝑖𝑛𝑎𝑙𝑙𝑎𝑦𝑒𝑟
+                                    𝐿𝑎𝑏𝑒𝑙𝑒𝑚𝑏𝑒𝑑𝑑𝑖𝑛𝑔
+                                                                                                  𝐴𝑑𝑎𝐿𝑁−𝑍𝑒𝑟𝑜               𝑡
+                                   𝑇𝑖𝑚𝑒𝑠𝑡𝑒𝑝𝑒𝑚𝑏𝑒𝑑𝑑𝑖𝑛𝑔            𝑞𝑘𝑣        𝑄𝐾
+           𝑦                                                                          𝑓𝑐1         𝑓𝑐2                                     𝑈𝑛𝑝𝑎𝑡𝑐ℎ𝑖𝑓𝑦
+                                     𝑃𝑜𝑠𝑖𝑡𝑖𝑜𝑛𝑒𝑚𝑏𝑒𝑑𝑑𝑖𝑛𝑔              𝑝𝑟𝑜𝑗         𝑆𝑉
+
+        GFLOPs      0.0016          36.71    4.053   36.71  36.71    0.2026           0.1268
+         MB          11.79          567.4     0     567.4  567.4     851.1            10.27
+                                 Figure 7. FLOPs and Memory Breakdown in DiT-XL/2 Model.
+
+C. Efficiency Analysis and Deployment
+C.1. FLOPs and Memory Breakdown in DiT-XL/2 Model
+Here we provide an analysis of the FLOPs and memory usage for the DiT-XL/2 model (Peebles & Xie, 2023), as shown
+in Figure 7. As illustrated, the DiT block accounts for the vast majority of FLOPs and memory consumption (≥99%).
+Therefore, we keep the embedding section and the final layer at FP without quantization. Within the DiT block, the MLP and
+adaLN-zero modules occupy most of the memory(≥77%), while the MLP and attention components dominate the FLOPs(≥
+99%). When categorized by computation type, the primary computations occur between weights and activations(≥96%). In
+contrast, operations between activations and activations constitute a small proportion but have a significant impact, so we
+maintain these operations at 8-bit precision.
+
+C.2. Calculate FLOPs of RobuQ W1.58A4 Model
+
+We employ FLOPs as metrics for evaluating theoretical inference efficiency. For quantization operations, we define the
+weighted FLOPs as follows:
+
+                                            1                N
+               FLOPs(W = 1.58, A = N) =    · FLOPs(W = N, A = N) =      · FLOPs                  (37)
+                                            2                         32
+
+For the Hadamard transform, since it possesses a fast algorithm with O(n2 log n) complexity (Fino & Algazi, 1976) and can
+be absorbed into the weight matrix within a DiT block—ultimately requiring only four online Hadamard transforms—its
+theoretical computational cost is negligible. We emphasize that the weighted FLOPs below measure theoretical arithmetic
+reduction rather than end-to-end wall-clock speed; the latter also depends on kernel fusion, packing overhead, and the
+available low-bit backend. We provide FLOPs breakdown in RobuQ (w/o AMP) W1.58A4 model as Table 7 shown.
+
+                                                18
+
+                     RobuQ: Pushing DiTs to W1.58A2 via Robust Activation Quantization
+
+                           Table 7. Flops breakdown in RobuQ (w/o AMP) W1.58A4 DiT-XL/2 model.
+
+             Embedding Low rank branch A-A Matrix Multiplication W-A Matrix Multiplication Final Layer  Total
+
+   bits/bits        32/32         32/32                  8/8                      1.58/4             32/32    N/A
+  GFLOPs (G)   0.0016        2.0312              1.0133                   6.9213            0.1268   10.07
+
+          MHA                 𝑸              8-bit
+                        𝑾𝒒                                         MatMul                                                                Robust                              𝐴𝑞   𝐵𝑞𝐵                                                                  Robust
+              𝑓𝑝                    𝑸                                  𝑸            𝑓𝑝
+             𝑋𝑙               𝑾𝒌          Softmax                  𝑾𝒑𝒓𝒐𝒋           𝑌𝑙
+                              𝐴𝑘  𝐵𝑘𝐵                             𝐴𝑝  𝐵𝑝𝐵                                                                                                Quantizer            𝑸              8-bit                                        Quantizer
+                        𝑾𝒗                                         MatMul
+                        Identity      𝐴𝑣   𝐵𝑣𝐵                         Identity
+           MLP
+                                                                Robust                                                                                                                Robust
+              𝑓𝑝                   𝑸                                   𝑸           𝑓𝑝
+                𝑌𝑙                   𝑾𝒇𝒄𝟏         GeLU                  𝑾𝒇𝒄𝟐        𝑋𝑙+1
+                                   𝐴𝑓𝑐1 𝐵𝑓𝑐1𝐵                                    𝐴𝑓𝑐2 𝐵𝑓𝑐2𝐵                                                                                                Quantizer                                                                                                                                                                       Quantizer
+
+                        Identity                                        Identity
+
+Figure 8. Schematic diagram of actual deployment. For simplicity, we have omitted the AdaLN-zero components to highlight the sections
+accounting for the majority of FLOPs.
+
+
+C.3. Integration of the Hadamard Transform During Inference
+For completeness, we describe how the Hadamard transform is incorporated into the inference pipeline. In our implemen-
+tation, the transform is applied online only to the activations of mlp.fc2 and attn.proj, while all other occurrences can be
+absorbed into the weights of preceding layers, ensuring no additional runtime overhead elsewhere. We implement the
+operation using the fast-hadamard-transformer library, where the Hadamard computation is largely memory-bound and
+typically accounts for only 5%–10% of the total time of the associated matrix operations.
+
+Although additional speedups are achievable—for example, by leveraging the butterfly structure of the Hadamard transform
+to fuse it with subsequent low-bit operators—such improvements require specialized kernel engineering and are left for
+future optimization. We report end-to-end deployment measurements in Sec. C.4, while leaving fully fused kernel-level
+optimization to future work.
+
+C.4. Deployment
+Our proposed RobuQ scheme is primarily motivated by deployment efficiency, but we separate weighted FLOPs from
+measured wall-clock speed. In the current implementation, ternary weights are packed by compacting five values into an Int8
+and are unpacked to an int4 backend during inference using SVDQuant’s (Li et al., 2025) Nunchaku framework. Therefore,
+the W1.58A4 throughput should be interpreted as an implementation on top of an int4 execution backend rather than a
+fully specialized ternary kernel. As shown in Table 8, RobuQ reduces the checkpoint size from 2.58GB to 0.17GB (15.2×),
+lowers peak memory from 3,914MB to 554MB (7.1×), and improves end-to-end iteration speed from 44.09 to 155.37
+iter/s (3.52×). Removing the online Hadamard transform increases throughput to 168.42 iter/s, indicating that Hadamard
+contributes only about 7.7% overhead in this deployment.
+
+The remaining gap between weighted-FLOPs reduction and wall-clock speed mainly comes from model-level and kernel-
+level factors. DiT-XL/2 has relatively small GEMM shapes, where front-end packing, activation scaling, and online
+transformation occupy a larger fraction of runtime. As matrix sizes grow, GEMM becomes dominant and the measured
+speedup approaches the theoretical low-bit regime, as shown in Table 9. We also measure FLUX-Schnell v2, whose hidden
+dimension and sequence length are larger than DiT-XL/2; adding online Hadamard changes per-step latency only from
+0.2166s to 0.2202s, with nearly unchanged peak memory (Table 10). These results suggest that the DiT-XL/2 deployment
+number is a conservative lower bound for larger backbones.
+
+                                                19
+
+                     RobuQ: Pushing DiTs to W1.58A2 via Robust Activation Quantization
+
+                    Table 8. Deployment on NVIDIA RTX 4090. Iteration Speed is calculated with batchsize=8.
+   Method             W/A    FLOPs    Checkpoint Size   Max Memory Allocated     Iteration Speed
+
+   FP                       32/32    114.52       2.58GB            3,914MB            44.09 iter/s
+   RobuQ                    1.58/4    10.07       0.17GB           554MB            155.37 iter/s
+   RobuQ (w/o Hadamard)    1.58/4    10.07       0.17GB           551MB            168.42 iter/s
+
+Table 9. Deployment scaling analysis. Larger matrices reduce the relative front-end overhead and approach the low-bit GEMM regime.
+
+   Setting                      E2E  Linear  None   Had.   Fused  Front-end / GEMM / Total (ms)
+
+  DiT shape (16, 256, 4608, 1152)         -         -    5.14×  3.37×  3.83×       0.210 / 0.084 / 0.305
+  Large shape (16, 1152, 8192, 8192)     -         -    12.03× 9.29× 11.97×      0.615 / 4.226 / 4.828
+  Wide DiT hidden=2560           4.45× 6.39×      -         -         -                         -
+  Wide DiT hidden=4096           6.12× 8.74×      -         -         -                         -
+
+
+For W1.58A2/A3, our current work demonstrates stable generation and strong quality, but we do not claim a fully optimized
+mixed-precision deployment stack. Developing dedicated mixed-bit activation kernels is left as future work; once such
+kernels are available, the bit-width allocation introduces no additional training or inference-time profiling overhead.
+
+D. Additional Analysis
+D.1. Ablation Study on SVD Rank
+To further understand the impact of the low-rank decomposition used in our weight processing pipeline, we conduct an
+ablation study by varying the SVD rank under the W1.58A4 configuration. All models are trained for 200k steps using 10k
+samples (cfg = 1.5, step size = 50), and evaluated under the same protocol as our main experiments. The results are reported
+in Table 11.
+
+We observe that increasing the rank consistently improves generative quality, especially in IS and FID. However, the
+marginal gain becomes smaller when moving from rank 16 to rank 32, while the computational overhead continues to
+increase. Based on this trade-off between accuracy and efficiency, we adopt rank = 16 in all main experiments.
+
+D.2. Comparison of Uniform and Non-Uniform Quantizers on T2I Models
+To further examine whether the advantages of our Gaussian-optimized non-uniform quantizer persist when applied to larger
+and more advanced text-to-image (T2I) models, we conduct an additional experiment on a recent state-of-the-art open-source
+model, FLUX (Labs, 2024). Specifically, we evaluate the Flux-Schnell variant using 4 sampling steps on 5k images from the
+MJHQ dataset. All settings remain consistent across quantizers to ensure a fair comparison. The quantitative results are
+reported in Table 12.
+
+Across all metrics, the non-uniform quantizer demonstrates a mild but consistent improvement over the uniform quantizer,
+aligning with our theoretical motivation based on Gaussianity after the Hadamard transform. These gains, however, remain
+relatively modest in magnitude.
+
+In practice, the choice of quantizer must also consider factors beyond accuracy alone. Compared to its non-uniform
+counterpart, the uniform quantizer exhibits stronger robustness across heterogeneous hardware backends, simpler implemen-
+tation, and lower computational overhead—particularly for high-throughput inference workloads. Taking these engineering
+considerations into account, we ultimately select the Uniform Quantizer as the preferred option for real-world deployment,
+despite the slight empirical advantage of non-uniform quantization on larger models such as FLUX.
+
+D.3. Mixed-Precision Analysis
+Setup.  With adaLN fixed to 4-bit, we examine activation bit allocation only on learnable layers. Fig. 9 (left) shows
+per-block heatmaps for the four ops (attn.qkv, attn.proj, mlp.fc1, mlp.fc2) under two activation budgets, W1.58A2 and
+W1.58A3. Fig. 9 (right) summarizes the mean per-op allocation via pie charts, while Fig. 10 (top) and Fig. 10 (bottom) plot,
+respectively, the per-block average activation bits and the normalized per-block activation share.
+
+Findings.
+
+   • Attention consumes the budget first. From the heatmaps (Fig. 9 (left)), attention paths (attn.qkv, attn.proj) retain
+     higher bitwidths in mid and late blocks under W1.58A2. When moving from A2 to A3, the bit-width allocation
+    becomes more balanced across all ops, with extra capacity used to maintain higher precision, although attention still
+     dominates.
+
+                                                20
+
+                     RobuQ: Pushing DiTs to W1.58A2 via Robust Activation Quantization
+
+                                   Table 10. Online Hadamard overhead on FLUX-Schnell v2.
+
+                             Setting          Per-step latency  Peak memory  Overhead
+
+                        w/o Hadamard      0.2166s       15.95GB            -
+                        w/ Hadamard       0.2202s       15.98GB     ∼1.7%
+
+                           Table 11. Ablation study on different SVD ranks for W1.58A4 quantization.
+
+                      Rank   IS ↑   FID ↓  sFID ↓   Precision ↑
+
+                        8    87.43   23.21   29.96     0.6327
+                        16    91.28   22.25   29.24     0.6328
+                        32    92.11   21.71   28.89     0.6324
+
+
+
+
+
+                                  Figure 9. Visualization of Activation Bit-Width Distribution
+
+
+   • attn.proj is the largest sink under tight budgets. The pies in Fig. 9 (right) show that at A2, attn.proj receives the
+      largest share (32.0%), with attn.qkv and mlp.fc1 close behind. At A3, the distribution becomes more even, but attention
+       still takes the largest share.
+
+   • Depth matters: later blocks require more bits. The per-block curves (Fig. 10 (top)) increase with depth for both
+     budgets, and the share curves (Fig. 10 (bottom)) peak in the middle-to-late stages, indicating that deeper layers need
+    more precision for stability.
+
+   • A3 mainly lifts the floor. Upgrading from A2 to A3 shifts the entire per-block curve upward (Fig. 10 (top)), reducing
+     the number of low-precision stretches in both attention and MLP. This suggests a robustness effect: more bits can
+    smooth the activation statistics.
+
+Practical rules-of-thumb.  These observations can guide activation mixed precision policies.
+
+
+   • Prioritize attention first, projection before QKV under tight budgets. If only a small headroom is available, raise
+     attn.proj and then attn.qkv.
+
+   • Bias budget to mid/late blocks. Allocate extra bits to the second half of the network, where attention–attention
+     interactions accumulate and feature distributions widen.
+
+D.4. Visualization Results Comparisons
+We present additional visualization results from our DiT-XL/2 model at a 256×256 resolution, using 250 sampling steps (Ho
+et al., 2020) and a cfg of = 4.0 (Ho & Salimans, 2022). Figure 11 compares three activation precision configurations (A4,
+A3, and A2) across different quantization methods, displaying W1.58 DiT-XL/2 samples for ImageNet (Russakovsky et al.,
+2015). More visualizations can be found in the supplementary materials.
+
+
+                                                21
+
+                    RobuQ: Pushing DiTs to W1.58A2 via Robust Activation Quantization
+
+
+
+
+
+                     Table 12. Comparison between uniform and non-uniform quantizers on FLUX-Schnell.
+
+
+           Quantizer     FID ↓  Image Reward ↑  CLIPIQA ↑  CLIPScore ↑  PSNR ↑
+
+         FP             18.40       0.9323         0.9399        26.54      N/A
+
+          Uniform       18.57       0.8617         0.9266        26.34       17.21
+          Non-Uniform   18.49       0.8698         0.9296        26.41       17.34
+
+
+
+
+
+                                                          Per-Block Average Activation Bits
+     4.0      W1.58A2
+             W1.58A3
+
+     3.5
+
+   Bits
+     3.0
+        Activation 2.5
+  Avg
+     2.0
+
+
+     1.5
+
+                                                        Per-Block Activation Share (sum=1.0)
+             W1.58A2
+   0.045             W1.58A3
+
+   0.040
+
+Share 0.035
+
+   0.030Per-Block
+   0.025
+
+   0.020
+
+   0.015
+             0                  5                  10                 15                 20                 25
+                                                                              Block index
+
+
+ Figure 10. Per-Block Activation Statistics. Top: average activation bits per block; Bottom: normalized per-block share (sums to 1).
+
+
+
+
+
+                                               22
+
+                     RobuQ: Pushing DiTs to W1.58A2 via Robust Activation Quantization
+
+
+
+
+
+                                    BaniryDM-A4
+
+
+
+
+
+                                       BitNetv2-A4
+
+
+
+
+
+                                         Baseline-A4
+
+
+
+
+
+                             RobuQ (w/o AMP)-A4
+
+                                                       (a) Activation precision A4.
+
+
+
+
+
+                                         Baseline-A3
+
+
+
+
+
+                                  RobuQ-A3
+
+
+
+
+
+                                         Baseline-A2
+
+
+
+
+
+                                  RobuQ-A2
+
+                                                   (b) Activation precision A2 and A3.
+Figure 11. W1.58 DiT-XL/2 samples at 256×256. Labels = [360, 985, 309, 207, 387, 279, 417, 973]. Cfg = 4.0, sampling steps = 250.
+
+
+
+
+                                                23

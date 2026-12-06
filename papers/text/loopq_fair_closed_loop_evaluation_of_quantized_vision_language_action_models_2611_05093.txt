@@ -1,0 +1,1466 @@
+      LoopQ: Fair, Closed-Loop Evaluation of Quantized
+               Vision-Language-Action Models
+
+
+                          Syed Umer Bukhari, Magnus Almgren, Ahmed Ali-Eldin
+
+                         Chalmers University of Technology and University of Gothenburg
+                                    Computer and Network Systems
+
+
+      Abstract
+
+         Post-training quantization (PTQ) for vision-language-action (VLA) models promises smaller and faster VLA
+        deployments. However, when analyzing existing VLA quantization works, we realised that it is hard to reason2026        about the performance of the suggested quantization method compared to existing, similar, or in many cases,
+         simpler PTQ methods. We present LoopQ, a closed-loop benchmark that compares multiple quantization policies
+       on the same checkpoint, layers and engine, varying only the method and the kernels. We evaluate RTN, AWQ,Nov       GPTQ, ActQuant and QuantVLA on four VLAs over more than 180,000 episodes on LIBERO and LIBERO-plus,
+3    compare against QVLA’s reported results on the same layers, and audit whether four public VLA-quantization
+         releases can be reproduced. We benchmark the methods on an NVIDIA H100, an L4, and a Jetson AGX Thor. Our
+          results show that while quantization reliably saves memory, 2–3× for real low-bit models, but VLA-specific PTQ
+        methods underperform compared to simpler generic baselines. At 4 bits, RTN, AWQ and GPTQ match or exceed
+        ActQuant and QuantVLA, plain RTN matches the calibrated methods, and plain AWQ matches the success QVLA
+         reports for itself. Standard LIBERO hides the losses that do exist: configurations with no significant LIBERO loss[cs.RO]
+         lose 1.5–4.3 points under paired LIBERO-plus perturbations. Speed is a weaker story. At batch 1 on the H100,
+       no quantized π0.5 or OpenVLA-OFT configuration is faster than its 16-bit model (1.06–1.58× slower on library
+         kernels); only the L4 with int8 kernels gains (4–14%), the Thor is slower on every 4-bit configuration, and the
+        engine alone changes latency by 2.1×. Profiling explains why: π0.5’s quantized backbone is compute-bound,
+        while its memory-bound action expert, 63% of GPU time and 13% of the parameters, stays in 16 bits. Only one
+          of the four releases can be timed. Smaller models and saturated benchmarks do not mean faster or more reliable
+         robots.
+
+        Keywords: Vision-language-action models, post-training quantization, benchmark, closed-loop evaluation,
+         robustness, efficient inference
+
+
+       1. Introduction                                 of VLA-specific PTQ methods have claimed thatarXiv:2611.05093v1                                                     action-aware sensitivity, mixed precision or activa-        Vision-language-action (VLA) models map cam-
+                                                             tion smoothing yields smaller and faster policies        era images and a language instruction to robot
+                                                     without loss of task success [Akbari et al., 2026;        actions by coupling a pretrained vision-language
+                                               Zhang et al., 2026; Xu et al., 2026b; Wang et al.,       model (VLM) with an action decoder [Kim et al.,
+                                                    2026].However, we find that these works rarely       2025b; Black et al., 2025b,a; NVIDIA et al., 2025;
+                                                   answer three basic questions about these claims.      Bu et al., 2025].  Their millions to billions of
+       parameter backbones are hard to fit within the   Is the gain over a fair baseline? VLA-specific
+       memory, latency and power budgets of robots, so   methods are compared with generic methods such
+        post-training quantization (PTQ) [Frantar et al.,   as AWQ [Lin et al., 2024b] and GPTQ [Fran-
+       2023; Lin et al., 2024b; Zhao et al., 2024; Lin   tar et al., 2023], but under their authors’ own
+         et al., 2025], is increasingly treated as a prereq-   setups and rarely with plain round-to-nearest
+         uisite for deployment. Recenlty, a large number  (RTN). For example, at the layer scope chosen
+
+                       LoopQ: Fair, Closed-Loop Evaluation of Quantized Vision-Language-Action Models
+
+
+by QVLA [Xu et  al., 2026b], our plain AWQ  RTN, AWQ [Lin et al., 2024b], GPTQ [Frantar
+reaches 96.6% on OpenVLA-OFT [Kim et  al.,   et al., 2023], ActQuant [Akbari et al., 2026] and
+2025a], against the 92.5% QVLA reports for AWQ  QuantVLA [Zhang et al., 2026] on π0.5 [Black
+and the 96.7% it reports for itself. RTN, which   et al., 2025a], GR00T N1.5 [NVIDIA et al., 2025],
+needs no calibration, matches AWQ and GPTQ  UniVLA [Bu et al., 2025] and OpenVLA-OFT [Kim
+on all four models we test:  π0.5 [Black et al.,   et al., 2025a], using 1,000–2,000 LIBERO [Liu
+2025a], GR00T N1.5 [NVIDIA et al., 2025], Uni-   et al., 2023] episodes per configuration plus paired
+VLA [Bu et al., 2025] and OpenVLA-OFT (sec-  LIBERO-plus [Fei et al., 2026] tasks (section 3.2).
+tions 5 and 9.1).                                      π0.5 and OpenVLA-OFT run real low-bit; GR00T
+                                         and UniVLA use simulated quantization, as in
+Is task success really preserved? VLA quan-
+                                       QuantVLA and QVLA [Xu et al., 2026b] (sec-
+tization papers report  their main  results on
+                                                     tion 3.1). We time every policy in the closed
+standard LIBERO [Liu et  al., 2023], with 50
+                                                   loop, in isolation and per operator on an H100
+(QuantVLA [Zhang et al., 2026]), 250 (QVLA [Xu
+                                          NVL, repeat the efficiency study and a paired
+et al., 2026b]) or 500 (ActQuant [Akbari et al.,
+                                                   task-success subset on an NVIDIA L4 and a Jet-
+2026]) episodes per suite and no perturbations.
+                                             son AGX Thor (section 8), and audit four public
+LIBERO is near saturation (93–98% for the full-
+                                                VLA-quantization releases (section 9.1). Figure 1
+precision policies we test), and small samples hide
+                                          shows the two headline results. To summarize,
+small losses: at 50 episodes per suite, the 95%
+                                     we make the following five contributions.
+interval of the four-suite average is ±4.7 points.
+On the more recent paired LIBERO-plus tasks [Fei   • LoopQ. We build the first VLA quantization
+et al., 2026], configurations with no significant     benchmark that puts VLA-specific and generic
+LIBERO loss lose 1.5–4.3 points (section 7).         methods at the same scope, times real low-bit
+                                                  models per kernel path on three GPUs, and tests
+Is the deployed policy faster, and what actually                                                 1                                                       robustness with paired distribution shift.
+runs? Three of the four releases we audit only
+                                       • Fewer bits, no speed-up. We show why real
+simulate quantization in floating point, so their
+                                                        low-bit quantized models need 2–3× less mem-
+speed cannot be measured (section 9.1). The bit
+                                                            ory, but can be significantly slower than 16
+width alone also says little about speed: on π0.5,                                                             bit configurations (1.06–1.58× on library ker-
+the same 4-bit AWQ weights run 1.12, 1.26 or 6.8×
+                                                         nels) explaining why this occurs using Profiling.
+slower than F16, depending on which kernel exe-
+                                                   For example, the quantized backbones run one
+cutes them. Even ActQuant’s real 3–4-bit models,
+                                              compute-bound pass, and π0.5’s memory-boundwhich is faster than eager PyTorch, are 1.25–1.37×
+                                                     action expert, which takes 63% of GPU time,
+slower than the same model in 16 bits on its own
+                                                       stays in 16 bits. Even if the quantized layers
+engine (sections 6 and 8). Speed-ups must be
+                                                 took no time at all, a call would be at most
+measured against the same model on the same
+                                              1.09× faster (sections 4 and 6).
+engine.
+                                       • LIBERO hides the losses. PTQ configurations
+In this paper, we built LoopQ to answer these ques-     that look lossless on LIBERO lose up to 4.3
+tions under one controlled protocol (section 3);      points under paired LIBERO-plus perturbations.
+concurrent work [Xu et al., 2026a] studies layer     Most of these losses come from the PTQ VLA-
+scope and numerical format with RTN only. In       specific methods, ActQuant and QuantVLA, and
+every comparison only the quantizer changes:     from 4-bit UniVLA; plain RTN does as well as
+the checkpoint, the quantized layers and the en-   AWQ and GPTQ on all four models (sections 5
+gine stay the same, the kernel path and real or     and 7).
+simulated execution are reported separately, and   • The GPU decides the speed, the method de-
+each quantized policy runs on exactly the same     cides the success. The same 4-bit files run
+tasks as its unquantized baseline. We evaluate
+                                                   1LoopQ will be open-sourced upon acceptance.
+
+
+
+                                                                                                           2
+
+                       LoopQ: Fair, Closed-Loop Evaluation of Quantized Vision-Language-Action Models
+
+
+                         (a) Real low-bit models on H100: memory ↓, latency ↑                       (b) LIBERO hides losses that LIBERO-plus reveals
+                              peak GPU memory        latency per call                                      LIBERO      LIBERO-plus, p<0.05       LIBERO-plus, n.s.
+             ← less memory                                slower →                     Q8_0
+        Q8_0 ⋅ dequant                               1.06×                                         Q4_0
+           Q8_0 ⋅ int8                                    1.19×                                   π0.5    GPTQAWQ W4W4                                                              1.25×        Q4_0                        ⋅ dequant                                                                                                                                                                                                                                  ∗                                                                                                                                                                                                            -2.3                                                                                                  4                                                                                      bpw      engine)                                                                 1.33×                             ActQuant           Q4_0                                                                                                                                                                                                                                  ∗                              ⋅ int8                                                                                                                                                                                                            -5.3                                                                                            ActQuant                                                                                                  3                                                                                      bpw
+
+                                                                                        Q8_0    (GGML   AWQAWQ⋅ dequant⋅ int8                                 1.12×1.26×                                                                                        Q4_0
+ π0.5   GPTQ ⋅ dequant                                 1.11×                         AWQ W4                                                                                                                                                                                                       GR00T                                                                        GPTQ                                                                     W4                                                              1.24×         GPTQ                              ⋅ int8                                                                             6.8×                                                                                                                                                                                                            -4.2 ∗                                                                              QuantVLA                                                                         W4A8 AWQ/GPTQ             W4                      ⋅ fused
+        ActQuant 4 bpw                                     1.25×                           RTN W8
+                                                                                                                                                                                                                                  ∗                                                                                                                                                                                                            -2.0                                                                       RTN W4π0.5engine)  ActQuant 3.5 bpw                                        1.33×                                                                                                                                                                                                                                  ∗                                                                                                                                                                                                            -4.3                                                           AWQ                                                                     W4    (AQ   ActQuant 3 bpw                                         1.37×                                                                  UniVLA    GPTQ W4                                                                         -1.5 ∗
+        Q4_0 ⋅ dequant                                         1.34×
+     AWQ ⋅ dequant                                        1.32×                          RTN W8          engine) OFT      GPTQ ⋅ dequant                                        1.32×                                   OFT    AWQRTN W4W4                                                                         -1.0 †    (AQ        ActQuant 4 bpw                         F16                  1.58×                   GPTQ W4  ← loss
+
+                                  0.5               1.0               1.5               2.0                              −6       −4       −2       0        2        4
+                                   ratio to the same engine's F16 model (isolated, batch 1)                           Δ task success vs. unquantized baseline (points)
+
+
+Figure 1: The two headline results. (a) Real low-bit π0.5 and OpenVLA-OFT (OFT) on H100, relative
+to their 16-bit models: memory falls, but every configuration runs slower. (b) Change in task success:
+LIBERO (diamonds) shows almost no loss, while paired LIBERO-plus (circles, 95% CI; filled: p < 0.05)
+reveals losses for ActQuant, QuantVLA and 4-bit UniVLA. †Not significant after Holm correction.
+
+
+  up to 14% faster on an L4 with int8 kernels   that predicts discrete latent-action tokens, while
+   but up to 1.9× slower on a Jetson AGX Thor,  OpenVLA-OFT [Kim et al., 2025a] uses a similar
+   while task-success outcomes agree on 90–99%   Llama-2 backbone but predicts continuous action
+   of episodes across the three GPUs (section 8).   chunks with an MLP head.
+• What a release lets you check. Of four VLA
+   quantization releases, only ActQuant can be  PTQ and low-bit kernels for LLMs.  Weight-
+   timed, and it runs slower than its own 16-bit   only methods such as RTN, GPTQ [Frantar et al.,
+   model. QVLA’s reported margin over AWQ dis-  2023] and AWQ [Lin et al., 2024b] target memory-
+   appears once AWQ runs under our protocol  bound LLM decoding, where less weight traffic
+   (sections 9 and 9.1).                      means lower latency. LLM.int8() [Dettmers et al.,
+                                           2022] brought 8-bit inference to scale mainly for
+                                          memory, and weight-activation methods such as
+2. Background and Related Work        SmoothQuant [Xiao et al., 2023], QuaRot [Ashk-
+VLA architectures.  We study four VLAs that dif-  boos et al., 2024] and DuQuant [Lin et al., 2024a]
+fer in how they generate actions. π0.5 [Black et al.,   quantize both operands to use integer arithmetic.
+2025a] (3.36 B parameters) encodes two camera   Actual speed-ups depend heavily on the kernel
+images with SigLIP-So400m [Zhai et al., 2023],  and batch size [Zhao et al., 2024; Lin et al., 2025;
+runs a PaliGemma/Gemma-2B prefix [Beyer et al.,   Frantar et al., 2025]. VLAs differ from LLM de-
+2024] once per call to fill the KV cache, and gener-  coding as the mostly process a prompt of several
+ates a 10-step action chunk with a Gemma-300M-  hundred tokens in one pass and then run a short
+based action expert (0.43 B parameters) over 10   action loop, so it is unclear which phase dominates
+flow-matching steps. GR00T N1.5 [NVIDIA et al.,  and whether low-bit kernels help.
+2025] pairs an Eagle-2.5 VLM with a diffusion-
+transformer action head (8 denoising steps). Uni-   VLA-specific PTQ.  ActQuant [Akbari  et  al.,
+VLA [Bu et al., 2025] is a 7 B autoregressive VLA  2026] assigns mixed sub-4-bit llama.cpp formats
+
+
+
+                                                                                                           3
+
+                       LoopQ: Fair, Closed-Loop Evaluation of Quantized Vision-Language-Action Models
+
+
+using an action-guided sensitivity measure; its   task by task on thousands of LIBERO-plus tasks,
+reported speed-up is measured on OpenVLA, com-   so losses of one to two points become visible; (4)
+paring a 4-bit build in its C++ engine with Py-  Time the full policy on the same engine (sec-
+Torch (section 9.1).  QuantVLA [Zhang et al.,   tion 3.3). The engine alone changes the latency of
+2026] builds on DuQuant-style W4A8 quan-   the same 16-bit π0.5 by 2.1×, so every speed-up is
+tization with attention-temperature and head-  measured against the unquantized model on the
+balancing corrections, QVLA [Xu et al., 2026b]  same engine; and (5) Check what each release
+assigns per-channel bit widths by action sensitiv-  can actually reproduce (section 9.1): does it run,
+ity, and HoloQ-VLA [Wang et al., 2026] targets   does it match its paper, and can its memory and
+uniform W4A4 with block-wise rotations. All four   speed be measured?
+report their main results on standard LIBERO, but
+they quantize different layers, use different num-   3.1. Models, scopes and engines
+bers of episodes, and run real or simulated ker-                                                   Table 1 lists the four VLAs, how each runs and how
+nels, so their results are hard to compare; none                                     many episodes each configuration gets. To keep
+tests robustness under perturbation. Concurrent                                              comparisons fair, every method on a model quan-
+work [Xu et al., 2026a] benchmarks layer scope                                                          tizes the same layers, taken from the VLA-specific
+and numerical format with RTN, but not VLA-                                        method we compare against: ActQuant’s vision
+specific methods, real low-bit speed, or robustness.                                          and language backbone on π0.5 and on real low-bit
+                                          OpenVLA-OFT, QuantVLA’s 116 layers (including
+Robustness evaluation.  LIBERO-plus [Fei et al.,   the DiT action head’s MLPs) on GR00T N1.5, and
+2026] perturbs LIBERO tasks along seven axes   QVLA’s 435 backbone layers on UniVLA and sim-
+(camera viewpoint, robot initial state, language,   ulated OpenVLA-OFT. π0.5 asks what real low-bit
+lighting, background, sensor noise and object   execution delivers; we build a llama.cpp-based
+layout), each at five difficulty levels, and shows  CUDA runtime with int8 MMQ, cuBLAS and fused
+that even full-precision VLAs struggle under these  W4A16 kernels, and also run ActQuant’s engine
+shifts. We ask a narrower question: does quantiza-  and the official OpenPI server.  GR00T N1.5
+tion add failures beyond the base policy’s? We run   tests QuantVLA against generic methods inside
+both policies on the same perturbed tasks and use   QuantVLA’s server. UniVLA and OpenVLA-OFT
+paired tests, so that the base policy’s own failures   allow a comparison with QVLA’s reported results
+are not blamed on quantization.                and contrast discrete with continuous actions. For
+                                                  real low-bit OpenVLA-OFT, we regenerate Ac-
+                                                 tQuant’s 4- and 3-bit files with the authors’ set-
+3. Benchmark Design
+                                                         tings, since no checkpoints are released.
+LoopQ follows five design principles: (1) Change
+                               AWQ uses the official llm-awq search and clipping;only the quantizer. Every variant of a model
+                                  GPTQ uses our implementation, verified againstuses the same checkpoint, the same quantized
+                                                  the reference code (99.7–99.997% identical codeslayers, taken from the VLA-specific methods them-
+                                          on identical Hessians). Both use the same 512 cali-selves, and the same calibration data (section 3.1);
+                                                    bration frames per model, drawn from ActQuant’s(2) Report how the model runs, not just its bit
+                                                 60-episode calibration set for π0.5 and GR00T (perwidth (table 6). The same “W4A16” file can run
+                                                       suite for GR00T), and from 512 LIBERO trainingin very different ways; in llama.cpp [Gerganov
+                                                         trajectories for UniVLA and OpenVLA-OFT, follow-and contributors, 2025], for example,  it runs
+                                                  ing QVLA.on int8 kernels that also quantize activations.
+We therefore report each kernel path separately;
+(3) Use enough episodes, and pair them (sec-   3.2. Evaluation protocol
+tion 3.2). Each configuration runs 1,000–2,000  We use two robotic benchmarks: First, we use
+LIBERO episodes and is compared with its baseline   LIBERO’s four suites, each with 10 tasks and 50
+
+
+
+                                                                                                           4
+
+                       LoopQ: Fair, Closed-Loop Evaluation of Quantized Vision-Language-Action Models
+
+
+Table 1: Models and evaluation size. Configu-   calls, with per-process peak memory and GPU en-
+rations include the unquantized baseline. Real   ergy from the hardware counter; these runs give
+models run true low-bit weights and are timed;   our exact ratios. (2) Closed loop (π0.5): the me-
+sim. models simulate quantization and are tested   dian latency of ≈65,000 calls over 2,000 LIBERO
+for task success only. The last two columns give   episodes; since it varies by up to 24% across days
+episodes per configuration; on LIBERO-plus, every  and GPUs, we use it only to confirm the direc-
+configuration runs the same tasks.                  tion of effects. (3)Operator level: Nsight Sys-
+                                            tems on the same six LIBERO frames, giving GPU
+Model         Execution  Configurations LIBERO LIBERO-plus   time per operator and component, host overhead,
+ π0.5             real           18        2,000     2,016a    and a roofline class for each weight multiplica-
+GR00T N1.5   sim.           6        2,000     2,016
+UniVLA        sim.           5        1,000     5,014      tion [Williams et al., 2009].
+OpenVLA-OFT  sim.           5        1,000     5,014
+OpenVLA-OFT  real            10b       2,000     2,016
+   a10 of the 18 configurations, plus one fixed-noise diagnostic     4. Evaluating PTQ for VLAs
+(table 9). bTask success for 7 of the 10 configurations (table 3); the
+others are efficiency-only. A 5-configuration subset also runs on all   4.1. Can weight-only quantization make a VLA
+                     three GPUs (section 8).                       faster?
+                                                Weight-only PTQ (AWQ, GPTQ) speeds up LLM de-
+trials (2,000 episodes) per configuration. We use   coding, where each step processes one token and
+the full suite with π0.5 and GR00T, but limit the   loading weights dominates. Most VLA quantiza-
+trial to 25 trials (1,000 episodes) when evaluating   tion methods carry this idea over and compress the
+UniVLA and OpenVLA-OFT, to be comparable to   vision-language backbone. We test whether that
+QVLA. All runs use fixed seeds and official step lim-   pays off by profiling the official unquantized π0.5
+its. The second benchmark we use is LIBERO-plus.  (OpenPI BF16, batch 1, 10 flow steps, H100 NVL).
+In our experiments, every quantized policy runs  A matrix multiplication is memory-bound when
+on exactly the same perturbed tasks as its base-  weight loading dominates, so fewer weight bits
+line: 72 per category and suite for π0.5 and GR00T   help, and compute-bound when arithmetic domi-
+(2,016 tasks), and a fixed 50% subset stratified by   nates, so they do not; the boundary, the ridge, is
+suite and category for UniVLA and OpenVLA-OFT  ≈214 FLOP/B on the H100 (roofline in fig. 7).
+(5,014 tasks). Absolute scores are comparable                                       The quantized layers are not where the time
+only within each pair.                                              goes. Of a 130.5 ms call, 59.4 ms is GPU work
+GPUs. We run all benchmarking experiments on  and 71.1 ms is host and launch overhead (fig. 2).
+an H100 GPU cluster. In addition, we run a scaled  The quantized layers are not memory-bound:
+down set of experiments on the L4 and Jetson AGX  PaliGemma processes the whole 968-token prompt
+Thor GPUs due to time and cost limitations. In the   in one pass, like an LLM prefill, and is compute-
+scaled-down experiments, the same byte-identical  bound (median 498 FLOP/B, 61% of FP16 peak);
+files run all efficiency measurements, and task   SigLIP sits just below the ridge (177 FLOP/B). The
+success uses a paired subset of 15 configurations,  memory-bound part is the action expert: it pro-
+120 LIBERO episodes and 252 LIBERO-plus tasks   cesses only 10 tokens per flow step (≈10 FLOP/B),
+drawn from the H100 runs (section 8). In total,  and with 12.8% of the parameters it takes 63% of
+LoopQ comprises 170,524 closed-loop episodes  GPU time. Of its 37.5 ms, only 10.5 ms are weight
+on the H100 and 11,310 on the L4 and Thor.       multiplications, the part weight-only quantization
+                                            can speed up; the other 27.0 ms are attention,
+                                         norms and element-wise kernels. Every method3.3. Efficiency measurement
+                                    we run on π0.5, including ActQuant, keeps theWe measure efficiency at three levels. (1) Iso-
+                                                   action expert in 16 bits.
+lated (all four VLAs): one configuration at a time
+on an idle GPU, 10 warm-up and 50 measured   Even  if the quantized layers (11.0 ms) took
+
+
+
+                                                                                                           5
+
+                       LoopQ: Fair, Closed-Loop Evaluation of Quantized Vision-Language-Action Models
+
+
+
+
+ (a) GPU         time            by component,                          unquantized                                BF16                         right quantization target depending on the model.    GEMM,            memory-bound                      GEMM,                                      compute-bound
+    GEMM, near ridge           other kernels
+
+        Action expert        10.5                      27.0                 37.5 ms (63%)
+         (not targeted)                                   5. Accuracy on LIBERO
+        PaliGemma      7.0      5.9   13.2 ms (22%)
+             (targeted)                          We now focus on the accuracy effects of PTQ for
+             SigLIP    3.8  3.6  7.6 ms (13%)             (targeted)                                  VLAs compared to generic PTQ methods. We only
+                     0           10          20          30          40          50     evaluate model the original authors’ open-sourced
+                              GPU time per call (ms)
+ (b) One full call, unquantized                                     their checkpoints for to make sure that we do not
+                                                introduce errors when evaluating those papers       targeted linears          11 ms                             ≤1.09×if removedfaster endentirely:to end
+      other GPU work                                48 ms                  with VLAs that are not supported or open-sourced
+                                           by the authors. Table 3 summarizes LIBERO suc-
+         host / launch                                              71 ms
+                                                   cess for all four VLAs; all 18 π0.5 configurations,
+                     0           20           40           60           80          100
+                                          time per call (ms), total 131 ms             with per-suite success, latency and memory, are
+                                                     in table 9 (section C).
+Figure 2: Quantization targets only a small part
+                                 On LIBERO, 8- and 4-bit methods look al-
+of π0.5’s time (unquantized BF16, batch 1, H100).                                        most the same. On π0.5, every RTN, AWQ and
+(a) The untargeted action expert takes 63% of GPU
+                                   GPTQ configuration reaches 96.7–97.6%, within
+time. (b) The targeted layers take 11 of 131 ms
+                                                or above the interval of the unquantized F16
+per call: at most 1.09× speed-up.                                            (FP16) model (96.5%, 95.6–97.2), on every ker-
+                                                  nel path except AWQ on MMQ, which fails nu-
+no time, GPU time would improve by at most   merically (see below). With 2,000 episodes per
+59.4/48.4  =   1.23× and  the  full  call by   configuration, any loss above ≈1.5 points would
+130.5/119.5 = 1.09×.  Quantizing the action   be detected; none is. ActQuant at 4 bpw also
+expert’s weights instead would save at most its   matches its engine’s F16 (96.6 vs. 97.0%, n.s.);
+10.5 ms of weight multiplications. When evaluat-  on real low-bit OpenVLA-OFT it loses a small but
+ing with different engines, the picture does not   significant 1.3 points (95.4 vs. 96.6%), while RTN,
+change (roofline in section B). In our GGML engine  AWQ and GPTQ stay within 0.6. The other models
+the three components fall into the same regimes,   agree: on GR00T all five quantized configurations,
+only less efficiently (PaliGemma at 22% vs. 61%  QuantVLA included, are within 0.3 points of FP;
+of peak; AppendixB).                        UniVLA scores 92.0–94.2% against 92.7%; simu-
+                                                   lated OpenVLA-OFT 96.3–97.7% against 97.5%,
+Profiling the other three VLAs the same way (ta-
+                                         where plain AWQ (96.6%) matches QVLA’s re-
+ble 19) shows that no single layer set is the right
+                                               ported 96.7%. Calibration brings no measurable
+target. GR00T, like π0.5, spends most GPU time                                                      benefit: plain RTN matches AWQ and GPTQ on
+in its action head (58%, mostly memory-bound).
+                                                               all four models.  This is consistent with LLMs:
+OpenVLA-OFT spends 76% in its LLM, but in one
+                                         on LLaMA models, AWQ and GPTQ improve on
+parallel pass over ≈600 tokens, which is compute-
+                                   RTN mainly at 3 bits, and their perplexity gain
+bound. Only UniVLA, which decodes tokens one at
+                                                     at 4 bits with group size 128 is small [Lin et al.,
+a time, spends its time (88%) in memory-bound
+                                            2024b]; in closed-loop task success, this small
+or near-ridge LLM layers, the case weight-only
+                                                gain is no longer visible. Standard LIBERO there-
+quantization targets.
+                                                      fore shows no accuracy difference between generic
+Key takeaway: Weight-only PTQ speeds up LLM   (calibrated or not) and VLA-specific PTQ at 4 bits
+decoding, but π0.5’s backbone runs one compute-  and above, apart from a 1.3-point ActQuant loss
+bound pass, so compressing it can speed up a  on OpenVLA-OFT. The only large gap is AWQ on
+call by at most 1.09×, while the memory-bound  MMQ, which drops to 84.4% on the Goal suite:
+action expert (63% of GPU time) stays in 16 bits.  on one frame, an activation in PaliGemma’s pre-
+Profiling before quantizing can thus explain the    fix exceeds the FP16 maximum, and the overflow
+
+
+
+                                                                                                           6
+
+                       LoopQ: Fair, Closed-Loop Evaluation of Quantized Vision-Language-Action Models
+
+
+crashes the server, so the remaining episodes count   differences appear only under distribution shift
+as failures. On the 432 episodes that run, AWQ   (section 7).
+reaches 97.7%. Replaying that frame fails on every
+AWQ kernel but on no other method. We believe                                            6. There is no free lunch: Memory re-
+AWQ’s per-channel scaling is the cause: it divides                                          ductions and Latency
+activations by a per-channel factor, which enlarges
+channels whose factor is below one. AWQ’s offline                                                  Table 2: Isolated efficiency on the H100: quan-
+action error (3.6%) gives no warning of this.                                                  tization cuts memory but raises latency and
+                                               energy. Batch 1, 50 calls after warm-up; ×base:At 3 bits, ActQuant is no better than plain
+                                                   latency vs. the same engine’s F16. †Later session.rounding. Of the VLA-specific methods we run,
+                                               ‡Separate session with its own ActQuant-engineonly ActQuant offers 3-bit models. On π0.5’s
+                                          F16 (88.5 ms; ActQuant 3 bpw: 119.3 ms, 1.35×);LIBERO, against its own engine’s F16, it loses 0.4
+                                                        ratio vs. that F16.points at 4 bpw and 0.9 at 3.5 bpw (both n.s.),
+but 2.5 at 3 bpw, mostly on the long-horizon suite
+                                                                                              Configuration                    File GB   Peak GiB     ms/call     ×base       J/call
+(87.0 vs. 93.8%), where small action errors accu-      π0.5, GGML engine
+mulate over up to 520 steps. Plain RTN on the     F16Q8_0 cuBLAS / MMQ           6.713.97    4.557.04/ 4.48  71.066.8/ 79.7  1.061.00/ 1.19 15.513.8/ 16.6
+same engine and int8-activation path is no worse:    Q4_0AWQ cuBLAScuBLAS // MMQMMQ†          2.702.51    3.363.19 // 3.303.12  74.983.1 // 83.988.7  1.121.24 // 1.261.33 15.916.5 // 16.917.5
+at 3 bits (Q3_K, slightly larger at 2.47 vs. 2.36 GB)    GPTQAWQ /cuBLASGPTQ fused/ MMQW4         2.702.40    3.363.01 // 3.303.00  74.1453 // 83.0453  1.116.79 // 1.246.78 15.5118 // 16.8118
+it reaches 95.7% on LIBERO, 1.2 points above Ac-    F16π0.5,(ourActQuantGGUF)engine           6.71       6.73        84.9        1.00       20.9
+tQuant (n.s.), and is statistically indistinguishable     ActQuantRTN Q3_K4(W3A8-dyn)‡/ 3.5 / 3 bpw     2.63–2.362.47    3.45–3.203.30     106–117115.4     1.25–1.371.30     24.8–26.126.5
+from it on LIBERO-plus (+0.5 points, p = 0.56).    BF16π0.5, OpenPIeager /PyTorchcompiled          7.23    7.94 / 8.03 124.2 / 32.3      –      19.7 / 9.6
+We use RTN as this matched baseline because it    GR00TFP (BF16)N1.5, PyTorch           7.59       6.08       124.6       1.00       17.3
+is the weakest generic method: if plain rounding     QuantVLA (simulated W4A8)    7.59      10.46       237.2       1.90       29.8
+matches ActQuant, ActQuant’s sensitivity-guided  We now focus on the memory and storage reduc-
+mix of bit widths brings no measurable benefit.     tions of PTQ methods, focusing on how these re-
+                                                   ductions also affect the latency. Table 2 shows bothOffline action error does not predict success.
+                                                         File size reductions and peak memory reductions
+On π0.5, action error on held-out frames varies
+                                                         for the π0.5 and GR00T. At 4 bits real quantization,about 20-fold across RTN, AWQ and GPTQ (0.2%
+                                                         π0.5 shrinks the file sizes by up to 2.8× (6.71 tofor Q8_0 to 3.6% for AWQ), yet closed-loop suc-
+                                              2.40–2.70 GB) and the isolated peak memory bycess is the same (section F). The reverse also holds:
+                                         up to 2.3× (7.04 to 3.0–3.5 GiB; table 2); real low-ActQuant at 4 bpw has a similar error to AWQ (3.3
+                                                          bit OpenVLA-OFT falls from 15.6 to 5.4–6.5 GiBvs. 3.6%) but loses 2.3 points on LIBERO-plus,
+                                          on the H100 (table 18). The gain stays well belowwhere AWQ loses nothing. On GR00T, QuantVLA’s
+                                  4× because the action expert, projector, activa-error (15%) is 9 to 30 times that of 4-bit RTN, AWQ
+                                                         tions, KV cache and workspace remain in 16 bits.and GPTQ, yet its LIBERO success is unchanged.
+                                 We note that the compact 2.40 GB W4-g128 fileOffline error also gave no warning of AWQ’s FP16
+                                              runs only on our slow fused kernel (library ker-overflow, so it cannot replace closed-loop evalua-
+                                                   nels need the 2.70 GB Q4_1 re-encoding), andtion.
+                                                     that simulated QuantVLA grows memory by 1.7×.
+Key takeaway: On LIBERO, every 8- and 4-bit
+                                  No quantized configuration is faster.  All 14method, generic or VLA-specific, calibrated or
+                                              quantized π0.5 configurations are slower thannot, matches full precision; only ActQuant on
+                                                      their engine’s F16, in isolation (1.06–1.37× onOpenVLA-OFT (1.3 points), the 3-bit models on
+                                                      library kernels, 6.8× fused) and in the closedthe int8-activation path and AWQ’s FP16 crash
+                                               loop (1.10–1.40×; table 9), and so is real low-bitlose. LIBERO is too saturated to rank methods,
+                                       OpenVLA-OFT (1.32–1.58×). Since GPU powerand offline action error cannot predict failures:
+                                                   barely changes, energy per call rises with latency
+
+
+
+                                                                                                           7
+
+                       LoopQ: Fair, Closed-Loop Evaluation of Quantized Vision-Language-Action Models
+
+
+
+
+
+     SigLIP                      action                            expert (16-bit)     host / launch                 W4A16 kernel is far less efficient than cuBLAS. On
+    PaliGemma                      other GPU
+                                                 the roofline, the quantized layers use fewer bytes
+     GGML engine                                 F16
+                 F16                                   72                  but run at lower TFLOP/s (fig. 8).
+            Q8_0 int8                                         86 (+14)
+
+                                                          76 (+4)         Q8_0                dequant                                        Speed depends on the engine as much as on                                                                           114 †            Q4_0                       int8
+         Q4_0 dequant                                               100 †          the quantizer. Before quantizing anything, the
+
+        AWQ                       int8
+                                                                89 (+17)          same 16-bit π0.5 takes 47 ms per closed-loop call                                                             82 (+9)      AWQ                dequant
+       AWQ fused                                                  456 ms →        in compiled PyTorch, 81 ms in our GGML engine
+                                                                89         GPTQ                       int8
+                                                                           (+17)          and 99 ms in ActQuant’s engine. This 2.1× spread                                                             82                                                                        (+10)       GPTQ                dequant
+        GPTQ fused                                                  456 ms →          is larger than any quantizer’s effect on library ker-
+     ActQuant engine                                         F16                  nels, so speed-ups must be measured on the same
+                 F16                                           90
+                                                                          111  (+21)      engine; ActQuant’s reported speed-up compares        ActQuant 4 bpw
+      ActQuant 3.5 bpw                                                       117  (+27)      its C++ build with PyTorch (section 9.1).
+        ActQuant 3 bpw                                                         122  (+32)
+                        0       20       40       60       80      100      120           fig. 3 shows that all of the added time lands in
+                              time per call (ms); dashed: same-engine F16; red: added ms
+                                                SigLIP and PaliGemma. On ActQuant’s engine,
+                                        PaliGemma alone grows from 22.2 ms in F16 to
+Figure 3: Quantization adds time only where it                                              43.9 ms at 3 bpw, which is why fewer bits run
+is applied (π0.5, Nsight, batch 1, same six frames).                                                       slower. Host overhead (18–20 ms) is already larger
+SigLIP and PaliGemma grow on every quantized
+                                             than the entire F16 time of the quantized layers
+path; the 16-bit action expert stays constant. †Q4_-                                      (≈14 ms). Memory has a 16-bit floor too: drop-
+0 was profiled in a separate session with higher
+                                                ping ActQuant from 4 to 3 bpw saves only 0.25 GiB
+host overhead: its GPU times are comparable, its
+                                                     of peak memory but costs another 3.0 points on
+totals are not.
+                                               LIBERO-plus.
+
+(1.1–1.3×). Simulated QuantVLA is 1.9× slower  Key takeaway: Quantization makes π0.5 smaller,
+than FP on GR00T, because it keeps floating-point   not faster. On the H100 at batch 1, 4-bit weights
+weights and adds rounding.                       cut peak memory by up to 2.3× (8-bit: 1.55×),
+                                                   yet every quantized layer runs slower, so the full
+Every quantized layer is slower, on identical                                                     policy takes 6–37% longer and 12–27% more en-
+shapes. Comparing exactly the quantized lay-                                               ergy per call on library kernels (OpenVLA-OFT:
+ers with the same F16 layers on the same en-                                      32–58% longer). Fewer bits even run slower, and
+gine (fig. 3 and table 7), not one of the 283–288                                                the choice of engine changes latency more than
+quantized operators in any of the 13 configura-                                          any quantizer: speed claims need same-engine,
+tions is faster: they take 1.24× (Q8_0, cuBLAS)                                                end-to-end measurements.
+to 2.44× (ActQuant 3 bpw) the F16 time, and
+28.7× on the fused kernel. The compute-bound
+                                            7. Robustness Under Distribution ShiftPaliGemma slows down most on every path, while
+the 16-bit action expert stays constant (29–32 ms  We now shift our focus on the robustness of the
+on GGML, 35 ms on ActQuant’s engine), confirm-  PTQ methods. We focus our experiments on how
+ing that the extra time comes only from quantiza-  running with LIBERO-plus affects the results as
+tion. Whle quantization saves memory traffic, it  shown in Table 3. Every policy we evaluate has
+adds decoding work. That trade-off only pays for   reduced success under perturbation compared to
+memory-bound layers, and π0.5’s quantized lay-   the LIBERO results (9–17 points on π0.5, 40–44
+ers are compute-bound or near the ridge (fig. 7).  on UniVLA). Most of the drop is due to the base
+On the H100, every kernel path is slower as de-  VLA itself showing less success with LIBERO-plus.
+quantizing rebuilds FP16 weights on every call. In  We ask whether quantization adds failures, and
+addition, int8 MMQ also quantizes activations and   whether LIBERO sees them, by running each quan-
+runs slower kernels than cuBLAS, and the fused   tized policy on exactly the same perturbed tasks
+
+
+
+                                                                                                           8
+
+                       LoopQ: Fair, Closed-Loop Evaluation of Quantized Vision-Language-Action Models
+
+
+                                                   as its baseline (table 3, fig. 1b).
+
+                                  On π0.5 and GR00T, RTN, AWQ and GPTQ at 8
+                                         and 4 bits add no measurable loss: all eight com-
+                                                 parisons stay within ±1.1 points compared to
+                                                the baseline. On UniVLA and OpenVLA-OFT, 8-
+Table 3: LIBERO hides losses that LIBERO-plus   bit weights are just as safe (+0.3 on both), and
+reveals.  Success rate (%) and  its change ∆  on OpenVLA-OFT, real or simulated, even 4-bit
+(points) against the unquantized baseline, the first   weights stay within 1.3 points.
+row of each block (“–”). The baseline runs on the                                             However,  VLA-specific methods show  notice-
+same engine and, on LIBERO-plus, on the same                                                  able reduction of performance between LIBERO
+tasks. Bold: significant loss (p < 0.05); †not sig-                                         and LIBERO-plus.  On GR00T, where every
+nificant after correcting for multiple tests.  π0.5   method quantizes the same 116 layers chosen by
+and OFT (real) run real low-bit models; GR00T,                                           QuantVLA, including the DiT action head’s MLPs,
+UniVLA and OFT (sim.) simulate quantization.                                                  generic W4 methods lose at most 0.6 points, but
+UniVLA and OFT (sim.) use a different LIBERO-                                       QuantVLA loses 4.2, and 12.3 on the Goal suite
+plus task sample.                                                   alone, while its LIBERO score is unchanged. On
+                                                           π0.5, ActQuant loses 2.3 points at 4 bpw and 5.3
+                               LIBERO  LIBERO-plus
+                                                     at 3 bpw against its engine’s F16, where LIBERO
+        Model  Config        %   ∆  %     ∆
+                                         showed only −0.4 and −2.5. Vanilla RTN at the
+            GGML F16         96.5     – 86.6       –
+             RTN Q8_0         96.7 +0.2 87.7   +1.1       same 3 bits and int8-activation path loses about
+             RTN Q4_0         96.9 +0.4 86.9   +0.2         as much (−4.8; +0.5 against ActQuant). On           AWQ W4          97.0 +0.5 86.5   −0.1
+          π0.5   GPTQ W4         97.1 +0.6 86.4   −0.2        OpenVLA-OFT, where F16 and every method share
+                AQ-engine                       F16                                   97.0                                          –                                              82.9                                                       –         ActQuant’s engine and layers, ActQuant loses 4.9               ActQuant 4                      bpw                                              80.7                                   96.6 −0.4                                             −2.3
+               ActQuant 3 bpw    94.5 −2.5 77.6   −5.3          points at 4 bpw and 8.4 at 3 bpw, while RTN, AWQ
+             RTN Q3_K (W3A8) 95.7 −1.3 78.1   −4.8
+                                         and GPTQ stay within 1.3 (n.s.).
+                AQ-engine F16     96.6     – 73.0       –
+             RTN Q8_0         96.9 +0.3 74.0   +1.0        The VLA-specific methods lose most under camera-             RTN Q4_0         96.7 +0.1 72.3   −0.6
+       OFT
+           AWQ W4          96.4 −0.3 71.7   −1.3         viewpoint and language shifts as shown in Fig-          (real)
+            GPTQ W4         97.2 +0.6 73.1   +0.1
+               ActQuant 4 bpw    95.4 −1.3 68.1   −4.9          urefig. 4, (QuantVLA −10.8 and −6.6, ActQuant
+               ActQuant 3 bpw    94.9 −1.7 64.5   −8.4        4 bpw −6.2 on both), and at 3 bpw also under sen-
+               FP                93.0     – 78.2       –          sor noise and object layout (−10.1, −6.2). Plain
+              QuantVLA W4A8   92.8 −0.3 74.0   −4.2
+             RTN Q8_0         93.0   0.0 78.5   +0.2       RTN at 3 bits loses in a similar way. Among generic
+       GR00T
+             RTN Q4_0         93.1 +0.1 78.2     0.0          4-bit methods, only UniVLA loses broadly (AWQ
+           AWQ W4          92.7 −0.3 78.5   +0.2
+            GPTQ W4         93.3 +0.3 77.6   −0.6        −8.6 under lighting); on π0.5 and GR00T just 3 of
+               FP                92.7     – 52.5       –        56 cells are significant, about what chance predicts
+             RTN              W8                                   93.8                                   +1.1                                              52.8                                              +0.3          (section H).        UniVLA             RTN              W4                                   92.1                                   −0.6 50.5                                             −2.0
+           AWQ W4          92.0 −0.7 48.2   −4.3
+            GPTQ W4         94.2 +1.5 51.0   −1.5            fig. 5 shows how losses grow with perturbation
+               FP                97.5     – 73.1       –          strength. On mild perturbations (level 1), every
+             RTN W8           97.7 +0.2 73.4   +0.3
+       OFT             RTN W4           96.3 −1.2 72.2   −0.9           π0.5 and GR00T method stays within about two          (sim.)
+           AWQ W4          96.6 −0.9 72.1  −1.0†          points of its baseline. From level 3 on, the VLA-
+            GPTQ W4         96.3 −1.2 72.9   −0.2           specific methods fall behind: ActQuant at 3 bpw
+                                           by 6.7–8.4 points, and QuantVLA by up to 12.4
+                                               (43.8 vs. 56.2% at level 5).  Generic methods
+                                         on OpenVLA-OFT stay within about two points
+                                                throughout, while UniVLA’s W4 losses appear al-
+                                             ready at level 1 (up to −7.0). Quantization er-
+
+
+
+                                                                                                           9
+
+                       LoopQ: Fair, Closed-Loop Evaluation of Quantized Vision-Language-Action Models
+
+
+
+             Q8_0    +0.0     -0.3    +2.4    +1.7    +2.1    +1.0    +0.7    +1.1                       100
+
+                                    +0.3                                             +1.0                                                     +0.0                                                             +2.1                                                                     +2.4                                                                                         -2.4                                                                                      +0.2             Q4_0    -1.7                                                                                                                                                                   F16                                                                                                                         (%)
+                                                                                                                                                        Q8_0                                 -0.7                                          -2.1                                             +1.4                                                     +2.1                                                             +0.3                                                                                -1.4                                                                                         -0.3                                                                                                   -0.1         AWQ
+                                                                                                                                                        Q4_0                                                                                         70
+                                                                                                          AWQ
+                                                                                                                                  GPTQπ0.5        GPTQ    -0.3     -3.5    +1.7     -0.7    +4.2*     -1.7     -1.0     -0.2        10                                         success
+     ActQuant 4 bpw    -6.2*     -1.0     -6.2*     -1.0    +0.7    +0.0     -2.1     -2.3*                                 (a) π0.5, GGML engine
+     ActQuant 3 bpw    -5.6*     -4.5     -4.9*     -2.4     -3.5    -10.1*   -6.2*    -5.3*                        40
+                                                                                        100
+  RTN Q3_K (W3A8)    -7.6*    -5.2*    -6.6*     -2.8     -1.7     -6.2*     -3.5     -4.8*        5
+   QuantVLA W4A8   -10.8*   -5.2*    -6.6*    -5.6*     -4.2     -2.1    +4.9    -4.2*                              (%)                                                                     F16
+             Q8_0    -0.3     -1.4     -0.3     -1.0     -0.3    +3.1    +2.1    +0.2                             gain         70                                                                      ActQuantActQuant 43 bpwbpw             Q4_0    -1.7     -0.7     -1.7     -2.4     -0.7    +2.8    +4.5*    +0.0                                                 (points)→                    success  GR00T                                                                               0
+                             ←                                    +1.0                                             +1.4                                                             -1.4     -2.4                                                                     +0.3                                                                              +2.8                                                                                      +0.2         AWQ    +0.0                                                                                                     (b) π0.5, ActQuant engine                                                                                                                                                                                                                                                                                                          success                                                                                         40                                                                                                                                                                               loss                                 -0.7                                          -1.7                                                                      -2.1                                                                     +2.1                                                                              +0.7                                             +1.7    -4.2*                                                                                                   -0.6    Δ           GPTQ                                                                                        100
+
+         RTN W8    +0.5    +1.6    +0.3     -0.2     -0.9    +0.2    +0.3    +0.3
+                                                                                                                                                        FP (BF16)
+         RTN W4    -0.6     -3.5*     -1.4    +0.7     -0.7     -2.9*    -4.3*    -2.0*       −5                 (%)                                                               QuantVLA
+                                                                                                                                                        Q8_0
+                                                                                         70                                                             Q4_0  UniVLA     AWQ W4    -1.5*    -5.0*     -0.9     -8.6*    -4.8*    -5.4*    -5.4*    -4.3*                                                                                                          AWQ        GPTQ W4    -0.8    +0.1    -3.4*    -3.7*     -2.4     -1.1     -0.3     -1.5*                                                                     success                                                       GPTQ
+         RTN W8    -0.5     -0.8    +0.8    +1.1    +1.5    +1.6     -0.9    +0.3        −10                       (c) GR00T N1.5
+                                                                                         40
+ OFT     AWQRTN W4W4    +1.5-0.6     -1.9-0.6    +1.0-0.1     -5.1*-1.4    +1.9-0.4     -2.2-2.4     -2.2*-0.5     -1.0-0.9†                              1  LIBERO-plus2   difficulty level3    (1 = mild,45 = strong)  5
+
+        GPTQ W4    -0.5    +0.0    +2.2*     -0.5     -0.4     -0.7     -1.3     -0.2
+                 CameraRobotinitLanguage  LightBackgroundSensornoise Layout   All            Figure 5: LIBERO-plus success by perturbation
+                                                         difficulty. Weight-only methods track their base-
+                                                        lines at every level; ActQuant and QuantVLA fall
+Figure 4: Where quantization loses under per-  behind from level 3 on, where perturbations are
+turbation. Paired change in LIBERO-plus success   strongest. ActQuant is compared with F16 on
+per perturbation category (points vs. the same-    its own engine, which scores lower than ours on
+engine unquantized model); All: overall change.  LIBERO-plus for reasons unrelated to quantiza-
+Losses concentrate in the VLA-specific methods   tion.
+(bold), in plain RTN at 3 bits on the same int8-
+activation path as ActQuant, and in 4-bit UniVLA.
+∗McNemar p < 0.05, uncorrected; †not significant   instead of ours, although both score the same
+                                         on LIBERO. Our engine matches the official Py-after Holm correction.
+                                             Torch policy (86.6 vs. 86.7%). About half of the
+                                            gap is consistent with ActQuant reusing one fixed
+ror and distribution shift seem to compound. An                                                 noise sample per call, and the rest with differ-
+error that is harmless on easy inputs can flip a                                                ences in input preprocessing; both diagnostics are
+decision the policy is already unsure about, and                                                  exploratory (section E). ActQuant’s own compar-
+unperturbed LIBERO never tests such decisions                                                   isons are unaffected, since both sides share its
+(as discussed more in section D).                                                 engine, but a comparison across engines would
+Calibration does not buy robustness here.  have charged the whole gap to the quantizer.
+Tested directly against plain RTN on the same                                        Key takeaway: Under distribution shift, generic
+LIBERO-plus tasks (section G), neither AWQ nor                                                         8-bit weights are safe on all four VLAs, and generic
+GPTQ is significantly more robust on any of the                                                         4-bit weights on the three with continuous actions;
+four models. AWQ is even significantly worse on                                                       calibration adds no robustness over plain RTN. At 4
+UniVLA (−2.4 points vs. RTN). Lower reconstruc-                                                               bits, the VLA-specific methods lose 2.3–4.9 points
+tion error does not help either: on GR00T, GPTQ’s                                                        (at 3 bits, ActQuant 5.3–8.4 and RTN 4.8) and
+action error (0.5%) is a third of RTN’s (1.6%), yet                                                       4-bit UniVLA 1.5–4.3, losses that LIBERO misses
+it is not more robust (−0.6 vs. 0.0).                                                  or underestimates. Robustness claims need paired
+The engine alone shifts robustness, so it must   tests under distribution shift, on a fixed engine.
+be held fixed. The same F16 file loses 3.7 points
+on LIBERO-plus when run on ActQuant’s engine
+
+
+
+                                                                                                          10
+
+                       LoopQ: Fair, Closed-Loop Evaluation of Quantized Vision-Language-Action Models
+
+
+8. The effect of Hardware choice          Table 4: Task success on identical episodes
+                                              across GPUs (LIBERO: 120 episodes; LIBERO-
+So far, all efficiency results come from one data-
+                                                       plus: 252 tasks, paired change vs. F16 on the same
+center GPU, but weight-only quantization is usu-
+                                          GPU; bold: p < 0.05). OpenVLA-OFT: real low-bit
+ally pitched for smaller, memory-limited devices.
+                                                       at ActQuant’s scope. ‡Compared with GGML F16,
+We therefore repeat the efficiency study, the time
+                                                so includes the ≈3.7-point engine effect.
+breakdown and a smaller paired task-success study
+on two such platforms (table 16): an NVIDIA L4                   LIBERO (%)            LIBERO-plus (%)
+and an NVIDIA Jetson AGX Thor, an edge system-                                                                           Configuration   H100  L4 Thor      H100         L4       Thor
+on-chip built for robots. Both run byte-identical
+                                                                                     π0.5 (real)
+model files.                                                 F16              95.0 94.2 97.5        87.3        86.5        87.3
+                                                      RTN Q4_0        95.0 99.2 96.7 88.5 (+1.2) 86.9 (+0.4) 85.7 (−1.6)
+We repeat the isolated efficiency runs of section 6   AWQ W4         96.7 95.8 97.5 87.3 (+0.0) 85.3 (−1.2) 86.5 (−0.8)                                                      GPTQ W4        97.5 97.5 95.8 87.3 (+0.0) 84.5 (−2.0) 86.5 (−0.8)
+for all 30 configurations, now with both kernel    ActQuant 4 bpw‡  98.3 99.2 97.5 81.7 (−5.6) 80.6 (−6.0) 79.0 (−8.3)
+paths for every real W4 method, and the time    OpenVLA-OFTF16            (real)97.5 96.7 97.5        72.2        71.8        73.0
+breakdown of section 4; task success uses a paired   RTN Q4_0        95.0 94.2 96.7 70.6 (−1.6) 69.4 (−2.4) 69.8 (−3.2)
+                                               AWQ W4         94.2 94.2 95.0 71.8 (−0.4) 71.8 (+0.0) 71.8 (−1.2)
+subset of 15 configurations, 120 LIBERO episodes   GPTQ W4        96.7 95.0 95.0 74.6 (+2.4) 73.0 (+1.2) 72.6 (−0.4)
+and 252 LIBERO-plus tasks on every GPU (setup    ActQuant 4 bpw   92.5 94.2 94.2 67.1 (−5.2) 68.3 (−3.6) 69.4 (−3.6)
+                                                           GR00T N1.5 (sim.)
+in table 16 and section J).                               FP               92.5 90.8 91.7        77.0        77.8        78.6
+                                                      RTN W4          90.8 90.0 95.0 79.0 (+2.0) 77.0 (−0.8) 79.4 (+0.8)
+We summarize the results in fig. 6. On the L4,   QuantVLA W4A8  91.7 90.8 90.0 75.0 (−2.0) 76.6 (−1.2) 73.8 (−4.8)
+                                                                 UniVLA (sim.)
+every real W4 method on the int8 path beats F16,   FP               90.0 92.5 91.7        54.8        54.4        55.2
+by 4–7% on π0.5 and 9–14% on OpenVLA-OFT, the   RTN W4          92.5 90.0 91.7 52.0 (−2.8) 54.8 (+0.4) 52.0 (−3.2)
+only speed-ups in our study (fig. 6 and table 17);
+                                                     stay within 3.2 points of FP, none significantly. Ac-the dequantize path stays slower (1.11–1.25×). A
+                                             tQuant on OpenVLA-OFT, against its own engine’splausible reason is that the L4’s low bandwidth
+                                                F16, again loses under perturbation on every GPUraises its ridge (≈403 FLOP/B) above π0.5’s prefix
+                                                 (3.6–5.2 points, significant on the H100), match-(≈350 FLOP/B), so fewer weight bytes finally help,
+                                                 ing the full H100 run (−4.9; table 3). For π0.5,and its int8 kernels are efficient enough to help
+                                                  the subset has no same-engine baseline. With onlyeven OpenVLA-OFT’s compute-bound backbone.
+                                          252 tasks, the smaller effects of section 7 show upConfirming this would need per-operator profiling
+                                               but are not significant with QuantVLA losing onon the L4, which we leave to future work. On the
+                                                               all three GPUs (−1.2 to −4.8) and 4-bit UniVLAedge Thor, every W4 configuration is slower than
+                                         on two.F16—1.13–1.42× on the dequantize path and up
+to 1.93× with int8 kernels, the reverse of the L4,  Key takeaway: The same 4-bit files cut memory
+and energy per call rises with it. Memory still   by 2–3× on all three GPUs and leave task success
+drops as elsewhere (4-bit π0.5: 3.3–3.5 instead   unchanged, but their speed depends on the hard-
+of 7.2 GiB), and again the engine matters more:  ware: up to 14% faster with int8 kernels on the
+compiled PyTorch runs π0.5 1.5× faster than our   L4, slower on the H100, and up to 1.9× slower
+F16 engine. On both the L4 and Thor, π0.5’s prefix  on the edge Thor, where those same int8 kernels
+takes a larger share of GPU time, but the 16-bit   are the slowest path. Speed claims must name the
+action expert still takes 41–45%. GR00T’s action  GPU and the kernel path.
+head 54–59% (table 19). The action loop remains
+a large part of every call on every GPU.                                            9. Discussion
+Task success does not depend on the GPU. On                                                Implications for method design.  Where quan-
+identical episodes, the three GPUs agree on 90–                                                      tization can pay off depends on the model. In
+99% of outcomes (table 4). LIBERO stays satu-                                                         π0.5 the action expert is the only memory-bound
+rated everywhere, and weight-only W4 methods                                           component (63% of GPU time), yet most available
+
+
+
+                                                                                                          11
+
+                       LoopQ: Fair, Closed-Loop Evaluation of Quantized Vision-Language-Action Models
+
+
+
+
+                                                                                             faster than F16     H100     L4      Thor
+          (a) π0.5                                                                         (b) OpenVLA-OFT
+                           int8 MMQ                        dequantize + FP16                               int8 MMQ                         dequantize + FP16
+(×)  2.0
+ F16
+      1.5
+
+
+
+      1.0    same-engine                                    0.93                0.96                0.95                0.96                                                                                                                       0.86                 0.91                 0.91                 0.91 vs.
+   latency  0.5                                                                                                                              n/m                         n/m             n/m             n/m                                                                                    n/m
+      0.0
+           RTN   AWQ   GPTQ  ActQuant     RTN   AWQ   GPTQ  ActQuant       RTN   AWQ   GPTQ  ActQuant     RTN   AWQ   GPTQ  ActQuant
+
+Figure 6: The kernel and the GPU decide whether 4 bits are faster. Latency of every real W4
+configuration relative to the same engine’s F16. Only int8 kernels on the L4 beat F16 (blue values);
+the same kernels are the slowest on the Thor, and dequantizing to FP16 is slower than F16 on every
+GPU. n/m: not measured.
+
+
+PTQ methods leave it unquantized. Weights alone
+does not suffice as the action expert’s weight mul-
+tiplications take only 10.5 of its 37.5 ms (at most
+1.21× faster GPU time), so its other 27 ms must
+be fused too. In addition, compute-bound back-
+bones (π0.5’s prefix, OpenVLA-OFT’s LLM) speed
+                                                 Table 5: What each VLA-quantization releaseup only if weights and activations both run in INT8
+                                                         lets a reader verify (checked October 2026). Realor FP8 on cuBLAS-class kernels. Only a backbone
+                                                      low-bit: low-bit weights and kernels whose mem-that decodes token by token, as in UniVLA, suits
+                                                ory and speed can be measured.weight-only quantization. Finally, host and launch
+overhead takes 71 of 131 ms per eager call, and
+                                                       Method    Real low-bit What we found
+compiling the unquantized policy alone makes it
+                                                            ActQuant     ✓     Reproduces     its   LIBERO    results
+3.8× faster, more than any quantizer. Weight-only                          (96.6/96.0/94.5 vs. 96.6/96.3/94.8%),
+quantization is faster only when three things line                           but runs 1.25–1.37× slower than F16 on
+up: the layers are memory-bound on that GPU,                                      its own engine; its reported speed-up (up
+                                                                                                   to 1.5×) is measured on OpenVLA against
+the low-bit kernel runs fast there, and the batch is                           PyTorch. Model cards name a different
+small. Of our three GPUs, only the L4 comes close,                          base checkpoint than the files were built
+                                                                                         from.
+and only with int8 kernels (section 8).              QuantVLA      ✗     GR00T code only. Simulated W4A8 with
+                                                                                                      floating-point weight copies, so larger and
+                                                                                                 slower; memory computed from bit widths,
+Evaluate on a large number of episodes.  With                         1.22× speed-up only in the repository; acti-
+QuantVLA’s 200 episodes, only differences above                             vation scales frozen after the first request.
+                                                  QVLA         ✗      Simulated. Code needs fixes to run on
+9.4 points can be detected reliably, so its reported                       OpenVLA-OFT; the released sensitivity
+1.5-point gain could be noise. Our 2,000 LIBERO                           proxy is not the paper’s estimator and does
+                                                                                         not regenerate its results.
+episodes detect differences of 1.6 points, and our                                                         HoloQ-VLA     ✗      Inspected, not run. Published checkpoints
+paired LIBERO-plus tests 1.9–2.5 points. So when                            are FP16 with no INT4 kernel (simulated
+we report no loss, any real loss is most likely                      W4A4); the π0.5 release quantizes 252 of
+                                                                                           the paper’s 414 layers.
+smaller than 2–2.5 points.
+
+9.1. Threats to validity
+Our speed results hold for batch 1 on three GPUs;
+larger batches or fast INT8/FP8 weight-activation
+kernels could change them. GR00T and UniVLA
+
+
+
+                                                                                                          12
+
+                       LoopQ: Fair, Closed-Loop Evaluation of Quantized Vision-Language-Action Models
+
+
+use simulated quantization, so they speak to task   lose about 5 points, which LIBERO underestimates.
+success only, and at 3 bits we compare ActQuant   Calibration offers no measurable benefit over plain
+only with RTN on its own int8-activation path.  RTN, and UniVLA is the only model where generic
+We cannot pin ActQuant’s or QuantVLA’s robust-   4-bit weights cause significant robustness losses.
+ness loss on activation quantization alone, and   Real low-bit quantization reduces peak GPU mem-
+part of the engine gap remains unexplained. The   ory by 2–3× but does not improve latency on the
+cross-GPU subset (252 LIBERO-plus tasks) con-  H100 or the Jetson AGX Thor; only int8 kernels
+firms only losses of about 5 points or more. table 5   on the L4 achieve 4–14% speed-ups. On π0.5, the
+summarizes what each VLA-specific PQT release   quantized backbone is compute-bound, while the
+we consider supports. Three things stand out.     memory-bound action expert remains in 16 bits.
+                                            These findings suggest that effective VLA quanti-
+  1. Only one release can be timed. ActQuant is
+                                                  zation starts from profiling each model’s actual
+     the only VLA PQT method that ships real low-
+                                                  bottlenecks rather than simply reducing weight
+     bit files and reproduces its LIBERO results,
+                                                       precision. Future evaluations should report same-
+    but those files run slower than its own 16-bit
+                                                engine latency, paired robustness tests and generic
+    model. QuantVLA and QVLA only simulate
+                                                     baselines at identical scope. We will release LoopQ
+    quantization in their published checkpoints.
+                                                    to support such comparisons.
+    These are stored in 16 bits without a low-bit
+     kernel, so none of them can be timed.
+  2. What is released is not always what was  References
+    evaluated. QuantVLA reports results on π0.5
+                                             Arash Akbari, Arman Akbari, Masih Eskandar,     but releases code only for GR00T, and QVLA’s
+                                                Qitao Tan, Yixiao Chen, Jingwu Luo, Bertha     released code uses a different sensitivity mea-
+                                                 Pangaribuan, Liyun Zhang, Jennifer Dy, Geng    sure from the one described in its paper,
+                                               Yuan, Xue Lin, Gaowen Liu, Stratis Ioannidis,    which does not reproduce its reported results.
+                                           and Yanzhi Wang. ActQuant: Sub-4-bit action-  3. Small samples and weak baselines can cre-
+                                                guided quantization for vision-language-action    ate gains that are not there. QuantVLA’s
+                                                  models. arXiv preprint arXiv:2605.24011, 2026.     1.5-point gain over FP on GR00T comes from
+    200 episodes; on 2,000 we measure −0.2,   Saleh Ashkboos, Amirkeivan Mohtashami, Maxim-
+    and a 4.2-point loss under distribution shift      ilian L. Croci, Bo Li, Pashmina Cameron, Martin
+     (section 7).  At QVLA’s own scope, plain      Jaggi, Dan Alistarh, Torsten Hoefler, and James
+   AWQ reaches 96.6% on OpenVLA-OFT, level    Hensman. QuaRot: Outlier-free 4-bit inference
+    with QVLA’s 96.7% and well above the 92.5%      in rotated LLMs. In Advances in Neural Informa-
+   QVLA reports for AWQ (section I).                tion Processing Systems (NeurIPS), volume 37,
+                                                pages 100213–100240, 2024.
+10. Conclusion                                              Lucas Beyer, Andreas Steiner, André Susano
+Across four VLAs, three GPUs and more than     Pinto,  Alexander  Kolesnikov,  Xiao Wang,
+180,000 closed-loop episodes, LoopQ shows that     Daniel Salz, Maxim Neumann, Ibrahim Al-
+quantization saves memory but rarely improves     abdulmohsin, Michael Tschannen, Emanuele
+latency, while standard LIBERO hides important      Bugliarello, Thomas Unterthiner, Daniel Key-
+robustness losses. At 3 and 4 bits, we find no      sers, Skanda Koppula, Fangyu Liu, Adam Gryc-
+clear advantage of VLA-specific PTQ over generic      ner, Alexey Gritsenko, Neil Houlsby, Manoj Ku-
+methods. At 4 bits, RTN, AWQ and GPTQ match     mar, Keran Rong, Julian Eisenschlos, Rishabh
+the specialized methods on LIBERO and are more     Kabra, Matthias Bauer, Matko Bošnjak, Xi Chen,
+robust under distribution shift, where ActQuant     Matthias Minderer, Paul Voigtlaender, Ioana
+and QuantVLA lose 2.3–4.2 points that LIBERO      Bica, Ivana Balazevic, Joan Puigcerver, Pinelopi
+misses. At 3 bits, plain RTN and ActQuant both     Papalampidi, Olivier Henaff, Xi Xiong, Radu
+
+
+
+                                                                                                          13
+
+                       LoopQ: Fair, Closed-Loop Evaluation of Quantized Vision-Language-Action Models
+
+
+  Soricut, Jeremiah Harmsen, and Xiaohua Zhai.    Jikun Cai, Pengfang Qian, Li Ji, Xinzhe He,
+  PaliGemma: A versatile 3B VLM for transfer.    Shiduo Zhang, Zhaoye Fei, Jinlan Fu, Jingjing
+  arXiv preprint arXiv:2407.07726, 2024.           Gong, and Xipeng Qiu. LIBERO-Plus: A progres-
+                                                          sive robustness benchmark for visual-language-
+Kevin Black, Noah Brown, James Darpinian,
+                                                    action models. In Proceedings of the IEEE/CVF
+  Karan Dhabalia, Danny Driess, Adnan Esmail,
+                                                     Conference on Computer Vision and Pattern Recog-
+  Michael Robert Equi, Chelsea Finn, Niccolo Fu-
+                                                         nition (CVPR), pages 38574–38583, 2026.
+   sai, Manuel Y. Galliker, Dibya Ghosh, Lachy
+  Groom, Karol Hausman, Brian Ichter, Szymon   Elias Frantar, Saleh Ashkboos, Torsten Hoefler,
+  Jakubczak, Tim Jones, Liyiming Ke, Devin    and Dan Alistarh. GPTQ: Accurate post-training
+  LeBlanc, Sergey Levine, Adrian Li-Bell, Mohith     quantization for generative pre-trained trans-
+  Mothukuri, Suraj Nair, Karl Pertsch, Allen Z.     formers. In International Conference on Learning
+  Ren, Lucy Xiaoyang Shi, Laura Smith, Jost To-     Representations (ICLR), 2023.
+  bias Springenberg, Kyle Stachowicz, James Tan-
+                                                      Elias Frantar, Roberto L. Castro,  Jiale Chen,
+   ner, Quan Vuong, Homer Walke, Anna Walling,
+                                                  Torsten Hoefler, and Dan Alistarh. MARLIN:
+  Haohuan Wang,  Lili Yu, and Ury Zhilinsky.
+                                                  Mixed-precision auto-regressive parallel infer-
+   π0.5: A vision-language-action model with open-                                               ence on large language models. In Proceedings
+  world generalization. In Proceedings of the 9th
+                                                            of the 30th ACM SIGPLAN Annual Symposium
+  Conference on Robot Learning (CoRL), volume
+                                            on Principles and Practice of Parallel Program-
+  305 of Proceedings of Machine Learning Research,
+                                             ming (PPoPP), pages 239–251. ACM, 2025. doi:
+  pages 17–40. PMLR, 2025a.
+                                             10.1145/3710848.3710871.
+Kevin Black, Noah Brown, Danny Driess, Adnan
+                                              Georgi Gerganov and contributors.  llama.cpp
+  Esmail, Michael Robert Equi, Chelsea Finn, Nic-
+                                                  / GGML. https://github.com/ggml-org/
+  colo Fusai, Lachy Groom, Karol Hausman, Brian
+                                           llama.cpp, 2025. Commit 7ab4ee7.
+   Ichter, Szymon Jakubczak, Tim Jones, Liyim-
+  ing Ke, Sergey Levine, Adrian Li-Bell, Mohith  Moo Jin Kim, Chelsea Finn, and Percy Liang.
+  Mothukuri, Suraj Nair, Karl Pertsch, Lucy Xi-     Fine-tuning vision-language-action models: Op-
+  aoyang Shi, Laura Smith, James Tanner, Quan     timizing speed and success. In Proceedings of
+  Vuong, Anna Walling, Haohuan Wang, and Ury      Robotics: Science and Systems (RSS), 2025a. doi:
+  Zhilinsky.  π0: A vision-language-action flow     10.15607/RSS.2025.XXI.017.
+  model for general robot control. In Proceedings
+                                  Moo Jin Kim, Karl Pertsch, Siddharth Karam-
+  of Robotics: Science and Systems (RSS), 2025b.
+                                                            cheti, Ted Xiao, Ashwin Balakrishna, Suraj Nair,
+  doi: 10.15607/RSS.2025.XXI.010.
+                                                    Rafael Rafailov, Ethan P. Foster, Pannag R. San-
+Qingwen Bu, Yanting Yang, Jisong Cai, Shenyuan      keti, Quan Vuong, Thomas Kollar, Benjamin
+  Gao, Guanghui Ren, Maoqing Yao, Ping Luo,     Burchfiel, Russ Tedrake, Dorsa Sadigh, Sergey
+  and Hongyang Li. Learning to act anywhere     Levine, Percy Liang, and Chelsea Finn. Open-
+  with task-centric latent actions. In Proceedings    VLA: An open-source vision-language-action
+  of Robotics: Science and Systems (RSS), 2025.    model. In Proceedings of the 8th Conference on
+  doi: 10.15607/RSS.2025.XXI.014.                Robot Learning (CoRL), volume 270 of Proceed-
+                                                        ings of Machine Learning Research, pages 2679–
+Tim Dettmers, Mike Lewis, Younes Belkada, and
+                                               2713. PMLR, 2025b.
+  Luke Zettlemoyer. GPT3.int8(): 8-bit matrix
+  multiplication for transformers at scale. In Ad-  Haokun Lin, Haobo Xu, Yichen Wu, Jingzhi
+  vances in Neural Information Processing Systems     Cui, Yingtao Zhang, Linzhan Mou, Linqi Song,
+  (NeurIPS), volume 35, 2022.                  Zhenan Sun, and Ying Wei.  DuQuant: Dis-
+                                                         tributing outliers via dual transformation makes
+Senyu Fei, Siyin Wang, Junhao Shi, Zihao Dai,
+                                                   stronger quantized LLMs. In Advances in Neu-
+
+
+
+                                                                                                          14
+
+                       LoopQ: Fair, Closed-Loop Evaluation of Quantized Vision-Language-Action Models
+
+
+  ral Information Processing Systems (NeurIPS),     munications of the ACM, 52(4):65–76, 2009.
+  volume 37, 2024a.
+                                         Guangxuan Xiao, Ji Lin, Mickael Seznec, Hao Wu,
+Ji Lin, Jiaming Tang, Haotian Tang, Shang Yang,     Julien Demouth, and Song Han. SmoothQuant:
+  Wei-Ming Chen, Wei-Chen Wang, Guangxuan     Accurate and efficient post-training quantiza-
+  Xiao, Xingyu Dang, Chuang Gan, and Song Han.     tion for large language models.  In Proceed-
+  AWQ: Activation-aware weight quantization for      ings of the 40th International Conference on Ma-
+  on-device LLM compression and acceleration.     chine Learning (ICML), volume 202 of Proceed-
+  In Proceedings of Machine Learning and Systems      ings of Machine Learning Research, pages 38087–
+  (MLSys), volume 6, pages 87–100, 2024b.         38099. PMLR, 2023.
+
+Yujun Lin, Haotian Tang, Shang Yang, Zhekai   Jiuyi Xu, Qing Jin, Meida Chen, Song Wang,
+  Zhang, Guangxuan Xiao, Chuang Gan, and    Yang Sui, and Yangming Shi. VLAQuantBench:
+  Song Han.  QServe: W4A8KV4 quantization     Closed-loop evaluation of post-training quanti-
+  and system co-design for efficient LLM serving.     zation for vision-language-action models. arXiv
+  In Proceedings of Machine Learning and Systems      preprint arXiv:2609.25376, 2026a.
+  (MLSys), volume 7, 2025.
+                                          Yuhao Xu, Yantai Yang, Zhenyang Fan, Yufan Liu,
+Bo Liu, Yifeng Zhu, Chongkai Gao, Yihao Feng,    Yuming Li, Bing Li, and Zhipeng Zhang. QVLA:
+  Qiang Liu, Yuke Zhu, and Peter Stone. LIBERO:    Not all channels are equal in vision-language-
+  Benchmarking knowledge transfer for lifelong     action model’s quantization. In International
+  robot learning. In Advances in Neural Informa-     Conference on Learning Representations (ICLR),
+  tion Processing Systems (NeurIPS), Datasets and     2026b.
+  Benchmarks Track, volume 36, 2023.
+                                           Xiaohua  Zhai,   Basil  Mustafa,   Alexander
+NVIDIA, Johan  Bjorck, Fernando Castañeda,     Kolesnikov,  and  Lucas  Beyer.    Sigmoid
+  Nikita Cherniadev, Xingye Da, Runyu Ding,     loss  for language image pre-training.   In
+  Linxi Fan, Yu Fang, Dieter Fox, Fengyuan Hu,     Proceedings  of  the IEEE/CVF  International
+  Spencer Huang, Joel Jang, Zhenyu Jiang, Jan     Conference on Computer Vision (ICCV), pages
+  Kautz, Kaushil Kundalia, Lawrence Lao, Zhiqi Li,    11975–11986, 2023.
+  Zongyu Lin, Kevin Lin, Guilin Liu, Edith Llontop,
+                                             Jingxuan Zhang, Yunta Hsieh, Zhongwei Wan,
+  Loic Magne, Ajay Mandlekar, Avnish Narayan,
+                                         Haokun Lin, Xin Wang, Ziqi Wang, Yingtie Lei,
+  Soroush Nasiriany, Scott Reed, You Liang Tan,
+                                            and Mi Zhang. QuantVLA: Scale-calibrated post-
+  Guanzhi Wang, Zu Wang, Jing Wang, Qi Wang,
+                                                        training quantization for vision-language-action
+  Jiannan Xiang, Yuqi Xie, Yinzhen Xu, Zhenjia
+                                                 models. In Proceedings of the IEEE/CVF Confer-
+  Xu, Seonghyeon Ye, Zhiding Yu, Ao Zhang, Hao
+                                                      ence on Computer Vision and Pattern Recognition
+  Zhang, Yizhou Zhao, Ruijie Zheng, and Yuke
+                                                  (CVPR), pages 39539–39549, 2026.
+  Zhu. GR00T N1: An open foundation model
+  for generalist humanoid robots. arXiv preprint   Yilong Zhao, Chien-Yu Lin, Kan Zhu, Zihao Ye,
+  arXiv:2503.14734, 2025.                      Lequn Chen, Size Zheng, Luis Ceze, Arvind Kr-
+                                                 ishnamurthy, Tianqi Chen, and Baris Kasikci.
+Xinyu Wang, Mingze Li, Sicheng Lyu, Dongxiu
+                                             Atom: Low-bit quantization for efficient and ac-
+  Liu, Kaicheng Yang, Ziyu Zhao, Yufei Cui, Xiao-
+                                                   curate LLM serving. In Proceedings of Machine
+ Wen Chang, and Peng Lu. HoloQ-VLA: Uniform
+                                                   Learning and Systems (MLSys), volume 6, 2024.
+ W4A4 quantization of vision-language-action
+  models. arXiv preprint arXiv:2605.28803, 2026.
+
+Samuel Williams, Andrew Waterman, and David
+  Patterson. Roofline: An insightful visual perfor-
+  mance model for multicore architectures. Com-
+
+
+
+                                                                                                          15
+
+                       LoopQ: Fair, Closed-Loop Evaluation of Quantized Vision-Language-Action Models
+
+
+A. Quantization Schemes
+
+Table 6 lists every quantization scheme in LoopQ: weight and activation precision, calibration data,
+storage format, and whether execution is real or simulated.
+
+Table 6: Quantization schemes in LoopQ. W/A: bits of weights/activations in matrix multiplications;
+A8-dyn: int8 activation scale computed per call. Calib.: calibration data (fr.: frames; ep.: episodes).
+Real: low-bit weights run by low-bit kernels; sim.: rounded weights computed in floating point. bpw
+includes scales.
+
+
+            Scheme      Methods                     Calib.       Format                                           Exec.
+
+          W8A16     RTN Q8_0               none          int8, block 32, 8.5 bpwa                              real / sim.
+          W4A16     RTN Q4_0               none          int4, block 32, 4.5 bpwa                              real / sim.
+          W4A16     AWQ, GPTQ             512 fr.        uint4, group 128, 4.19 bpw; run as Q4_1, 5.0 bpwb  real / sim.
+       W · A8-dyn   RTN/AWQ/GPTQ on MMQ none         int8 act. per 32 values                                real
+          W3–4 A8-dyn ActQuant 4/3.5/3        60 ep.       k-quant mix, 3–4 bpw nominal                       real
+          W4A8 static  QuantVLA                       first requests DuQuant W4, A8 per channel                      sim.
+
+ aOn UniVLA and OpenVLA-OFT, RTN uses the baseline formats of QVLA’s paper: uint8 per output channel (W8), uint4 group 128 (W4).
+bQ4_1 is a lossless llama.cpp re-encoding (identical codes) for the cuBLAS and MMQ paths; the 4.19 bpw file runs only on our fused kernel.
+
+
+B. Roofline of the Unquantized and Quantized Policies
+
+
+                action expert      SigLIP      PaliGemma
+
+          (a) PyTorch BF16                      (b) Our GGML F16
+
+                                          835 TF/s                                   835 TF/s
+    103
+
+  TFLOP/s 102
+    101
+  achieved 100
+
+
+   10−1   memory-                         ridge          memory-                         ridge
+          bound                       214           bound                       214
+
+              100       101       102       103          100       101       102       103
+                 FLOP / byte                      FLOP / byte
+
+
+Figure 7: Only the untargeted action expert is memory-bound (unquantized π0.5, H100 roofline).
+Each dot is one weight multiplication: the action expert (green) is memory-bound, PaliGemma (orange)
+compute-bound and SigLIP (blue) just below the ridge, in both (a) PyTorch and (b) our GGML engine.
+
+On our GGML F16 engine the classes are the same: action-expert GEMMs are memory-bound (median
+469 GB/s, 12% of roof, 15.2 ms), PaliGemma (533 tokens) is compute-bound at 22% of roof (median;
+
+
+
+                                                                                                          16
+
+                       LoopQ: Fair, Closed-Loop Evaluation of Quantized Vision-Language-Action Models
+
+
+
+            (a) SigLIP vision encoder linears (256 tokens)               (b) PaliGemma language model linears (533 tokens)
+
+                                     ridge                                                                        ridge
+           103
+              call
+                           operator 102
+          per
+                        TFLOP/s 101
+                           achieved
+           100
+
+
+                  102                                  103                       102                                  103
+
+                           arithmetic intensity (FLOP / byte moved)                         arithmetic intensity (FLOP / byte moved)
+
+                     F16      Q8_0 cuBLAS      Q8_0 MMQ      Q4_0 MMQ     GPTQ/AWQ cuBLAS     GPTQ/AWQ custom W4
+
+Figure 8: GGML SigLIP and PaliGemma GEMMs before and after quantization. Points move right
+(intensity computed on packed weight bytes) and down (lower achieved TFLOP/s). For the dequantize
+path the rightward shift is nominal: the GEMM itself still reads FP16 weights after an extra dequanti-
+zation pass.
+
+Table 7: Not one quantized layer is faster than F16. GPU time of exactly the quantized layers relative
+to the same layers in F16 on the same engine, and the time added per call. Faster: quantized operators
+faster than F16. All methods quantize the same 288 linears (plus the embedding); our GGML engine
+skips 5 of them in the last PaliGemma layer, whose output the policy never uses, hence 283.
+
+
+                 Configuration            SigLIP     PaliGemma      Total       +ms  Faster
+
+             Q8_0 cuBLAS          1.16×      1.33×      1.24×           3.4 0/283
+             Q8_0 MMQ            1.85×      2.17×      2.00×         14.1 0/283
+             Q4_0 cuBLAS / MMQ 1.36 / 1.88× 1.79 / 2.26× 1.57 / 2.06× 8.0 / 14.9 0/283
+             AWQ, GPTQ cuBLAS     1.36×      1.78×      1.56×           7.8 0/283
+             AWQ, GPTQ MMQ      1.96×      2.49×      2.21×         17.1 0/283
+             AWQ, GPTQ fused      14.0×      44.8×      28.7×        389.5 0/283
+               ActQuant 4 bpw        1.96×      2.03×      2.01×         20.8 0/288
+               ActQuant 3.5 bpw       2.19×      2.36×      2.31×         27.1 0/288
+               ActQuant 3 bpw        2.19×      2.57×      2.44×         29.9 0/288
+
+Table 8: Where the official π0.5 BF16 policy spends GPU time (OpenPI PyTorch, eager, batch 1, 10 flow
+steps). AI: median arithmetic intensity of the component’s weight GEMMs. TFLOP/s, GB/s and % of
+roof: median achieved values (time-weighted TFLOP/s in parentheses); peaks are datasheet values.
+PyTorch runs SigLIP on three image slots (two cameras, one masked) and pads the prompt to 200
+tokens, giving a 968-token prefix. The total also includes the projector and kernels outside the three
+components (1.0 ms). GEMM includes SigLIP’s patch-embedding convolution; Figure 2 shows only the
+quantizable linears (11 ms).
+
+
+Component    Quantized   Tokens    Calls  GPU ms (share)  GEMM  Non-GEMM     AI   Class             TFLOP/s   GB/s  % roof
+
+SigLIP             yes       256     3          7.6 (13%)       4.0           3.6   177   near ridge       110 (168)    621    16%
+PaliGemma         yes       968     1         13.2 (22%)       7.2           5.9   498   compute-bound   509 (530)    904    61%
+Action expert      no        10     10        37.5 (63%)     10.5          27.0    10   memory-bound       7 (6)    931    24%
+
+Total                                                  59.4     21.8          37.6
+
+
+
+
+                                                                                                          17
+
+                       LoopQ: Fair, Closed-Loop Evaluation of Quantized Vision-Language-Action Models
+
+
+36% time-weighted), and SigLIP sits near the ridge at 5%; GPU time is 53.9 ms (SigLIP 11.6, PaliGemma
+12.0, action expert 29.8) plus 18.3 ms host time.
+
+C. Per-Suite LIBERO Success of π0.5
+Table 9 reports all 18 π0.5 configurations on LIBERO, with per-suite success, latency and memory.
+Nearly all match their same-engine baseline; the exceptions are AWQ on MMQ (FP16 overflow) and
+the 3-bit models on the int8-activation path.
+
+Table 9: π0.5 on LIBERO: quantized models match their baseline (except AWQ on MMQ and the
+3-bit int8-activation models), and none is faster than its own engine’s 16-bit model (2,000 episodes
+each). Latency is the closed-loop median per call; ×base is relative to that engine’s unquantized model
+(grey row). Peak memory is device-wide, including the simulator. ‡One FP16 overflow in AWQ closed
+the server; the 68 affected episodes count as failures (97.7% on the 432 executed). §ActQuant’s own
+F16 release, built from a different (LeRobot) checkpoint than its quantized files; reference only. Row
+18 reports task success only (n/m: closed-loop latency and memory not measured); its isolated speed
+is in table 2.
+
+
+ # Method               Scheme (path)           File GB  Success % (95% CI)  Spatial  Object  Goal  Long  Lat. ms ×base  Peak GiB
+
+GGML engine (ours)
+ 1 F16                W16A16                6.71    96.5 (95.6–97.2)    98.4    99.2   97.0  91.4     81  1.00    8.36
+ 2 RTN Q8_0            W8A8-dyn (MMQ)      3.97    96.7 (95.8–97.4)    98.2    98.4   97.0  93.0    102  1.27    5.81
+ 3 RTN Q8_0           W8A16 (cuBLAS)        3.97    96.7 (95.8–97.4)    98.8    97.8   98.0  92.0     94  1.17    5.87
+16 RTN Q4_0            W4A8-dyn (MMQ)      2.51    96.8 (95.9–97.5)    97.8    98.0   97.4  94.0    113  1.39    4.44
+17 RTN Q4_0           W4A16 (cuBLAS)        2.51    96.9 (96.0–97.6)    99.0    98.2   97.8  92.6     93  1.15    4.51
+ 4 AWQ                W4A8-dyn (MMQ)      2.70    93.5 (92.3–94.5)    98.2    98.4   84.4‡  92.8    113  1.40    4.62
+ 5 AWQ               W4A16 (cuBLAS)        2.70    97.0 (96.1–97.6)    98.6    99.4   97.6  92.2     95  1.17    4.68
+ 6 AWQ               W4A16 (fused)          2.40    97.2 (96.3–97.8)    99.4    98.2   96.6  94.4    435  5.38    4.33
+ 7 GPTQ                W4A8-dyn (MMQ)      2.70    97.6 (96.8–98.2)    98.6    99.2   98.2  94.4    105  1.30    4.62
+ 8 GPTQ              W4A16 (cuBLAS)        2.70    97.1 (96.3–97.7)    98.6    98.8   97.0  94.0     89  1.10    4.68
+ 9 GPTQ              W4A16 (fused)          2.40    97.0 (96.2–97.7)    98.2    98.4   98.0  93.6    438  5.42    4.32
+
+ActQuant engine (released, unmodified)
+10 F16 (our GGUF)       W16A16                6.71    97.0 (96.1–97.6)    98.2    98.8   97.0  93.8     99  1.00    8.05
+11  ActQuant              mixed 4 bpw, A8-dyn     2.63    96.6 (95.7–97.3)    97.8    99.2   96.8  92.6    115  1.16    4.77
+12  ActQuant              mixed 3.5 bpw, A8-dyn   2.47    96.0 (95.1–96.8)    98.6    99.0   94.6  92.0    121  1.22    4.63
+13  ActQuant              mixed 3 bpw, A8-dyn     2.36    94.5 (93.4–95.4)    97.0    99.0   95.0  87.0    122  1.23    4.52
+18 RTN Q3_K            W3A8-dyn (MMQ)      2.47    95.7 (94.7–96.5)    98.6    98.8   96.4  88.8   n/m  n/m    n/m
+14  ActQuant own F16§     W16A16                6.71    95.2 (94.1–96.0)    96.6    99.0   90.2  94.8    118    –      8.05
+
+Official OpenPI PyTorch
+15 BF16 (torch.compile) W16A16                7.23    96.2 (95.2–96.9)    98.0    98.8   96.6  91.2     47  1.00    9.34
+
+D. Robustness by Difficulty Level
+
+Table 10: LIBERO-plus success (%) per difficulty level. UniVLA and OpenVLA-OFT levels from their
+50% subset (tasks without a level label omitted).
+
+
+
+Model           Config                                            L1                           L2                           L3                           L4                           L5
+
+ π0.5         GGML F16 / Q8_0 / Q4_0 / AWQ / GPTQ   97.6 / 97.6 / 95.8 / 95.5 / 96.7   94.7 / 94.9 / 94.9 / 95.4 / 95.2   90.7 / 93.1 / 91.8 / 92.0 / 90.7   83.8 / 84.6 / 85.9 / 85.6 / 85.1   65.5 / 67.1 / 64.8 / 62.7 / 63.0
+ π0.5         AQ F16 / AQ 4 / AQ 3 bpw                       94.2 / 94.8 / 93.9               92.4 / 91.2 / 89.2               90.0 / 86.5 / 81.6               79.9 / 75.5 / 72.6               57.5 / 54.4 / 50.8
+GR00T         FP / QuantVLA                                    87.0 / 88.8                     87.3 / 87.1                     83.0 / 79.0                     75.2 / 70.2                     56.2 / 43.8
+UniVLA        FP / W8 / RTN W4 / AWQ / GPTQ          79.6 / 80.7 / 74.1 / 72.5 / 79.0   60.2 / 59.7 / 57.2 / 54.5 / 59.0   54.2 / 54.4 / 52.6 / 53.0 / 52.2   44.7 / 45.5 / 45.0 / 41.0 / 41.6   25.6 / 25.7 / 25.2 / 21.0 / 25.1
+OpenVLA-OFT   FP / W8 / RTN W4 / AWQ / GPTQ          92.1 / 91.6 / 90.3 / 90.5 / 92.1   90.2 / 90.3 / 88.7 / 89.0 / 89.1   77.6 / 78.3 / 77.9 / 77.0 / 78.2   69.4 / 69.6 / 67.3 / 69.1 / 69.6   37.1 / 38.1 / 37.6 / 36.0 / 36.7
+
+
+Per-suite effects.  Losses are concentrated rather than spread. On LIBERO-plus, QuantVLA’s entire
+GR00T deficit comes from the Object (−4.5) and Goal (−12.3) suites, with Spatial and Long unchanged;
+on UniVLA, RTN W4 loses most on the long-horizon suite (−6.0) and AWQ on Object (−9.3); OpenVLA-
+OFT’s largest loss is RTN W4 on Object (−4.0). On LIBERO itself, ActQuant 3 bpw already loses 6.8
+
+
+
+                                                                                                          18
+
+                       LoopQ: Fair, Closed-Loop Evaluation of Quantized Vision-Language-Action Models
+
+
+points on the long-horizon suite, where errors accumulate over up to 520 steps. Suite-level reporting is
+therefore necessary to diagnose a method: averaged scores can hide a suite-specific collapse.
+
+
+E. Flow-Matching Noise Diagnostic
+
+Running the same F16 file on ActQuant’s engine costs 3.7 points on LIBERO-plus (section 7). Table 11
+gives two exploratory diagnostics, neither significant after Holm correction: fixing the flow-matching
+noise on our engine, and comparing ActQuant’s engine with that fixed-noise run.
+
+Table 11: Effect of fixed flow-matching noise on π0.5 F16 (LIBERO-plus, 2,016 tasks). ∗paired McNemar
+p < 0.05.
+
+
+                                                         All    Camera   Robot   Language   Light   Backgr.   Noise   Layout
+
+     GGML F16, noise varies per call          86.6     75.3     77.8      86.8      95.8     92.4     90.6     87.5
+     GGML F16, fixed noise                  84.8     70.8     74.0      88.9      95.1     89.6     90.6     84.7
+        ActQuant-engine F16 (fixed by design)    82.9     69.4     71.9      82.6      94.1     91.0     86.1     85.4
+
+         fixed −varying (paired)                −1.8∗    −4.5     −3.8     +2.1     −0.7    −2.8    +0.0    −2.8
+       ActQuant engine −fixed (paired)       −1.9∗    −1.4     −2.1     −6.2∗     −1.0    +1.4    −4.5∗    +0.7
+
+
+
+Why the same F16 file behaves differently.  Identical weights do not imply identical computation.
+π0.5 generates each action chunk by refining random noise over 10 flow steps: our engine draws fresh
+noise on every call, whereas ActQuant’s engine reuses one fixed sample, so an uncertain policy can
+repeat the same unsuccessful action instead of varying it. The engines also preprocess images and
+tokenize instructions in their own code, and their kernels accumulate in different orders. On LIBERO
+the policy is confident and these small differences rarely change the outcome; under LIBERO-plus
+perturbations it is often uncertain, and in the closed loop a slightly different action changes the next
+observation, so small differences compound over hundreds of steps. Fixed noise accounts for about
+half of the 3.7-point gap; the remainder concentrates on language and sensor-noise shifts, consistent
+with, but not proof of, a preprocessing difference.
+
+
+F. Offline Action Fidelity
+
+Table 12: Offline action error does not predict closed-loop success (π0.5; mean relative L2 of the
+action chunk against an unquantized reference, same frames and noise per engine). RTN, AWQ and
+GPTQ differ by about 20× in error yet reach the same success; ActQuant 4 bpw has an error similar to
+AWQ’s yet loses 2.3 points on LIBERO-plus. ActQuant runs only on its own engine, which draws its
+own noise, so it is compared with that engine’s F16.
+
+
+ Method                             vs. PyTorch FP (16 frames)          vs. GGML F16 (MMQ / cuBLAS / fused)  vs. ActQuant-engine F16
+
+ RTN Q8_0                          0.58%                       0.21% / 0.15% / –                     –
+ GPTQ W4                2.05% (linears) / 2.96% (+ emb.)          2.26% / 2.21% / 2.21%                   –
+ AWQ W4                           3.03%                     3.63% / 3.63% / 3.61%                   –
+ RTN Q4_0             12.0% (one outlier frame; median 2.0%)          2.49% / 2.46% / –                     –
+ ActQuant 4 / 3.5 / 3 bpw                   –                                    –                  3.3% / 8.1% / 8.8%
+
+GR00T action error (relative L2, 6 fixed frames, all 8 denoising steps; not comparable with π0.5):
+QuantVLA 14.95% mean / 28.04% max; RTN Q8_0 0.33 / 0.74; RTN Q4_0 1.59 / 3.33; AWQ 1.67 /
+2.65; GPTQ 0.49 / 0.66.
+
+
+
+                                                                                                          19
+
+                       LoopQ: Fair, Closed-Loop Evaluation of Quantized Vision-Language-Action Models
+
+
+G. Calibrated Methods vs. RTN on LIBERO-plus
+
+Table 13 compares AWQ and GPTQ directly with plain RTN at the same bit width, paired on identical
+LIBERO-plus tasks. No calibrated method is significantly more robust than RTN on any model.
+
+Table 13: Paired change in LIBERO-plus success of AWQ and GPTQ relative to RTN W4 (points; exact
+McNemar p). Positive: the calibrated method is more robust than RTN.
+
+
+                              Model           Tasks   AWQ −RTN     GPTQ −RTN
+
+                                        π0.5            2,016   −0.4 (p = 0.64)   −0.5 (p = 0.56)
+                           GR00T N1.5     2,016   +0.3 (p = 0.78)   −0.6 (p = 0.45)
+                              UniVLA         5,014   −2.4 (p < 10−3)   +0.5 (p = 0.38)
+                             OpenVLA-OFT   5,014   −0.1 (p = 0.93)   +0.7 (p = 0.11)
+
+
+H. GR00T N1.5 Details
+
+Per-suite LIBERO and LIBERO-plus success of every GR00T configuration, and the paired change per
+LIBERO-plus perturbation category (section 7).
+
+Table 14: GR00T N1.5 per suite and per LIBERO-plus category. Category columns: success of FP, and
+paired ∆for the others (∗p < 0.05, uncorrected).
+
+
+              LIBERO (Sp/Ob/Go/Lo) LIBERO-plus (Sp/Ob/Go/Lo)               LIBERO-plus category
+
+     Method    Sp  Ob  Go   Lo    Sp  Ob  Go     Lo     Cam.   Robot  Lang.   Light  Backg.  Noise  Layout
+
+     FP         95.6  95.8  94.8  86.0  83.9  81.5  75.8    71.6      72.2    45.5   83.7   94.8   94.4   89.2   67.7
+     QuantVLA  96.2  97.6  92.0  85.2  83.7  77.0  63.5    71.8    −10.8∗  −5.2∗  −6.6∗  −5.6∗  −4.2  −2.1  +4.9
+     Q8_0      94.2  95.6  95.6  86.8  84.3  83.7  74.2    71.6     −0.3   −1.4  −0.3  −1.0  −0.3  +3.1  +2.1
+     Q4_0      95.6  96.0  94.6  86.2  81.7  81.5  75.8    73.8     −1.7   −0.7  −1.7  −2.4  −0.7  +2.8  +4.5∗
+    AWQ      95.4  95.6  94.0  85.8  81.3  84.1  75.6    72.8       0.0   +1.0  +1.4  −1.4  −2.4  +0.3  +2.8
+    GPTQ     97.0  95.0  94.8  86.4  82.5  82.1  74.8    71.0     −0.7   −1.7  +1.7  −4.2∗  −2.1  +2.1  +0.7
+
+
+I. OpenVLA-OFT and UniVLA Details
+
+Table 15: LIBERO success (%) for UniVLA and OpenVLA-OFT with simulated weight-only quantization
+at QVLA’s 435-module scope, 25 trials per task (1,000 episodes). Weight storage is calculated from the
+quantized format, not measured. QVLA paper values (OpenVLA-OFT, Table 2 of Xu et al. [2026b]) are
+the authors’ numbers under their protocol, shown for context only.
+
+
+    Model                         Configuration             Spatial   Object   Goal   Long    Avg (95% CI)     Storage GB
+
+                              FP (BF16)               95.2     94.8    90.8   90.0   92.7 (90.9–94.2)     15.11
+                          RTN W8 (per channel)    96.0     94.4    92.8   92.0   93.8 (92.1–95.1)      7.91
+    UniVLA                 RTN W4 (g128)          97.6     91.6    93.2   86.0   92.1 (90.3–93.6)      4.47
+                      AWQ W4 (g128)          94.8     94.0    91.2   88.0   92.0 (90.2–93.5)      4.47
+                         GPTQ W4 (g128)         96.0     96.0    94.0   90.8   94.2 (92.6–95.5)      4.47
+
+                              FP (BF16)               98.8     96.8    99.6   94.8   97.5 (96.3–98.3)     15.42
+                          RTN W8 (per channel)    98.4     98.0    98.4   96.0   97.7 (96.6–98.5)      8.22
+    OpenVLA-OFT (ours)        RTN W4 (g128)          96.8     97.2    98.4   92.8   96.3 (94.9–97.3)      4.78
+                      AWQ W4 (g128)          96.0     98.4    98.8   93.2   96.6 (95.3–97.6)      4.78
+                         GPTQ W4 (g128)         97.6     98.4    98.0   91.2   96.3 (94.9–97.3)      4.78
+
+                              FP                      97.6     98.4    97.9   94.5         97.1            15.4
+    OpenVLA-OFT (QVLA paper)   W8A16: QVLA / AWQ                                       97.0 / 95.1       7.4 / 8.0
+                            W4A16: QVLA / AWQ                                       96.7 / 92.5       4.5 / 5.2
+
+
+
+                                                                                                          20
+
+                       LoopQ: Fair, Closed-Loop Evaluation of Quantized Vision-Language-Action Models
+
+
+UniVLA LIBERO-plus (5,014 paired tasks): the full-precision policy is extremely brittle to camera
+viewpoint (5.0%) and sensor noise (17.7%), so floor effects limit what those categories can reveal.
+OpenVLA-OFT on the same subset reaches 73.1% (FP), 73.4% (RTN W8), 72.2% (RTN W4), 72.1%
+(AWQ W4) and 72.9% (GPTQ W4). Its hardest categories are robot initial state (33.6–35.5% for every
+configuration) and camera viewpoint (62.0–64.1%), and quantization leaves both unchanged; the only
+large category effect is lighting under RTN W4 (89.5% vs. 94.6%). The OpenVLA-OFT full-precision
+run used 50 trials per task; for paired and unpaired comparisons we use its first 25 trials so that all
+configurations share the same episodes.
+
+J. Cross-Hardware Details (L4 and Jetson AGX Thor)
+
+Setup differences.  Both platforms run the H100’s model files byte for byte (checked by sha256) and
+the same configurations, scripts and seeds. L4 (AWS g6.2xlarge): Ubuntu 24.04, driver 580, the H100
+server’s Python environments copied unchanged, all GGML/ActQuant engines rebuilt for sm_89 with
+identical CMake flags; the GPU runs at its 72 W cap. Jetson AGX Thor: L4T R39.2.1 (JetPack 7), CUDA
+13.2, power mode MAXN with jetson_clocks (GPU 1575 MHz, memory 4266 MHz, fan at maximum;
+no throttling, junction ≤56 ◦C), desktop stopped during measurements. Its aarch64/CUDA-13 platform
+forces newer software: PyTorch 2.9.1 for every model (H100: 2.2–2.7), flash-attention 2.8.3 built for
+sm_110 (GR00T, UniVLA), TensorFlow 2.15 CPU for OpenVLA-OFT image preprocessing, JAX CPU-only
+in the π0.5 environment; model-specific libraries (e.g. transformers) keep the H100 versions. The
+UniVLA W4 artifacts regenerated on the Thor are byte-identical to the H100’s. Measurement: NVML
+on the Thor has neither an energy counter nor per-process memory, so power is read from the board
+monitors every 10 ms (VDD_GPU, the GPU rail, comparable to the GPU-board energy of the other GPUs;
+VIN, the whole module) and integrated; memory is the growth of system memory in use, which on
+unified memory also counts host-side copies and is not comparable with discrete-GPU memory (e.g.
+13.6 GiB for the ActQuant engine’s F16). In E3, 3–6 jobs shared a GPU, so only success is used.
+
+Table 16: Three platforms, from data center to robot. Ridge: dense FP16 throughput / memory
+bandwidth (FLOP/B, datasheets); above it, a layer is compute-bound. Energy: GPU-board counter on
+H100 and L4; GPU rail and whole module on the Thor. aNo published dense FP16 figure.
+
+
+                                H100 NVL      L4 (AWS g6.2xlarge) Jetson AGX Thor
+
+                     Architecture         Hopper (sm_90) Ada (sm_89)        Blackwell (sm_110), integrated GPU
+               Memory            94 GB, 3.9 TB/s  24 GB, 0.30 TB/s    128 GB unified, 0.27 TB/s
+                 FP16 TFLOP/s / ridge 835 / 214      121 / 403            –a
+                 Power             400 W limit     72 W limit       MAXN mode, locked clocks
+                   Host CPU           64 cores       8 vCPU            14 Arm cores
+              CUDA / PyTorch     12 / 2.2–2.7    12 / 2.2–2.7         13.2 / 2.9
+
+
+Closed-loop energy on the Thor.  As an edge-device complement, every E3 configuration was also
+run alone on the Thor for the 10 LIBERO-Spatial episodes of trial 1, integrating board power over
+the whole run (server, policy and simulator). Per episode, π0.5 F16 used 202 J on the GPU rail (556 J
+module), its W4 dequantize-path variants 220–246 J and ActQuant 4 bpw 346 J; OpenVLA-OFT F16
+249 J and its W4 variants 276–318 J; GR00T FP 130 J and QuantVLA 182 J. Quantization never lowered
+closed-loop energy on the edge device.
+
+
+
+
+
+                                                                                                          21
+
+                       LoopQ: Fair, Closed-Loop Evaluation of Quantized Vision-Language-Action Models
+
+
+
+
+
+Table 17: Latency per call on three GPUs (milliseconds per policy call, measured alone on an idle
+GPU, one request at a time). In parentheses: ratio to the same engine’s F16 on the same GPU; bold:
+faster than F16, which happens only with int8 kernels on the L4. n/m: not measured. Energy and
+memory in section J.
+
+
+              Configuration          H100 NVL          L4 Jetson AGX Thor
+
+                π0.5 (real low-bit)
+         GGML F16                    67        167           186
+          RTN Q4_0 MMQ        89 (1.33×) 154 (0.93×)    247 (1.33×)
+          RTN Q4_0 cuBLAS      83 (1.25×) 189 (1.13×)    213 (1.15×)
+         AWQ W4 MMQ         84 (1.26×) 160 (0.96×)    260 (1.40×)
+         AWQ W4 cuBLAS       75 (1.12×) 190 (1.14×)    216 (1.16×)
+          GPTQ W4 MMQ        83 (1.24×) 159 (0.95×)    258 (1.38×)
+          GPTQ W4 cuBLAS       74 (1.11×) 190 (1.14×)    213 (1.15×)
+             AQ-engine F16                85        235           281
+             ActQuant 4 bpw MMQ   106 (1.25×) 225 (0.96×)    392 (1.39×)
+             ActQuant 4 bpw cuBLAS       n/m 260 (1.11×)    318 (1.13×)
+             PyTorch BF16 eager           124        327           241
+             PyTorch BF16 compiled         32        158           126
+            OpenVLA-OFT (real low-bit)
+             AQ-engine F16                77        286           255
+          RTN Q4_0 MMQ            n/m 247 (0.86×)    446 (1.75×)
+          RTN Q4_0 cuBLAS     103 (1.34×) 352 (1.23×)    341 (1.34×)
+         AWQ W4 MMQ             n/m 261 (0.91×)    491 (1.92×)
+         AWQ W4 cuBLAS      101 (1.32×) 357 (1.25×)    342 (1.34×)
+          GPTQ W4 MMQ            n/m 260 (0.91×)    490 (1.92×)
+          GPTQ W4 cuBLAS      102 (1.32×) 356 (1.25×)    342 (1.34×)
+             ActQuant 4 bpw MMQ   122 (1.58×) 260 (0.91×)    492 (1.93×)
+             ActQuant 4 bpw cuBLAS       n/m 344 (1.20×)    361 (1.42×)
+             PyTorch BF16                 59        218           182
+
+
+
+
+
+                                                                                                          22
+
+                       LoopQ: Fair, Closed-Loop Evaluation of Quantized Vision-Language-Action Models
+
+
+
+
+
+Table 18: Energy per call (J) and memory (GiB) of the real low-bit configurations. H100 and L4:
+GPU-board energy (NVML) and per-process peak GPU memory. Thor: GPU-rail (VDD_GPU) and
+whole-module (VIN) energy, and unified-memory growth (not comparable with the discrete GPUs).
+n/m: not measured.
+
+
+                                                  Energy per call (J)            Memory (GiB)
+
+                       Configuration         H100   L4 Thor GPU Thor VIN H100   L4 Thor (unified)
+
+                          π0.5
+               GGML F16               13.8  11.8        7.0      14.7    7.0   6.6            7.2
+                RTN Q4_0 MMQ         17.5  11.0        8.5      17.1    3.1   2.7            3.3
+                RTN Q4_0 cuBLAS       16.5  13.4        8.0      16.9    3.2   2.7            3.3
+              AWQ W4 MMQ          16.9  11.4        8.8      17.7    3.3   2.8            3.4
+              AWQ W4 cuBLAS         15.9  13.5        8.1      17.1    3.4   2.9            3.5
+                GPTQ W4 MMQ          16.8  11.3        8.7      17.5    3.3   2.8            3.4
+                GPTQ W4 cuBLAS        15.5  13.5        8.0      17.0    3.4   2.9            3.5
+                     AQ-engine F16           20.9  16.8      11.6      22.9    6.7   5.7          13.6
+                    ActQuant 4 bpw MMQ    24.8  16.1      14.7      28.4    3.4   2.3            5.9
+                    ActQuant 4 bpw cuBLAS  n/m  18.5      13.1      26.0  n/m   2.4            6.0
+                     PyTorch BF16 eager      19.7  18.1        7.2      17.2    7.9   7.5          10.5
+                     PyTorch BF16 compiled    9.6  11.3        5.5      11.5    8.0   7.5          11.5
+                   OpenVLA-OFT
+                     AQ-engine F16           22.1  20.5      15.1      26.3  15.6  15.0          16.9
+                RTN Q4_0 MMQ       n/m  17.7      19.5      34.7  n/m   5.2            6.9
+                RTN Q4_0 cuBLAS       27.7  25.2      18.0      33.5    6.1   5.4            7.3
+              AWQ W4 MMQ        n/m  18.7      20.3      36.7  n/m   5.6            7.4
+              AWQ W4 cuBLAS         28.4  25.6      18.2      33.6    6.5   5.9            7.8
+                GPTQ W4 MMQ        n/m  18.6      20.4      36.8  n/m   5.6            7.4
+                GPTQ W4 cuBLAS        28.4  25.5      18.2      33.9    6.5   5.9            7.8
+                    ActQuant 4 bpw MMQ    32.9  18.6      21.2      37.6    5.4   4.8            6.6
+                    ActQuant 4 bpw cuBLAS  n/m  24.7      14.7      30.7  n/m   5.1            7.0
+                     PyTorch BF16            18.1  15.7      10.4      19.7  15.9  15.4          17.9
+
+
+
+
+
+Table 19: GPU time per policy call by component for the official unquantized models (eager PyTorch,
+batch 1; ms, share of GPU time in parentheses), and end-to-end time.
+
+
+               Model         Component                H100 NVL            L4   Jetson AGX Thor
+
+                     π0.5             SigLIP                         7.6 (13%)     18.4 (10%)        19.0 (11%)
+                             PaliGemma prefix             13.2 (22%)     86.5 (48%)        71.4 (43%)
+                                     action expert                 37.5 (63%)     75.1 (41%)        74.9 (45%)
+                              end to end (host overhead)   130.5 (71.1)   329.8 (148.8)      232.2 (65.8)
+               OpenVLA-OFT   Llama-2 7B                  30.7 (76%)    172.0 (86%)      157.5 (86%)
+                              end to end                         59.3          217.4             181.7
+              GR00T N1.5    DiT action head              18.7 (58%)     55.4 (59%)        49.9 (54%)
+                              end to end                        114.1          127.3             109.5
+               UniVLA         Llama-2 7B                  43.8 (88%)    275.8 (95%)      265.1 (95%)
+                              end to end                        113.3          311.0             288.7
+
+
+
+
+
+                                                                                                          23

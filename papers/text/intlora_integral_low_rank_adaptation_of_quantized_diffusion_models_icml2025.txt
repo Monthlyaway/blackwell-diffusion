@@ -1,0 +1,1140 @@
+   IntLoRA: Integral Low-rank Adaptation of Quantized Diffusion Models
+
+
+
+                 Hang Guo 1 Yawei Li 2 * † Tao Dai 3 † Shu-Tao Xia 1 4 Luca Benini 2
+
+
+                 Abstract                                            (a) Previous pipeline of tuning-then-quantization
+
+     Fine-tuning pre-trained diffusion models under
+                                                                                                        Quantized    B(((FP16FP16)))                Merged                 QuantizedQuantizedMergedMerged
+     limited budgets has gained great success. In par-                     Weights                      WeightWeight MergeMerge      Weights     PTQ        WeightsWeights                                                                   W = W + AB
+      ticular, the recent advances that directly fine-tune       W ((       ))   A(((FP16FP16)))                      (((FP16FP16)))        WW  ((       ))
+     the quantized weights using Low-rank Adaptation           X                           X               XX
+    (LoRA) further reduces training costs. Despite                                     copy
+     these progress, we point out that existing adapta-                     (b) Our integer adaptation w/o additional PTQ
+     tion recipes are not inference-efficient. Specifi-
+      cally, additional post-training quantization (PTQ)                     Quantized            ((       ))                                           QuantizedQuantized
+    on tuned weights is needed during deployment,                     Weights                       Int-MultiplicationInt-Multiplication // Bit-shiftingBit-shifting        WeightsWeightsMergedMerged
+    which results in noticeable performance drop       W ((       ))           ((       ))                   WW  ((       ))
+    when the bit-width is low. Based on this observa-          X                 copy                               XX
+      tion, we introduce IntLoRA, which adapts quan-
+                                                          Figure 1: (a) The arithmetic inconsistency between the pre-
+     tized diffusion models with integer-type low-rank
+                                                                trained and adaptation weights leads to the merged weights
+     parameters, to include inference efficiency during
+                                                                                   still in FP16. Consequently, additional PTQ is needed for
+     tuning. Specifically, IntLoRA enables pre-trained
+                                                              low-bit inference. (b) Our IntLoRA allows to work directly
+     weights to remain quantized during training, facil-
+                                                  on INT4 arithmetic, ensuring the merged weights seam-
+      itating fine-tuning on consumer-level GPUs. Dur-
+                                                                   lessly in INT4 format and streamlining the whole process.
+     ing inference, IntLoRA weights can be seamlessly
+    merged into pre-trained weights to directly obtain
+     quantized downstream weights without PTQ. Ex-          els for downstream tasks poses challenges on consumer-
+     tensive experiments show our IntLoRA achieves          level GPUs. For instance, only loading the FP32 FLUX.1-
+     significant speedup on both training and inference        dev (BlackForestLabs, 2024) weights into GPUs can con-
+     without losing performance. Code is available at       sume over 24GB of memory, let alone subsequent fine-
+     https://github.com/csguoh/IntLoRA.                      tuning. Therefore, the huge fine-tuning costs hinder person-
+                                                                alized diffusion model customization.
+
+                                                To facilitate efficient training, recent advances have intro-1. Introduction
+                                                      duced parameter efficient fine-tuning (PEFT) (Houlsby et al.,
+Recently, large-scale text-to-image diffusion models (Rom-    2019; Jia et al., 2022) techniques, such as LoRA (Hu et al.,
+bach et al., 2022; Saharia et al., 2022; Podell et al., 2023)    2021), to fine-tune a limited number of parameters. With
+have shown promising capabilities for image generation.    the reduced gradient and optimizer states, they can achieve
+Taking advantage of the strong generative prior of pre-    comparable or even better adaptation performance than fully
+trained parameters, a range of downstream adaptation ap-    fine-tuning. More recently, some works (Dettmers et al.,
+plications have emerged, such as subject-driven genera-    2024; Qin et al., 2024) have successfully married PEFT
+tion (Ruiz et al., 2023), style-customized generation (Sohn    and network quantization to allow the low-rank adaptation
+et al., 2023), and controllable generation (Zhang et al.,    directly on the quantized weights (as shown in Fig. 1(a)).
+2023). However, fully fine-tuning large pre-trained mod-   Through reducing the bit-widths, the GPU costs during fine-
+                                                           tuning are further decreased.
+   1Tsinghua University 2ETH Z¨urich 3Shenzhen University
+4Peng Cheng Laboratory.   *Project Lead.  †Correspondence    Although the reduced training costs have facilitated user
+to:   Yawei  Li  <yawei.li@vision.ee.ethz.ch>,  Tao  Dai    customization, obtaining an inference-aware tuning recipe
+<daitao.edu@gmail.com>.                                                       remains an open challenge. Specifically, existing methods
+                    nd                                     predominantly employ floating-point (e.g., FP16) low-rankProceedings of the 42    International Conference on Machine
+Learning, Vancouver, Canada. PMLR 267, 2025. Copyright 2025    parameters during training, as a result, it is inevitable to
+by the author(s).                                               convert the quantized pre-trained weights back to FP16 for
+
+
+                                                1
+
+                      IntLoRA: Integral Low-rank Adaptation of Quantized Diffusion Models
+
+  Performance of subject-driven generation   Performance of controllable generation                                                                         70                            2. Related Work
+                                                                         65      QloRA+PTQQloRA+PTQ
+      0.350.35
+                                                                         60       IntLoRA(Ours)IntLoRA(Ours)                   Parameter-efficient fine-tuning of diffusion models. In or-
+      0.300.30                                                                55
+                                                                         50                               der to reduce the fine-tuning cost of large models, parameter-
+   DINODINO 0.250.25                                                                     FIDFID 45                                   efficient fine-tuning (PEFT) has recently gained great inter-
+
+                                                                         40
+                                                                     ests (Lian et al., 2022; Chavan et al., 2023; Li & Liang, 2021;                                   collapse                                                                                                          stable                                                                         35
+      0.200.20     QloRA+PTQQloRA+PTQQloRA+PTQ       at                              low bits                                                                                                               at                                                                                  low bits             IntLoRA(Ours)IntLoRA(Ours)IntLoRA(Ours)                                       30                     He et al., 2021; Jie & Deng, 2023). For example, prompt-
+
+      0.150.15             16bit16bit                 8bit8bit                  6bit6bit                  4bit4bit               16bit                  8bit                  6bit                  4bit       based methods (Jia et al., 2022) append learnable prompts
+                                                    Bit-width                                                     Bit-width        to modify the input space. Adapter-based methods (Houlsby
+Figure 2: The utilization of PTQ on the downstream merged     et al., 2019; Chen et al., 2022) employ additional bottleneck
+weights leads to severe performance degradation under low    structures as bypass branches for adaptation. Moreover,
+bit-width quantization.                         LoRA (Hu et al., 2021) adopts low-rank matrices to learn
+                                                              the weight updates for downstream tasks. In this work, we
+arithmetic consistency to merge low-rank weights into pre-   mainly focus on LoRA since it has been widely applied
+trained weights. During test-time, this pipeline necessitates     in diffusion model fine-tuning and can be merged into pre-
+additional post-training quantization (PTQ) on the FP16     trained weights without increasing inference costs.
+merged weights for accelerated inference, which is pipeline-
+                                               Network quantization of diffusion models.   Quanti-complicated and incurs significant performance drop when
+the bit-width is low (see Fig. 2).                              zation (Nagel et al., 2021) is an effective technique to
+                                                       speed deep-learning models and can be categorized into
+To address these challenges, a potential solution is to also                                                           quantization-aware training (QAT) (Jacob et al., 2018; Li
+transfer the adaptation weights to integer arithmetic.  In     et al., 2024; 2022; Xu et al., 2023a) and post-training quan-
+this way, all weights during fine-tuning are in integers, thus     tization (PTQ) (Wang et al., 2023; Nahshan et al., 2021;
+ensuring the merged weights naturally being quantized. De-    Li et al., 2021; Wei et al., 2022; Liu et al., 2023; Huang
+spite these promising properties, it is non-trivial to accu-                                                                     et al., 2024a). In the context of diffusion model quantiza-
+rately quantize the low-rank weights. For example, while                                                                     tion, existing works mainly focus on PTQ because of the
+zero initializing low-rank weights are advantageous for fine-    significant overhead of retraining diffusion models. For
+tuning (Hu et al., 2021), it poses quantization challenges due    example, PTQ4DM (Shang et al., 2023) makes the first at-
+to substantial quantization errors from small values. Fur-                                                       tempt to quantize diffusion models to 8 bits. After that,
+thermore, the additive form of the original LoRA forces the    Q-Diffusion (Li et al., 2023) further achieves improved per-
+pre-trained and adaptation weights to share the same quan-    formance and lower bit-width. EfficientDM (He et al., 2023)
+tizer for seamless weight merging, which restricts available    introduces LoRA to fine-tune the pre-trained model to allow
+parameter space during fine-tuning.                       comparable performance with QAT. TFMQ-DM (Huang
+In this work, we propose IntLoRA, which achieves integral     et al., 2024b) proposes to quantize the time-embedding layer
+low-rank parameters for both training and inference efficient     individually for better performance.
+diffusion models. In detail, we introduce the Adaptation-    Joint PEFT and quantization for efficient fine-tuning.
+Quantization Separation (AQS) technique, which employs    Benefiting from the scaling law, the pre-trained models have
+a task-agnostic auxiliary matrix to enable quantization-   become increasingly large, which makes even loading mod-
+friendly low-rank parameters without disrupting the gradient     els challenging. To allow fine-tuning on consumer-level
+trajectory of the original LoRA. Additionally, we present                                          GPUs for user customization, some work attempts to ap-
+the Multiplicative Low-rank Adaptation (MLA), which re-    ply PEFT techniques directly on the quantized pre-trained
+formulates the mathematical structure of LoRA from addi-    weights. Specifically, QLoRA (Dettmers et al., 2024) pro-
+tion to multiplication. This remains mathematically equiv-    poses to quantize the LLMs before fine-tuning the LLMs
+alent to the original but allows for independent optimiza-                                                        with LoRA. Despite the reduced GPU usage during train-
+tion of adaptation weights. Furthermore, we develop the    ing due to the import of only the quantized model, QLoRA
+Variance Matching Control (VMC) to align the pre-trained    does not maintain quantized at inference since the quan-
+and auxiliary matrices. For implementation, we provide                                                                tized weights need to be converted to FP16 again so as to
+two versions, i.e., IntLoRAMUL, and IntLoRASHIFT. The    be merged with the LoRA weights. QA-LoRA (Xu et al.,
+IntLoRAMUL learns quantized low-rank parameters and can    2023b) develops a group-wise quantization through sharing
+be seamlessly merged through integer multiplication, while    parameters across channels but at the cost of impairing the
+IntLoRASHIFT introduces log2-quantization and operates    adaptation ability. IR-QLoRA (Qin et al., 2024) analyzes
+by bit-shifting the quantized weights for downstream adapta-    the entropy loss of quantization from an information theory
+tion. We evaluate our IntLoRA on various diffusion person-    view, but it also needs to convert the quantized weights back
+alization tasks. Extensive experiments show that IntLoRA     to FP16 during inference.
+presents impressive efficiency and performance.
+
+                                                2
+
+                      IntLoRA: Integral Low-rank Adaptation of Quantized Diffusion Models
+
+3. Preliminary                                             requires a separately designed quantizer at the beginning of
+                                                              tuning, since the scaling factor s = 0 leads to an infinite
+The LoRA (Hu et al., 2021) introduces a low-rank matrix   X
+                                                                    s in Eq. (1). Second, the vanilla LoRA merges the FP16∆W to learn the weight increments for adapting the pre-                              AB and W using addition. When both AB and W are
+trained weights W ∈RCout×Cin to downstream tasks. In                                                            quantized, it is essential to ensure that they share identical
+implementation, the ∆W is formulated as the matrix mul-                                                               quantization parameters to enable PTQ-free weight merging.
+tiplication of two low-rank matrices A ∈RCout×d and                                                          This requirement leads to constrained parameter space, thus
+B ∈Rd×Cin, where the inner dimension d is the pre-                                                                limiting the adaptation ability.
+defined rank. During fine-tuning, the pre-trained weight W
+is frozen and only the low-rank A, B are trainable. Since
+                                                                    4.1. Integral Low-rank Adaptation
+d ≪min{Cin, Cout}, the number of trainable parameters
+can be very small compared to full fine-tuning, thus reduc-   To address the above challenges, we propose IntLoRA to
+ing the GPU footprint of gradients and optimizer states.    operate adaptation on the integer arithmetic. The overall
+The output during downstream fine-tuning is calculated as    pipeline is shown in Fig. 3.
+y = Wx + λ · (AB)x, where λ is the LoRA scale to adjust
+                                                      Adaptation-quantization separation. The vanilla LoRA
+the control strength. During inference, the task-specific AB
+                                                          adopts zero initialization on the adaptation parameter AB.
+can naturally be merged into the pre-trained weights, i.e.,
+                                                     Although this strategy can improve performance, the all-W′ = W + λ · AB, without increasing additional costs.
+                                                          zero distribution is not quantization-friendly. To allow ac-
+Even though the LoRA can alleviate training costs through    curate quantization while maintaining the correct gradient,
+reduced gradients and optimizer states,  it still needs to   we propose the Adaptation-Quantization-Separation (AQS)
+load huge FP16 pre-trained weights. Given the increas-   mechanism. The key observation is that the adaptation
+ing pre-trained model size, it becomes impractical to only    requires gradients from zero-initialized weights while the
+use LoRA to fine-tune the diffusion models on consumer-    quantization does not. Therefore, we can split the adap-
+level GPUs. To further reduce the training memory, recent     tation weights into the gradient-enabled zero part and the
+advancements (Dettmers et al., 2024; Xu et al., 2023b; Qin     gradient-free nonzero part. Formally, let R be the auxiliary
+et al., 2024) have introduced network quantization to allow    matrix to serve as the nonzero part, Q be the quant-dequant
+direct fine-tuning on the integer weights. Formally, given     operator, then our AQS can be formulated as:
+a tensor X, the target bit-width b, the quantization process
+can be defined as:                              W′ = Q[W −sg(R)] + sg(R) + AB,       (2)
+
+                                                   where sg(·) denotes the stop gradient operation. ThanksˆX = s · (clip(⌊X ⌉+ z, 0, 2b −1) −z) ≜s · (Xround −z),
+              s                                               to the AQS, the AB can be zero-initialized for the same
+                                                          (1)    gradient as the original LoRA, while sg(R)+AB facilitate
+where ⌊·⌉is the round function, s = max(X)−min(X)2b−1        is the    subsequent quantization by specifically designing the aux-
+scaling factor, and z = −⌊min(X)s   ⌉is the zero-point.            iliary matrix R as discussed in Sec. 5.4. In the following
+                                                                      part, we will ignore the sg(·) notation for clarity.
+Despite current methods allow user to train customized mod-
+els under a low memory budget, they all require additional    Multiplicative low-rank adaptation. The vanilla LoRA
+PTQ on the fine-tuned weights for fast inference, which    employs additive form W + AB for weight merge. How-
+leads to noticeable performance degradation when the quan-    ever, it is difficult to seamlessly fuse the quantized Wˆ and
+tization bit-width is low.                  ABˆ  when they are quantized by independent quantizers.
+                                                To this end, we propose Multiplicative Low-rank Adap-
+                                                                  tation (MLA) to rewrite the form of the original LoRA
+4. Methodology
+                                                                into a quantization-friendly multiplication form. Specifi-
+In this work, we aim to remove the additional PTQ of the     cally, denote the quant-dequant results as Q(W −R) =
+merged weights by introducing integer-type low-rank pa-   s · (Wround −z), then the MLA can be derived as follows:
+rameters during fine-tuning. In this way, both the AB and
+                                   W′ = Q(W −R) + R + ABW are in the same arithmetic type, thus ensuring the merged
+W′ is naturally already quantized. However, several tech-    = s · (Wround −z) + R + AB
+nical challenges arise when transferring LoRA to integer                    1
+                                   = [s · I +        ⊙(R + AB)] ⊙(Wround −z),
+arithmetic.  First, the AB in the original LoRA is zero-              Wround −z
+initialized to ensure the behavior of the model is similar to                                                              (3)
+the pre-trained one at the beginning of training. Although    where the task-specific adaptation term is trainable and will
+helpful for fine-tuning, this initialization complicates the    be quantized, and the pre-trained term is already in integer
+quantization process. For instance, the all-zero distribution    type and is shared across tasks. I is an all-one matrix. The
+
+                                                3
+
+                      IntLoRA: Integral Low-rank Adaptation of Quantized Diffusion Models
+
+
+                        Before Tuning: preprocess the weights                                After Tuning: direct weight merging without PTQ
+
+     Pre-trained Weights AQS   AQSAQS WeightsWeights    MLA
+                       (((FP16FP16)))                                      (((FP16FP16)))
+                                                              Pre-trainedPre-trainedPre-trained TermTermTerm
+                                                                                                                  (((       )))                                                           Task-N
+                                                                                                                                                                                                             Task-2
+                 Cin
+                     VMCVMC                                    ×Int-multiply×Int-multiply            Task-1 QuantizedQuantizedQuantized                   VMC
+    Cout Auxiliary Matrix          AuxiliaryAuxiliary MatrixMatrix                                          or            MergedMergedMerged WeightsWeightsWeights
+                                                                                                               Task-N             <<<<<< Bit-shiftingBit-shifting                         ((       ))                      (((FP16FP16)))                                   (((FP16FP16)))                          Task-2
+                                                                                                                 Task-1
+             Task-N                                            Task-N                    Adaptation Term
+            Task-2                                              Task-2
+          Task-1                                              Task-1              MLA
+           Low-rank       AQS       AQS
+        Adaptation Weights               Adaptation Weights
+                     (((FP16FP16)))                                      (((FP16FP16)))
+
+Figure 3: Before tuning, we propose the Adaptation Quantization Separation (AQS) to incorporate auxiliary matrix into
+pre-trained weights and low-rank weights for zero-initialized but quantization-friendly distribution. Then, the Multiplicative
+Low-rank Adaptation (MLA) is used to reformulate additive LoRA into the product of the “pre-training term” and the
+“adaptation term”. At last, we introduce the Variance Matching Control (VMC) to adjust the distribution of the adaptation
+term by modulating the auxiliary matrix. After tuning, we use hardware-friendly integer multiplication or bit shifting to
+directly generate quantized merged weights without additional PTQ. The detailed algorithm is given in Appendix A.
+
+operator ⊙denotes the Hadamard product of two matrices.    converges to zero when σR approaches infinity, namely,
+The proposed MLA is mathematically equivalent to its addi-
+tive counterpart, while is more quantization-friendly since
+                                        R                 s · W
+it avoids the shared quantizer of pre-trained and adaptation   E σR→∞slim     · I + W −R = E σR→∞lim W −R = 0.weights.  It is noteworthy that the adaptation term is still
+                                                                                                                           (5)in FP16 at this step, and we will detail its quantization
+                                         On the other hand, setting σR too large can also lead thestrategies in Sec. 4.2.
+                                Q(W −R) uncorrelated to the original W, i.e, namely,
+Variance matching control. One opportunity brought from
+the multiplicative form in Eq. (3) is that we can apply the                                                         σW
+log2-quantization on the adaptation term, thus allowing       lim       −R), W) =  lim        = 0,                                      σR→∞ρ(Q(W         σR→∞ p σ2W + σ2Rmore efficient bit-shifting on the pre-trained term. How-
+                                                                                                                           (6)
+ever, log2-quantization is notoriously more difficult than
+                                                     where the ρ(·, ·) denotes the correlation coefficient. Eq. (6)
+common uniform quantization (Nagel et al., 2021) and re-
+                                                               indicates that a over-large σR makes  it difficult to re-
+quires appropriate distribution properties, e.g., most values
+                                                             construct the original signal W through dequantizing the
+concentrated around zero to allow for the utilization of as
+                                Q(W −R) due to the low correlation. In short, it is impor-
+many quantization bins as possible on the logarithmic scale.
+                                                                     tant to choose an appropriate σR to strike a balance between
+Here, we revisit the adaptation term in Eq. (3) aiming to find
+                                                             quantization difficulty and information retention. We also
+useful mathematical insights. Given the AB is orders of
+                                                           give the visualization of this choice dilemma in Fig. 8. To
+magnitude smaller than R (the justification is shown in Ap-
+                                                                        this end, we propose the Variance Matching Control (VMC)
+pendix F), we approximate the adaptation term in Eq. (3) by
+                                                    mechanism. Specifically, we first multiply R by the vari-
+removing AB from it, namely,                                σW                                                      ance ratio r =    ∈RCout for rough alignment from R                                                               σR
+       R                   s · R                   to the scale of W. After that, we introduce a scalar α as
+  s · I +       = s · I +
+       Wround −z          s · (Wround −z)           an exponent of r, i.e., rα, to fine-grain the search for the
+                                                          (4)    optimal R∗. As a result, the variance-matched auxiliary ma-                              s · R      s · W
+            ≈s · I +     =                      trix can be denoted as R∗= rα · R, and we can use this to           W −R W −R.
+                                                              obtain the distribution suitable for log2-quantization. Since
+From this derivation, it follows that the auxiliary matrix R    rα can be shared across tasks, it is only of negligible cost.
+is crucial for controlling the distribution shape of the adapta-    In addition to the σR, we observe the distribution shape of
+tion term. Unfortunately, we find there exists a dilemma in  R also has an effect on performance, and we give a detailed
+choosing an appropriate distribution for R. On one hand, it    discussion in Sec. 5.4. It should be noted that the R can be
+is desirable for the values in R to be larger. Formally, let σR    online generated during fine-tuning using the distribution
+be the variance of the element in R which is a random vari-     statistics and fixed random seed, thus avoiding the need to
+able, it can be derived the expectation of the adaptation term     store its FP16 parameters.
+
+                                                 4
+
+                      IntLoRA: Integral Low-rank Adaptation of Quantized Diffusion Models
+
+Table 1: Quantitative comparison on subject-driven generation tasks. The notion “WxAy” represents the bit-widths of
+weights “W” and activations “A”. The best results are bolded.
+
+        methods                                 nbits      DINO↑      CLIP-I↑     CLIP-T↑     LPIPS↓
+
+      LoRA (Hu et al., 2021)          W16A16      0.4828       0.6968        0.2954       0.8076
+
+      QLoRA (Dettmers et al., 2024)     W8A8        0.4153       0.6661        0.2824       0.8088
+      QA-LoRA (Xu et al., 2023b)      W8A8        0.4156       0.6664        0.2834       0.8086
+      IR-QLoRA (Qin et al., 2024)      W8A8        0.4070       0.6630        0.2841       0.8110
+       IntLoRASHIFT (Ours)          W8A8        0.4353       0.6842        0.2841       0.8257
+       IntLoRAMUL (Ours)           W8A8        0.4498       0.6882        0.2858       0.8062
+
+      QLoRA (Dettmers et al., 2024)     W4A8        0.2136       0.6134        0.2510       0.8201
+      QA-LoRA (Xu et al., 2023b)      W4A8        0.4127       0.6897        0.2700       0.8281
+      IR-QLoRA (Qin et al., 2024)      W4A8        0.3722       0.6719        0.2707       0.8186
+       IntLoRASHIFT (Ours)          W4A8        0.4039       0.6716        0.2709       0.8187
+       IntLoRAMUL (Ours)           W4A8        0.4242       0.6913        0.2710       0.8181
+
+
+4.2. Implementation of IntLoRA                          5. Experiments
+
+Benefiting from the quantization-friendly weight distribu-    5.1. Experimental Setup
+tion, we can implement our IntLoRA with two variants
+                                                            Datasets. We evaluate on multiple adaptation tasks, includ-according to different quantizers on the adaptation term.
+                                                          ing subject-driven generation (Ruiz et al., 2023), control-The first variant employs the uniform affine quantizer on
+                                                                 lable generation (Zhang et al., 2023), and style-customizedthe adaptation term, thus enabling weight merge through
+                                                     image generation (Sohn et al., 2023). For the subject-driveninteger-type multiplication. The second variant introduces
+                                                              generation, we use a subset which contains 15 text-subjectthe more hardware-friendly log2 quantizer to achieve down-
+                                                                pairs from the Dreambooth (Ruiz et al., 2023) dataset, forstream adaptation by bit-shifting the quantized pre-trained
+                                                                        fast training and evaluation. For controllable generation, weweights. More details are given below.
+                                                           consider three sub-tasks, i.e, Segmentation map to Image
+Integer multiplication form. We employ uniform affine    (S2I) on ADE20K dataset (Zhou et al., 2017), Landmark to
+quantization on the adaptation term, with the scaling factor    Face (L2F) on CelebA-HQ dataset (Karras, 2017), and the
+and zero-point denoted as ¯s and ¯z, and the quantized results    Canny edge to Image (C2I) on the COCO dataset (Lin et al.,
+as Uround, then our IntLoRAMUL can be formalized as:       2014). For the style-customized generation, we employ the
+                                                      StyleDrop (Sohn et al., 2023) dataset, which includes 18
+     W′ = ¯s · (Uround −¯z) ⊙(Wround −z).      (7)     style images, and we use 6 text prompts for each style to
+                                                           generate images with style similar to the style image and
+                                                            content aligned with the text prompt.
+Bit-shifting form. Denote the adaptation term in Eq. (3) as
+V for clarity, we first compute the bit shift value as follows:   Implementation details. We employ the StableDiffu-
+                                                         sionV1.5 (Rombach et al., 2022) as the pre-trained backbone
+                                                                for subject-driven generation and controllable generation.
+           shift = clip(⌊−log2 |V|⌉, 0, 2b −1).        (8)                                       We further employ larger SDXL (Podell et al., 2023) as the
+                                                              pre-trained model in the style-customized generation. We
+Then the weight adaptation with IntLoRASHIFT can be rep-    use uniform quantization (Nagel et al., 2021) to quantize
+resented as:                                                  the weights per-channel and activations per-tensor. Since
+                                                          previous methods mainly focus on efficient training, with
+W′ = sign(V) ⊙2−shift ⊙(Wround −z)                    the tuned weights still in FP16, to make a fair comparison,
+                                            we apply additional PTQ on the merged weights for efficient   = sign(V) ⊙[(Wround −z) ≫shift]
+                                                               inference. As for the training of the quantized adaptation
+       1
+   =    ⊙sign(V) ⊙[(Wround −z) ≪(N −shift)],     term, we use the Straight Through Estimator (STE) to al-
+      2N                                                    low back-propagation. For the proposed variance matching                                                          (9)
+                                                                  control, we employ the ratio of the maxima of the sampledwhere sign(V) ∈{−1, 1} and N = 2b −1. Since the
+                                                                   distributions as a fast estimator for the variance. Due to thedirect right-shifting on Wround −z may lead to truncation
+                                                      1       page limit, we provide more details in Appendix C.error, we thus use N −shift with a scaling factor 2N to
+equivalently convert to the left-shifting for error reduction.
+
+                                                5
+
+                      IntLoRA: Integral Low-rank Adaptation of Quantized Diffusion Models
+                                                                         TextText prompt:prompt: "a"a purplepurple [V]"[V]"
+
+
+
+
+
+                                                       TextText prompt:prompt: "a"a [V][V] onon toptop ofof thethe sidewalksidewalk inin aa crowdedcrowded street"street"
+
+
+
+
+
+                                                                  TextText prompt:prompt: "a"a [V][V] inin thethe snow"snow"
+
+
+
+
+
+                                                                 TextText prompt:prompt: "a"a [V][V] onon thethe beach"beach"
+
+
+
+
+
+               Subject Images          LoRA-FP    QLoRA     QA-LoRA    IR-QLoRA    Ours-MUL    Ours-SHIFT
+     Figure 4: Qualitative comparison on subject-driven generation tasks. More results are provided in Appendix H.
+
+5.2. Main Results                                         Table 2: Quantitative comparison of FID↓score on control-
+                                                                 lable image generation.
+Subject driven generation.  Tab. 1 gives the results of
+                                                                                         8-bitwidth            4-bitwidth
+weight-activation quantization on subject-driven generation      methods
+                                                                                 S2I   L2F   C2I    S2I    L2F    C2I
+task. It can be seen that the proposed method consistently
+                                                      LoRA(FP16)   31.39  37.50  16.05  31.39   37.50   16.05outperforms other competitors under different bit-widths.
+For instance, the IntLoRAMUL suppresses the IR-QLoRA    QLoRA         31.09  38.88  15.34  71.75  117.37  62.49
+by even 0.0428 DINO score on the W8A8 setup. Notably,    QALoRA       31.32  38.88  15.34  31.51   43.09   16.73
+                                                     IR-QLoRA      31.81  36.30  15.70  35.83   39.63   18.30
+the QLoRA and IR-QLoRA baselines, which use additional
+                                                            IntLoRASHIFT  31.38  34.46  15.76  32.85   35.06   17.65
+PTQ on the merged weights, suffer a significant perfor-                                                        IntLoRAMUL    31.08  37.52  15.26  30.87   33.62   16.32
+mance drop under the W4A8 setup. In contrast, even the
+challenging log2-quantization of our IntLoRASHIFT works
+well under W4A8. We also give qualitative visualization in
+                                                                    5.3. Efficiency Comparison
+Fig. 4, where one can see that our IntLoRA can facilitate
+subject-faithful and photo-realistic image generation.      We compare the training and inference efficiency of our
+                                                IntLoRA against other baselines in Tab. 3. As for training,
+Controllable image generation. The results of controllable
+                                                          both IntLoRA and QLoRA only need to load quantized pre-
+image generation are shown in Tab. 2. One can see that our
+                                                                trained weights, which is more memory efficient compared
+IntLoRA continues to outperform existing strong baselines,
+                                                                to the vanilla LoRA fine-tuning. As a result, our IntLoRA
+e.g., our IntLoRAMUL outperforms the IR-QLoRA by 4.96
+                                                      and QLoRA have similar training speeds and memory costs.
+FID on the 4-bit S2I setting. And it can be seen that QLoRA
+                                                      However, for the inference phase, our IntLoRA can naturally
+struggles to produce meaningful results at low 4 bit-width.
+                                                            obtain the quantized merged weights without additional
+We also give a qualitative comparison in Fig. 5, and it can
+                                                PTQ, thus streamlining the adaptation pipeline and avoiding
+be seen that the images generated by the IntLoRA-tuned
+                                                                 potential performance degradation under low bit-width. In
+model are well-matched with the control signals.
+                                                                  short, compared with existing methods which only focus
+Style customized generation. The results of the style cus-   on training efficiency, our IntLoRA presents a both training
+tomized generation task are shown in Fig. 6. It can be seen    and inference efficient paradigm.
+that our IntLoRA achieves a favorable balance between style
+images and text prompts, whereas some existing approaches     5.4. Ablation Studies
+fail. For instance, in the third row, both the QALoRA and
+                                                       Ablation on the smoothing factor. As discussed in Sec. 4.1,IR-QLoRA methods directly copy the original style image
+                                                              there is a dilemma in choosing an appropriate σR. Forunder the text prompt “The letter ‘G’ in [V] style”.
+                                                       example, setting it too large can lead to information loss
+
+                                                6
+
+                      IntLoRA: Integral Low-rank Adaptation of Quantized Diffusion Models
+
+Table 3: Comparison of training and inference efficiency with other methods. We fine-tuning the StableDiffusionV1.5 model
+on the Dreambooth task. The training speed is tested on one NVIDIA RTX 3090 GPU.
+
+                                                       Training Stage                 Inference Stage
+     method                                nbits
+                                                          training speed    model size   PTQ    CLIP-I↑    CLIP-T↑
+    LoRA (Hu et al., 2021)         W32A32       0.68s/img     7700MB   ✔      0.6968      0.2954
+    QLoRA (Dettmers et al., 2024)    W8A8        0.85s/img     1925MB   ✔      0.6661      0.2824
+     IntLoRASHIFT (Ours)         W8A8        0.84s/img     1925MB    ✘      0.6842      0.2841
+    IntLoRAMUL (Ours)          W8A8        0.87s/img     1925MB    ✘      0.6882      0.2858
+    QLoRA (Dettmers et al., 2024)    W4A8        0.85s/img      963.1MB   ✔      0.6134      0.2510
+     IntLoRASHIFT (Ours)         W4A8        0.84s/img      963.1MB    ✘      0.6716      0.2709
+    IntLoRAMUL (Ours)          W4A8        0.87s/img      963.1MB    ✘      0.6913      0.2710
+
+
+         Origin         Control       QLoRA    QA-LoRA    IR-QLoRA    Ours-MUL   Ours-SHIFT
+             Segm-to-Image
+                Landmark-to-Face
+               Canny-to-Image
+
+      Figure 5: Qualitative comparison on controllable generation tasks. More results are provided in Appendix H.
+
+
+of the original weights, while a too-small one results in a    Table 4: Ablation on different distribution shape choices of
+large quantization error. To this end, we introduce rα in    the auxiliary matrix.
+the proposed VMC as the hyperparameter to search for the         settings    DINO↑    CLIP-I↑   CLIP-T↑   LPIPS↓
+task-oriented variance. We give the downstream task perfor-
+                                                                  Guassian    0.4135     0.6756      0.2492     0.8179
+mance with varying α in Fig. 7. It can be seen that setting                                                           Cauchy      0.1367     0.5617      0.1870     0.8067
+σR slightly smaller than σW can obtain better performance,       StudentT    0.2935     0.6420      0.2487     0.8048
+indicating that the information loss has a greater impact than        Laplace     0.4492     0.6980      0.2588     0.8110
+the quantization error. In the implementation, we chose a
+moderate smoothing factor α = 1.5 for the trade-off.
+                                                               the light-tailed distribution performs empirically better than
+Distribution selection for auxiliary matrix. In this work,
+                                                                                its heavy-tailed counterparts.
+the auxiliary matrix R plays a crucial role in both AQS
+and VMC. Therefore, the distribution shape of R can poten-
+tially influence the performance. To this end, we investigate    6. Further Discussion
+different distribution shapes of R through ablation exper-
+                                                         Results on NLP tasks. In addition to fine-tuning diffusioniments and give the results in Tab. 4. It can be seen that
+                                                    models for image generation, we further validate the effec-the Laplace distribution performs better than other options
+                                                              tiveness of the NLP tasks. Specifically, we fine-tune theon most metrics. This is because a light-tailed distribution,
+                                                 Llama3-8B model (Dubey et al., 2024) and use the Meta-such as Laplace, clusters most samples around zero, which
+                                           MathQA dataset (Yu et al., 2023) for training and GSM8Kfacilitates smaller errors for log2-quantization. Therefore,
+                                                               dataset (Cobbe et al., 2021) for testing. The comparison
+
+                                                7
+
+                      IntLoRA: Integral Low-rank Adaptation of Quantized Diffusion Models
+
+   Style Images       LoRA-FP          QLoRA           QA-LoRA           IR-QLoRA             Ours
+
+
+
+
+
+Figure 6: Qualitative comparison on style-customized generation. The text prompt is “A friendly robot in [V] style”, “A
+panda eating bamboo in [V] style”, and “The letter ‘G’ in [V] style”, respectively. “Ours” denotes the IntLoRASHIFT. More
+results are provided in Appendix H.
+
+
+         1.0                                                  Table 5: Comparison on the natural language task of mathe-
+                                                             matical answering. More qualitative results in Appendix H.
+          score 0.8                                                 Methods  LoRA QLoRA QA-LoRA OursSHIFT OursMUL
+                                   DINO
+        task 0.6                                                               nbits   W16A16 W8A8  W8A8   W8A8   W8A8                                               CLIP-I
+                                                                 accuracy 64.24% 64.06%  63.53%   64.10%  64.23%                                           CLIP-T         0.4
+                                          LPIPS                    Downstream 0.2                                                 Table 6: Comparison with EfficientDM on W4A4 diffusion
+                                                    model quantization. We evaluate on the ImageNet 256×256
+         0.0
+                                                   image generation, and train with ddim step=20 on LDM-4                 0.6   0.8    1.0   1.2   1.4    1.6   1.8   2.0
+                        TheThe valuevalue ofof                        model with 500 training epochs.
+   Figure 7: The normalized performance under different α.          methods         IS↑    FID↓   sFID↓    precision↑
+
+                                                                  EfficientDM    178.20    13.42    26.67       0.70
+results are shown in Tab. 5.  It can be seen that our Int-       OursSHIFT     116.50    20.20    26.79       0.63
+                                                        OursMUL      199.20    10.43    24.02       0.79LoRA maintains stable performance when transferring to
+natural language. For example, IntLoRAMUL outperforms
+QLoRA by 0.17% QA accuracy under 8-bit quantization,
+demonstrating the generalization of our IntLoRA.            7. Conclusion
+
+Difference from EfficientDM. EfficientDM (He et al.,  We propose IntLoRA, which employs integer-type low-
+2023) employs QAT-like LoRA fine-tuning on the FP16    rank parameters, to remove the additional PTQ on the
+diffusion weights for network quantization.  Despite  it    merged weights. Specifically, we introduce the quantization-
+is inference-efficient as it can directly produce quantized    adaptation separation to allow the coexistence of zero-
+merged weights, we would like to point out that it is not     initialized gradient and quantization-friendly distribution.
+training-efficient. Specifically, EfficientDM requires load   We further develop the multiplicative low-rank adaptation to
+FP16 pre-trained weights at the training stage, which is    achieve a decoupled quantizer of pre-trained and adaptation
+unacceptable for fine-tuning large-size models on consumer-    weights, accompanied by the variance matching control to
+level GPUs. By contrast, our IntLoRA is both training and     adjust the variance for accurate adaptation control. Benefit-
+inference efficient. Moreover, we also explore our IntLoRA    ing from these elegant designs, we provide two variants of
+on the diffusion quantization task. The results are shown    IntLoRA, which either use int-multiplication or bit-shifting
+in Tab. 6. It can be seen that our IntLoRAMUL achieves even     to adapt the quantized pre-trained models. Through trans-
+better performance than the EfficientDM. It should be noted     ferring the adaptation weights to the integer arithmetic, our
+that our IntLoRA only needs to load the quantized weights    IntLoRA demonstrates its effectiveness across different pre-
+during calibration instead of the floating-point weights in     trained models and various downstream tasks, while exhibit-
+EfficientDM, thus reducing the training memory cost.         ing impressive both training and inference efficiency.
+
+                                                8
+
+                      IntLoRA: Integral Low-rank Adaptation of Quantized Diffusion Models
+
+Acknowledges                                    Hu, E.  J., Shen, Y., Wallis,  P., Allen-Zhu, Z., Li, Y.,
+                                                  Wang, S., Wang, L., and Chen, W. LoRA: Low-rank
+This work is supported in part by the National Natural                                                              adaptation of large language models.  arXiv preprint
+Science Foundation of China, under Grant (62302309,                                                           arXiv:2106.09685, 2021.
+62171248), Shenzhen Science and Technology Program
+(JCYJ20220818101014030, JCYJ20220818101012025).     Huang, W., Qin, H., Liu, Y., Li, Y., Liu, X., Benini, L.,
+                                                  Magno, M., and Qi, X.  SliM-LLM: Salience-driven
+Impact Statement                                       mixed-precision quantization for large language models.
+                                                           arXiv preprint arXiv:2405.14917, 2024a.
+This work aims to achieve efficient fine-tuning of quantized
+diffusion models, reducing both training and inference costs    Huang, Y., Gong, R., Liu, J., Chen, T., and Liu, X. TFMQ-
+without sacrificing performance. It has no ethical concerns    DM: Temporal feature maintenance quantization for dif-
+and can lower the resource barrier for model customization,      fusion models. In CVPR, pp. 7362–7371, 2024b.
+thus enabling broader access to generative AI.
+                                                             Jacob, B., Kligys, S., Chen, B., Zhu, M., Tang, M., Howard,
+                                                               A., Adam, H., and Kalenichenko, D.  QuantizationReferences
+                                                      and training of neural networks for efficient integer-
+BlackForestLabs.  FLUX.  https://github.com/      arithmetic-only inference.  In CVPR, pp. 2704–2713,
+  black-forest-labs/flux/, 2024.                   2018.
+
+Chavan, A., Liu, Z., Gupta, D., Xing, E., and Shen, Z.     Jia, M., Tang, L., Chen, B.-C., Cardie, C., Belongie, S.,
+  One-for-All: Generalized LoRA for parameter-efficient       Hariharan, B., and Lim, S.-N. Visual prompt tuning. In
+   fine-tuning. arXiv preprint arXiv:2306.07967, 2023.        ECCV, pp. 709–727. Springer, 2022.
+
+Chen, S., Ge, C., Tong, Z., Wang, J., Song, Y., Wang, J., and     Jie, S. and Deng, Z.-H. FacT: Factor-tuning for lightweight
+  Luo, P. AdaptFormer: Adapting vision transformers for       adaptation on vision transformer.  In AAAI, pp. 1060–
+   scalable visual recognition. In NeurIPS, volume 35, pp.      1068, 2023.
+  16664–16678, 2022.
+                                                            Karras,  T.    Progressive growing  of GANs  for im-
+Cobbe, K., Kosaraju, V., Bavarian, M., Chen, M., Jun, H.,      proved quality, stability, and variation. arXiv preprint
+   Kaiser, L., Plappert, M., Tworek, J., Hilton, J., Nakano,      arXiv:1710.10196, 2017.
+   R., et al. Training verifiers to solve math word problems.
+  arXiv preprint arXiv:2110.14168, 2021.                     Li, X., Liu, Y., Lian, L., Yang, H., Dong, Z., Kang, D.,
+                                                       Zhang, S., and Keutzer, K.  Q-Diffusion: Quantizing
+Dettmers, T., Pagnoni, A., Holtzman, A., and Zettlemoyer,       diffusion models. In ICCV, pp. 17535–17545, 2023.
+  L. QLoRA: Efficient finetuning of quantized llms. In
+  NeurIPS, volume 36, 2024.                                   Li, X. L. and Liang,  P.   Prefix-Tuning:  Optimizing
+                                                           continuous prompts for generation.   arXiv preprint
+Dubey, A., Jauhri, A., Pandey, A., Kadian, A., Al-Dahle,      arXiv:2101.00190, 2021.
+  A., Letman, A., Mathur, A., Schelten, A., Yang, A., Fan,
+  A., et al. The Llama 3 herd of models. arXiv preprint     Li, Y., Gong, R., Tan, X., Yang, Y., Hu, P., Zhang, Q., Yu,
+  arXiv:2407.21783, 2024.                                              F., Wang, W., and Gu, S. BRECQ: Pushing the limit of
+                                                                    post-training quantization by block reconstruction. arXiv
+He, J., Zhou, C., Ma, X., Berg-Kirkpatrick, T., and Neubig,       preprint arXiv:2102.05426, 2021.
+  G. Towards a unified view of parameter-efficient transfer
+   learning. arXiv preprint arXiv:2110.04366, 2021.           Li, Y., Xu, S., Zhang, B., Cao, X., Gao, P., and Guo, G.
+                                                        Q-ViT: Accurate and fully quantized low-bit vision trans-
+He, Y., Liu, J., Wu, W., Zhou, H., and Zhuang, B.  Effi-      former. In NeurIPS, volume 35, pp. 34451–34463, 2022.
+  cientDM: Efficient quantization-aware fine-tuning of low-
+   bit diffusion models. arXiv preprint arXiv:2310.03270,    Li, Y., Xu, S., Cao, X., Sun, X., and Zhang, B. Q-DM: An
+  2023.                                                               efficient low-bit quantized diffusion model. In NeurIPS,
+                                                     volume 36, 2024.
+Houlsby, N., Giurgiu, A., Jastrzebski, S., Morrone, B.,
+  De Laroussilhe, Q., Gesmundo, A., Attariyan, M., and    Lian, D., Zhou, D., Feng, J., and Wang, X.  Scaling &
+   Gelly, S. Parameter-efficient transfer learning for NLP.       shifting your features: A new baseline for efficient model
+  In ICML, pp. 2790–2799. PMLR, 2019.                       tuning. In NeurIPS, volume 35, pp. 109–123, 2022.
+
+                                                9
+
+                      IntLoRA: Integral Low-rank Adaptation of Quantized Diffusion Models
+
+Lin, T.-Y., Maire, M., Belongie, S., Hays, J., Perona, P.,   Wang, C., Wang, Z., Xu, X., Tang, Y., Zhou, J., and Lu,
+  Ramanan, D., Doll´ar, P., and Zitnick, C. L. Microsoft         J. Towards accurate data-free quantization for diffusion
+  COCO: Common objects in context. In ECCV, pp. 740–      models. arXiv preprint arXiv:2305.18723, 2(5), 2023.
+  755. Springer, 2014.
+                                                       Wei, X., Gong, R., Li, Y., Liu, X., and Yu, F. QDrop: Ran-
+Liu, J., Niu, L., Yuan, Z., Yang, D., Wang, X., and Liu, W.     domly dropping quantization for extremely low-bit post-
+  PD-Quant: Post-training quantization based on prediction       training quantization. arXiv preprint arXiv:2203.05740,
+  difference metric. In CVPR, pp. 24427–24437, 2023.         2022.
+
+Nagel, M., Fournarakis, M., Amjad, R. A., Bondarenko,   Xu, S., Li, Y., Lin, M., Gao, P., Guo, G., L¨u, J., and Zhang,
+   Y., Van Baalen, M., and Blankevoort, T. A white pa-      B. Q-DETR: An efficient low-bit quantized detection
+  per on neural network quantization.  arXiv preprint       transformer. In CVPR, pp. 3842–3851, 2023a.
+  arXiv:2106.08295, 2021.
+                                                   Xu, Y., Xie, L., Gu, X., Chen, X., Chang, H., Zhang,
+                                                               H., Chen, Z., Zhang, X., and Tian, Q.  QA-LoRA:Nahshan, Y., Chmiel, B., Baskin, C., Zheltonozhskii, E.,
+                                                           Quantization-aware low-rank adaptation of large lan-  Banner, R., Bronstein, A. M., and Mendelson, A. Loss
+                                                       guage models. arXiv preprint arXiv:2309.14717, 2023b.  aware post-training quantization. Machine Learning, 110
+  (11):3245–3262, 2021.                                                        Yu, L., Jiang, W., Shi, H., Yu, J., Liu, Z., Zhang, Y., Kwok,
+                                                                                 J. T., Li, Z., Weller, A., and Liu, W. MetaMath: boot-Podell, D., English, Z., Lacey, K., Blattmann, A., Dockhorn,
+                                                                     strap your own mathematical questions for large language   T., M¨uller, J., Penna, J., and Rombach, R. SDXL: Im-
+                                                           models. arXiv preprint arXiv:2309.12284, 2023.  proving latent diffusion models for high-resolution image
+   synthesis. arXiv preprint arXiv:2307.01952, 2023.                                                      Zhang, L., Rao, A., and Agrawala, M. Adding conditional
+                                                                control to text-to-image diffusion models. In ICCV, pp.
+Qin, H., Ma, X., Zheng, X., Li, X., Zhang, Y., Liu, S., Luo,
+                                                       3836–3847, 2023.
+   J., Liu, X., and Magno, M. Accurate LoRA-finetuning
+  quantization of LLMs via information retention. arXiv    Zhou, B., Zhao, H., Puig, X., Fidler, S., Barriuso, A., and
+  preprint arXiv:2402.05445, 2024.                             Torralba, A. Scene parsing through ADE20K dataset. In
+                                                CVPR, pp. 633–641, 2017.
+Rombach, R., Blattmann, A., Lorenz, D., Esser, P., and
+  Ommer, B. High-resolution image synthesis with latent
+   diffusion models. In CVPR, pp. 10684–10695, 2022.
+
+Ruiz, N., Li, Y., Jampani, V., Pritch, Y., Rubinstein, M.,
+  and Aberman, K. Dreambooth: Fine tuning text-to-image
+   diffusion models for subject-driven generation. In CVPR,
+  pp. 22500–22510, 2023.
+
+Saharia, C., Chan, W., Saxena, S., Li, L., Whang, J., Denton,
+  E. L., Ghasemipour, K., Gontijo Lopes, R., Karagol Ayan,
+   B., Salimans, T., et al. Photorealistic text-to-image dif-
+  fusion models with deep language understanding.  In
+  NeurIPS, volume 35, pp. 36479–36494, 2022.
+
+Shang, Y., Yuan, Z., Xie, B., Wu, B., and Yan, Y.  Post-
+   training quantization on diffusion models. In CVPR, pp.
+  1972–1981, 2023.
+
+Sohn, K., Ruiz, N., Lee, K., Chin, D. C., Blok, I., Chang,
+   H., Barber, J., Jiang, L., Entis, G., Li, Y., et al. Styledrop:
+  Text-to-image generation in any style.  arXiv preprint
+  arXiv:2306.00983, 2023.
+
+Vaswani, A., Shazeer, N., Parmar, N., Uszkoreit, J., Jones,
+   L., Gomez, A. N., Kaiser, L., and Polosukhin, I. Attention
+   is all you need. CoRR, abs/1706.03762, 2017. URL
+  http://arxiv.org/abs/1706.03762.
+
+                                                10
+
+                      IntLoRA: Integral Low-rank Adaptation of Quantized Diffusion Models
+
+A. Summery of IntLoRA Algorithm
+
+Before tuning, we pre-process the pre-trained weights in Algo. 1, followed by the forward process of IntLoRAMUL and
+IntLoRASHIFT in Algo. 2 and Algo. 3, respectively.
+
+
+Algorithm 1 The weight pre-process of the linear layer in IntLoRA
+  Input: Pre-trained wight W ∈RCout×Cin, auxiliary matrix R ∈RCout×Cin, smooth factor α ∈R
+  Output: Quantitzed pre-trained weights Wround, scaling factor sround, zero point zround
+  sigma R ←variance estimation of R
+  sigma W ←variance estimation of W
+   r = (sigma W / sigma R)α
+  Rstar = r * R
+  Wprocess = W −Rstar
+  Wround, sround, zround ←uniform quantizer(Wprocess)
+
+
+
+Algorithm 2 The forward process of the linear layer in IntLoRAMUL
+  Input: Pre-processed quantized weights Wround, scaling factor sround, zero point zround, auxiliary matrix Rstar ∈
+  RCout×Cin, LoRA parameters A ∈RCout×d, B ∈RCout×d, input tensor x ∈RCin×L
+  Output: Output tensor y ∈RCout×L
+  Wadapt = sround · I + Wround−zround1      ⊙(Rstar + AB)
+  WINTadapt, sadapt, zadapt ←uniform quantizer(Wadapt)
+  xINT, sx ←act quantizer(x)
+  Wmerge = (WINTadapt −zadapt) ⊙(Wround −zround)
+  y = sxsroundWmergexINT
+
+
+
+Algorithm 3 The forward process of the linear layer in IntLoRASHIFT
+  Input: Pre-processed quantized weights Wround, scaling factor sround, zero point zround, auxiliary matrix Rstar ∈
+  RCout×Cin, LoRA parameters A ∈RCout×d, B ∈RCout×d, input tensor x ∈RCin×L, desired bit-width b, pre-defined
+  max bit-width number N = 32
+  Output: Output tensor y ∈RCout×L
+  Wadapt = sround · I + Wround−zround1      ⊙(Rstar + AB)
+   shift = clip(⌊−log2 |Wadapt|⌉, 0, 2b −1)
+  Wmerge = 2N1 ⊙sign(Wadapt) ⊙[(Wround −z) ≪(N −shift)]
+  xINT, sx ←act quantizer(x)
+  y = sxWmergexINT
+
+
+
+B. Distribution Visualization of σR
+
+In Sec. 4.2, we have theoretically pointed out that there is a choice dilemma for σR. Here we elaborate on its effect through
+distribution visualization. Specifically, we remove the VMC and use a scaling scalar to generate a too-large or too-small
+auxiliary variance, followed by the log2 quantization on the adaptation term. The results are shown in Fig. 8. On the
+one hand, setting σR too large can lead to a low correlation ρ(W, W −R), which makes it hard to reconstruct W from
+W −R using estimator W ≈Q(W −R) + R. On the other hand, a too small σR prevents the expectation of adaptation
+term converging to zero, causing few log bins to be used. In experiments, we find that the training of both settings fails
+to converge. By contrast, the proposed VMC can precisely control σR to allow most values of the adaptation term to be
+zero-neighbored, facilitating more challenging log2 quantization. Moreover, it should be noted that the too-small σR can
+also be regarded as an approximation of direct quantization on the zero-initialized AB, and thus the experimental results
+also justify the AQS for zero-initialized AB.
+
+                                                11
+
+                      IntLoRA: Integral Low-rank Adaptation of Quantized Diffusion Models
+
+
+              Origin pre-trained weight                              using VMC               AdaptationAdaptation termterm usingusing VMCVMC            AdaptationAdaptation termterm usingusing VMCVMC
+                    7                                                                      8
+                                                                                                                                                                          140140
+                                                                                                                                                                                                                                                                                                 1.01.0                                                                                           7                                                small quantization                                                                    error                    6
+                                                                                                                                                                          120120
+                                                                                           6                                     density                    5
+                                                                                                                                                                          100100                                                                                                                                                                                                                                                                                                 0.80.8
+                                                                                           5                                                                                                                                                                                                                                                                                                                                                                                      densitydensity                                                                                                                                                                                                    density                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       densitydensity
+                    4
+                                                                                                                                                                          8080                                                                                           4
+                                                                                                                                                                                                                                                                                                 0.40.4                    3                                                                                                                                                                          6060                                                                                           3                                                     normalized
+                    2                                                                                                                                                                          4040                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      normalizednormalized                                                                                                                                                                                                                                                                                        normalized 2                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            normalizednormalized                                                                                                                                                                                                                                                                                                 0.20.2
+                    1                                                                     1                                                                               2020
+                    0      -0.3       -0.2        -0.1       0.0        0.1        0.2        0.3       0      -0.3       -0.2       -0.1       0.0        0.1        0.2        0.3                 00       -0.10-0.10         -0.05-0.05   valuevalue 00rangerange     0.050.05          0.100.10            00       44       66       88 bitbit binsbins1010      1212      1414      1616
+             Origin pre-trained weight                              using too large             AdaptationAdaptation termterm usingusing tootoo smallsmall           Bit bin usage using too small
+                   7
+
+                   6                                                  large quantization4     error                                                              40004000                                                                    12121010
+
+                   5
+                                                                                           3                                                                                                                                      few                                                                                                                                                                 log2                                                                                                                                                                            bins                                                                                                                                                                         30003000                                                                                                                                                 biasedbiased                                                                                                                   densitydensity 88                                    density                                                                                                                                                                                                                                                                                                                                                                                     densitydensity                   4                                                                                                                                                       density
+                                                                                                                                                                distributiondistribution                                                                                                                                                            are                                                                                                                                                 used                                                                                                                                                                                                                                                   66
+                    3                                                                      2                                                                             20002000
+                                                                                                                                                                                                                                                   44                                                   normalized 2                                                                                                                                                                                                                                                                                         normalized 1                                                                                                                                                                                                                                               normalizednormalized 10001000                                                                                                                                                                                                                normalizednormalized 22
+                    1
+                   0      -0.3       -0.2       -0.1        0.0        0.1       0.2        0.3        0      -0.4             -0.2   value range0.0             0.2             0.4                   00  0.0000.000    0.0010.001    0.0020.002    0.0030.003valuevalue                                                                                                                                                                                                                                     0.0040.004rangerange  0.0050.005    0.0060.006    0.0070.007       00   7.07.0                                                                                                                                                                                                                                                                                                      7.07.0     7.57.5      8.08.0      8.58.5  bitbit 9.09.0binsbins  9.59.5     10.010.0    10.510.5    11.011.0
+Figure 8: The distribution visualization using Kernel Density Estimate (KDE) on different weight tensors. Left: the KDE
+plot of pre-trained weights and estimated weights under different σR. Right: the KDE plot of the adaptation term and the
+log2 bins usage with different σR.
+
+
+           DINO score                               CLIP-I                              CLIP-T                             LPIPS
+
+
+
+
+
+                        rank                                               rank                                              rank                                                rank
+
+                              Figure 9: Ablation experiments of different LoRA ranks.
+
+
+C. More Implementation Details
+
+For the subject-driven generation, we use the AdamW optimizer with a weight decay of 1e-2 and fine-tune the query, key,
+value, and output projection layer. The learning rate is set to 6e-5. The batch size is set to 1, and the number of training
+steps is 400. The rank of the LoRA is set to 4. We adopt the prior preservation strategy as Dreambooth (Ruiz et al., 2023) to
+generate 200 class images. For the controllable generation, we fine-tune the model for 11 epochs for Canny-to-Image tasks
+and 20 epochs for Landmark-to-Face and Segmentation-to-Image tasks. The learning rate is set to 1e-5 using the AdamW
+optimizer. The LoRA rank is set to 4. The batch size is set to 8 and the image resolution is 512 × 512 for all three tasks. For
+the style-customized generation, we fine-tune the pre-trained model using the AdamW optimizer with a learning rate of
+5e-5. Since it involves a larger SDXL, we chose a relatively large LoRA rank of 64 for all compared methods, since there is
+only one style image as well as the larger pre-trained parameters. We fine-tune for 500 steps with batch size 1. Similar
+to StyleDrop (Sohn et al., 2023), we only use one image as the style image and find it works well. The style images and
+text prompts for evaluation are given in Appendix H. The variance ratio in the variance matching control is surrogated as
+the value range ratio, i.e., r = max{|min{|max(W)|,|max(R)|,| min(R)|}min(W)|} . We append the trainable low-rank parameters on the Query, Key,
+Value, and Out projection, in the attention layers (Vaswani et al., 2017) and keep all other layers frozen and quantized. The
+rank of LoRA is set to 4 for subject-driven generation and controllable generation, and 64 for style-customized generation.
+
+D. Additional Ablation Experiments
+
+Ablation on the LoRA rank. The low-rank d in LoRA is a trade-off between performance and efficiency. A larger rank
+improves the adaptation ability by training more parameters but comes with larger training and storage costs, and vice versa.
+Here, we give the impact of different rank setups on performance in Fig. 9. One can see that the performance generally
+improves as we increase the rank, but the rate of growth varies. For instance, the increased speed from rank=4 to rank=8
+increases inferior to the one from rank=2 to rank=4. Moreover, increasing the rank to 16 can generally obtain better results
+than its lower counterpart. In practice, considering the trade-off between performance and efficiency, we select a moderate
+rate rank=4.
+
+
+                                                12
+
+                      IntLoRA: Integral Low-rank Adaptation of Quantized Diffusion Models
+
+              Gaussian Distribution                          StudentT Distribution                           Laplace Distribution                        Cauchy Distribution
+
+
+number                                                                                                                                              number                                                                                                                                             number                                                                                                                                                  number
+
+
+
+
+                               value                                                           value                                                         value                                                            value
+
+                   Figure 11: The shape of different distributions for initialing the auxiliary matrix.
+
+
+  TheThe distributiondistribution ofof pre-trainedpre-trained weightsweights WW     TheThe distributiondistribution ofof auxiliaryauxiliary matrixmatrix        The distribution of LoRA weights
+
+ density                                                                                                                                                                           density                                                                                                                                                                          density
+ normalized                                                                                                                                                                                                                                                    normalized                                                                                                                                                                                                                                                   normalized
+
+
+
+Figure 12: The distribution visualization of the original weights W, the auxiliary matrix R, and the learned low-rank
+weights AB.
+
+
+
+
+
+                                                                                                                                                                                                                            1.0
+The effects of variance matching control for IntLoRAMUL.  In this
+work, we propose the variance matching control to adjust the variance                                score 0.8
+                                                                                                                                                                                                                            0.6                             DINO
+of R, so that allows the log2-quantization of the adaptation term to obtain                         task                                        CLIP-I
+                                                                                                                                                                                                                            0.4                                   CLIP-Tthe IntLoRASHIFT. In other words, the VMC is primarily introduced for                                                                                                                                                         LPIPS                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      DownstreamIntLoRASHIFT. Despite we also apply the VMC to IntLoRAMUL, given                        0.2
+the IntLoRAMUL does not require such strict constraints on the distribution                        0.0
+
+                                                                                                                                                                                                                                                                      1.2                                                                                                                                                                                                                                                                                1.4       1.6       1.8       2.0shape of the adaptation term, it is interesting to investigate the influence of                                   0.6       0.8       1.0 TheThe valuevalue                                                                                                                                                                                                                                    ofof
+variance matching control on the performance of IntLoRAMUL. To this end,
+                                                                        Figure  10:  The  effects  of VMC  for
+we adjust the smoothing factor α to adjust the strength of the VMC, e.g.,
+                                                             IntLoRAMUL.setting α to zero can lead to the removal of the VMC. The results of the
+IntLoRAMUL under different VMC scales are shown in Fig. 10. As one can see, despite the VMC being initially proposed
+for the log2-quantization, the well-structured distribution also facilitates uniform quantization. For example, when we set the
+α approaching zero, i.e., the VMC is close to being removed, and the performance of IntLoRAMUL appears similar pattern
+as the IntLoRASHIFT, which suffers a significant performance drop. Moreover, the performance gains gradually converge
+when the α > 1.5. In short, the VMC can not only allow the log2-quantization to work but also improve the performance of
+the uniform quantization.
+
+Distribution shape for auxiliary matrix. In Sec. 5.4, we provided different symmetric distributions including Gaussian,
+StudentT, Laplace, and Cauchy. Fig. 11 gives the results of sampling from different distributions. The Laplace distribution
+possesses light tails, and the shape of the distribution is convex, i.e., f ′′(x) > 0, x̸ = 0. This unique property makes it easy
+to control the value of the adaptation term to produce distributions that are friendly to log2 quantization, i.e., most samples
+are clustered around the zero to use as many bins as possible. This analysis is also verified by the experiments in Tab. 4,
+which shows that the Laplace distribution achieves the best performance.
+
+E. Impacts from the Auxiliary Matrix
+
+In Eq. (2) of the proposed AQS, we introduce an additional auxiliary matrix R to the original pre-trained weight W0
+to achieve adaptation-quantization separation. However, this extra R potentially introduces outliers and thus causes
+quantization error for W. Here, we point out that since the proposed VMC can control the range of R through the variance
+scaling factor r = σW/σR, the introduction of R in the AQS is ensured not result in additional outliers. For validation, we
+also give the distribution visualization of the original W and the VMC re-scaled R in Fig. 12. It can be seen that the range
+of R is effectively controlled within the range of W, thus effectively avoiding the detrimental effect of additional outliers.
+
+                                                13
+
+                      IntLoRA: Integral Low-rank Adaptation of Quantized Diffusion Models
+
+F. Justification for the Value Orders
+
+A key assumption in the derivation for VMC is that the learned values of
+low-rank parameters AB are orders of magnitude smaller than the auxiliary                  The channel-wise distribution of variance ratio
+matrix R. Based on this assumption we ignore AB as an approxima-                          17.5
+tion. Here, we give the specific evidence for this approximation. Specif-                          15.012.5
+ically, we visualize the weights of the trained AB and the distribution of                           10.0
+R, as shown in Fig. 12. It can be seen the range of AB is constrained to                             7.5
+[−0.0004, 0.0004], while the range of R is [−0.08, 008]. Therefore, the ex-                            2.55.0
+perimental visualization above confirms the soundness of our approximation.                            0.0   0.050  0.075   0.125   0.100  0.150  0.200  0.175  0.225
+Since the AB in LoRA is zero-initialized, it tends to be distributed around    Figure 13: The value distribution of the
+zero with learned small values aiming to not disturb the pre-training weights    channel-wise variance ratio r
+too much.
+
+G. Limitation and Future Works
+
+Although the proposed IntLoRA can effectively improve the efficiency of diffusion model fine-tuning by allowing the
+adaptation parameters also on the integer arithmetic, the proposed framework can be further improved in the following
+aspects. First, although the trainable low-rank weights are quantized with STE, these quantized weights are still in FP16
+type during tuning to enable accurate gradient updates. Therefore, it is promising to specifically design integer-type
+propagation. Despite this seems challenging, it can further reduce the training cost and accelerate the adaptation process.
+Second, although we introduce a feasible way that uses hyperparameter search of the smoothing factor α to find a compatible
+σR as well as the appropriate distribution shape of R, it can be more elegant if we can use advanced mathematical analysis
+techniques, such as functional analysis, to find the statistical properties a suitable R should satisfy. Third, this work mainly
+focuses on the efficient acceleration of LoRA due to its prevalence among the PEFT techniques. Applications to other PEFT
+methods for hardware-efficient adaptation could be interesting future work.
+
+H. Additional Visualization Results
+
+   • Fig. 14 gives more samples on the subject-driven generation tasks.
+
+   • In Fig. 15, we give more samples of the segmentation-to-image tasks.
+
+   • In Fig. 16, we give more samples of the face landmark-to-face image tasks.
+
+   • In Fig. 17, we give more samples of the canny edge-to-image tasks.
+
+   • Fig. 18 provides more samples of the results of the style-accustomed generation.
+
+   • In Fig. 19, we give the style images and the text prompts used for evaluation on the style customized generation tasks.
+
+   • In Appendix H.1, we give some case studies of the mathematical question-answering task using the fine-tuned
+    Llama3-8B model.
+
+
+
+
+
+                                                14
+
+          IntLoRA: Integral Low-rank Adaptation of Quantized Diffusion Models
+
+
+
+
+
+                                                                 "a [V] in a chef outfit"
+
+
+
+
+
+                                                  "a [V] with a mountain in the background"
+
+
+
+
+
+Subject Images         QLoRA      QA-LoRA    IR-QLoRA     Ours-MUL    Ours-SHIFT
+
+                                                          "a [V] with a city in the background"
+
+
+
+
+
+                                                         "a [V] in a purple wizard outfit"
+
+
+
+
+
+Subject Images         QLoRA      QA-LoRA    IR-QLoRA     Ours-MUL    Ours-SHIFT
+
+
+                                                                "a [V] on the beach"
+
+
+
+
+
+                                                            "a [V] wearing a rainbow scarf"
+
+
+
+
+
+SubjectSubject ImagesImages         QLoRAQLoRA      QA-LoRAQA-LoRA    IR-QLoRAIR-QLoRA     Ours-MUL     Ours-SHIFT
+
+        Figure 14: More qualitative comparison results on subject-driven generation.
+
+
+
+
+
+                                    15
+
+                      IntLoRA: Integral Low-rank Adaptation of Quantized Diffusion Models
+
+
+         Origin         Control       QLoRA     QA-LoRA    IR-QLoRA       Ours
+
+
+
+
+
+Figure 15: More qualitative comparison results on segmentation to image task. The ‘Ours’ denotes the IntLoRASHIFT.
+Zoom in for better effects.
+
+
+
+                                                16
+
+                      IntLoRA: Integral Low-rank Adaptation of Quantized Diffusion Models
+
+
+         Origin        Control       QLoRA     QA-LoRA    IR-QLoRA       Ours
+
+
+
+
+
+Figure 16: More qualitative comparison results on landmark to face task. The ‘Ours’ denotes the IntLoRASHIFT. Zoom in
+for better effects.
+
+
+
+                                                17
+
+                      IntLoRA: Integral Low-rank Adaptation of Quantized Diffusion Models
+
+
+
+
+         Origin         Control       QLoRA    QA-LoRA    IR-QLoRA       Ours
+
+
+
+
+
+Figure 17: More qualitative comparison results on canny to image task. The ‘Ours’ denotes the IntLoRASHIFT. Zoom in for
+better effects.
+
+
+
+
+
+                                                18
+
+                      IntLoRA: Integral Low-rank Adaptation of Quantized Diffusion Models
+
+
+
+                        “A man riding a snow board in [V] style”
+
+
+
+
+
+                                “The letter 'G' in [V] style”
+
+
+
+
+
+                          “A friendly robot in [V] style"
+
+
+
+
+
+                              “The Golden Gate bridge in [V] style”
+
+
+
+
+
+                        “A man riding a snow board in [V] style”
+
+
+
+
+
+                          “A friendly robot in [V] style"
+
+
+
+
+
+        Style Image     LoRA-FP     QLoRA    QALoRA     IR-QLoRA       Ours
+
+Figure 18: More qualitative comparison results on style-accustomed generation. The ‘Ours’ denotes the IntLoRASHIFT.
+Zoom in for better effects.
+
+
+
+
+                                                19
+
+                      IntLoRA: Integral Low-rank Adaptation of Quantized Diffusion Models
+
+
+
+
+
+Figure 19: The style images used for training on the style-customized generation task. The text prompts are “A friendly
+robot in [V] style”, “A fluffy baby sloth with a knitted hat trying to figure out a laptop in [V] style”, “A panda eating bamboo
+in [V] style”, “The Golden Gate bridge in [V] style”, “A man riding a snowboard in [V] style”, “The letter ‘G’ in [V] style”.
+
+
+
+
+
+                                                20
+
+                      IntLoRA: Integral Low-rank Adaptation of Quantized Diffusion Models
+
+H.1. Cases of mathematical question answering.
+
+   Case Study 1
+
+   Question: Janet’s ducks lay 16 eggs per day. She eats three for breakfast every morning and bakes muffins for her
+    friends every day with four. She sells the remainder at the farmers’ market daily for $2 per fresh duck egg. How
+   much in dollars does she make every day at the farmers’ market? (Ground-truth answer is 18)
+
+   LoRA-FP Answer: Janet’s ducks lay 16 eggs per day. She eats three for breakfast every morning, so she has 16 - 3
+   = 13 eggs left. She bakes muffins for her friends every day with four eggs, so she has 13 - 4 = 9 eggs left. She sells
+    the remainder at the farmers’ market daily for $2 per fresh duck egg, so she makes 9 * $2 = $18. Therefore, Janet
+   makes $18 every day at the farmers’ market. The answer is 18.
+
+  QLoRA Answer: Janet’s ducks lay 16 eggs per day. She eats three for breakfast every morning, so she has 16 - 3 =
+   13 eggs left. She bakes muffins for her friends every day with four eggs, so she has 13 - 4 = 9 eggs left. She sells the
+    remainder at the farmers’ market daily for $2 per fresh duck egg, so she makes 9 * $2 = $18. Therefore, Janet makes
+   $18 every day at the farmers’ market. The answer is: 18
+
+   QA-LoRA Answer: Janet’s ducks lay 16 eggs per day. She eats three for breakfast every morning, so she has 16 - 3
+   = 13 eggs left. She bakes muffins for her friends every day with four, so she has 13 - 4 = 9 eggs left. She sells the
+    remainder at the farmers’ market daily for $2 per fresh duck egg, so she makes 9 * $2 = $18. Therefore, Janet makes
+   $18 every day at the farmers’ market. The answer is: 18
+
+  QA-LoRA Answer: Janet lays 16 eggs per day. She eats three for breakfast, so she has 16 - 3 = 13 eggs left. She
+   bakes muffins with four eggs, so she has 13 - 4 = 9 eggs left. She sells the remainder at the farmers’ market for $2
+    per egg, so she makes 9 * $2 = $18. Therefore, Janet makes $18 every day at the farmers’ market. The answer is: 18
+
+   Our Answer: Janet lays 16 eggs per day. She eats three for breakfast, so she has 16 - 3 = 13 eggs left. She bakes
+    muffins with four eggs, so she has 13 - 4 = 9 eggs left. She sells the remainder at the farmers’ market for $2 per fresh
+   duck egg, so she makes 9 * $2 = $18. Therefore, Janet makes $18 every day at the farmers’ market. The answer is:
+    18.
+
+
+
+
+
+                                                21
+
+                   IntLoRA: Integral Low-rank Adaptation of Quantized Diffusion Models
+
+Case Study 2
+
+Question: A robe takes 2 bolts of blue fiber and half that much white fiber. How many bolts in total does it take?
+(Ground-truth answer is 3)
+
+LoRA-FP Answer: We know that the robe takes 2 bolts of blue fiber. To find the amount of white fiber, we can use
+the ratio of blue fiber to white fiber, which is 2:1. So, the amount of white fiber is half of the blue fiber, which is 2/2
+= 1 bolt. Therefore, the total number of bolts needed is 2 + 1 = 3 bolts. The answer is 3.
+
+QLoRA Answer: The robe takes 2 bolts of blue fiber. To find the amount of white fiber, we can use the ratio of 1:2.
+Since the ratio is 1:2, we can set up the equation 1/2 * 2 = x, where x represents the amount of white fiber. Solving
+for x, we get x = 1. Therefore, the robe takes 2 bolts of blue fiber and 1 bolt of white fiber. In total, the robe takes 2
++ 1 = 3 bolts of fiber. The answer is: 3
+
+QA-LoRA Answer:The robe takes 2 bolts of blue fiber. The robe takes half that much white fiber, which is 2/2 = 1
+bolt of white fiber. So, in total, the robe takes 2 bolts of blue fiber + 1 bolt of white fiber = 3 bolts of fiber. Therefore,
+the robe takes 3 bolts of fiber in total. The answer is: 3
+
+IR-QLoRA Answer: The robe takes 2 bolts of blue fiber. The robe takes half that much white fiber, which is 2/2
+= 1 bolt of white fiber. So, the robe takes 2 bolts of blue fiber + 1 bolt of white fiber = 3 bolts in total. The answer is: 3
+
+Our Answer: If a robe takes 2 bolts of blue fiber, then it takes 2/2 = 1 bolt of white fiber. So, the total number of
+bolts needed is 2 bolts of blue fiber + 1 bolt of white fiber = 3 bolts in total. The answer is: 3.
+
+
+
+
+
+                                             22

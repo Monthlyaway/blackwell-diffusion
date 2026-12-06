@@ -1,0 +1,767 @@
+  LSGQuant: Layer-Sensitivity Guided Quantization for One-Step Diffusion
+                   Real-World Video Super-Resolution
+
+
+
+     Tianxing Wu* 1 Zheng Chen* 1 Cirou Xu 1 Bowen Chai 1 Yong Guo 2 Yutong Liu† 1 Linghe Kong 1
+                                         Yulun Zhang† 1
+
+
+                 Abstract
+
+    One-step diffusion models have demonstrated a
+    promising capability and fast inference in video             MVSR4x: 465         LR (×4)              FP
+     super-resolution (VSR) for real-world applica-               GT            Bits / Params (M) / Ops (G)   16-bit / 1419 / 40110
+      tions. Nevertheless, the substantial model size and
+     high computational cost of Diffusion Transform-
+     ers (DiTs) limit downstream applications. While                  ViDiT-Q            SVDQuant         LSGQuant(Ours)
+     low-bit quantization is a common approach for                    4-bit / 377 / 10088         4-bit / 421 / 11301         4-bit / 419 / 11264
+    model compression, the effectiveness of quantized
+    models is challenged by the high dynamic range         Figure 1. Visual comparison among the full-precision bfloat16
+                                                             model, recent leading quantization method ViDiT-Q (Zhao et al.,
+     of input latent and diverse layer behaviors. To ad-                                                                 2025), SVDQuant (Li et al., 2025a), and our low-bit LSGQuant.
+     dress these challenges, we introduce LSGQuant,
+     a layer-sensitivity-guided quantization approach
+     for one-step diffusion-based real-world VSR. Our                                                    and the widespread adoption of video streaming platforms,
+    method incorporates a Dynamic Range Adaptive                                      VSR has gained growing significance in practical applica-
+     Quantizer (DRAQ) to fit video token activations.                                                                    tions. Initial VSR approaches (Jo et al., 2018; Nah et al.,
+     Furthermore, we estimate layer sensitivity and im-                                                       2019; Liang et al., 2024) mainly concentrate on synthetic
+     plement a Variance-Oriented Layer Training Strat-                                                          degradation scenarios, where low-resolution (LR) videos
+    egy (VOLTS) by analyzing layer-wise statistics                                                               are produced using simple degradation assumptions. Never-
+     in calibration. We also introduce Quantization-                                                                     theless, such methods perform poorly in real-world environ-
+    Aware Optimization (QAO) to jointly refine the                                                     ments with complex and unknown degradations.
+     quantized branch and a retained high-precision
+     branch. Extensive experiments demonstrate that       To tackle these issues, a variety of approaches have been
+     our method has nearly the performance of the orig-        developed for real-world VSR. Among them, diffusion mod-
+      inal model with full-precision and significantly ex-          els can generate visually realistic details while maintaining
+     ceeds existing quantization techniques. All mod-         stable training behavior (Ho et al., 2020; Blattmann et al.,
+      els and code are available at https://github.        2023; Zhou et al., 2024; Yang et al., 2025; Xie et al., 2025).
+   com/zhengchen1999/LSGQuant.                 Despite these advantages, DMs have high inference costs
+                                                        because of iterative denoising procedures. Although single-
+                                                              step diffusion models demonstrate strong ability in visual
+1. Introduction                                            super-resolution (Chen et al., 2025; Wang et al., 2025), these
+                                                    models remain computationally heavy due to large-scale
+As an essential and important computer vision task, video    backbone architectures. Consequently, the inference cost
+super-resolution (VSR)  tries to reproduce high-quality    of one-step diffusion VSR models is still relatively high,
+videos with their original low-quality counterparts. With the    which restricts their real-world applicability.
+fast promotion of smartphone video capture technologies
+                                                        Low-bit quantization serves as an effective approach to fur-
+  *Equal contribution 1Shanghai Jiao Tong University 2Huawei.    ther lowering inference costs, due to its ability to signifi-
+Correspondence to: Yulun Zhang <yulun100@gmail.com>, Yu-    cantly decrease computation costs. Through transferring
+tong Liu <isabelleliu@sjtu.edu.cn>.                                                                  floating-point values into low-precision, quantization facili-
+                      rd                                           tates model deployment on edge devices or platforms thatProceedings of the 43   International Conference on Machine
+Learning, Seoul, South Korea. PMLR 306, 2026. Copyright 2026    have limited resources. However, applying low-bit quan-
+by the author(s).                                                   tization to diffusion-based video super-resolution models
+
+                                                1
+
+      LSGQuant: Layer-Sensitivity Guided Quantization for One-Step Diffusion Real-World Video Super-Resolution
+
+
+  LSGQuant (ours)                       Real-World   LR                       FP W16A16
+
+
+
+
+                                                      ViDiT-Q W6A6                  ViDiT-Q W4A4
+
+
+
+
+                                              SVDQuant W6A6             SVDQuant W4A4
+
+
+
+
+                                              LSGQuant (ours) W6A6        LSGQuant (ours) W4A4
+
+
+  Full Precision
+
+Figure 2. Performance comparisons on the synthetic MVSR4x dataset (Wang et al., 2023b) between different quantization methods in
+4-bit and 6-bit scenarios. LSGQuant achieves leading scores on all evaluation metrics.
+
+
+remains highly challenging. First, aggressive low-bit quan-      (DRAQ) that effectively addresses the quantization
+tization often leads to severe performance degradation and          error in the quantized inference process.
+noticeable loss in generation quality, particularly in video
+settings. Second, minimizing the quantization error during        • In the calibration process, our Variance-Oriented Layer
+optimization often leads to overfitting the low-bit represen-        Training Strategy (VOLTS) and Quantization-Aware
+tation instead of optimal VSR performance.                        Alternating Optimization (QAO) provide reliable layer
+                                                                          sensitivity estimation and quantization.
+Motivated by these challenges, we propose LSGQuant, a
+layer-sensitivity guided quantization framework for one-        • Evaluations raised on both real-world and synthetic
+step diffusion real-world VSR. We select the prominent          datasets demonstrate the advantageous behavior of our
+text-to-video (T2V) model WAN2.1 (Wan et al., 2025) as a        approach over existing quantization settings.
+full precision (FP) backbone, and adopt training settings of
+DOVE (Chen et al., 2025) for one-step diffusion VSR tasks.
+                                                        2. Related WorkWe apply several common methods in low-bit quantization,
+including Hadamard rotation (Ashkboos et al., 2024) and                                                                    2.1. Video Super-Resolution
+high-precision branch (Li et al., 2025a). Three novel com-
+ponents are introduced to address the specific challenges    Video super-resolution (VSR) originates from entering low-
+outlined earlier.  Firstly, to handle the varying range, we    quality videos to get their high-resolution (HR) counter-
+introduce a Dynamic Range Adaptive Quantizer (DRAQ)     parts.  Primitive VSR approaches (Jo et al., 2018; Chan
+to minimize quantization error.  Second, our Variance-    et al., 2021; Liang et al., 2024) have achieved impressive
+Oriented Layer Training Strategy (VOLTS) dynamically    performance. To better deal with unfixed degradation as-
+allocates training resources by re-estimating layer sensitiv-    sumptions in the real world, suitable datasets and model
+ity, thereby enhancing output fidelity. Finally, we employ a     architectures are mainly focused on. To construct more
+Quantization-Aware Alternating Optimization (QAO) algo-     realistic datasets, RealBasicVSR (Chan et al., 2022) intro-
+rithm to refine quantized and full-precision branches.         duces diverse degradation models to synthesize training
+                                                                 data, while MVSR4x (Wang et al., 2023b) collected LR-
+Extensive experiments (i.e., Figs 1 and 2) show that, un-                                    HR paired data from real environments. Besides, several
+der 4-bit quantization, LSGQuant has only negligible per-                                                              real-world VSR methods enhance reconstruction quality by
+formance degradation and surpasses recent state-of-the-art                                                            incorporating specialized architectural components. Dif-
+quantization settings. When competing with the bfloat16                                            fVSR (Li et al., 2025b) imports multi-scale temporal atten-
+model, 4-bit LSGQuant achieves reductions of 70.49% in                                                                tion for capturing temporal dependencies. Despite these
+parameters (Params) and 71.92% in operations (Ops).                                                                   significant advances, methods still have flaws in generating
+We list our contribution as follows:                             textures and details.
+
+   • We introduce LSGQuant, an approach for one-step     2.2. Diffusion Model
+     diffusion-based real-world VSR in model quantization.
+                                                           Diffusion models gain success in multiple computer tasks
+    To the best of our knowledge, our approach firstly
+                                                            across both image (Ho et al., 2020; Ramesh et al., 2022;
+     investigates a low-bit(e.g., 4-bit) scenario.
+                                             Rombach et al., 2022) and video (Blattmann et al., 2023;
+   • We design a Dynamic Range Adaptive Quantizer   Chen et al., 2024; Zhou et al., 2024; Yang et al., 2025; Li
+
+                                                2
+
+      LSGQuant: Layer-Sensitivity Guided Quantization for One-Step Diffusion Real-World Video Super-Resolution
+
+                  (a) Quantizer Structure                                           (b) Post-Training Quantization Pipeline
+
+     Hard to Quantize                    Easy to Quantize              Calibration     Time / Prompt
+                                                                   Video Dataset     Embedding
+
+                                                                                                                                                                      Latents
+                                                                                                                                                                                                Block          Block      LayerStepStatistics1                  Block                                                                                                  VAE                                                                                                                                                                                                                                            Encoder           DiT      DiT                                                                                                                                           Extraction         DiT
+          ÷
+
+                                                                        Frozen                       Step 2                            Step 3
+                                                Quantization                                        Layer Sensitivity Estimation             Training Budget Allocation
+                                                                                 Trainable                                         Sensitivity
+                                           3  -8 -6                                                                                      Fully Converged
+                                                                                 Low-bit                                       High
+                                        Low-bit   1  0  -3
+       Online Channel                  Integers   -2 7  1                FP low-rank
+                                                                                                                                                          Lightly Adaptive        Scaling Factor                         0  -4 -8                                                                                                                                                                                                                                Calculation
+                                                                                 Inference data                                Mid
+                                             DeQuantization
+                                                                                     Collection data
+                                                                                                                           Frozen                                                                                                                                                                                                                                                                                                                                                                                                                                                            Sensitivity        Low                         X
+                                                                                             Layer Inputs Collection            0                               Layers
+
+                                                                                                                                 (c) Quantized Linear           Input
+    X                X    H               AdaptiveDynamicQuantizerRange           Q(X)   HT    WR                   Layer Structure
+
+                                               QW                            Output
+                                     X     L1      L2                                                       Y                                                    +
+                                                                                             Bias
+
+Figure 3. Overview of our LSGQuant. Firstly, we collect per-channel layer statistics by a single inference process. Next, we calculate
+layer sensitivity and estimate its importance to the final video output. Finally, we allocate training iterations by estimated sensitivities.
+
+
+et al., 2025b; Xie et al., 2025; Wang et al., 2025) visual do-    2025a) proposes a high-precision but low rank and computa-
+mains. To accelerate inference speed, one-step diffusion has     tion cost branch to compensate for quantization errors. The
+been proposed as an extreme acceleration paradigm by de-    additional branch clearly fills the precision gap brought by
+creasing inference steps from multi-step to 1. OSEDiff (Wu     quantization. Additionally, some quantization methods are
+et al., 2024b) introduces one-step diffusion into image super-    designed for specific tasks, such as ViDiT-Q (Zhao et al.,
+resolution via variational score distillation (Wang et al.,    2025) for visual generation and PassionSR (Zhu et al., 2025)
+2023c), while DOVE (Chen et al., 2025) adopts high-quality    for image super-resolution. Nevertheless, existing quan-
+fine-tuning with a latent-pixel strategy to adapt one-step dif-    tization models exhibit unsatisfactory performance when
+fusion models to video super-resolution. Despite significant    applied to video super-resolution based on one-step models.
+speedup, one-step diffusion models remain computationally
+intensive due to large-scale architectures such as U-Net or                                                        3. Methodology
+Diffusion Transformer (DiTs).
+                                                Our proposed LSGQuant will be fully introduced in this
+2.3. Model Quantization                                      section, as shown in Fig. 3.  First, we give preliminaries
+                                                        about quantization and previous methods based on scal-
+Quantization (Jacob et al., 2018) is a widespread light-                                                           ing or rotation. Then, we describe our overall architecture
+ning skill for neural network compression, aiming to re-                                                                 for quantization layers and framework for the post-training
+duce computational cost and memory footprint by represent-                                                               quantization (PTQ) process. Finally, we give motivation and
+ing floating-point values with low-bit numerical formats.                                                        implementations for proposed methods: Dynamic Range
+To reduce the impact of outliers on quantization accuracy,                                                        Adaptive Activation Quantizer (DRAQ), Variance-Oriented
+equivalent transformations are widely used for reconcil-                                                       Layer Training Strategy (VOLTS), and Quantization-Aware
+ing quantization difficulty between activation and weights.                                                             Alternating Optimization (QAO).
+SmoothQuant (Xiao et al., 2023) migrates activation out-
+liers into weights through offline scaling, while QuaRot
+                                                                    3.1. Preliminaries
+(Ashkboos et al., 2024) removes hidden-state outliers via
+Hadamard rotations.  Recent studies have also explored   Model quantization reduces computational and memory
+quantization for diffusion models. SVDQuant (Li et al.,    footprints by using low-bit integers to replace floating-point,
+
+
+                                                3
+
+      LSGQuant: Layer-Sensitivity Guided Quantization for One-Step Diffusion Real-World Video Super-Resolution
+
+ Freq                                                                                              Val
+                  Negative Outlier Value           Major Value             Positive Outlier Value                    High Percentile Band (99.95% - 100%)
+
+
+
+
+
+                                                                                      Value
+                    (a) Activations Value Distribution                                        (b) Activations Value Variations            Layer Depth
+
+Figure 4. Input data sampled from the cross-attention query layer. (a) Statistical distribution of activation values. While the majority of
+values are concentrated near zero, a significant long-tail distribution exists. These extreme values would dominate the quantization range.
+(b) Distribution of input latent values across different blocks. The statistical characteristics of outliers vary with depth.
+
+
+accompanied by high-bit parameters for efficiency. Given   The whole architecture of the quantization layer is shown
+an input floating-point value x, the quantization and inverse     in Fig 3(c). The layer has two main branches, including a
+procedures can be formally expressed as:                      low-bit quantized branch and a full-precision (FP) low-rank
+                                                            branch. The entire formulation for the layer is:      xint = Clip(⌊x ⌉−z, l, u), ˆx = s · (xint + z),   (1)
+                  s                   Y = XW + b ≈XL1L2 + QA(XH) QW(HWR) +b.
+where xint is the quantized integer value bounded by the clip
+                                                                                                                 FP,| low-rank{z  }   |      low-bit{zquantized    }boundary l and u, which are determined by the quantization
+                                                                                                                           (3)
+bit-width and symmetric type. s and z denote scaling factors
+                                                            In the full-precision and low-rank branch, we apply two
+and zero points, respectively.
+                                                           matrices L1 ∈Rm×r and L2 ∈Rr×n for limiting compu-
+Pre-scaling-based methods (Xiao et al., 2023; Wu et al.,    tational costs. In the low-bit branch, QW and QA refer to
+2024a; Zhao et al., 2025) uses a channel-wise scaling factor     different quantizers for weights and activation values, and
+s ∈Rc to migrates activation outliers into weights:     WR = W −L1L2 to assure residual acts relatively com-
+              max(|X:,i|)α                               plementary with the other branch. Following previous work,
+         si =                          , i ∈{1, 2, · · · , C},
+            max(|W:,i|)1−α               H is the random Hadamard matrix, and applying these ma-
+                                                          (2)     trices can be computed through fast-hadamard-transform.
+              s = diag(s1, s2, · · · , sC),
+                                                The calibration process comprises two important stages.      Y = QA(Xs−1) · QW(sW) + b,
+                                                                       Firstly, we analyze the layer sensitivity on the calibrationwhere C is used as the input channel number, and α is a
+                                                                    dataset. We run a full inference process, collect layer statis-hyperparameter used to control the degree of outlier transfer.
+                                                                            tics, and allocate different training importance. Secondly,This parameter can be finetuned on the calibration dataset,
+                                                                for each linear layer, we run the adaptive optimizing algo-or set to a uniform value across all layers.
+                                                            rithm with different epochs decided in the last step. After the
+Rotation-based methods (Ashkboos et al., 2024; Liu et al.,    optimization, we confirm required parameters for L1, L2
+2025; Zhao et al., 2025) employs rotation matrix Q which    and WR used for quantization inference process.
+satisfies QQT = I and |Q| =  I. Q can be generated
+by fast-hadamard-transform or trained on manifold. By     3.3. Dynamic-Range Adaptive Activation Quantizer
+respectively applying Q and QT on weights and activations,
+large outliers are effectively suppressed.                      Activation distributions in Diffusion Transformers (DiTs)
+                                                                  exhibit significant channel-wise imbalance. As illustrated in
+                                                                 Fig. 4(a), a small number of channels contain extreme outlier3.2. Overall Framework
+                                                           values that dominate the overall quantization range. Con-
+LSGQuant adopts WAN2.1 (Wan et al., 2025), a multi-step     sequently, conventional min-max quantization suffers from
+diffusion model, as the backbone network. Following the    severe resolution loss, especially under low-bit (e.g., 4-bit)
+settings same as DOVE (Chen et al., 2025), we train a one-    constraints. Pre-scaling methods also face challenges be-
+step version for VSR tasks. The diffusion transformer (DiT)    cause calibration datasets may not capture the full dynamic
+module dominates the computational costs in the inference    range of activations encountered during inference, leading
+process; therefore, we focus on quantizing all linear modules     to persistent quantization errors. Furthermore, quantization
+in DiT by replacing the original layers with quantized layers.    strategies designed for multi-step denoising can optimize mi-
+
+
+
+                                                4
+
+      LSGQuant: Layer-Sensitivity Guided Quantization for One-Step Diffusion Real-World Video Super-Resolution
+
+gration degree α by aggregating statistics across timesteps.    effort according to each layer’s sensitivity to input varia-
+However, this approach is ineffective for one-step inference,     tions. Specifically, we introduce Variance-Oriented Layer
+where activations are generated from a single timestep and    Trining Strategy (VOLTS), which reallocates layer-wise
+cannot be smoothed through temporal averaging.               training budgets based on activation statistics, without mod-
+                                                                ifying the model architecture or loss function.
+To overcome these challenges, we propose the Dynamic-
+Range Adaptive Activation Quantizer (DRAQ). For an   VOLTS consists of a calibration phase followed by variance-
+activation tensor XN×C, which represents token numbers ×    guided training budget allocation as shown in Fig 3(b):
+channel dimension, we first compute the channel-wise max-
+                                                     Step 1:  Layer  Statistics Extraction.   Inspired by
+imum absolute value S across all tokens, which provides a
+                                                  SmoothQuant (Xiao et al., 2023) and ViDiT-Q (Zhao et al.,
+robust estimate of the per-channel dynamic range. Activa-
+                                                           2025), for each linear layer l, we collect its input activation
+tions are then normalized by these estimated scales to the                                             Xl ∈RB×N×C, then we compute its channel-wise mean as
+interval [−1, 1]. This normalization is friendly for symmet-
+                                                         a compact representation of the layer-level activation drift:
+ric quantization and suppresses outliers from a token-wise
+                                                                  C
+                                                                         1perspective. Finally, the quantized values are rescaled to                                                                µl(X) =                          X Xl:,:,i,                (5)the original range, ensuring compatibility with subsequent                  C
+                                                                                       i=1
+layers and subsequent calculations.                                                Compared to extreme-value statistics, the channel mean
+As shown in Fig. 3(a), the whole quantization process can     better reflects semantic-level representation changes while
+be formulated as follows:                                  being robust to outliers, which is a better estimation metric.
+          si = max |XN,i|, s = diag(s1, . . . , sC),           N                                      Step 2: Layer sensitivity estimation. Using a calibration
+   ˜X = Xs−1, di = max |˜Xi,C|, d = diag(d1, . . . , dN),      dataset Dcalib, we estimate the variance
+                C                                            σ2l = VarX∼Dcalib(µl(X)),              (6)
+ˆX = d Clamp j (2n−1 −1)d−1 ˜X m , −2n−1, 2n−1 −1  s,   for each layer.  This variance measures how strongly a
+                                                          (4)    layer’s representation responds to different inputs. Layers
+where n denotes the quantization bitwidth, ˜X and ˆX denotes    with higher variance are more sensitive to data distribution
+the scaled input X and quantized X respectively.            changes and are therefore more vulnerable to quantization-
+                                                        induced errors, which need more training resources.
+The scaling factors are computed online with negligible
+extra computational and memory costs. By normalizing    Step 3:  Variance-guided training budget allocation.
+activations with respect to their channel-wise maximum    Based on two thresholds δ1 and δ2, layers are categorized
+magnitudes, DRAQ directly adapts the quantization range     into three groups for different training strategies:
+to the activation statistics and aligns the effective dynamic
+ranges, thereby reducing quantization errors.                        • σ2l ∈[0, δ1): Low-variance layers, whose representa-
+                                                                       tions remain nearly invariant across inputs, are frozen
+3.4. Variance-Oriented Layer Training Strategy                                                                            after quantization layer initialization during training to
+Existing quantization methods for Diffusion Transformers         avoid unnecessary disturbance.
+(DiTs) are designed for multi-step denoising (Shang et al.,
+                                                                            • σ2l ∈[δ1, δ2): Medium-variance layers are assigned2023; He et al., 2024) and assume that all network lay-
+                                                                    limited training process for light adaptation.
+ers contribute equally to output quality. This assumption
+becomes invalid for one-step diffusion models, where the        • σ2l ∈[δ2, +∞): High-variance layers, exhibiting sub-
+entire latent output is generated in a single forward pass with          stantial input-dependent changes, are optimized until
+a fixed timestep, and there is no opportunity for iterative        convergence to compensate for quantization errors.
+steps to correct quantization errors.
+
+Furthermore, one-step diffusion models are typically ini-   By reallocating training budgets toward variance-sensitive
+tialized and finetuned from large pretrained diffusion mod-    layers, VOLTS prioritizes perceptually critical components
+els (Wang et al., 2024; Dong et al., 2025; Chen et al., 2025),    of the network.  In one-step diffusion models, variance-
+and different network components exhibit highly hetero-    guided layer-wise adaptation shows particular effectiveness
+geneous response behaviors with respect to varying input    because minimizing global quantization error does not nec-
+latent. As illustrated in Figure 4(b), we observed a clear     essarily correlate with perceptual quality.
+disparity in activation variability across layers. As a result,
+applying a uniformly quantization method on all network     3.5. Quantization-Aware Alternating Optimization
+components is a suboptimal method for output quality.
+                                                              In low-bit quantization scenarios, the limited numerical pre-
+To address this issue, we propose to allocate optimization    cision is used to represent floating-point weights and acti-
+
+                                                5
+
+      LSGQuant: Layer-Sensitivity Guided Quantization for One-Step Diffusion Real-World Video Super-Resolution
+
+vations, which inevitably leads to performance degradation.   Algorithm 1 Quantization-Aware Alternating Optimization
+To mitigate the gap, a widely adopted strategy is to introduce       1: Input: Layer weight W, rank r, iteration rounds n
+a high-precision branch alongside the quantized branch (He       2: Wˆ ←WH
+et al., 2024; Li et al., 2025a; Fu et al., 2025). However, these       3: [U, Σ, V] ←SVD(W)ˆ
+two branches are often strongly coupled and have nearly      4: L1 ←UΣ:,:r, L2 ←V:r,:
+identical influence on the final output. Merely enhancing                                                                          5: R ←ˆW −L1L2, WR ←QW(R)
+the high-precision branch can inadvertently degrade the per-                                                                          6: Err∗←+∞
+formance of the low-bit branch, and vice versa. This strong                                                                          7: L∗1 ←∅, L∗2 ←∅
+coupling necessitates a more principled joint optimization                                                                          8: for i = 1 to n do
+strategy that accounts for quantization constraints.                                                                          9:   err ←∥R −WR∥F
+To address these issues, we propose Quantization-aware     10:     if err < Err∗then
+Alternating Optimization (QAO). We formulate the quan-    11:    Err∗←err
+tization objective as follows:                                    12:     L∗1 ←L1, L∗2 ←L2
+     min ∥ Wˆ −L1L2 −QW Wˆ −L1L2 ∥F    (7)     13:   end if
+      L1,L2                                                      14:   [U, Σ, V] ←SVD(Wˆ −WR)
+                                                                  15:   L1 ←UΣ:,:r, L2 ←V:r,:Here, the low-rank branch is optimized to approximate the
+quantization-compensated residual, rather than the original     16:  R ←ˆW −L1L2, WR ←QW(R)
+weight tensor directly. When training from scratch, the     17: end for
+overall loss converges slowly. Moreover, if we apply the     18: return WR, L∗1, L∗2
+straight-through estimator (STE) gradient
+            ∂Q(x)
+             = 1[x ∈[l, u]],               (8)
+              ∂x                                                     2004) and LPIPS (Zhang et al., 2018). We also utilize
+the gradient can vanish when Wˆ −L1L2 becomes suf-  MANIQA (Yang et al., 2022), CLIP-IQA (Wang et al.,
+ficiently small, halting further optimization. Inspired by    2023a) and MUSIQ (Ke et al., 2021), considering their
+SVDQuant, we first perform singular value decomposition    no-reference based application. For video quality assess-
+(SVD) on Wˆ  to obtain a strong initialization for the low-    ment, we employ warping error E∗warp (Lai et al., 2018)
+rank parameters and fix quantization parameters, thereby    based on flows and DOVER (Wu et al., 2023).
+avoiding repeated searches for optimal quantization scales.
+                                                   Implementation Details. Following the training settingsWhile this provides a favorable starting point, both SVD
+                                                            of DOVE (Chen et al., 2025), we trained an one-step in-and quantization introduce inevitable approximation errors.
+                                                           ference version of WAN2.1 (Wan et al., 2025) as basicFocusing solely on minimizing one type of error tends to
+                                                               full-precision(FP) backbone. The hyperparameters δ1 andyield suboptimal solutions in the quantized latent space. As
+outlined in Algorithm 1, we reduce quantization error by it-    δ2 for VOLTS are set to 0.001 and 0.075. The number of
+eratively computing the residual W−QWˆ     W−L1L2)ˆ         and     iterations for frozen, light adaptation, and fully optimized
+                                                             are respectively set to 1, 30, and +∞. For weight quanti-adjusting L1 and L2 over several iterations, finally selecting
+                                                                 zation, we use a static asymmetric channel-wise quantizer.the parameters that achieve the minimal loss.
+                                                  The rank for the SVD path is set to r = 32. We use PyTorch
+4. Experiments                                     and an NVIDIA RTX A6000 GPU to build all experiments.
+
+4.1. Experimental Settings                                      4.2. Comparison with State-of-the-Art Methods
+
+Data construction. We use the HQ-VSR (Chen et al., 2025)   We employ several quantization methods for approach com-
+dataset for both one-step model training and calibration pro-    parison: MinMax (Jacob et al., 2018), SmoothQuant (Xiao
+cess. In the calibration stage, we randomly sample 50 videos     et al., 2023), Quarot (Ashkboos et al., 2024), ViDiT-Q (Zhao
+and run the full inference process using the FP DiT model.     et al., 2025), and SVDQuant (Li et al., 2025a). We perform
+Evaluation is conducted on synthetic and real-world datasets.    the qualitative and quantitative results with comparison as-
+UDM10 (Tao et al., 2017) and REDS30 (Nah et al., 2019)    pects. We also compute the compression ability of our
+encompass various degradation types, which are well-suited    quantized model compared with the original FP backbone to
+for synthetic datasets. We employ the MVSR4x (Wang et al.,    fully demonstrate our performance in low-bit quantization.
+2023b) dataset for real-world evaluations.
+                                                           Qualitative Results. Tab 1 exhibits quantitative values and
+Evaluation Metrics. We assess model performance us-    comparisons. Our method transcends prior approaches on
+ing quality assessment metrics for image (IQA) and video    almost every metric in 4-bit settings. Under 6-bit conditions,
+(VQA). The reference-based IQA metrics we adopt con-    the quantization error is reduced, narrowing the gap in re-
+tain DISTS (Ding et al., 2020), PSNR, SSIM (Wang et al.,    construction quality among various methods. No-reference
+
+
+                                                6
+
+      LSGQuant: Layer-Sensitivity Guided Quantization for One-Step Diffusion Real-World Video Super-Resolution
+
+Table 1. Quantitative results on synthetic and real-world datasets. WAN stands for our one-step inference version for VSR tasks based on
+training settings of DOVE(Chen et al., 2025), with pretrained WAN2.1 (Wan et al., 2025) as our FP backbone components. Red and Blue
+texts represent the best and second-best scores, respectively.
+
+    Dataset       Bit     Method                   PSNR↑  SSIM↑   LPIPS↓  DISTS↓   CLIP-IQA↑  MUSIQ↑  MANIQA↑  DOVER↑  E∗warp ↓
+
+           W16A16  WAN (Wan et al., 2025)            23.74    0.7144   0.2886    0.2080      0.4973       63.85       0.3482      0.5494      0.93
+
+                    MinMax (Jacob et al., 2018)        23.27    0.7090   0.2987    0.2154      0.5205       63.73       0.3412      0.5135      0.95
+                       SmoothQuant (Xiao et al., 2023)    23.02    0.7014   0.3011    0.2180      0.5237       64.39       0.3520      0.5579      0.89
+                      QuaRot (Ashkboos et al., 2024)     23.66    0.7128   0.2912    0.2120      0.4990       63.78       0.3491      0.5403      0.92
+          W6A6
+                       ViDiT-Q (Zhao et al., 2025)        23.08    0.7024   0.3005    0.2167      0.5224       64.38       0.3499      0.5513      0.86
+                     SVDQuant (Li et al., 2025a)        23.71    0.7125   0.2906    0.2101      0.4931       63.50       0.3441      0.5342      0.95
+  UDM10                     LSGQuant (ours)                  23.69    0.7126   0.2911    0.2096      0.5028       64.00       0.3486      0.5441      0.94
+
+                    MinMax (Jacob et al., 2018)        19.68    0.6200   0.5789    0.4482      0.2568       28.97       0.2078      0.0448      2.12
+                       SmoothQuant (Xiao et al., 2023)    20.60    0.6288   0.5372    0.4233      0.2596       32.29       0.2189      0.0446      2.24
+                      QuaRot (Ashkboos et al., 2024)     22.72    0.6941   0.3489    0.2672      0.4346       56.90       0.2775      0.3436      1.36
+          W4A4
+                       ViDiT-Q (Zhao et al., 2025)        21.89    0.6570   0.5052    0.4012      0.2565       25.72       0.1962      0.0559      1.36
+                     SVDQuant (Li et al., 2025a)        21.92    0.6544   0.4770    0.3781      0.5007       46.48       0.2768      0.1718      1.23
+                     LSGQuant (ours)                  23.80    0.7130   0.3169    0.2348      0.4966       59.15       0.3139      0.4333      1.07
+
+           W16A16  WAN (Wan et al., 2025)            19.42    0.5145   0.3182    0.2479      0.3256       61.86       0.2889      0.4073      2.23
+
+                    MinMax (Jacob et al., 2018)        19.14    0.5129   0.3412    0.2653      0.3082       60.22       0.2784      0.3715      2.17
+                       SmoothQuant (Xiao et al., 2023)    19.03    0.5087   0.3379    0.2645      0.3179       61.71       0.2866      0.3975      2.07
+                      QuaRot (Ashkboos et al., 2024)     19.36    0.5152   0.3269    0.2551      0.3226       61.29       0.2866      0.3910      2.11
+          W6A6
+                       ViDiT-Q (Zhao et al., 2025)        19.14    0.5100   0.3399    0.2667      0.3155       61.26       0.2831      0.3897      1.96
+                     SVDQuant (Li et al., 2025a)        19.39    0.5134   0.3220    0.2494      0.3271       61.23       0.2862      0.3930      2.29
+  REDS30                     LSGQuant (ours)                  19.37    0.5128   0.3197    0.2491      0.3332       61.82       0.2884      0.4006      2.31
+
+                    MinMax (Jacob et al., 2018)        18.16    0.4595   0.6475    0.4835      0.2442       28.55       0.2204      0.0500      4.62
+                       SmoothQuant (Xiao et al., 2023)    18.74    0.4706   0.6161    0.4844      0.2726       28.81       0.2113      0.0468      4.44
+                      QuaRot (Ashkboos et al., 2024)     18.65    0.4921   0.4354    0.3445      0.2990       50.88       0.2368      0.2081      3.23
+          W4A4
+                       ViDiT-Q (Zhao et al., 2025)        19.15    0.4830   0.5990    0.4607      0.2363       24.57       0.2085      0.0463      3.81
+                     SVDQuant (Li et al., 2025a)        18.70    0.4841   0.5387    0.4446      0.3535       32.61       0.2390      0.1022      2.70
+                     LSGQuant (ours)                  19.72    0.5138   0.3671    0.2822      0.3067       54.31       0.2521      0.2967      2.73
+
+           W16A16  WAN (Wan et al., 2025)            22.80    0.7434   0.3353    0.2661      0.4794       63.49       0.3904      0.5020      0.46
+
+                    MinMax (Jacob et al., 2018)        22.68    0.7460   0.3373    0.2712      0.4878       62.79       0.3771      0.4606      0.43
+                       SmoothQuant (Xiao et al., 2023)    22.56    0.7438   0.3374    0.2724      0.4870       63.13       0.3885      0.4915      0.41
+                      QuaRot (Ashkboos et al., 2024)     22.75    0.7438   0.3401    0.2693      0.4759       63.47       0.3907      0.4911      0.44
+          W6A6
+                       ViDiT-Q (Zhao et al., 2025)        22.56    0.7435   0.3365    0.2740      0.4811       62.92       0.3851      0.4939      0.39
+                     SVDQuant (Li et al., 2025a)        22.79    0.7419   0.3374    0.2689      0.4778       63.62       0.3893      0.4957      0.47
+  MVSR4x                     LSGQuant (ours)                  22.79    0.7420   0.3337    0.2655      0.4790       63.74       0.3903      0.5072      0.47
+
+                    MinMax (Jacob et al., 2018)        20.89    0.7139   0.5288    0.4203      0.2549       25.35       0.3416      0.0661      1.07
+                       SmoothQuant (Xiao et al., 2023)    21.05    0.7226   0.4934    0.4091      0.2728       28.73       0.2261      0.0891      0.95
+                      QuaRot (Ashkboos et al., 2024)     22.37    0.7422   0.3773    0.2990      0.4121       56.70       0.2988      0.3357      0.75
+          W4A4
+                       ViDiT-Q (Zhao et al., 2025)        21.06    0.7351   0.4613    0.3877      0.2997       26.34       0.2307      0.1046      0.63
+                     SVDQuant (Li et al., 2025a)        21.69    0.7289   0.4559    0.3780      0.4141       39.80       0.2717      0.1615      0.62
+                     LSGQuant (ours)                  22.82    0.7492   0.3317    0.2715      0.4543       58.90       0.3529      0.4257      0.52
+
+Table 2. A comparison of Params, Ops, and compression ratios    imal difference from the FP model. When applied to Dif-
+(DiT module only) across various quantization settings. Ops are
+                                                             fusion Transformer, previous leading quantization methods
+computed using a latent input size of 16×9×90×158, which repre-
+sents a 32x3×180×318 video in the UDM10 dataset.              could generate impractical artifacts (e.g., SVDQuant on
+                                               REDS30: 003), while our LSGQuant alleviates these distor-
+    Method          Bits       Params / M (↓Ratio)     Ops / G (↓Ratio)       tions. Moreover, due to the special design of the activation
+   WAN2.1     W16A16         1419 (↓0%)          40110(↓0%)         quantizer, LSGQuant has higher temporal consistency and
+             W8A8        766 (↓45.97%)       21284 (↓46.94%)       better dynamic continuity. This is attributed to the com-
+  LSGQuant    W6A6        592 (↓58.23%)       16274 (↓59.43%)      bined effects of different mechanisms designed in both the
+             W4A4        419 (↓70.49%)       11264 (↓71.92%)
+                                                             inference process and training strategy.
+
+IQA and VQA metrics are more sensitive to subtle texture    Compression Ability. Following previous work (Qin et al.,
+differences and stylistic shifts, thereby amplifying fluctu-    2023), we report parameters (Params/M) and computational
+ations in perceptual scores. Nevertheless, the consistent    complexity (Ops/G) to demonstrate compression ratio. As
+improvement of reference-based IQA metrics indicates that    shown in Table 2, versus the FP backbone, 6-bit LSGQuant
+our method still has advantages in restoring real structural    reduces module params and computing by 58.08% and
+information and suppressing low-bit quantization distortion.   59.43%, while 4-bit cuts them by 70.34% and 71.92%.
+                                                    These results fully demonstrate the compression capabil-
+Visual Results. Figs. 5 and 6 present visual comparisons.
+                                                                        ity and deployment potential of our method.
+Compared to prior quantization approaches, LSGQuant pro-
+duces more faithful textures and clearer details, with min-   Thresholds sensitivity. We further examine the sensitivity-
+
+                                                7
+
+      LSGQuant: Layer-Sensitivity Guided Quantization for One-Step Diffusion Real-World Video Super-Resolution
+
+
+
+
+
+                                  LR               WAN2.1 / W16A16          MinMax / W4A4           SmoothQuant / W4A4
+
+
+
+
+
+         UDM10:001                 QuaRot / W4A4             ViDiT-Q / W4A4           SVDQuant / W4A4        LSGQuant (ours) / W4A4
+
+
+
+
+
+                                  LR               WAN2.1 / W16A16          MinMax / W4A4           SmoothQuant / W4A4
+
+
+
+
+
+          REDS30:003                 QuaRot / W4A4             ViDiT-Q / W4A4           SVDQuant / W4A4        LSGQuant (ours) / W4A4
+
+
+
+
+
+                                  LR               WAN2.1 / W16A16          MinMax / W4A4           SmoothQuant / W4A4
+
+
+
+
+
+         MVSR4x:263                QuaRot / W4A4             ViDiT-Q / W4A4           SVDQuant / W4A4        LSGQuant (ours) / W4A4
+
+Figure 5. Visual comparison on synthetic UDM10 (Tao et al., 2017), REDS30 (Nah et al., 2019) and real-world MVSR4x (Wang et al.,
+2023b) datasets at 4-bit quantization. Our approach outperforms existing methods in the 4-bit setting.
+
+
+                               x
+  t                                     LR                               Because of the substantial gaps between these clusters, the
+                                    GT                                   thresholds δ1 and δ2 can be chosen arbitrarily within the
+                                                       gaps without changing the layer classification, making the
+                                             ViDiT-Q
+                                                                    three-tier scheme insensitive to the exact threshold values.
+                                           SVDQuant
+                                                         This clustering directly motivates the three distinct training
+                                              QuaRot                                     strategies adopted in VOLTS.
+                                                 Ours
+
+Figure 6. Comparison of temporal consistency (by stacking the     4.3. Ablation Study
+red line across frames). Our method achieves better spatial and
+                                                 Dynamic-Range Adaptive Activation Quantizer (DRAQ).temporal consistency than the compared approaches.
+                                       We conduct experiments under three activation quantization
+based clustering of the 300 linear modules in the DiT blocks.    settings: (1) a baseline per-token symmetric quantizer with-
+The per-layer sensitivity scores σ2l naturally form three well-    out channel-wise range adaptation; (2) a static channel-wise
+separated clusters with clear gaps:                            quantizer that uses fixed ranges, determined by collecting
+                                                          per-channel absolute maximum values from the calibra-
+   • A low-sensitivity cluster comprising 90 layers (σ2l ∈     tion dataset concurrently with Step 1 of VOLTS; and (3)
+      [0, 3.03 × 10−5]), which includes all the k, v, and o    our proposed DRAQ. As shown in Tab. 3a, DRAQ yields
+     projections of the cross-attention modules;                significant performance gains compared to the other two
+                                                                      settings. Specifically, the performance drops significantly if
+   • A medium-sensitivity cluster of 193 layers (σ2l ∈     the scaling factor is replaced with data determined in setting
+     [1.88 × 10−3, 0.069]), covering most of the remain-    (2), which further demonstrates that calibration data fails
+     ing modules in the DiT blocks;                            to capture the complete input dynamic range. So applying
+                                                        a flexible and dynamic activation quantization strategy is
+   • A high-sensitivity  cluster with 17 layers (σ2l  ∈                                                                   significant for minimizing quantization error. These experi-
+     [0.089, 0.369]),  predominantly  consisting  of  self-
+                                                     ments evaluate the effectiveness of DRAQ.
+     attention modules located near the beginning and end
+     of the DiT blocks.                                 Variance-Oriented Training Strategy (VOLTS). We al-
+
+                                                8
+
+      LSGQuant: Layer-Sensitivity Guided Quantization for One-Step Diffusion Real-World Video Super-Resolution
+
+Table 3. Ablation study on different method settings about DRAQ, VOLTS, and QAO. Experiments are conducted on the dataset
+HQ-VSR (Chen et al., 2025) with full-precision inference, and evaluated on the synthetic dataset UDM10 (Tao et al., 2017).
+
+                  (a) Activation quantizer scaling calculation.                             (b) Weight quantization algorithms.
+
+
+      Method            No scaling            Calibrated Scaling       DRAQ            Method            No QAO          With QAO
+
+     PSNR ↑                  23.72                   20.04                  23.80          PSNR ↑                 23.23               23.80
+      DISTS ↓                0.2380                  0.4352                0.2348           DISTS ↓               0.2582              0.2348
+      CLIP-IQA ↑             0.4855                  0.2450                0.4966           CLIP-IQA ↑            0.4650              0.4966
+     DOVER ↑               0.3996                  0.0231                0.4333         DOVER ↑              0.4162              0.4333
+
+                                                    (c) Layer sensitivity estimation scheme.
+
+
+                                         Uniform                                        Simplified                                       Ours
+    Sensitivity estimation levels
+                                  Fully Optimized    Lightly Adapted    Frozen + Lightly Adapted    Frozen + Fully Optimized    Frozen + Lightly Adapted + Fully optimized
+
+  PSNR↑                           23.43             23.74                  23.75                      23.52                              23.80
+   DISTS↓                         0.2424            0.2351                0.2349                    0.2395                             0.2348
+   CLIP-IQA↑                      0.4801            0.4966                0.4901                    0.4848                             0.4966
+  DOVER↑                        0.4211            0.4328                0.4395                    0.4571                             0.4333
+
+               (d) Multiple sizes of calibration dataset.                               (e) Multiple choices of random seeds.
+
+      Dataset size               50          100          200         Random seed value         42          172         3856
+
+      δ1,low (×10−5)           3.03          2.50          2.47          δ1,low (×10−5)           3.03          2.96          2.64
+     δ1,high (×10−3)          1.88          1.65          1.63          δ1,high (×10−3)          1.88          1.70          1.64
+      δ2,low                    0.069         0.068         0.066         δ2,low                    0.069         0.068         0.070
+     δ2,high                   0.089         0.080         0.079         δ2,high                   0.089         0.087         0.087
+
+
+locate varying numbers of training iterations based on dif-   Quantization Aware Optimization (QAO). We com-
+ferent layer sensitivity estimation schemes: (1) a uniform    pare model performance with and without the proposed
+scheme where all trainable layers are treated equally as    quantization-aware alternating optimization. It should be
+either lightly-adapted or fully-optimized; (2) a simplified    noted that omitting QAO is equivalent to treating every train-
+scheme where unfrozen layers are treated identically; and    able layer identically as frozen within VOLTS in practice.
+(3) our proposed scheme featuring a three-tier classification.   As demonstrated in Table 3b, the QAO strategy leads to
+Results in Table 3c confirm that the proposed classification     clearly better results, which proves that it is essential to
+strategy achieves better performance, and it is significant     jointly optimize the quantized and high-precision branches
+for reasonably defining the importance and sensitivity of    and get better output quality. The iterative approach applied
+different types of layers in the diffusion transformer module,    in QAO has a minor weight quantization error.
+especially in a one-step inference scenario.
+Moreover, we conduct ablation experiments on the calibra-    5. Conclusion
+tion sample size and random seed. The results indicate that,
+                                      We introduce LSGQuant in this article, an approach for
+regardless of the number of calibration samples or the ran-
+                                                        video super-resolution tasks relying on one-step diffusion
+dom seed used, layer sensitivity consistently reveals three
+                                                    and its low-bit quantization. To effectively handle video
+distinct clusters with clear gaps. Although the specific nu-
+                                                               tokens, we introduce a Dynamic-Range Adaptive Quantizer
+merical boundaries of each cluster may drift slightly with
+                                                (DRAQ), which significantly mitigates activation quantiza-
+the setting, the qualitative grouping remains consistent. As
+                                                                tion errors. Furthermore, we design a Variance-Oriented
+shown in Table 3d, as the number of calibration samples
+                                                       Layer Training Strategy (VOLTS) and a Quantization-Aware
+increases, the lower bound of δ2 changes slightly, yet the
+                                                            Alternating Optimization (QAO) scheme under strict one-
+three-cluster structure remains stable, and the cluster assign-
+                                                               step inference constraints to better optimize diffusion trans-
+ment of layers stays unchanged. The results in Table 3e
+                                                           formers. Extensive testing results prove that LSGQuant
+further confirm that the threshold ranges and cluster assign-
+                                                           achieves efficient and high-quality output video compared
+ments obtained under different random seeds are highly
+                                                                 to full-precision baselines and has practical value.
+consistent, indicating that the sensitivity measure is robust
+to random fluctuations.  Overall, a larger calibration set
+helps to refine the numerical boundaries of layer sensitivity,
+but even with only 50 samples, the clustering structure is
+stable enough to reveal different layer sensitivities, provid-
+ing a solid experimental basis for the robust application of
+VOLTS in small-sample scenarios.
+
+
+                                                9
+
+      LSGQuant: Layer-Sensitivity Guided Quantization for One-Step Diffusion Real-World Video Super-Resolution
+
+Acknowledgement                                 He, Y., Liu, J., Wu, W., Zhou, H., and Zhuang, B.  Ef-
+                                                                ficientdm:  Efficient quantization-aware fine-tuning of
+This work was supported by National Natural Science Foun-                                                                low-bit diffusion models. ICLR, 2024.
+dation of China (62501386, 625B2116, 2024YFC3017100,
+YDZX20253100004004, 62302299), Huawei Explore X    Ho, J., Jain, A., and Abbeel, P. Denoising diffusion proba-
+funds, CCF-Tencent Rhino-Bird Open Research Fund, and        bilistic models. In NeurIPS, 2020.
+CAAI-Tencent Rhino-Bird Open Research Fund. This work
+                                                             Jacob, B., Kligys, S., Chen, B., Zhu, M., Tang, M., Howard,is also sponsored by Al Hundred Schools Program and is
+                                                               A., Adam, H., and Kalenichenko, D.  Quantizationcarried out using the Ascend AI technology stack.
+                                                      and training of neural networks for efficient integer-
+                                                                arithmetic-only inference. In CVPR, 2018.
+Impact Statement
+                                                                 Jo, Y., Oh, S. W., Kang, J., and Kim, S. J. Deep video
+This paper presents work whose goal is to advance the field                                                                super-resolution network using dynamic upsampling fil-
+of Machine Learning. There are many potential societal                                                                        ters without explicit motion compensation.  In CVPR,
+consequences of our work, none which we feel must be                                                           2018.
+specifically highlighted here.
+                                                        Ke, J., Wang, Q., Wang, Y., Milanfar, P., and Yang, F. Musiq:
+                                                                Multi-scale image quality transformer. In ICCV, 2021.References
+                                                                Lai, W.-S., Huang, J.-B., Wang, O., Shechtman, E., Yumer,Ashkboos,  S., Mohtashami, A., Croci, M. L., Li, B.,
+                                                                       E., and Yang, M.-H. Learning blind video temporal con-  Cameron, P., Jaggi, M., Alistarh, D., Hoefler, T., and
+                                                                      sistency. In ECCV, 2018.  Hensman, J. Quarot: Outlier-free 4-bit inference in ro-
+   tated llms. In NeurIPS, 2024.                                                                 Li, M., Lin, Y., Zhang, Z., Cai, T., Li, X., Guo, J., Xie, E.,
+                                                  Meng, C., Zhu, J.-Y., and Han, S. Svdquant: Absorb-Blattmann, A., Dockhorn, T., Kulal, S., Mendelevitch, D.,
+                                                             ing outliers by low-rank components for 4-bit diffusion   Kilian, M., Lorenz, D., Levi, Y., English, Z., Voleti, V.,
+                                                           models. In ICLR, 2025a.   Letts, A., et al. Stable video diffusion: Scaling latent
+  video diffusion models to large datasets. arXiv preprint                                                                    Li, X., Liu, Y., Cao, S., Chen, Z., Zhuang, S., Chen, X., He,
+  arXiv:2311.15127, 2023.                                                                          Y., Wang, Y., and Qiao, Y. Diffvsr: Revealing an effective
+                                                               recipe for taming robust video super-resolution against
+Chan, K. C., Wang, X., Yu, K., Dong, C., and Loy, C. C.
+                                                      complex degradations. ICCV, 2025b.
+   Basicvsr: The search for essential components in video
+   super-resolution and beyond. In CVPR, 2021.              Liang, J., Cao, J., Fan, Y., Zhang, K., Ranjan, R., Li, Y.,
+                                                            Timofte, R., and Van Gool, L. Vrt: A video restoration
+Chan, K. C., Zhou, S., Xu, X., and Loy, C. C. Basicvsr++:
+                                                                 transformer. TIP, 2024.
+  Improving video super-resolution with enhanced propa-
+   gation and alignment. In CVPR, 2022.                      Liu, Z., Zhao, C., Fedorov, I., Soran, B., Choudhary, D., Kr-
+                                                               ishnamoorthi, R., Chandra, V., Tian, Y., and Blankevoort,
+Chen, H., Zhang, Y., Cun, X., Xia, M., Wang, X., Weng, C.,                                                                 T. Spinquant: Llm quantization with learned rotations.
+  and Shan, Y. Videocrafter2: Overcoming data limitations                                                      ICLR, 2025.
+   for high-quality video diffusion models. In CVPR, 2024.
+                                                     Nah, S., Baik, S., Hong, S., Moon, G., Son, S., Timofte, R.,
+Chen, Z., Zou, Z., Zhang, K., Su, X., Yuan, X., Guo, Y., and                                                        and Mu Lee, K. Ntire 2019 challenge on video deblurring
+  Zhang, Y. Dove: Efficient one-step diffusion model for                                                      and super-resolution: Dataset and study.  In CVPRW,
+   real-world video super-resolution. In NeurIPS, 2025.                                                           2019.
+
+Ding, K., Ma, K., Wang, S., and Simoncelli, E. P.  Im-    Qin, H., Zhang, Y., Ding, Y., Liu, X., Danelljan, M., Yu, F.,
+  age quality assessment: Unifying structure and texture        et al. Quantsr: accurate low-bit quantization for efficient
+   similarity. TPAMI, 2020.                               image super-resolution. In NeurIPS, 2023.
+
+Dong, L., Fan, Q., Guo, Y., Wang, Z., Zhang, Q., Chen,   Ramesh, A., Dhariwal, P., Nichol, A., Chu, C., and Chen,
+   J., Luo, Y., and Zou, C.  Tsd-sr: One-step diffusion     M. Hierarchical text-conditional image generation with
+  with target score distillation for real-world image super-       clip latents. arXiv preprint arXiv:2204.06125, 2022.
+   resolution. CVPR, 2025.
+                                                 Rombach, R., Blattmann, A., Lorenz, D., Esser, P., and
+Fu, M., Yu, H., Shao, J., Zhou, J., Zhu, K., and Wu, J.     Ommer, B. High-resolution image synthesis with latent
+  Quantization without tears. In CVPR, 2025.                   diffusion models. In CVPR, 2022.
+
+                                                10
+
+      LSGQuant: Layer-Sensitivity Guided Quantization for One-Step Diffusion Real-World Video Super-Resolution
+
+Shang, Y., Yuan, Z., Xie, B., Wu, B., and Yan, Y.  Post-    Yang, S., Wu, T., Shi, S., Lao, S., Gong, Y., Cao, M., Wang,
+   training quantization on diffusion models.  In CVPR,         J., and Yang, Y.  Maniqa: Multi-dimension attention
+  2023.                                                network for no-reference image quality assessment. In
+                                            CVPRW, 2022.
+Tao, X., Gao, H., Liao, R., Wang, J., and Jia, J.  Detail-
+  revealing deep video super-resolution. In ICCV, 2017.     Yang, Z., Teng, J., Zheng, W., Ding, M., Huang, S., Xu,
+                                                                                       J., Yang, Y., Hong, W., Zhang, X., Feng, G., et al.
+Wan, T., Wang, A., Ai, B., Wen, B., Mao, C., Xie, C.-W.,
+                                                       Cogvideox: Text-to-video diffusion models with an ex-
+  Chen, D., Yu, F., Zhao, H., Yang, J., et al. Wan: Open
+                                                                    pert transformer. In ICLR, 2025.
+  and advanced large-scale video generative models. arXiv
+  preprint arXiv:2503.20314, 2025.                       Zhang, R., Isola, P., Efros, A. A., Shechtman, E., and Wang,
+                                                     O. The unreasonable effectiveness of deep features as aWang, J., Chan, K. C., and Loy, C. C. Exploring clip for
+                                                               perceptual metric. In CVPR, 2018.  assessing the look and feel of images. In AAAI, 2023a.
+
+                                                        Zhao, T., Fang, T., Huang, H., Liu, E., Wan, R., Soedarmadji,Wang, J., Lin, Z., Wei, M., Zhao, Y., Yang, C., Xiao, F., Loy,
+                                                            W., Li, S., Lin, Z., Dai, G., Yan, S., et al. Vidit-q: Efficient  C. C., and Jiang, L. Seedvr: Seeding infinity in diffusion
+                                                      and accurate quantization of diffusion transformers for  transformer towards generic video restoration. In CVPR,
+                                                      image and video generation. ICLR, 2025.  2025.
+
+Wang, R., Liu, X., Zhang, Z., Wu, X., Feng, C.-M., Zhang,   Zhou, S., Yang, P., Wang,  J., Luo, Y., and Loy, C. C.
+   L., and Zuo, W. Benchmark dataset and effective inter-      Upscale-a-video: Temporal-consistent diffusion model
+  frame alignment for real-world video super-resolution. In       for real-world video super-resolution. In CVPR, 2024.
+  CVPRW, 2023b.
+                                                       Zhu, L., Li, J., Qin, H., Li, W., Zhang, Y., Guo, Y., and Yang,
+Wang, Y., Yang, W., Chen, X., Wang, Y., Guo, L., Chau,     X. Passionsr: Post-training quantization with adaptive
+   L.-P., Liu, Z., Qiao, Y., Kot, A. C., and Wen, B. Sinsr:       scale in one-step diffusion based image super-resolution.
+  diffusion-based image super-resolution in a single step.      In CVPR, 2025.
+  In CVPR, 2024.
+
+Wang, Z., Bovik, A. C., Sheikh, H. R., and Simoncelli,
+  E. P. Image quality assessment: from error visibility to
+   structural similarity. TIP, 2004.
+
+Wang, Z., Lu, C., Wang, Y., Bao, F., Li, C., Su, H., and Zhu,
+   J. Prolificdreamer: High-fidelity and diverse text-to-3d
+  generation with variational score distillation. In NeurIPS,
+  2023c.
+
+Wu, H., Zhang, E., Liao, L., Chen, C., Hou, J., Wang, A.,
+  Sun, W., Yan, Q., and Lin, W. Exploring video quality
+  assessment on user generated contents from aesthetic and
+  technical perspectives. In ICCV, 2023.
+
+Wu,  J., Wang, H., Shang, Y., Shah, M., and Yan, Y.
+  Ptq4dit: Post-training quantization for diffusion trans-
+  formers. NeurIPS, 2024a.
+
+Wu, R., Sun, L., Ma, Z., and Zhang, L. One-step effective
+   diffusion network for real-world image super-resolution.
+  In NeurIPS, 2024b.
+
+Xiao, G., Lin, J., Seznec, M., Wu, H., Demouth, J., and Han,
+  S. Smoothquant: Accurate and efficient post-training
+  quantization for large language models. In ICML, 2023.
+
+Xie, R., Liu, Y., Zhou, P., Zhao, C., Zhou, J., Zhang, K.,
+  Zhang, Z., Yang, J., Yang, Z., and Tai, Y. Star: Spatial-
+  temporal augmentation with text-to-video models for real-
+  world video super-resolution. In ICCV, 2025.
+
+                                                11

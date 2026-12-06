@@ -1,0 +1,821 @@
+          Quantize by Doing: Task-Guided Mixed-Precision Quantization of
+                          Vision-Language-Action Models
+
+
+                 Jiuyi Xu1, Xiao Hu2, Meida Chen3, Song Wang4, Yang Ye2, Yangming Shi1
+                           1Colorado School of Mines, 2Northeastern University
+               3USC Institute for Creative Technologies, 4University of Central Florida
+
+
+
+
+                        Abstract                   methods choose the allocation from a sensitivity
+                                                            score computed per layer or per group on calibra-
+                Post-training quantization (PTQ) reduces the
+                                                                   tion data, such as Hessian-based sensitivity (Dong           memory footprint of vision-language-action
+           (VLA) models, but lowering bit widths while        et al., 2019; Deng et al., 2025), a reconstruction2026          maintaining task performance remains chal-       error (Nagel et al., 2020; Li et al., 2021; Frantar
+               lenging.  Existing work has used sensitivity        et al., 2022), or the deviation of predicted actions
+               estimates from calibration data to assign bit      on fixed inputs (Xu et al., 2026c; Akbari et al.,Oct              widths to different model components. How-                                                         2026; Ranjan and Savakis, 2026; Xu et al., 2026b).
+                 ever, using task success directly to guide
+                                                     Such scores are cheap, but what matters for a robot28          mixed-precision allocation is underexplored be-
+                                                              policy is closed-loop task success, and the two do              cause closed-loop evaluations are costly and
+                                                           not agree in general (Xu et al., 2026a). They also               the effect of quantizing one component de-
+             pends on the precision of other components.       score one group at a time, whereas the effect of
+            To this end, we propose QbD-VLA, a task-       quantizing a group depends on the precision of the
+              guided mixed-precision quantization method        others. For example, two groups of the π0.5 action[cs.RO]           that uses task success from short closed-loop                                                      head cost 1.0 and 5.5 success points when quan-
+               evaluations to assign weight and activation bit                                                                  tized alone and 97.5 points together. Selecting the
+              widths while accounting for interactions be-
+                                                                allocation from task success itself would capture
+             tween model components. Experiments cover-
+                                                         both effects, but closed-loop evaluation is costly,               ing four VLA models and all four LIBERO
+                suites show strong task performance at av-      and this problem remains underexplored.
+              erage precisions of approximately 4 bits for        To fill this knowledge gap, we propose QbD-
+              weights and fewer than 6 bits for activations.     VLA, which selects weight and activation bit
+          On SIMPLER, the gain over uniform quanti-       widths from closed-loop task success at a bounded
+               zation is small. On a Franka Research 3 robot        cost.  Starting from full precision, it lowers one
+              arm, simulation-selected allocations show no                                                      group by one level at a time. Each candidate is
+                detected success-rate loss on X-VLA but fail on
+                                                            evaluated in simulation with the other groups at
+                 π0.5. These findings support using task success
+                                                                     their current bit widths, for one to three batches                to guide mixed-precision VLA quantization,
+               while highlighting the need for real-world eval-       of one episode per task. A sequential test on thearXiv:2610.38661v1               uation before deployment. Code is available at      Wilson bounds of the success estimate keeps the
+             github.com/jiuyixu25/QbD-VLA.             move only if the estimate stays above a floor set
+                                                    compared with the full-precision policy. The allo-
+        1  Introduction
+                                                                 cation ends when no move passes. On four policies,
+          Vision-language-action (VLA) models map cam-  QbD-VLA finds allocations with nominal weight
+          era images and a language instruction to robot ac-    bit widths of 4.00 to 4.16 and activation bit widths
+           tions with backbones of several billion parame-   of 4.47 to 5.94. On π0.5 (Physical Intelligence
+            ters (Kim et al., 2024; Black et al., 2024; Physical    et al., 2025), OpenVLA-OFT (Kim et al., 2025),
+           Intelligence et al., 2025; Zheng et al., 2025). Post-   and X-VLA (Zheng et al., 2025), uniform W4A4
+           training quantization (PTQ) is the standard way to    yields 0% success, whereas the selected allocations
+               fit such a policy onto an on-robot GPU, and the    reach 98.5%, 97.5%, and 97.0% against 99.0%,
+           practical question is a mixed-precision allocation:   100.0%, and 97.0% at full precision on LIBERO
+        which groups of layers must stay at higher preci-   benchmark (Liu et al., 2023). At the same time,
+          sion while the rest run at lower bit width. Existing    allocations chosen by action error, activation kurto-
+
+
+                                                  1
+
+sis, or reconstruction error at the same cost reach  We therefore allocate bit widths from task success
+27.5%, 0.0%, and 52.0% on π0.5. A factorial exper-   measured in closed-loop execution.
+iment shows why: lowering the π0.5 action-expert
+MLP from A6 to A4 costs 23.5 points when three                                             Quantization of VLA models. VLA quantiza-
+other groups are at A6 and 0.5 points when they                                                        tion methods allocate precision using action-space
+are at A4. Across all four LIBERO suites, the al-                                                         sensitivity (Xu et al., 2026c), contributions to ac-
+locations stay within 5 points of full precision on                                                      tion prediction (Akbari et al., 2026), internal task
+average. On SIMPLER (Li et al., 2024), the best                                                evidence (Ranjan and Savakis, 2026), or motion-
+allocation reaches 66.8% against 64.8% for uni-                                                       error sensitivity (Xu et al., 2026b).  Other ap-
+form W4A6. On a Franka Research 3 robot arm,                                                proaches address scale calibration (Zhang et al.,
+the frozen allocation succeeds on 13 of 30 layouts                                                 2026), rotation-based W4A4 quantization (Wang
+for X-VLA against 11 for full precision, but on                                                           et al., 2026), native integer execution (Ho et al.,
+none of six layouts for π0.5, where full precision    2026), and precision adjustment using runtime er-
+succeeds on all six. Task success is therefore a prac-                                                      ror feedback (Zheng et al., 2026). SQAP-VLA
+tical selection criterion for mixed-precision VLA                                            combines quantization with token pruning (Fang
+quantization at a few hundred simulation episodes,                                                           et al., 2025), while HBVLA and BitVLA investi-
+while success in simulation does not guarantee ex-                                                   gate binarization and ternary-weight training, re-
+ecution on hardware. Our contributions are the                                                     spectively (Yan et al., 2026; Wang et al., 2025).
+following:                                            These methods report closed-loop task perfor-
+                                            mance. QbD-VLA uses task success to accept    • We propose QbD-VLA, which selects bit
+                                                  candidate group-level weight and activation allo-     widths for VLA models from closed-loop task
+                                                       cations, with all other groups at their current bit     success, evaluates each candidate within the
+                                                    widths.     current mixed-precision configuration, and
+    bounds the simulation cost with a sequential
+      test.                                      Closed-loop evaluation of quantized policies.
+                                         VLAQuantBench (Xu et al., 2026a) evaluates quan-
+    • We conduct an evaluation on four VLA poli-                                                        tization effects in closed loop and shows that the
+     cies and all four LIBERO suites against uni-                                                           effect of quantizing a group depends on which other
+    form quantization, sensitivity-based alloca-                                               groups are quantized. We follow its group defini-
+      tors, a two-stage allocator, and released VLA                                                        tions and develop an allocation method. A distilla-
+     quantization methods under the same settings.                                                       tion case study documents disagreement between
+                                                           offline accuracy and execution success (Jia, 2026),    • We analyze why sensitivity-based allocation
+                                                while PIVOT-Q (Ruan et al., 2026) uses selective      fails on these policies and test the transfer of
+                                                  on-policy distillation to recover post-quantization     simulation-selected allocations to a real robot
+                                                      generalization. Both train the policy, whereas we    with two fine-tuned policies.
+                                                only change its bit allocation. We additionally
+2  Related Work                                 evaluate whether allocations selected in simulation
+                                                         transfer to policies fine-tuned for a real robot.
+Post-training and mixed-precision quantization.
+Post-training quantization lowers numerical preci-
+sion through weight reconstruction or activation-   3  Method
+aware scaling (Frantar et al., 2022; Lin et al., 2024;
+Xiao et al., 2023). Mixed-precision allocation uses   QbD-VLA uses closed-loop task success to select
+layer sensitivity (Dong et al., 2019) or accuracy and    the bit widths for quantizing the weights and activa-
+hardware feedback (Wang et al., 2019) to select bit    tions of a pretrained VLA model. It evaluates each
+widths. Additive layer-wise loss approximations    candidate allocation with the other components at
+omit cross-layer interactions, which CLADO ex-    their current bit widths, so that bit allocation ac-
+plicitly models (Deng et al., 2025). All of these    counts for interactions between components. Under
+score candidates on calibration or validation data   a fixed per-candidate budget, evaluation episodes
+fixed in advance. A control policy instead observes    are allocated adaptively according to the uncer-
+the consequences of its own earlier actions, so a    tainty of each success estimate. Figure 1 gives the
+quantization error can compound over an episode.   overview of our method.
+
+
+                                         2
+
+                   X-VLA, one bit-width per group  effective W4.16 / A5.90
+                                                                 3
+                                                                                    action head
+                                                                                                                       actions
+                         2          language model
+                                                                                                        qkv       proj      fc1     fc2       rest
+                                       W4 · A4
+       observation                                                                              4/8     8/8     4/6     4/6    FP
+
+    “pick up the black
+   bowl from table           1    vision encoder         tokenizer
+    center and place it on                             W4 · A6
+    the plate”                                                                                   FR3 arm
+                                                                                                                              “pick up the red cube”
+
+ How each group's bit-width is chosen
+                                                                                                                                                                                                           floor
+
+   FP     8/8     4/8     4/6     4/4
+
+
+
+                                                                                                                              0                                                1
+
+
+Figure 1: The overview of QbD-VLA. A VLA policy (X-VLA) with one weight / activation bit-width per group
+and the allocation shown has an effective W4.16 / A5.90 and is deployed unchanged on the FR3 arm. A group is
+lowered by one level, the policy is rolled out in simulation, and the move is kept only if its success estimate stays
+above the floor. The search repeats until no move passes.
+
+3.1  Problem Definition                      The effective weight and activation bit widths are
+
+We aim to select lower bit widths for a pretrained           G                 G
+                                                   1                     1
+VLA model while maintaining its task performance.  W(c) = X Ngwg,    A(c) = X Ngag.
+Following prior VLA quantization work (Xu et al.,      N g=1           N g=1
+2026c), we treat the vision encoder, the language                                                     (1)
+backbone, the action head, and any separate vision-  We define the allocation cost as
+language projector as model components. For bit
+allocation, we keep these component boundaries              C(c) = W(c) + A(c).           (2)
+and further divide the action head into layer groups
+following Xu et al. (2026a). Depending on the   A(c) is a parameter-weighted bit-width measure,
+architecture, the action-head groups cover attention    not measured activation memory. Candidates with
+projections, feed-forward layers, and normalization    larger cost reductions are evaluated first, and the
+modulators. All quantizable layers within a group   same cost is used to select the final configuration.
+share one weight bit width and one activation bit      Let S(c) denote task success under the full evalu-
+width, so sensitive parts of the action head can keep    ation and cFP the full-precision configuration. Our
+higher precision without increasing the precision    objective is to reduce C(c) while keeping S(c)
+of the entire head.                                   close to S(cFP).
+ A configuration c assigns a weight bit width wg
+                                                    3.2  Task Success Evaluationand an activation bit width ag to each group g. The
+available settings are ordered as                    Evaluating every candidate under the full evalua-
+                                                      tion is expensive. We therefore estimate task suc-
+ FP →W8A8 →W4A8 →W4A6 →W4A4,     cess from a small number of episodes with a short-
+                                             ened horizon H. Each evaluation batch contains
+where FP keeps the released precision and WwAa   one episode per task, and batch i uses initial state
+denotes w-bit weights and a-bit linear-input activa-   20 + i of every task, so the allocation episodes are
+tions. We use fixed round-to-nearest (RTN) quanti-    disjoint from the initial states 0 to 19 used for fi-
+zation (Jacob et al., 2018; Frantar et al., 2022) with    nal evaluation and every candidate is scored on the
+no calibration and perform no policy training dur-   same episodes.
+ing allocation. Let Ng be the number of quantizable     For a candidate configuration c, let kc be the
+weight parameters in group g and N = PGg=1 Ng.   number of successful episodes among the nc evalu-
+
+
+                                         3
+
+ated. Its estimated success rate is                   Each evaluation executes the policy with the can-
+                                                    didate allocation applied to all groups, so the de-
+                          kc
+                  bsH(c) = nc .                (3)    cision to lower a group depends on the bit widths
+                                                  already assigned to the other groups. This allows
+We first evaluate cFP on all B batches and fix the   QbD-VLA to account for configuration-dependent
+acceptance threshold                                  effects without assigning each group a fixed sen-
+                                                              sitivity score. After a candidate is accepted, ev-
+              f = τ                         (4)                                                   ery previously rejected group-level move becomes                       bsH(cFP),
+                                                         eligible again under the updated allocation. For
+where τ sets the acceptable decrease compared
+                                                 example, lowering an action-head group to A4 may
+with the full-precision reference under the same
+                                               be rejected at first and accepted after another group
+short evaluation.  The reference score and the
+                                                  has changed. Evaluation results are cached per con-
+threshold remain fixed throughout allocation.  If
+                                                       figuration and reused whenever the same configu-
+bsH(cFP) falls below a minimum reference level    ration is evaluated again. Allocation stops when no
+smin, the short evaluation cannot separate can-
+                                                  candidate at the current configuration is accepted
+didates from the threshold and allocation is not
+                                                   or when the total episode cap is reached. All ac-
+started.
+                                                 cepted configurations and their evaluation results
+  Candidates are evaluated one batch at a time.
+                                                     are recorded for final selection.
+Let Lz(k, n) and Uz(k, n) be the lower and upper
+Wilson bounds (Wilson, 1927; Brown et al., 2001),   3.4  Configuration Selection and Evaluation
+where z is the standard normal quantile that sets
+                                 We select the final configuration from all accepted
+their width. We use a smaller quantile zacc for ac-
+                                                       configurations. The last accepted configuration has
+ceptance than zrej for rejection. The two errors are
+                                                     the lowest allocation cost, but an earlier configura-
+not equally costly: a configuration accepted by mis-
+                                                        tion may have a higher estimated success rate. Let
+take is still checked by the final evaluation, while a
+                               P contain all accepted quantized configurations,
+configuration rejected by mistake is dropped from
+                                                  excluding the full-precision starting point, and let
+the path and never evaluated again. We therefore
+require stronger evidence to reject than to accept.                                                          smax = max                    (8)After each batch we accept the candidate if                              c∈P bsH(c).
+
+                                  We select the lowest-cost configuration whose one-                Lzacc(kc, nc) ≥f,             (5)
+                                                    sided Wilson upper bound at zacc reaches this max-
+and otherwise reject it if                       imum:
+
+                 Uzrej(kc, nc) ≤f.              (6)         c⋆∈      arg min      C(c).       (9)
+                                                                 c∈P: Uzacc(kc,nc)≥smax
+If neither condition holds, we evaluate another
+                                                   Equal-cost ties favor the later configuration on thebatch, up to B batches. If the evaluation has not ter-
+                                                       path, and if no quantized configuration is acceptedminated after B batches, the candidate is accepted
+                                    we keep full precision.  Selection uses only the
+if and only if bsH(c) ≥f.                             allocation records. We then freeze c⋆and evaluate
+3.3  Task-Guided Bit Allocation                            it on the independent initial states with the full task
+Allocation starts from cFP. At the current configu-   horizon, which gives the reported success rate.
+ration c, each candidate c′ assigns one group to its
+                                       4  Experimentsnext lower setting and keeps every other group at its
+current bit widths. We compute the cost reduction    4.1  Experimental Setup
+        ∆C(c, c′) = C(c) −C(c′),         (7)   Models and benchmarks. We evaluate QbD-
+                               VLA on four VLA models: π0.5 (Physical Intel-
+evaluate candidates in descending order of ∆C,   ligence et al., 2025), OpenVLA-OFT (Kim et al.,
+and accept the first one that satisfies the decision    2025), X-VLA (Zheng et al., 2025), and π0 (Black
+rule of Section 3.2. The accepted candidate be-    et al., 2024). We select bit allocations on LIBERO-
+comes the current configuration and the candidate    Spatial and evaluate the frozen allocations on all
+set is regenerated.                                  four LIBERO suites: Spatial, Object, Goal, and
+
+
+                                         4
+
+                        Policy       Configuration             Spatial   Object  Goal  Long  Avg.
+
+                                       Full precision               99.0     99.0   94.0   95.0   96.8
+                                Uniform W4A4              0.0      0.0    0.0     0.0    0.0
+                          π0.5
+                                Uniform W4A6             97.5     99.5   93.5   95.5   96.5
+                         QbD-VLA W4A5.74        98.5     99.0   94.0   93.5   96.2
+
+                                       Full precision             100.0     97.5   96.0   92.5   96.5
+                                Uniform W4A4              0.0      0.0    0.0     0.0    0.0
+              OpenVLA-OFT
+                                Uniform W4A6             23.5      2.5    1.0   62.5   22.4
+                         QbD-VLA W4A5.94        97.5     94.5   94.5   80.5   91.8
+
+                                       Full precision               97.0     98.0   97.5   98.0   97.6
+                                Uniform W4A4              0.0      0.0    0.0     0.0    0.0
+                X-VLA
+                                Uniform W4A6             91.5     16.0   77.0   63.0   61.9
+                         QbD-VLA W4.16A5.90     97.0     98.0   93.0   95.0   95.8
+
+                                       Full precision               78.0     87.5   84.5   48.5   74.6
+                                Uniform W4A4             61.0     74.0   58.0   31.0   56.0
+                      π0
+                                Uniform W4A6             76.0     87.0   82.5   42.5   72.0
+                         QbD-VLA W4.14A4.47     74.5     93.0   84.0   42.5   73.5
+
+Table 1: Success rate (%) on the four LIBERO suites. QbD-VLA allocations are selected on LIBERO-Spatial and
+applied unchanged to the other suites. Their bit widths are parameter-weighted nominal values over all layer groups.
+
+Long, without further allocation (Liu et al., 2023).    Configuration  W / A Spatial Object Goal Long Avg.
+We also evaluate X-VLA on SIMPLER (Li et al.,    FP             16 / 16   99.0   99.0 94.0  95.0 96.8
+2024), using the variant-aggregation split for allo-    ActQuant       3.09 / 16   98.5   99.0 97.0  89.0 95.9
+                                               HoloQ-VLA       4 / 4   99.0  100.0 96.5  96.5 98.0
+cation and the visual-matching split for evaluation.
+                                           QbD-VLA    4.00 / 5.74   98.5   99.0 94.0  93.5 96.2
+For real-robot experiments, we apply the alloca-
+tions selected in simulation to X-VLA and π0.5 af-   Table 2: VLA quantization methods on π0.5 under our
+ter fine-tuning them for a Franka Research 3 (FP3)    evaluation on the four LIBERO suites, using their re-
+arm.                                                    leased code or weights. The ActQuant checkpoint aver-
+                                                     ages 3.09 weight bits.
+
+Allocation and evaluation.  Allocations are se-                                                    the visual-matching split, reported by task fam-
+lected on LIBERO-Spatial with a horizon of 120                                                                    ily. On the Franka Research 3 (FR3) robot arm,
+steps for π0.5, OpenVLA-OFT, and π0, and 300                                  X-VLA and π0.5 are each evaluated under FP and
+steps for X-VLA. Each batch runs one episode                                                    the QbD-VLA allocation, with 30 trials per con-
+per task, with at most three batches per candidate,
+                                                      dition for X-VLA and six for π0.5 and six trials
+Wilson parameters zacc = 1.28 and zrej = 1.96,                                                  per uniform setting (W4A6, W4A8, W8A6 and
+a minimum reference score of smin = 0.5. The                                   W8A8) for π0.5. We report task success (%), the
+relative threshold is τ = 0.75 for π0.5 and 0.90                                              nominal weight and activation bits of each alloca-
+for the other three models. OpenVLA-OFT se-                                                           tion, averaged over groups with parameter-count
+lects the same allocation under either value. The                                                weights and counting unquantized groups as 16
+same experiment is also run directly on LIBERO-
+                                                               bits. The detailed group definition for each model
+Goal for π0.5 and OpenVLA-OFT, and on the SIM-                                                                is shown in Appendix A. The detailed experimen-
+PLER variant-aggregation split for X-VLA. Every
+                                                                tal configuration is shown in Appendix B. Code,
+LIBERO configuration is evaluated on the official
+                                                      evaluation records, and a results video are available
+protocol with 20 initial states per task. Full pre-                                                            at https://github.com/jiuyixu25/QbD-VLA.
+cision (FP), uniform W4A4, uniform W4A6, and
+the selected allocation are evaluated on all four
+                                                    4.2  Quantization Performance on LIBERO
+suites, Spatial, Object, Goal, and Long, with the
+allocation selected on Spatial applied unchanged   Table 1 evaluates full precision, uniform RTN at
+to the other three. We also compared with released  W4A4 and W4A6, and the allocation QbD-VLA
+VLA quantization methods (i.e., ActQuant (Ak-    selects on LIBERO-Spatial on all four suites for
+bari et al., 2026) and HoloQ-VLA (Wang et al.,   every policy. Uniform W4A4 yields 0% on ev-
+2026)) under the same evaluation on all four suites    ery suite for π0.5, OpenVLA-OFT, and X-VLA,
+with their released code and weights. SIMPLER   whereas QbD-VLA reaches 98.5%, 97.5%, and
+allocations are evaluated on the 864 episodes of   97.0% on Spatial (98.0, 97.5, and 97.0% on new
+
+
+                                         5
+
+initial states) with nominal weight bit widths of
+4.00 to 4.16 and activation bit widths of 5.74 to
+5.94. Across all four LIBERO suites, the alloca-
+tions average 96.2% on π0.5, 91.8% on OpenVLA-
+OFT, and 95.8% on X-VLA, against 96.8, 96.5,
+and 97.6% at full precision. The largest loss is
+OpenVLA-OFT on Long (80.5% against 92.5%).
+Allocating directly on LIBERO-Goal recovers the
+same configurations for π0.5 and OpenVLA-OFT,
+so this loss comes from the configuration rather
+than from the suite it was selected on. Figure 2
+illustrates some simulation rollouts.
+  Whether uniform W4A6 is sufficient depends on
+the policy. On π0.5 it stays within 1.5 points of full
+precision on every suite (96.5% average), so there
+the allocation buys a lower activation budget (5.74
+against 6 bits) at matched accuracy. On OpenVLA-
+OFT it drops to 23.5, 2.5, and 1.0% on Spatial,
+Object, and Goal and to 62.5% on Long (22.4% av-
+erage), whereas the selected configuration, which
+keeps the action-head output layer at full precision,
+reaches 97.5, 94.5, 94.5, and 80.5%. On X-VLA
+it reaches 91.5% on Spatial but 16.0, 77.0, and
+63.0% on Object, Goal, and Long (61.9% average),    Figure 2: π0.5 rollouts of the LIBERO-Goal task put
+against 97.0, 98.0, 93.0, and 95.0% for the selected    the wine bottle on the rack from the same initial state.
+allocation. On π0, where W4A4 degrades gradu-   Rows, top to bottom: full precision, uniform W4A4,
+ally (31.0 to 74.0%), the allocation averages 73.5%    uniform W4A6, and the QbD-VLA allocation. Uniform
+                                   W4A4 never approaches the bottle and uniform W4A6against 74.6% at full precision with 4.14 weight
+                                                      drops it short of the rack, whereas the selected allocation
+and 4.47 activation bits, below the activation bud-
+                                                     completes the task.
+get of uniform W4A6 (72.0% average). The four
+primary Spatial runs execute 600 to 970 new alloca-   the same layer groups and quantization strategies
+tion episodes, and the π0.5 run additionally reuses    as QbD-VLA. We also compare with a two-stage
+1,070 recorded episodes.                               allocator, uniform allocation followed by group
+  Table 2 compares QbD-VLA on π0.5 with two    relaxation (UFR). It first evaluates uniform config-
+released VLA quantization methods under our eval-   urations in decreasing precision, W8A8, W4A8,
+uation: ActQuant quantizes weights to 3.09 bits on   W4A6, and W4A4, with the same closed-loop ac-
+average and retains 16-bit activations, and HoloQ-   ceptance test as QbD-VLA, and keeps the lowest-
+VLA applies rotation-based quantization at uni-   precision uniform configuration that passes. It then
+form W4A4. HoloQ-VLA reaches 99.0% at uni-   evaluates the bit width of one group at a time by
+form W4A4 where RTN scores 0%, but QbD-VLA   one level, re-evaluates each reduced configuration,
+studies allocation under a fixed quantizer, and com-   and finally verifies all accepted single-group re-
+bining it with these quantizers is not evaluated here.   ductions applied together. UFR follows the same
+                                                    evaluation as QbD-VLA but is not constrained to
+4.3  Comparison of Bit Allocation Methods                                                    the same cost. On π0.5 the sensitivity-based allo-
+Table 3 compares QbD-VLA with allocations cho-   cations reach 27.5, 0.0, and 52.0% against 98.5%
+sen by three sensitivity-based allocation baselines    for QbD-VLA, and on OpenVLA-OFT two of the
+inspired by prior work: open-loop action error    three reach 0%. On X-VLA and π0 the action-
+(Xu et al., 2026c; Akbari et al., 2026; Xu et al.,    error allocation reaches 96.0% and 76.0%, against
+2026b), activation kurtosis (Bondarenko et  al.,   97.0% and 74.5% for QbD-VLA. UFR achieves
+2023; Akhondzadeh et al., 2025; Zhang et al.,    similar success to QbD-VLA on π0.5 at a higher
+2025), and weight reconstruction error (Nagel et al.,    cost, reaches 99.0% on OpenVLA-OFT at about
+2020; Li et al., 2021; Frantar et al., 2022). They use   W8A8, and reaches 87.0% on X-VLA and 68.0%
+
+
+                                         6
+
+ Allocation method    π0.5 OpenVLA-OFT X-VLA   π0    episodes.
+QbD-VLA          98.5            97.5     97.0  74.5    On SIMPLER, allocation is performed on the
+ Action error         27.5            97.5     96.0  76.0    variant-aggregation split, which varies lighting,
+ Activation kurtosis    0.0              0.0      0.0  51.0
+                                               backgrounds, and distractors, and Table 4 reports Reconstruction error  52.0              0.0     91.5  60.0
+                                                     the disjoint visual-matching split, which replicates
+UFR                99.0            99.0     87.0  68.0
+                                                    the real scenes, by task family. Uniform W4A8
+                                               matches full precision on every family (75.6% over-Table 3: Success rate (%) on LIBERO-Spatial. The three
+sensitivity-based rows share a greedy allocator and the     all against 75.0%), uniform W4A6 loses 13 points
+target cost of the QbD-VLA allocation of each policy.   on the drawer tasks and 25 on put in drawer, and
+UFR reaches its own cost: W4.00 / A5.90, W8.00 /   uniform W4A4 collapses. The allocation selected
+A8.00, W4.00 / A5.62, and W4.00 / A4.54.            on 24 tasks with τ = 0.90 (A5.33) reaches 59.8%,
+                                               keeping pick coke can within 3 points of full pre-
+on π0. A factorial experiment on π0.5 shows why a    cision but falling below uniform W4A6 on the
+sensitivity measured once per group can mislead.                                                     other three families. Selecting on all 40 tasks with
+With the attention, adaRMS-post, and I/O groups                                                 τ = 0.95 gives A5.88 and 66.8%, matching full
+at A6, changing the MLP group from A6 to A4                                                     precision on pick coke can and move near but still
+changes success from 97.5% to 74.0%. With those                                          22 points below it on the drawer tasks and 18 on
+groups at A4, the same MLP change gives 99.0%                                                    put in drawer, which full precision itself completes
+and 98.5%, respectively. (The example in Section 1                                                only 29.6% of the time. The two allocations trade
+is from the same policy: with every other group at                                                     families rather than recover all of them, and the
+full precision, W4A4 on the action-head attention                                                 gain over uniform W4A6 is 2.0 points at a sim-
+projections alone gives 98.0%, on the modulators                                                                ilar activation cost, because the search observes
+alone 93.5%, and on both together 1.5%, against                                                 only the variant-aggregation split while the drawer
+99.0% at full precision.) These results show that                                                          failures appear only under visual matching.
+the effect of a group’s bit width depends on the
+precision of other groups, supporting evaluation    4.5  Transfer to a Real Robot
+within the current mixed-precision configuration.                                 We evaluate whether an allocation selected in sim-
+                                                     ulation remains effective on the real robot. We
+4.4  Robustness of the Allocation
+                                                        fine-tune X-VLA and π0.5 with LoRA on the same
+The allocation accepts or rejects a configuration af-   411 demonstrations of FR3 arm picking up the cube
+ter at most three short batches, so we re-evaluated    of different colors. Our primary comparison is be-
+all 80 configurations accepted across the four   tween full precision and the allocation selected by
+LIBERO-Spatial runs (25, 18, 20, and 17 for   QbD-VLA on LIBERO-Spatial. Table 5 reports the
+π0.5, OpenVLA-OFT, X-VLA, and π0) with 100    transfer results. On X-VLA, QbD-VLA succeeds
+full-horizon episodes each. The lowest success   on 13 of 30 trials, compared with 11 for full pre-
+along each accepted path is 94% for π0.5, 98% for    cision. On π0.5, full precision succeeds on all six
+OpenVLA-OFT, 88% for X-VLA, and 65% for     trials and QbD-VLA on none. QbD-VLA never
+π0, and the path means are 97.8, 99.1, 96.5, and   commands gripper closure, with every trial’s peak
+73.5%, against full-precision references of 99, 100,    gripper output below the 0.5 threshold. The action-
+98, and 74% on the same initial states. Hence, the    error and kurtosis allocations obtained under the
+short batches never admitted a configuration more   same target budget as QbD-VLA also fail on all
+than 10 points below full precision, even though    six trials. Transfer failure is therefore observed for
+the short-horizon estimates correlate weakly with     all three evaluated low-bit allocations. Table 6 re-
+full-horizon success. The endpoint is also stable to    ports subsequent uniform-precision diagnostics on
+the threshold: across τ ∈{0.50, 0.75, 0.90, 0.95}    π0.5. With the same six trials and control settings,
+on π0.5, the selected configurations lie between   uniform W8A8 succeeds on five layouts, compared
+4.00 / 5.74 and 4.10 / 6.32 (W / A) with 98.0 to   with one at W4A8 and none at W4A6 or W8A6.
+98.5% success, where a higher threshold stops ear-  W8A8 has an allocation cost W(c) + A(c) of 16,
+lier (14 accepted moves at τ = 0.95 against 25 at   compared with 9.74 for the transferred QbD-VLA
+τ = 0.75) at a higher activation cost. A single-    allocation. Uniform W4A6 fails on the robot de-
+batch variant selects the same configuration as the    spite reaching 97.5% on LIBERO-Spatial, where
+reference run with 760 instead of 970 allocation   QbD-VLA reaches 98.5%. These diagnostics show
+
+
+                                         7
+
+         X-VLA configuration       W / A Coke can Move near Drawer  Put in drawer  Overall
+
+          FP                           16 / 16      90.7       84.2    65.7          29.6    75.0
+           Uniform W4A8                  4 / 8      94.0       83.8    64.4          28.7    75.6
+           Uniform W4A6                  4 / 6      87.0       75.4    52.3           4.6    64.8
+           Uniform W4A4                  4 / 4        0.0         1.7    13.9           0.0      3.9
+         QbD-VLA, 24 tasks, τ = 0.90  4.03 / 5.33      87.7       65.8    44.4           0.0    59.8
+         QbD-VLA, 40 tasks, τ = 0.95  4.00 / 5.88      89.3       84.2    43.5          12.0    66.8
+
+                          Table 4: X-VLA on the SIMPLER visual-matching split.
+
+                      X-VLA                                                     π0.5
+
+
+
+   Full precision
+
+
+
+
+
+    QbD-VLA
+
+
+
+
+
+    Action error
+
+
+
+
+
+        Kurtosis
+
+
+
+
+                               Figure 3: Some example trials on the FR3 arm.
+
+      Model   Configuration  Success  Close cmd.       5  Conclusion
+
+            FP              11/30       28/30
+    X-VLA
+           QbD-VLA       13/30       29/30                                We presented QbD-VLA, a task-guided mixed-
+            FP                 6/6          6/6         precision quantization method for vision-language-        π0.5
+           QbD-VLA         0/6          0/6
+                                                    action models.  It selects bit widths from closed-
+                                                loop task success without training or calibration,Table 5: Transfer of frozen allocations to the FR3 arm.
+                                                  scoring each candidate with the other groups at
+                                                          their current precision to capture interactions be-
+        Configuration      Success    Close cmd.         tween groups. On four VLA policies, it finds allo-
+       Uniform W4A6         0/6            0/6           cations with about 4-bit weights and under 6-bit ac-
+       Uniform W4A8         1/6            1/6            tivations. Where uniform W4A4 yields 0%, the se-
+       Uniform W8A6         0/6            0/6           lected allocations reach 97.0 to 98.5% on LIBERO-
+       Uniform W8A8         5/6            6/6
+                                                     Spatial and transfer to the other suites with com-
+                                                    parable averages, whereas sensitivity-based alloca-Table 6: Uniform-precision diagnostics for π0.5 on the
+FR3 arm.                                                tions at the same cost fail on at least one policy each
+                                            and uniform W4A6 collapses on OpenVLA-OFT.
+recovery at a higher bit budget among the evaluated   Gains on SIMPLER are small because its failures
+configurations. Figure 3 shows example trials. The    appear only on the evaluation split. On a real FR3
+transfer results differ across the two fine-tuned poli-   robot the frozen allocation holds on X-VLA but
+cies. Strong performance in simulation does not     fails on π0.5 despite near-full-precision success in
+guarantee successful execution on real hardware,   simulation. Task success is therefore a practical
+so the selected allocation must also be evaluated    allocation criterion, but the selected configuration
+on the target real robot and task.                  must still be evaluated on the target robot and task.
+
+
+                                         8
+
+Limitations                                    moving outliers by helping attention heads do noth-
+                                                                ing. In Advances in Neural Information Processing
+QbD-VLA considers predefined layer groups and       Systems, volume 36, pages 75067–75096.
+candidate bit widths under round-to-nearest quan-
+                                               Lawrence D. Brown, T. Tony Cai, and Anirban Das-
+tization without calibration. These choices define                                                       Gupta. 2001. Interval estimation for a binomial pro-
+the allocation space studied here, and alternative       portion. Statistical Science, 16(2):101–133.
+groupings or quantizers may lead to different con-
+                                                  Zihao Deng, Sayeh Sharify, Xin Wang, and Michael
+figurations. Joint optimization of grouping, quan-                                                       Orshansky. 2025. Mixed-precision quantization for
+tizer, and bit allocation remains for future work.     deep vision models with integer quadratic program-
+The greedy procedure evaluates candidates along      ming. In Proceedings of the 62nd Annual Design
+the current allocation path and does not guarantee      Automation Conference (DAC).
+global optimality.  Allocation requires a closed-   Zhen Dong, Zhewei Yao, Amir Gholami, Michael W.
+loop simulator and a task suite for the target pol-     Mahoney, and Kurt Keutzer. 2019. HAWQ: Hes-
+icy, and costs 600 to 970 simulation episodes per       sian AWare quantization of neural networks with
+                                                          mixed-precision. In Proceedings of the IEEE/CVF
+run, so it does not apply where no simulator ex-
+                                                              International Conference on Computer Vision, pages
+ists. Each reported evaluation uses 200 episodes,      293–302.
+so differences of one to two points lie within sam-
+                                            Hengyu Fang, Yijiang Liu, Yuan Du, Huanrui Yang,
+pling noise, and the sequential test controls each
+                                                  and Li Du. 2025.  SQAP-VLA: A synergistic
+candidate decision but gives no simultaneous guar-      quantization-aware pruning framework for high-
+antee across the decisions of a run. Reported bit      performance vision-language-action models. arXiv
+costs characterize nominal precision assignments.      preprint arXiv:2509.09090.
+Actual memory use and integer-kernel latency de-                                                          Elias Frantar, Saleh Ashkboos, Torsten Hoefler, and
+pend on the deployment implementation and re-     Dan Alistarh. 2022. GPTQ: Accurate post-training
+quire separate measurement. Robot experiments       quantization for generative pre-trained transformers.
+                                                        arXiv preprint arXiv:2210.17323.assess the transfer of frozen allocations to two fine-
+tuned policies on one cube-picking task with 30   Hung T. Ho, Khanh D. Nguyen, Quang D. Nguyen,
+and 6 layouts, and are exploratory. They provide      Thanh Q. Duong, Ngan Le, Meng Guo, Vien A. Ngo,
+                                                    and An T. Le. 2026. FoldQuantVLA: Native low-bitevidence about configuration transfer, but alloca-
+                                                           quantization of vision-language-action models via
+tion directly on hardware remains untested, and                                                               consistent folding. arXiv preprint arXiv:2609.24433.
+the mechanism behind the π0.5 failure is not iden-
+                                                    Benoit Jacob, Skirmantas Kligys, Bo Chen, Meng-tified. The uniform-precision diagnostics examine
+                                                        long Zhu, Matthew Tang, Andrew Howard, Hartwig
+a limited set of settings and do not establish the                                             Adam, and Dmitry Kalenichenko. 2018.  Quanti-
+minimum bit budget for deployment.                     zation and training of neural networks for efficient
+                                                              integer-arithmetic-only inference. In Proceedings of
+                                                            the IEEE Conference on Computer Vision and Pat-
+References                                                tern Recognition, pages 2704–2713.
+
+Arash Akbari, Arman Akbari, Masih Eskandar, Qitao   Fengze Jia. 2026. Anatomy of a closed-loop collapse:
+   Tan, Yixiao Chen, Jingwu Luo, Bertha Pangaribuan,    A causal case study of a compressed VLA policy.
+  Liyun Zhang, Jennifer Dy, Geng Yuan, Xue Lin,      arXiv preprint arXiv:2609.23048.
+  Gaowen Liu, Stratis Ioannidis, and Yanzhi Wang.
+  2026.  ActQuant: Sub-4-bit action-guided quanti-  Moo  Jin Kim,  Chelsea  Finn,  and  Percy  Liang.
+   zation for vision-language-action models.  arXiv      2025. Fine-tuning vision-language-action models:
+   preprint arXiv:2605.24011.                           Optimizing speed and success.   arXiv preprint
+                                                        arXiv:2502.19645.
+Mohammad Sadegh Akhondzadeh, Aleksandar Bo-
+   jchevski, Evangelos Eleftheriou, and Martino Dazzi.  Moo Jin Kim, Karl Pertsch, Siddharth Karamcheti,
+  2025. KurTail: Kurtosis-based LLM quantization.     Ted Xiao, Ashwin Balakrishna, Suraj Nair, Rafael
+   In Findings of the Association for Computational       Rafailov, Ethan Foster, Grace Lam, Pannag San-
+   Linguistics: EMNLP 2025, pages 17404–17419. As-       keti,  et  al. 2024.  OpenVLA: An open-source
+   sociation for Computational Linguistics.                 vision-language-action model.    arXiv  preprint
+                                                        arXiv:2406.09246.
+Kevin Black, Noah Brown, Danny Driess, et al. 2024.
+   π0: A vision-language-action flow model for general    Xuanlin Li, Kyle Hsu, Jiayuan Gu, Karl Pertsch, Oier
+   robot control. arXiv preprint arXiv:2410.24164.         Mees, Homer Rich Walke, Chuyuan Fu, Ishikaa Lu-
+                                                          nawat, Isabel Sieh, Sean Kirmani, et al. 2024. Evalu-
+Yelysei Bondarenko, Markus Nagel,  and Tijmen       ating real-world robot manipulation policies in simu-
+   Blankevoort. 2023. Quantizable transformers: Re-       lation. arXiv preprint arXiv:2405.05941.
+
+
+                                         9
+
+Yuhang Li, Ruihao Gong, Xu Tan, Yang Yang, Peng   Guangxuan Xiao, Ji Lin, Mickael Seznec, Hao Wu,
+  Hu, Qi Zhang, Fengwei Yu, Wei Wang, and Shi Gu.       Julien Demouth, and Song Han. 2023. SmoothQuant:
+  2021. BRECQ: Pushing the limit of post-training      Accurate and efficient post-training quantization for
+   quantization by block reconstruction. arXiv preprint       large language models. In Proceedings of the 40th
+  arXiv:2102.05426.                                        International Conference on Machine Learning, vol-
+                                          ume 202 of Proceedings of Machine Learning Re-
+Ji Lin, Jiaming Tang, Haotian Tang, Shang Yang, Wei-      search, pages 38087–38099. PMLR.
+  Ming Chen, Wei-Chen Wang, Guangxuan Xiao,
+  Xingyu Dang, Chuang Gan, and Song Han. 2024.    Jiuyi Xu, Qing Jin, Meida Chen, Song Wang, Yang
+  AWQ: Activation-aware weight quantization for on-       Sui, and Yangming Shi. 2026a. VLAQuantBench:
+  device LLM compression and acceleration. In Pro-      Closed-loop evaluation of post-training quantization
+  ceedings of Machine Learning and Systems, vol-       for vision-language-action models. arXiv preprint
+  ume 6, pages 87–100.                                 arXiv:2609.25376.
+
+Bo Liu, Yifeng Zhu, Chongkai Gao, Yihao Feng, Qiang    Siyuan Xu, Tianshi Wang, Fengling Li, Lei Zhu, and
+   Liu, Yuke Zhu, and Peter Stone. 2023. LIBERO:     Heng Tao Shen. 2026b. DA-PTQ: Drift-aware post-
+  Benchmarking knowledge transfer for lifelong robot       training quantization for efficient vision-language-
+   learning. In Advances in Neural Information Pro-      action models. arXiv preprint arXiv:2604.11572.
+   cessing Systems, volume 36, pages 44776–44791.
+                                             Yuhao Xu, Yantai Yang, Zhenyang Fan, Yufan Liu,
+Markus Nagel, Rana Ali Amjad, Mart Van Baalen,     Yuming Li, Bing Li, and Zhipeng Zhang. 2026c.
+   Christos Louizos, and Tijmen Blankevoort. 2020. Up    QVLA: Not  all channels  are  equal  in  vision-
+   or down? Adaptive rounding for post-training quan-      language-action model’s quantization. arXiv preprint
+   tization.  In Proceedings of the 37th International      arXiv:2602.03782.
+  Conference on Machine Learning, volume 119 of
+  Proceedings of Machine Learning Research, pages   Xin Yan, Zhenglin Wan, Feiyang Ye, Xingrui Yu,
+  7197–7206. PMLR.                             Hangyu Du, Yang You, and Ivor Tsang. 2026.
+                                       HBVLA: Pushing 1-bit post-training quantization
+Physical Intelligence, Kevin Black, Noah Brown, James       for vision-language-action models. arXiv preprint
+   Darpinian, Karan Dhabalia, Danny Driess, Adnan      arXiv:2602.13710.
+   Esmail, Michael Equi, Chelsea Finn, Niccolo Fusai,
+   et al. 2025. π0.5: A vision-language-action model   Feng Zhang, Yanbin Liu, Weihua Li, Jie Lv, Xiaodan
+  with open-world generalization.   arXiv preprint     Wang, and Quan Bai. 2025. Towards superior quanti-
+  arXiv:2504.16054.                                       zation accuracy: A layer-sensitive approach. arXiv
+                                                             preprint arXiv:2503.06518.
+Navin Ranjan and Andreas Savakis. 2026. Mix-QVLA:
+  Task-evidence-aware mixed-precision quantization    Jingxuan Zhang, Yunta Hsieh, Zhongwei Wan, Haokun
+   of vision-language-action models.  arXiv preprint       Lin, Xin Wang,  Ziqi Wang,  Yingtie  Lei, and
+  arXiv:2606.19565.                           Mi Zhang. 2026. QuantVLA: Scale-calibrated post-
+                                                                 training quantization for vision-language-action mod-
+Shen Ruan, Wenchang Gao, Jin Wang, Siao Liu, Zhox-        els. arXiv preprint arXiv:2602.20309.
+  izhuoma, Dongchun Ren, and Xin Zheng. 2026.
+  Beyond in-distribution preservation:  Recovering    Jinliang Zheng, Jianxiong Li, Zhihao Wang, Dongxiu
+   generalization in quantized VLAs via vulnerability-      Liu, Xirui Kang, Yuchun Feng, Yinan Zheng, Ji-
+   oriented tuning. arXiv preprint arXiv:2610.05745.        ayin Zou, Yilun Chen, Jia Zeng, et al. 2025.  X-
+                                         VLA: Soft-prompted transformer as scalable cross-
+Hongyu Wang, Chuyan Xiong, Ruiping Wang, and Xilin     embodiment vision-language-action model. arXiv
+  Chen. 2025. BitVLA: 1-bit vision-language-action       preprint arXiv:2510.10274.
+  models for robotics manipulation.  arXiv preprint
+  arXiv:2506.07530.                                Zihao Zheng, Hangyu Cao, Chibang Tao, Zhihao Mao,
+                                                   Lingyue Zhang, Maoliang Li, Jiayu Chen, Hailong
+Kuan Wang, Zhijian Liu, Yujun Lin, Ji Lin, and Song      Zou, Xuanzhe Liu, Donggang Cao, Hong Mei, and
+  Han. 2019. HAQ: Hardware-aware automated quan-     Xiang Chen. 2026. DyQ-VLA: Temporal-dynamic-
+   tization with mixed precision.  In Proceedings of      aware quantization for embodied vision-language-
+   the IEEE/CVF Conference on Computer Vision and       action models. arXiv preprint arXiv:2603.07904.
+   Pattern Recognition, pages 8612–8620.
+
+Xinyu Wang, Mingze Li, Sicheng Lyu, Dongxiu Liu,
+  Kaicheng Yang, Ziyu Zhao, Yufei Cui, Xiao-Wen
+  Chang, and Peng Lu. 2026. HoloQ-VLA: Uniform
+  W4A4 quantization of vision-language-action mod-
+   els. arXiv preprint arXiv:2605.28803.
+
+Edwin B. Wilson. 1927. Probable inference, the law of
+   succession, and statistical inference. Journal of the
+  American Statistical Association, 22(158):209–212.
+
+
+                                         10
+
+A  Layer Groups and Selected Allocations    Spatial checkpoint applied to the other three, and
+                                  X-VLA uses one released checkpoint for all four
+Bit allocation operates on groups of linear layers                                    LIBERO suites (2toINF/X-VLA-Libero) and one
+rather than on individual layers. Table 7 lists the                                                       for SIMPLER (2toINF/X-VLA-Google-Robot),
+groups of each model, together with the level QbD-
+                                                both in FP32.  Each model runs in its official
+VLA selects for each group on LIBERO-Spatial.
+                                                   evaluation code, wrapped by one benchmark
+They follow the component analysis of VLAQuant-
+                                                 runner that fixes the initial states, episode limits,
+Bench (Xu et al., 2026a): the vision encoder, the
+                                             and success criterion. Quantization is simulated in
+vision-language projector where it exists as a sepa-
+                                            PyTorch with round-to-nearest and no calibration
+rate module, and the language backbone each form
+                                                       data:  4-bit weights use asymmetric per-group
+one group, and the action head is split by layer
+                                                   quantization with group size 128, 8-bit weights
+role. For π0.5, the action expert’s self-attention                                             symmetric per-channel quantization, and  acti-
+projections, its pre-attention adaptive-RMSNorm
+                                                    vations symmetric per-token dynamic absmax
+modulators, its post-attention and final modulators,
+                                                     scaling at the input of every quantized linear layer.
+its MLP layers, and the action and time projections
+                                                  Table 8 lists the per-model allocation settings.
+form five groups. π0 has the same attention, MLP,                                                Levels are ordered FP →W8A8 →W4A8 →
+and projection groups and no adaptive-RMSNorm                                W4A6 →W4A4. Each batch runs one episode
+modulators. The action head of OpenVLA-OFT is
+                                                  per task, ten per batch, with initial state 20 + i in
+an MLP whose input projection fc1, two residual-                                                 batch i ∈{0, 1, 2}, and a candidate is evaluated
+block layers, and output projection fc2 form three
+                                                       for at most three batches. The full-precision refer-
+groups, the last being a single layer of 28,672 pa-
+                                                ence is estimated from the same three batches, and
+rameters. The 24 action-head blocks of X-VLA
+                                                    the floor is τ times that estimate, with τ = 0.75
+contribute their QKV projections, attention output
+                                                        for π0.5 and 0.90 for the other models. OpenVLA-
+projections, MLP fc1 layers, and MLP fc2 layers,
+                                   OFT selects the same allocation under either value.
+and the two remaining quantizable layers of the
+                                              Acceptance and rejection use Wilson bounds with
+head form the last group. The language-model out-
+                                                        zacc = 1.28 and zrej = 1.96, final selection uses
+put head and the convolutional patch embeddings
+                                              z = 1.28, allocation does not start if the refer-
+are never quantized.
+                                              ence estimate is below smin = 0.5. Evaluation re-
+  All layers in a group share one level, and the                                                            sults are cached per configuration and reused when
+group definitions remain fixed during allocation.
+                                                a configuration recurs. The π0.5 run additionally
+The nominal cost counts a group at released preci-                                                   reuses 1,070 episodes recorded by an earlier run.
+sion as 16 weight and 16 activation bits, including
+                                         The LIBERO-Goal runs for π0.5 and OpenVLA-
+the X-VLA groups that execute in FP32. The lan-                                   OFT use the same settings, and the SIMPLER runs
+guage backbone holds 70 to 87% of the quantizable                                                         allocate on the variant-aggregation split with a 120-
+parameters of π0.5, OpenVLA-OFT, and π0, so the                                                     step horizon, with 24 tasks at τ = 0.90 (3,072
+nominal weight cost is set almost entirely by its                                                  recorded episodes) and 40 tasks at τ = 0.95 (6,560
+level, whereas the action-head groups hold between                                                cached episodes, 800 of them new in the final invo-
+less than 0.001% and 13% of the parameters and                                                         cation). All reported LIBERO numbers follow the
+are where the selected allocations differ from uni-                                                             official protocol: the released initial-state files, 10
+form settings. Across the four policies, the vision                                                            settling steps after reset, 256 × 256 renders rotated
+encoder and language backbone stay at W4A6 or                                                      to upright (360 × 360 for the LeRobot policies,
+W4A4. Every level above W4A6, and every group                                                   as in their evaluation code), and success given by
+kept at released precision, is an action-head group.                                                    the environment flag. Each test evaluates initial
+                                                           states 0 to 19 of every task, 200 episodes per suite.B  Experimental Configuration
+                                                 Held-out tests use states 30 to 49. The full-horizon
+π0.5 and π0  are  the LeRobot LIBERO  fine-    re-evaluation of accepted configurations uses states
+tunes (lerobot/pi05_libero_finetuned_v044   0 to 9, 100 episodes per configuration. The alloca-
+and    lerobot/pi0_libero_finetuned_v044,    tion states 20 to 22 are disjoint from all of these.
+BF16), OpenVLA-OFT uses the released per-   All simulation runs use seed 0 with initial states
+suite  checkpoints (moojink/openvla-7b-oft-   fixed by the files, so a cell is reproducible given
+finetuned-libero-{spatial,  object,  goal,    the policy. The SIMPLER visual-matching split is
+10}, BF16) with the allocation selected on the    evaluated on all 864 episodes of its four task fami-
+
+
+                                         11
+
+     Model         Group                                       Layers Params (M) Share (%) QbD-VLA
+
+                      Vision encoder                               162       411.1       14.6 W4A6
+                   Language backbone                           126      1981.8       70.2 W4A6
+                     Action head: attention projections                72        84.9        3.0 W4A4
+                     Action head: pre-attention modulators             18        56.6        2.0 W4A6
+      π0.5
+                     Action head: post-attention and final modulators     18        56.6        2.0 W4A4
+                     Action head: MLP layers                       54       226.5        8.0 W4A4
+                     Action head: action and time projections            5          5.3        0.2 W4A4
+                        All groups                                  455      2822.9     100.0 W4.00A5.74
+
+                      Vision encoder                               209       728.3        9.8 W4A6
+                      Vision-language projector                        5        88.2        1.2 W4A4
+                   Language backbone                           224      6476.0       87.0 W4A6
+    OpenVLA-OFT Action head: input projection fc1                 1       117.4        1.6 W4A4
+                     Action head: residual-block layers                 2        33.6        0.5 W4A4
+                     Action head: output projection fc2                1       0.029   <0.001 BF16
+                        All groups                                  442      7443.5     100.0 W4.00A5.94
+
+                      Vision encoder                                96       335.0       42.4 W4A6
+                   Language backbone                            72       151.0       19.1 W4A4
+                     Action head: attention QKV projections           24        75.5        9.6 W4A8
+                     Action head: attention output projections           24        25.2        3.2 W8A8
+    X-VLA
+                     Action head: MLP fc1 layers                    24       100.7       12.7 W4A6
+                     Action head: MLP fc2 layers                    24       100.7       12.7 W4A6
+                     Action head: remaining quantizable layers           2          2.1        0.3 FP32
+                        All groups                                  266       790.1     100.0 W4.16A5.90
+
+                      Vision encoder                               162       411.1       15.2 W4A4
+                   Language backbone                           126      1981.8       73.2 W4A4
+                     Action head: attention projections                72        84.9        3.1 W8A8
+     π0
+                     Action head: MLP layers                       54       226.5        8.4 W4A8
+                     Action head: action and time projections            5          3.2        0.1 BF16
+                        All groups                                  419      2707.6     100.0 W4.14A4.47
+
+Table 7: Layer groups used for bit allocation, with the number of quantizable linear layers in each group, their
+parameter count, their share of the model’s quantizable parameters, and the level QbD-VLA selects for the group
+on LIBERO-Spatial. BF16 and FP32 mark groups kept at the released precision. The All groups rows give the
+parameter-weighted nominal bit widths used in Table 1.
+
+
+                             π0.5  OFT  X-VLA   π0      through a policy server to the same LIBERO run-
+  Released precision      BF16 BF16  FP32  BF16     ner with a new action chunk requested every 5
+  Render size             360   256    256    360       steps, and its full-precision reference is the FP16
+  Action mode               delta  delta  absolute  delta
+                                                    export of the same checkpoint in the same runtime.
+  Halloc                 120   120    300    120
+  Heval, Spatial           280   220    800    280    HoloQ-VLA is evaluated from its released W4A4
+  Heval, Object           280   280    800    280     and FP16 π0.5 checkpoints in the openpi inference
+  Heval, Goal             300   300    800    300
+                                                      service it ships with, after 20 warm-up episodes per  Heval, Long            520   520    900    520
+  τ                        0.75   0.90    0.90    0.90       cell, with the same replanning and runner. Both
+ New allocation episodes   970   790    880    600      use initial states 0 to 19 and the π0.5 episode limits
+  Allocation wall-clock (h)   2.6    2.5     5.1     1.6
+                                                    of Table 8. On the real robot, X-VLA and π0.5 are
+                                                      fine-tuned with LoRA on the same 411 demonstra-Table 8: Per-model settings. Halloc is the episode limit
+during allocation and Heval the limit of each model’s    tions of a Franka FR3 arm picking a named cube
+official evaluation code, used for every reported number.   (214 nominal and 197 with perturbed approach
+Allocation episodes and wall-clock time are for the pri-    paths), and the LoRA weights are merged before
+mary LIBERO-Spatial runs.                           the frozen LIBERO-Spatial allocation is applied.
+                                         The client sends absolute end-effector commands
+                                                             at 15 Hz, X-VLA executes 20 predicted actions per
+lies, pick coke can (300), move near (240), open or    inference and π0.5 10, a trial ends after 300 control
+close drawer (216, six scenes), and put in drawer    steps, the first gripper output above 0.5 is latched
+(108), with the official episode limits.                as the close command, and the instruction is always
+  ActQuant is evaluated from its released 3.09-bit   “pick up the {color} cube”. X-VLA runs 30 fixed
+π0.5 checkpoint in its own C++ runtime, served    three-cube layouts per condition. π0.5 runs six lay-
+
+
+                                         12
+
+outs per condition and six per uniform diagnostic
+setting. Success requires the instructed cube to be
+lifted at least 6 cm for one second, and a safety
+controller clips commands to the workspace, limits
+each step to 6 cm, and ends a trial as a failure when
+the intervention counter exceeds 30. Simulation
+experiments run on one RTX 4090 and one laptop
+RTX 5080.
+
+
+
+
+
+                                         13

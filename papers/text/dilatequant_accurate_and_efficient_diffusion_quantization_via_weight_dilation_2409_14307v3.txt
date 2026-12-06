@@ -1,0 +1,1066 @@
+     DilateQuant: Accurate and Efficient Quantization-Aware Training
+                 for Diffusion Models via Weight Dilation
+
+        Xuewen Liu1,2,  Zhikai Li1,#, Minhao Jiang1,2,  Mengjuan Chen1 ,  Jianquan Li1 ,  Qingyi Gu1,#
+                                   1Institute of Automation, Chinese Academy of Sciences
+                    2School of Artificial Intelligence, University of Chinese Academy of Sciences
+
+                                                 {liuxuewen2023, lizhikai2020, qingyi.gu}@ia.ac.cn
+
+        Abstract
+          Model quantization is a promising method for accelerating and com-                                                        EDA-DM
+                                                                                                                                                                                     EfficientDM           pressing diffusion models. Nevertheless, since post-training quanti-
+                                                                                                                                                       LSQ
+           zation (PTQ) fails catastrophically at low-bit cases, quantization-
+                                                                                                                                                                                DilateQuant
+         aware training (QAT) is essential. Unfortunately, the wide range
+          and time-varying activations in diffusion models sharply increase2025    the complexity of quantization, making existing QAT methods in-
+              efficient. Equivalent scaling can effectively reduce activation range,
+          but previous methods remain the overall quantization error un-Jul
+          changed. More critically, these methods significantly disrupt the
+9            original weight distribution, resulting in poor weight initializa-
+           tion and challenging convergence during QAT training. In this
+           paper, we propose a novel QAT framework for diffusion models,
+            called DilateQuant. Specifically, we propose Weight Dilation (WD)                h                     h                      h
+            that maximally dilates the unsaturated in-channel weights to a
+           constrained range through equivalent scaling. WD decreases the                                                                        Figure 1: An overview of the accuracy-vs-efficiency trade-off
+            activation range while preserving the original weight range, which[cs.CV]                                                                  across various approaches. The circle size represents GPU
+            steadily reduces the quantization error and ensures model conver-                                                      memory usage in quantization process. Data is collected from
+           gence. To further enhance accuracy and efficiency, we design a                                                  DDIM with 4-bit quantization on CIFAR-10.
+          Temporal Parallel Quantizer (TPQ) to address the time-varying ac-
+            tivations and introduce a Block-wise Knowledge Distillation (BKD)       Model quantization represents the weights and activations with
+            to reduce resource consumption in training. Extensive experiments      low-bit integers, reducing memory requirements and accelerating
+          demonstrate that DilateQuant significantly outperforms existing      computational operations. It is a highly promising way to facilitate
+         methods in terms of accuracy and efficiency. Code is available at      the applications of diffusion models on source-constrained hard-
+           http://github.com/BienLuky/DilateQuant                            ware. For example, employing 8-bit models can achieve up to a
+                                                              4× memory compression and 2.35× speedup compared to 32-bit
+                                                                                      full-precision models on a T4 GPU [16]. Furthermore, adopting
+        1  Introduction                                                      4-bit models can deliver an additional 2× compression and 1.59×
+            Recently, diffusion models have shown excellent performance on vi-     speedup compared to 8-bit models.
+            sual generation [10, 19, 24, 52, 62, 65, 67], but the substantial compu-         Typically, existing quantization techniques are implemented
+            tational costs and huge memory footprint hinder their low-latency      through two main approaches: Post-Training Quantization (PTQ)
+            applications in real-world scenarios. Numerous methods [33, 37, 48]     and Quantization-Aware Training (QAT). As shown in Figure 1,
+          have been proposed to find shorter sampling trajectories for the    PTQ [31] calibrates the quantization parameter with a small calibra-arXiv:2409.14307v3
+          thousand iterations of the denoising process, effectively reducing       tion and does not rely on end-to-end retraining, making it data- and
+            latency. However, complex networks with a large number of param-       time-efficient. However, it brings severe performance degradation
+            eters used in each denoising step are computational and memory       at low bit-width. In contrast, QAT [4] can maintain performance
+            intensive, which slow down inference and consume high memory     by retraining the whole model, making it more desired for low-bit
+            footprint. For instance, the Stable-Diffusion [40] with 16GB of run-      diffusion models.
+          ning memory still takes over one second to perform one denoising         Unfortunately, standard QAT [4] is impractical due to its time-
+             step, even on the high-performance A6000.                        consuming and resource-intensive nature. For instance, when apply-
+                                                                               ing both standard approaches to DDIM [48] on CIFAR-10, QAT [4]
+                                                                                           results in a 3.3× increase in GPU memory footprint (9.97 GB vs. 3.01
+              This work is supported in part by the National Natural Science Foundation of China
+             under Grant 62276255; in part by the National Key Research and Development Program     GB) and an 14.3× extension of quantization time (13.89 GPU-hours
+               of China under Grant 2022ZD0119402. (Corresponding author: Zhikai Li, Qingyi Gu.)       vs. 0.97 GPU-hours) compared to PTQ [31]. Although some variants
+        MM ’25, Dublin, Ireland                                                       of QAT [6, 51] attempt to balance accuracy and efficiency, their per-
+         © 2025 Copyright held by the owner/author(s). Publication rights licensed to ACM.
+         ACM ISBN 978-x-xxxx-xxxx-x/YYYY/MM                                  formance remains unsatisfactory. The reason is primarily because
+              https://doi.org/10.1145/nnnnnnn.nnnnnnn                                    the wide range and time-varying activations in diffusion models
+
+MM ’25, October 27–31, 2025, Dublin, Ireland                                                                                         Xuewen Liu.
+
+
+                                                                    loss
+  Seg
+                                                                                    quant
+
+
+                                                                        blocks                                                                                                                                                                                                                                                                                                                                                                                  Activations
+                                                                    loss
+ DM                                                                                                                          training
+
+
+                       activations                                          iterations                                time steps
+                   (a) activations range                                   (b) output losses                              (c) time-varying activations
+
+Figure 2: (a) showcases a wider range of activations in diffusion model (DM) compared to segmentation model (Seg). (b)
+demonstrates previous scaling methods are unsuitable for QAT of DM. (c) shows the dynamic distribution activations of DM.
+The activations of DM and Seg are from the first block output of the upsample stage of UNet network. The quant loss denotes
+the quantization errors of models without training and the training loss comes from the same block as (a).
+
+sharply increase the complexity of quantization. Specifically, since    BKD further enhance accuracy, particularly by significantly im-
+the diffusion models infer in pixel space or latent space, the absence      proving efficiency, as evidenced by a 160× reduction in calibration
+of layer normalization results in a wide range of activations. For      overhead, a 3× reduction in GPU memory usage, and a 2× reduc-
+example, in the same UNet network, the range of activations is      tion in training time compared to the state-of-the-art method [6]
+almost 2.5× larger than that of the segmentation models [41], as       for DDIM on CIFAR-10. The reproduction of DilateQuant is ro-
+shown in Figure 2 (a). Equivalent scaling can mitigate the wide      bust and easy as no hyper-parameters are introduced. Overall, the
+range of activations. Previous methods [27, 45, 55, 64], particularly      contributions of this paper are as follows:
+SmoothQuant [59], have proven effective in PTQ of large language     • We formulate a novel QAT framework for diffusion models, Di-
+models (LLMs). However, these methods are unsuitable for QAT         lateQuant, which offers comparable accuracy and high efficiency.
+of diffusion models. As illustrated in Figure 2 (b), although these
+                                                           • The WD effectively alleviates the wide activation range in diffu-
+methods reduce the activation range, the overall quantization error
+                                                                      sion models. The TPQ and BKD further enhance performance
+remains unchanged due to the use of aggressive scaling factors.
+                                                                   while maintaining training efficiency.
+More importantly, the original weight distribution is significantly
+disrupted, resulting in poor weight initialization and challenging     • Through extensive experiments, we demonstrate that Dilate-
+convergence during QAT training. In addition, as shown in Figure 2       Quant outperforms existing methods across lower quantization
+(c), the temporal network induces a highly dynamic distribution of         settings (6-bit, 4-bit), various models (DDPM, LDM-4, LDM-8,
+activations that varies across time steps, further diminishing the         Stable-Diffusion, DiT-XL/2), and different datasets (CIFAR-10,
+performance of quantization.                                    LSUN-Bedroom, LSUN-Church, ImageNet, MS-COCO, Draw-
+  To address these issues, we propose DilateQuant, a novel QAT        Bench).
+framework that can achieve QAT-like accuracy with PTQ-like effi-
+ciency. Specifically, we propose a weight-aware equivalent scaling    2  Related Work
+algorithm, called Weight Dilation (WD), which searches for unsat-     2.1  Diffusion Model Acceleration
+urated in-channel weights and dilates them to the boundary of the
+                                                                     Diffusion models [11, 38, 39, 49] have generated high-quality im-quantized range. By narrowing the activation range while keep-
+                                                                        ages, but the substantial computational costs and huge memorying the weight range unchanged, WD steadily reduces the overall
+                                                                          footprint hinder their low-latency applications in real-world scenar-quantization errors and ensures model convergence during QAT
+                                                                                      ios. To reduce the inference computation, numerous methods havetraining, mitigating the wide activation range in diffusion models.
+                                                            been proposed to find shorter sampling trajectories. For example,To address time-varying activations, previous methods [6, 14, 51]
+                                                                       [37] shortens the denoising steps by adjusting variance schedule;set multiple quantization parameters for one layer and trains them
+                                                                               [48, 66] generalize diffusion process to a non-Markovian process byindividually across time steps, which is data- and time-inefficient.
+                                                              modifying denoising equations; [33, 54] use high-order solvers toIn contrast, we design a unified Temporal Parallel Quantizer (TPQ),
+                                                                approximate diffusion generation; [1, 34, 56] employ cache mecha-which supports parallel quantization using time-step quantization
+                                                            nism to reduce the inference path at each step. These methods haveparameters through an indexing approach. Additionally, inspired
+                                                                  achieved significant success. Conversely, we focus on the complexby PTQ reconstruction [22], we introduce Block-wise Knowledge
+                                                             networks of diffusion models, accelerating them at each denois-Distillation (BKD), which distills the full-precision model into the
+                                                                  ing step with a quantization method, which not only reduces thequantized model using shorter backpropagation paths. TPQ and
+                                                                 computational cost but also compresses the model size.
+
+DilateQuant: Accurate and Efficient Quantization-Aware Training for Diffusion Models via Weight Dilation           MM ’25, October 27–31, 2025, Dublin, Ireland
+
+  WD                             BKD                 TPQ                       Training
+         unsaturated  dilate                                                                                                     3, 4, 6,...,T}   process                                                                 푌￿                           W         X                                X’                         ∆￿unchanged                                                           핋={1,   range
+                               WD                                      WDquantized                                                                                                     ∆￿￿   ∆￿￿   ∆￿￿   ∆￿￿                                                                                                                              ∆￿￿   ∆￿￿      . . .   ∆￿￿        |W|            |W’|                                                                                      Q_X’                                         W’                                                                            X’
+          high               low              TPQ      TPQ                                     Inference
+                                                                                                                                               3, 3, 3,...,3}   process             ∆￿                ∆￿          Q_W’      Q_X’                              X’                                                                                                                   핋={3,   rangequantized                                                                                                     ∆￿￿   ∆￿￿   ∆￿￿   ∆￿￿                                                                                                                              ∆￿￿   ∆￿￿      . . .   ∆￿￿                                                                                      Q_X’          |X|                |X’|                 freeze         forward                                                              Trainable 푌￿    backwardℒ
+
+Figure 3: An overview of DilateQuant. WD narrows the activations range while maintaining the weights range unchanged. TPQ
+sets time-step quantization parameters and supports parallel training. BKD aligns the quantized network with the full-precision
+network at block level.
+
+2.2  Model Quantization                         3  Preliminaries
+Model quantization, which represents the original full-precision     3.1  Quantization
+(FP) parameters with low-bit values, compresses model size and
+                                                           Uniform quantizer is one of the most hardware-friendly choices,
+accelerates inference. Depending on whether the model’s weights
+                                                            and we use it in our work. The quantization-dequantization process
+are fine-tuned or not, it generally falls into two categories: Post-
+                                                                         of it can be defined as:
+Training Quantization (PTQ) [25, 26, 35, 36, 46, 60, 61] and Quantization-                                  𝑥
+Aware Training (QAT) [5, 15, 23, 32]. PTQ calibrates quantization                 𝑄𝑢𝑎𝑛𝑡: 𝑥𝑖𝑛𝑡= 𝑐𝑙𝑖𝑝  j   m + 𝑧, 0, 2𝑏−1            (1)
+                                                                      Δ
+parameters with a small dataset and does not require fine-tuning              𝐷𝑒𝑄𝑢𝑎𝑛𝑡: ˆ𝑥= Δ · (𝑥𝑖𝑛𝑡−𝑧) ≈𝑥                      (2)
+the model’s weights. PTQ4DM [44] and Q-diffusion [21] design
+specialized calibration and apply reconstruction [22] to diffusion     where 𝑥and 𝑥𝑖𝑛𝑡are the floating-point and quantized values, re-
+models. PTQD [7] uses statistical methods to estimate the quanti-      spectively, ⌊·⌉represents the rounding function, and the bit-width
+zation error. TFMQ-DM [14] changes the reconstruction module to     𝑏determines the range of clipping function 𝑐𝑙𝑖𝑝(·). In the dequan-
+align temporal information. EDA-DM [31] refines the reconstruc-       tization process, the dequantized value ˆ𝑥approximately recovers 𝑥.
+tion loss to avoid overfitting. TCAQ-DM [13] employs a dynamically      Notably, the theoretical derivations and experimental implementa-
+adaptive quantization module that mitigates the quantization error.      tions in this paper are based on asymmetric quantization, in which
+CacheQuant [30] jointly optimizes quantization and caching tech-      the upper and lower bounds of 𝑥determine the quantization pa-
+niques to achieve a higher acceleration ratio. Although these PTQ      rameters: scale factor Δ and zero-point 𝑧, as follows:
+methods enhance results, none of them break through the 6-bit                  𝑚𝑎𝑥(𝑥) −𝑚𝑖𝑛(𝑥)        −𝑚𝑖𝑛(𝑥)
+quantization. SVDQuant [20] performs low-rank decomposition            Δ =                                   ,  𝑧=                         (3)                                                              2𝑏−1            Δ
+on outliers to achieve 4-bit quantization. However, it introduces
+                                                           Combining the two processes, we can provide a general definitionadditional computations and requires specialized operator support.
+                                                                           for the quantization function, 𝑄(𝑥), as:On the other hand, QAT retrains the whole model after the quan-
+                                                                                         𝑥
+tization operation, maintaining performance at lower bit-width.               𝑄(𝑥) = Δ ·  𝑐𝑙𝑖𝑝  j   m + 𝑧, 0, 2𝑏−1 −𝑧             (4)
+However, the significant training resources make it not practical                         Δ
+for diffusion models. For instance, TDQ [47] requires 200K train-     As can be seen, quantization is the process of introducing errors:
+ing iterations on a 50K original dataset. To balance quantization      ⌊·⌉and 𝑐𝑙𝑖𝑝(·) result in rounding error (Eround) and clipping error
+accuracy and efficiency, some variants of QAT have been proposed.        (Eclip), respectively. To set the quantization parameters, we com-
+EfficientDM [6] fine-tunes all of the model’s weights with an ad-     monly use two calibration methods: Max-Min and MSE. For the
+ditional LoRA module, while QuEST [51] selectively trains some      former, quantization parameters are calibrated by the max-min
+sensitive layers. Unfortunately, although they achieve 4-bit quan-      values of 𝑥, eliminating the Eclip, but resulting in the largest Δ; for
+tization of the diffusion models, both of them are non-standard      the latter, quantization parameters are calibrated with appropriate
+(please refer to Appendix E for detail). BitsFusion [50] also incurs       values, but introduce the Eclip.
+high computational costs by training the whole model to achieve
+1.99-bit mixed-precision weight-only quantization. Hence, the stan-     3.2  Equivalent Scaling
+dard quantization of low-bit diffusion models with high accuracy      Equivalent scaling is a mathematically per-channel scaling transfor-
+and efficiency is still an open question.                               mation. For a linear layer in diffusion models, the output 𝒀= 𝑿𝑾,
+
+MM ’25, October 27–31, 2025, Dublin, Ireland                                                                                         Xuewen Liu.
+
+𝒀∈R𝑁×𝐶𝑜, 𝑿∈R𝑁×𝐶𝑖, 𝑾∈R𝐶𝑖×𝐶𝑜, where 𝑁is the batch-      the scaled 𝑿 ′ and 𝑾 ′, addressing outliers in certain channels of
+size, 𝐶𝑖is the in-channel, and 𝐶𝑜is the out-channel. The activation     LLMs. The quantization functions after scaling are:
+𝑿divides a per-in-channel scaling factor 𝒔∈R𝐶𝑖, and weight 𝑾                                                                               ′       𝑿/𝒔
+scales accordingly in the reverse direction to maintain mathematical             𝑄(𝑿 ′) = 𝑄(𝑿/𝒔) = Δ𝑥· 𝑐𝑙𝑖𝑝          ′                (12)
+                                                                           Δ𝑥
+equivalence:
+                                                                                                                                                                                                               ′         𝒔· 𝑾
+                                                                                                                                                (13)                                                    𝑄(𝑾 ′) = 𝑄(𝒔· 𝑾) = Δ 𝑤· 𝑐𝑙𝑖𝑝             𝒀= (𝑿/𝒔)(𝒔· 𝑾)                         (5)                                                                            Δ ′𝑤
+The formula also suits the conv layer. By ensuring that 𝒔> 1, the     where Δ𝑥and′    Δ ′𝑤are new scale factors. And the new magnitudes
+range of activations can be made smaller and the range of weights     and quantization errors denote as:
+larger, thus in transforming the difficulty of quantization from acti-                                            ′                                      ′
+                                                              ∥𝑿 ∥1 = ∥𝑿∥1/𝒔,  ∥𝑾 ∥1 = 𝒔· ∥𝑾∥1           (14)vations to weights. In addition, given that the 𝑿is usually produced
+from previous linear operations, we can easily fuse the scaling fac-             ∥𝑿−𝑄(𝑿 ′)∥1 = Δ𝑥·′   Exround                    (15)
+tor into previous layers’ parameters offline so as not to introduce                                                                                ′
+                                                ∥𝑾−𝑄(𝑾 ′)∥1 = Δ 𝑤· Ewround                   (16)additional computational overhead in inference. While some scaling
+methods [27, 45, 55, 59, 64] have achieved success in PTQ frame-     Given that outliers in diffusion models are present across all chan-
+work of LLMs, they fail in QAT framework of diffusion models      nels (as shown in Appendix Figure 8), applying aggressive scaling
+                                                                                                                                                                                                 ′          ′
+due to different quantization challenges, please see Appendix H for      parameters results in Δ𝑥/Δ𝑥= Δ 𝑤/Δ𝑤= 𝒔. This implies that, al-
+details.                                                        though the ∥𝑿 ′ ∥1 and ∥𝑿−𝑄(𝑿 ′)∥1 decrease while the ∥𝑾 ′ ∥1 and
+                                       ∥𝑾−𝑄(𝑾 ′)∥1 equivalently increasing. Consequently, there are
+4  Methodology                                      no overall change in 𝐸(𝑿,𝑾), as evidenced by the near-identical
+                                                                     overlap between the quantization loss of SmoothQuant-scaled mod-4.1  Weight Dilation
+                                                                                 els and that of No-scaling, as shown in Figure 2 (b). There are also
+Analyzing Quantization Error. We start by analyzing the error                                                      some methods (AWQ and DGQ [64]) that use minimal scaling
+from weight-activation quantization. Considering that we calibrate                                                                  factors to address outliers. However, these approaches are inade-
+the quantization parameters of activations and weights with a MSE                                                                   quate for handling the prevalent outliers. We further validate these
+manner and the zero-point 𝑧does not affect the quantization error                                                                    conclusions in Appendix H.
+before and after scaling, the quantization function (Eq. 4) for 𝑿and                                                            Analyzing Training Convergence. As a well-established fact,
+𝑾can be briefly written as:                                                                     the original weight distribution significantly affects the training of
+                        𝑿                          deep neural networks, influencing both the training difficulty [12]
+                                                                         (6)              𝑄(𝑿) = Δ𝑥· 𝑐𝑙𝑖𝑝                                                          and performance ceiling [57]. Given that QAT involves retrain-                               Δ𝑥
+                                                                  ing the quantized weights and equivalent scaling alters the orig-
+                   𝑾
+             𝑄(𝑾) = Δ𝑤· 𝑐𝑙𝑖𝑝                              (7)       inal weight distribution, it is crucial to carefully consider the im-
+                          Δ𝑤
+                                                                      pact of scaling on QAT training. Previous scaling methods, such as
+where Δ𝑥and Δ𝑤are scale factors. Thus, the quantization error     SmoothQuant, employ aggressive scaling factors that significantly
+can be defined as:                                                     disrupt the original distribution of the pre-training weights. We
+                                                                         find that this results in poor weight initialization and challenging
+            𝐸(𝑿,𝑾) = ∥𝑿𝑾−𝑄(𝑿)𝑄(𝑾)∥1                (8)                                                              convergence during QAT training, severely impairing the perfor-
+here, ∥·∥1 denotes 𝐿1 Norm. The formula can be further decomposed     mance of the quantized models. Specifically, as shown in Figure 2
+as:                                                                                        (b), the poor weight initialization leads to larger quantization errors
+                                                                             at the early stages of training, which slows down the convergence
+         𝐸(𝑿,𝑾) ≤∥𝑿∥1∥𝑾−𝑄(𝑾)∥1+
+                                                                         (9)       of models. Moreover, the expanded weight range increases the likeli-
+          ∥𝑿−𝑄(𝑿)∥1 (∥𝑾∥1 + ∥𝑾−𝑄(𝑾)∥1)                hood of converging to a local optimum at the end stages of training,
+                                                                    thereby reducing the performance ceiling of models. PTQ4DiT [58]Please see Appendix A for proof. Ultimately, the quantization error
+                                                                                    firstly applies equivalent scaling into the PTQ framework of DiTis influenced by four elements–the magnitude of the weight and
+                                                              models [39, 53]. However, it also employs aggressive scaling factors.activation, ∥𝑾∥1 and ∥𝑿∥1, and their respective quantization errors,
+∥𝑾−𝑄(𝑾)∥1 and ∥𝑿−𝑄(𝑿)∥1. Furthermore, the quantization       Weight Dilation. Based on the above analysis, we propose
+                                                           Weight Dilation (WD), which is keenly aware of the unsaturatederrors result from rounding error (Eround) and cliping error (Eclip).
+                                                                  in-channel weights that can be cleverly exploited to reduce theGiven that Eclip is negligibly small (as shown in Appendix F), the
+                                                                range of activations. Firstly, we model the problem of determiningquantization errors can be expressed as:
+                                                                   the scaling factors in a finer-grained manner: Considering that
+             ∥𝑿−𝑄(𝑿)∥1 = Δ𝑥· Exround                 (10)      the quantization dimension of weights 𝑾is per-out-channel, the
+            ∥𝑾−𝑄(𝑾)∥1 = Δ𝑤· Ewround                (11)      quantization parameter for the 𝑗𝑡ℎout-channel weights is given by:
+                                                                                       𝑚𝑎𝑥(𝑾[:,𝑗]) −𝑚𝑖𝑛(𝑾[:,𝑗])
+Since the rounding function maps a floating-point number to an in-              Δ𝑤𝑗=                                           (17)
+                                                                     2𝑏−1teger, Eround does not vary, as demonstrated in AWQ [27]. Previous
+methods (Smoothquant [59], OS+ [55], and Omniquant [45]) scale     where Δ𝑤𝑗is the 𝑗𝑡ℎelements of Δ𝑤∈R𝐶𝑜. In contrast, the equiv-
+the 𝑿and 𝑾using a aggressive scaling factor 𝒔∈R𝐶𝑖to obtain       alent scaling is applied along the pre-in-channel dimension, with
+
+DilateQuant: Accurate and Efficient Quantization-Aware Training for Diffusion Models via Weight Dilation           MM ’25, October 27–31, 2025, Dublin, Ireland
+
+         out-channel                batch-size               out-channel                                                s         batch-size
+          -2.1  +2.8  -0.4  +2.1           +21.2 +12.6 -20.7  -9.4               -2.1  +2.8  -0.4  +2.1           Weight Dilation               1      +21.2 +12.6 -20.7  -9.4
+
+         +1.4  +1.2  +1.7  -0.9           +35.3 -24.7 +10.8 -35.8            +2.1  +1.8  +2.5  -1.4            𝑾ଶ,: =  +1.4 +1.2 +1.7  -0.9        1.5     +23.5 -16.5 +7.2  -23.9
+
+          -0.7  +0.3  +0.5  +1.2            -17.4 +11.3 +47.6 -18.9              -2.4  +1.0  +1.7  +4.1                                                                         𝑾௠௔௫/𝑾ଶ,: =  2.5   2.3   1.5 ∞         3.4       -5.1  +3.3 +14.0  -5.6                                                                 weights   +15.6  -6.8  +3.4 +34.2            +0.5  -3.1   -1.3  +4.1         +0.5  -3.1   -1.3  +4.1                                                                                          𝒔ଶଵ = min 𝑾௠௔௫/𝑾ଶ,:  =  1.5             1      +15.6  -6.8  +3.4 +34.2
+         +1.1  -1.1   -0.7   -0.4           +45.2 -23.6 -18.8 -16.2            +3.1  -3.1   -2.0   -1.1                                                       2.8     +16.1  -8.4   -6.7   -5.8          in-channel                                                                                                                                                                             in-channel
+                                                                            𝑾௠௜௡/𝑾ଶ,: = ∞  ∞  ∞   2.6
+          -2.6   -0.8  +2.5  -2.3            -21.1 +8.9 +23.8  -3.1               -2.6   -0.8  +2.5  -2.3                                               1       -21.1 +8.9 +23.8  -3.1                                                                                                       unsaturated
+                                                                                          𝒔ଶଶ = min 𝑾௠௜௡/𝑾ଶ,:  =  2.6
+          -0.2   -0.6  +1.3  +1.6            -13.6 +43.5  -5.7  -28.6              -0.4   -1.1  +2.5  +3.0                                                       1.9       -7.2 +22.9  -3.0  -15.1
+         +3.5  +1.2  -3.2   -2.0            -33.8 +15.6 -12.9 +7.4             +3.5  +1.2  -3.2   -2.0          𝒔ଶ= 𝑚𝑖𝑛𝒔ଶଵ, 𝒔ଶଶ=  1.5             1       -33.8 +15.6 -12.9 +7.4
+
+      𝑾               𝑿                 𝑾ᇱ                                                       𝑿ᇱ
+𝑾୫ୟ୶ +3.5  +2.8  +2.5  +4.1  𝑿୫ୟ୶ +45.2 +43.5 +47.6 +34.2  𝑾୫ୟ୶ᇱ     +3.5  +2.8  +2.5  +4.1   𝑾୫ୟ୶ᇱ  −𝑾୫୧୬ᇱ  = 𝑾୫ୟ୶−𝑾୫୧୬   𝑿୫ୟ୶ᇱ     +23.5 +22.9 +23.8 +34.2
+
+𝑾୫୧୬  -2.6   -3.1   -3.2   -2.3   𝑿୫୧୬ -33.8 -24.7 -20.7 -35.8  𝑾୫୧୬ᇱ      -2.6   -3.1   -3.2   -2.3     𝑿୫ୟ୶ᇱ  −𝑿୫୧୬ᇱ  < 𝑿୫ୟ୶−𝑿୫୧୬    𝑿୫୧୬ᇱ    -33.8 -16.5 -20.7 -23.9
+
+              (a) search for unsaturated weights                                                (b) an overview of WD
+
+Figure 4: (a) WD searches for unsaturated in-channel weights based on the max-min values of each out-channel of the weights.
+(b) WD narrows the activation range by dilating unsaturated weights to a constrained range.
+
+the scaling factor 𝒔∈R𝐶𝑖. After scaling, the scaled activations       here, 𝒔1𝑖and 𝒔2𝑖represent the maximized scaling factors constrained
+and weights are 𝑿′ = 𝑿/𝒔and 𝑾′ = 𝒔· 𝑾, respectively. The      by𝑚𝑎𝑥(𝑾[:,𝑗]) and𝑚𝑖𝑛(𝑾[:,𝑗]), respectively, min ensure that𝑾′[𝑖,:]
+corresponding parameter becomes:                              do not exceed the range of all out-channels. Given the symmetric
+                𝑚𝑎𝑥(𝑾′   −𝑚𝑖𝑛(𝑾′                            distribution of weights where𝑚𝑎𝑥(𝑾[:,𝑗]) > 0 and𝑚𝑖𝑛(𝑾[:,𝑗]) < 0,                                         [:,𝑗])             [:,𝑗])
+              Δ′𝑤𝑗=                                           (18)    we clamp𝑊[𝑖,𝑗] at ±1𝑒−5 to avoid division by zero and sign changes.                      2𝑏−1                                                                                    Finally, WD searches for the unsaturated in-channel weights and
+To maintain the original weight range while reducing the activation       dilates them to the boundary of the quantized range, narrowing the
+range, the constraints are as follows:                               range of activations while keeping the weights range unchanged,
+              𝑚𝑎𝑥(𝑾′[:,𝑗]) = 𝑚𝑎𝑥(𝑾[:,𝑗])                         as shown in Figure 3. More specifically, WD ensures the max-min
+                                                                      values (𝑾𝑚𝑎𝑥∈R𝐶𝑜, 𝑾𝑚𝑖𝑛∈R𝐶𝑜) of each out-channel unchanged
+               𝑚𝑖𝑛(𝑾′[:,𝑗]) = 𝑚𝑖𝑛(𝑾[:,𝑗])                  (19)     and record their indexes of in-channel to form a set A. For exam-
+                                                       ′
+                  ∥𝑿                             ∥1 < ∥𝑿∥1                                     ple, the A in Figure 4 (a) is {1,4,6,8}. Iterating through the index of
+                                                                  in-channel 𝑘∈{1, . . . ,𝐶𝑖}, if 𝑘∈A, we set 𝒔𝑘= 1, representing
+This can be further expressed as Δ′𝑤= Δ𝑤and 𝒔> 1. To minimize     no scaling; if 𝑘∉A, the 𝑾[𝑘,:] denotes as unsaturated in-channel
+the activation range as much as possible, the final optimization                                                                    weights, and we set 𝒔𝑘by Eq. 21. As shown in Figure 4 (b), WD
+objective is 𝑚𝑎𝑥(𝒔).                                               reduces the range of activations while keeping the weight range
+   Secondly, we solve the above problem as follows: For the 𝑖𝑡ℎ                                                                                ′                                                                unchanged. Consequently, with ∥𝑿 ∥1, ∥𝑿−𝑄(𝑿 ′)∥1 reduced and
+element of the scaling factor 𝒔𝑖, to ensure Δ′𝑤= Δ𝑤, the scaled                                        ∥𝑾−𝑄(𝑾 ′)∥1 unchanged, WD steadily minimizes quantization
+in-channel weights 𝑾′                                   [𝑖,:]                  = 𝒔𝑖· 𝑾[𝑖,:] must satisfy:                       errors. And the preserved original weight range ensures the con-
+           ∀𝑗∈{1, ...,𝐶𝑜} ,                                     vergence of QAT training. Furthermore, since unsaturated weights
+                                                                  (20)      often correspond to extreme outliers (as demonstrated by PTQ4DiT),
+              𝑚𝑖𝑛(𝑾[:,𝑗]) ≤𝑾′[𝑖,𝑗] ≤𝑚𝑎𝑥(𝑾[:,𝑗])           WD significantly reduces the activation range. The workflow and
+Additionally, to satisfy 𝒔𝑖> 1 and maximize 𝒔𝑖, WD dilates 𝑾′   to       effects of WD are detailed in Appendix G.                                                                                               [𝑖,:]
+the boundary of the original weight range, i.e.,𝑾′[𝑖,𝑗] = 𝑚𝑎𝑥(𝑾[:,𝑗])
+or 𝑾′[𝑖,𝑗] = 𝑚𝑖𝑛(𝑾[:,𝑗]). Specifically, the solution is formulated as
+follows:                                                   4.2  Temporal Parallel Quantizer
+               𝒔1𝑖=   min    𝑚𝑎𝑥(𝑾[:,𝑗])/𝑾[𝑖,𝑗]                     Previous methods [6, 47, 51] utilize multiple activation quantization                        𝑗∈{1,...,𝐶𝑜}                                       parameters for one layer. However, since each parameter is indepen-
+                      𝑾[𝑖,𝑗]>0                                            dent, these methods optimize each parameter individually, which
+               𝒔2𝑖=   min    𝑚𝑖𝑛(𝑾[:,𝑗])/𝑾[𝑖,𝑗]              (21)        is data- and time-inefficient. For example, EfficientDM uses 819.2K
+                        𝑗∈{1,...,𝐶𝑜}                                      samples for a total of 12.8K iterations for DDIM on CIFAR-10.
+                      𝑾[𝑖,𝑗]<0                                                                          Different from these methods, as shown in Figure 3, we de-
+            𝑚𝑎𝑥(𝒔𝑖) = min(𝒔1𝑖, 𝒔2𝑖)                                  sign a novel quantizer, denotes as Temporal Parallel Quantizer
+
+MM ’25, October 27–31, 2025, Dublin, Ireland                                                                                         Xuewen Liu.
+
+(TPQ), which sets time-step quantization parameters for activa-     Table 1: Results of unconditional image generation. The
+tions, instead of simply stacking parameters. Specifically, in the      “Calib.” presents the number of calibration and “Prec.” in-
+QAT-training process, it utilizes an indexing approach to call the      dicates the precision of weight and activation. ★denotes our
+corresponding parameters for the network inputs at different time      best implementation and † represents results directly ob-
+steps. For a model with 𝑇time steps, the quantization parameters      tained by rerunning open-source codes.
+of TPQ are as follows:
+                                                                               Task         Method      Calib.   Prec.  FID ↓  sFID ↓   IS ↑
+            Δ𝑥=                         n Δ1𝑥, Δ2𝑥, Δ3𝑥, . . . , Δ𝑇𝑥 o                 (22)                          FP              -     32/32   4.26     4.16    9.03
+             𝑧𝑥= n𝑧1𝑥,𝑧2𝑥,𝑧3𝑥, . . . ,𝑧𝑇𝑥 o                    (23)          CIFAR-10     EDA-DM ††    5120    6/6    26.68    14.10   9.35                                                                   TFMQ-DM     10240    6/6     9.59     7.84    8.84
+                                                                                32 × 32           ★
+                                                                                                EfficientDM    819.2K   6/6    17.29    9.38    8.85For linear and conv layers, they take inputs 𝒙∈R|T|×𝐶𝑖and 𝒙∈                                                                                               DilateQuant    5120    6/6    4.46    4.64    8.92
+R|T|×𝐶𝑖×𝐻×𝑊, respectively, where T is a set containing different        DDPM
+time-step indexes, T ⊂{1, . . . ,𝑇}, |·| represents the number of set            steps = 100    EDA-DM †     5120    4/4   120.24   36.72   4.42
+                                                                   TFMQ-DM †   10240    4/4   236.63   59.66   3.19elements. The quantization operation of TPQ can be represented                       ★
+                                                                                                EfficientDM    819.2K   4/4    81.27    30.95   6.68
+as:                                                                                               DilateQuant    5120    4/4    9.13    6.92   8.56
+
+                                                                                        FP              -     32/32   3.02     7.21    2.29           𝑄(𝒙) = ΔT𝑥·  𝑐𝑙𝑖𝑝   𝒙  + 𝑧T𝑥 −𝑧T𝑥             (24)
+                                      ΔT𝑥                                                                †                                                                     EDA-DM      5120    6/6    10.56    16.22   2.12
+                                                                     LSUN-                 †
+where ΔT𝑥and𝑧T𝑥denote the quantization parameters corresponding          Bedroom    TFMQ-DM ★   10240    6/6     4.82     9.45    2.15
+to T, respectively. As shown in Figure 3, taking the different time-          256 × 256     EfficientDM★    102.4K   6/6     5.43    15.11   2.15
+step inputs as 𝑋T, where T = {1, 3, 4, 6}, a single backward propaga-                     QuEST       5120    6/6     10.1    19.57   2.20                                                                                               DilateQuant    5120    6/6    3.92    8.90    2.17
+tion can simultaneously update multiple quantization parameters          LDM-4
+                                                                     EDA-DM                                                                                                            5120    4/4   N/A   N/A   N/A(Δ{1,3,4,6}𝑥        ,𝑧{1,3,4,6}𝑥          ). In contrast to previous methods (TDQ [47],           stepseta ==1.0100              †                                                                                                         †                                                                   TFMQ-DM     10240    4/4   220.67  104.09  N/A
+EfficientDM [6], QuEST [51]), which train one parameter at a time,                       ★
+                                                                                                EfficientDM    102.4K   4/4    15.27    19.87   2.11
+this parallel training of time-step parameters significantly reduces                     QuEST ★     5120    4/4   N/A   N/A   N/A
+the data and time costs. On the other hand, in the inference pro-                         DilateQuant    5120    4/4    8.99   14.88   2.13
+cess, TPQ calls designated parameters for the network inputs at
+                                                                                        FP              -     32/32   4.06    10.89   2.70
+specific time steps, ensuring compatibility with standard CUDA
+operators. This eliminates the need for specialized operator designs                   EDA-DM †     5120    6/6    10.76    18.23   2.43
+and maintains deployment efficiency.                                  LSUN-Church  TFMQ-DM †★   10240    6/6     7.65    15.30   2.73
+                                                                               256 × 256     EfficientDM    102.4K   6/6     6.92    12.84   2.65
+                                                                   ★
+                                                                            QuEST       5120    6/6     6.83    11.93   2.65
+4.3  Block-wise Knowledge Distillation                    LDM-8       DilateQuant    5120    6/6    5.33   11.61   2.66
+Traditional QAT methods [4, 50] alleviates accuracy degradation            steps = 100              †
+                                                                                           eta = 0.0     EDA-DM      5120    4/4   N/A   N/A   N/A
+by end-to-end retraining of the whole complex networks, which is                                    †                                                                   TFMQ-DM     10240    4/4   289.06  288.20   1.54
+time- and memory-intensive. Assume the target model for quan-                         EfficientDM ★  102.4K   4/4    15.08    16.53   2.67
+tization has 𝐾blocks {𝐵1, . . . , 𝐵𝐾} with corresponding weights                     QuEST ★     5120    4/4    13.03    19.50   2.63
+𝑤= {𝑤1, . . . ,𝑤𝐾} and the input samples are 𝒙, the training loss                          DilateQuant    5120    4/4   10.10   16.22   2.62
+can be expressed as:
+
+                                              BKD trains the quantized network block-by-block and simultane-
+          L𝒘= L 𝐵𝐾(𝒙) −ˆ𝐵𝐾(𝒙)                  (25)                                                                    ously update the quantization parameters (ΔT𝑥,𝑧T𝑥, Δ𝑤𝑘) and weights
+                                                                      (𝒘𝑘) of ˆ𝐵𝑘using the mean square loss L:where ˆ𝐵𝐾(𝒙) is the output of quantized model. To improve training
+
+                                                                                                                                                (27)efficiency, reconstruction-based PTQ methods [3, 35, 45] optimize                   LΔT𝑥,𝑧T𝑥,Δ𝑤𝑘,𝒘𝑘= 𝑀𝑆𝐸 𝐵𝑘(𝒙) −ˆ𝐵𝑘(𝒙)several quantization parameters block by block. For the target block
+𝐵𝑘, the training loss is formulated as follows:                    As can be seen, BKD retrains weights to recover accuracy and
+                                                                    shortens the gradient backpropagation path to maintain efficiency.
+             L𝜽𝑘= L 𝐵𝑘(𝒙) −ˆ𝐵𝑘(𝒙)                  (26)      In addition, BKD trains time-step quantization parameters and
+                                                                weights in parallel, which adapts the weights to each time step.
+where the trained parameters 𝜽𝑘for 𝑘𝑡ℎblock can be step sizes [3],
+clipping parameters [45], and rounding parameters [35]. Although    5  Experiment
+these methods (PTQD [7], EDA-DM [31], TFMQ-DM [14], TCAQ-
+DM [13] and PTQ4DiT [58]) ensure training efficiency, they fail to     5.1  Experimental Setup
+recover the accuracy loss of low-bit diffusion models.                   Models and Metrics. The comprehensive experiments include
+  To enhance performance while maintaining efficiency, inspired    DDPM, LDM [40, 48] and Stable-Diffusion on 5 datasets [2, 18,
+by the reconstruction method in PTQ [22], we propose a novel dis-      28, 63]. The performance of the quantized models is evaluated
+tillation strategy called Block-wise Knowledge Distillation (BKD).     with FID [9], sFID [43], IS [43], and CLIP score [8]. Following the
+
+DilateQuant: Accurate and Efficient Quantization-Aware Training for Diffusion Models via Weight Dilation           MM ’25, October 27–31, 2025, Dublin, Ireland
+
+
+  Table 2: Results of class-conditional image generation.             Table 5: Aesthetic assessment at 4-bit precision.
+
+     Task       Method      Calib.   Prec.  FID ↓  sFID ↓    IS ↑             Method      LSUN-Bedroom    ImageNet    DrawBench
+
+                   FP             -     32/32   11.69    7.67   364.72              FP                5.91              5.32            5.80
+             PTQD †      1024    6/6    16.38   17.79   146.78            EfficientDM           5.47              3.51            2.84
+            EDA-DM †    1024    6/6    11.52    8.02   360.77           DilateQuant          5.72            4.85           5.23
+   ImageNet   TFMQ-DM †   10240    6/6    7.83    8.23   311.32
+   256 × 256   EfficientDM ★  102.4K   6/6    8.69    8.10   309.52
+              QuEST ★     5120    6/6    8.45    9.36   310.12       some of the reported results may differ from those in the original
+    LDM-4      DilateQuant    1024    6/6    8.25    7.66   312.30        papers. To further compare with them, we also employ the same
+    steps = 20             PTQD †      1024    4/4   245.84  107.63    2.88         non-standard settings on DilateQuant to conduct experiments in
+     eta=0.0
+            EDA-DM †    1024    4/4    20.02   36.66   204.93       Appendix E. Moreover, considering that SVDQuant [20] introduces
+    scale = 3.0                 †            TFMQ-DM    10240    4/4   258.81  152.42    2.40          additional computation during inference and requires customized
+            TCAQ-DM †       -      4/4    30.69   18.92    86.11      CUDA kernel support, we exclude it from our comparisons.
+                EfficientDM ★  102.4K   4/4    12.08   14.75   122.12
+              QuEST ★     5120    4/4    38.43   29.27    69.58
+                                                         5.2  Main Result                DilateQuant    1024    4/4    8.01   13.92  257.24
+                                                                        Unconditional Generation. As reported in Table 1, at 4-bit preci-
+   Table 3: Results of text-conditional image generation.           sion, previous works all suffer from non-trivial performance degra-
+                                                                        dation. For instance, EDA-DM and QuEST become infeasible on
+       Task         Method     Calib.  Prec.  FID ↓  sFID ↓  CLIP ↑
+                                                           LSUN-Bedroom, and EfficientDM remains far from practical usabil-
+                     FP            -    32/32   21.96   33.86    26.88          ity on LSUN-Church. In contrast, DilateQuant achieves a substantial
+   MS-COCO                 †               EDA-DM      512    6/6   N/A   N/A   N/A        improvement in performance, with encouraging 6.28 and 4.98 FID     512 × 512
+              TFMQ-DM †   1024    6/6   165.21  124.80   18.58        improvement over EfficientDM on two LSUN datasets, respectively.
+  Stable-Diffusion  EfficientDM ★  12.8K   6/6   154.61   74.50    19.01         Additionally, at 6-bit precision, DilateQuant achieves a fidelity com-
+     steps = 50      DilateQuant    512    6/6   24.69  33.06   26.62                                                                     parable to that of the full-precision (FP) baseline.
+       eta=0.0                   †               EDA-DM      512    4/4   N/A   N/A   N/A
+     scale = 7.5              TFMQ-DM †   1024    4/4   459.33  313.92   13.07           Conditional Generation. The results for conditional generation
+                   EfficientDM ★  12.8K   4/4   216.43  111.76   14.35         are reported in Table 2 and 3. When the bit-width is reduced to
+                    DilateQuant    512    4/4   44.82  42.97   23.51          4-bit, PTQ-based methods struggle in class-conditional generation
+                                                                               tasks. Fortunately, DilateQuant preserves competitive performance,Table 4: Results of DiT model generation. Here, “Time" and
+                                                                   achieving a 4.07 improvement in FID (8.01 vs. 12.08) and a 135.12“Memory" represent the time cost and the peak GPU memory
+                                                                  gain in IS (257.24 vs. 122.12) compared to EfficientDM. For text-consumption during the quantization process, respectively.
+                                                                       conditional generation, DilateQuant reduces the FID of Stable Dif-
+                       Accuracy               Efficiency               fusion to 24.69 at 6-bit precision and maintains usable performance
+   Method    Prec.
+                    FID ↓  sFID ↓    IS ↑    Calib.  Time   Memory        even at 4-bit precision.
+ PTQ4DiT †    6/6    20.68   42.56   103.24   8000   14.50 h  15564 MB
+                                                                       Generation of DiT Models. We further extend DilateQuant to the    Ours      6/6   15.63  31.58  157.64  5120   4.63 h  15686 MB
+                                                               DiT-XL/2 models on ImageNet (256 × 256). Following PTQ4DiT [58],
+ PTQ4DiT †    4/4   256.80  140.54    2.27    8000   14.50 h  15564 MB                                                  we evaluate using the DiT-XL/2 model with 50 steps. As shown in
+    Ours      4/4   56.83  54.57   89.66   5120   4.63 h  15686 MB
+                                                                  Table 4, our method significantly outperforms PTQ4DiT in both
+                                                                accuracy and efficiency. Specifically, compared to PTQ4DiT, Di-
+common practice, the Stable-Diffusion generates 10,000 images,                                                                  lateQuant improves performance across various accuracy metrics.
+while all other models generate 50,000 images. Besides, we extend                                                                           Additionally, DilateQuant requires only 4.63 hours of training com-
+DilateQuant to the DiT models [39], following [58], where the                                                                pared to the 14.50 hours needed for PTQ4DiT.
+model generates 10,000 images for evaluation.
+                                                   Human Preference Evaluation. Since automated metrics do not
+   Quantization and Comparison Settings. We employ DilateQuant
+                                                                               fully reflect the quality of generation, we use Aesthetic Predictor to
+with the standard channel-wise quantization for weights and layer-
+                                                                    evaluate Aesthetic Score ↑, mimicking human preference assess-
+wise quantization for activations. To highlight the efficiency, Dilate-
+                                                       ment of the generated images. For Stable-Diffusion, we use the
+Quant selects 5120 samples for calibration and trains for 5K itera-
+                                                                convincing DrawBench [42] benchmark to evaluate. As reported
+tions with a batch size of 32, aligning with PTQ-based method [31].
+                                                                       in Table 5 and Figure 5, DilateQuant has a better aesthetic repre-
+The Adam [17] optimizer is adopted, and the learning rates for quan-
+                                                                      sentation compared to EfficientDM. We also visualize the random
+tization parameters and weights are set as 1e-4 and 1e-2, respec-
+                                                                samples of quantization results in Appendix J.
+tively. For the experimental comparison, we compare DilateQuant
+with PTQ-based method (PTQD [7], EDA-DM [31], TFMQ-DM [14],        Quantized Model Deployment. To visualize the acceleration and
+TCAQ-DM [13] and PTQ4DiT [58]) and variant QAT-based methods      compression effects of quantization, we deploy the quantized model
+(EfficientDM [6] and QuEST [51]). Notably, since these two vari-     on an RTX3090 GPU. As reported in Table 6, the bit operations
+ant QAT-based methods employ non-standard settings, we modify      (Bops) of network are reduced from 102.3 T to 1.7 T after quanti-
+them to follow standard settings for a fair comparison. As a result,       zation, while the runtime required to generate an image decreases
+
+MM ’25, October 27–31, 2025, Dublin, Ireland                                                                                         Xuewen Liu.
+Full-Precision
+EfficientDM
+DilateQuant
+
+
+                   Figure 5: Random samples of quantized models on ImageNet with 4-bit quantization.
+
+   Table 6: Real-world evaluation of LDM-4 on ImageNet.          Table 7: Efficacy of different component in this paper.
+
+      Method   Prec.   Bops   Model Size  Runtime  Speedup                 Method
+                                                                                    Framework Prec.  FID ↓  sFID ↓  IS ↑   Time(h)
+                                          WD TPQ BKD
+      LDM-4   32/32  102.3 T  1824.6 MB  436.8 ms   1.00×
+       Ours     4/4     1.7 T    229.2 MB   130.4 ms   3.35×              ✗    ✗    ✗    PTQ      4/4   120.24  36.72   4.42     0.97
+                                              ✓   ✗    ✗    PTQ      4/4    26.26   16.73   7.78     0.97
+                                              ✓  ✓    ✗    PTQ      4/4    16.27   11.83   8.09     0.98
+                                              ✓  ✓   ✓    V-QAT     4/4     9.13    6.92    8.56     1.08
+
+    (MB)                                                       Table 8: Efficiency comparisons of various quantization                                                        frameworks. Here, “Data" denotes the number of original
+    size                                                             datasets used.
+     model                                                                            Task       Method   Framework  Calib.  Data  Time  Memory
+
+                                                                      EDA-DM    PTQ     5120    0    0.97 h  3019 MB
+                                                                             CIFAR-10      LSQ      QAT          -    50K  13.89 h  9974 MB
+                                                                                  32 × 32     EfficientDM   V-QAT   819.2K   0    2.98 h  9546 MB
+    Figure 6: Model sizes of quantized diffusion models.                            Ours     V-QAT    5120    0    1.08 h  3439 MB
+
+                                                                            ImageNet     QuEST     V-QAT    5120    0   15.25 h 20642 MB
+ from 436.8 ms to 130.4 ms, achieving a 3.35× speedup. The compres-          256 × 256      Ours     V-QAT    1024    0    6.56 h  14680 MB
+ sion effects of models at different bit-widths are shown in Figure 6.
+ DilateQuant significantly reduces the model size of Stable-Diffusion      maintain performance and the QAT method requires significant re-
+ from 4113 MB to 516 MB, effectively advancing the practical appli-      sources. In sharp contrast, DilateQuant achieves QAT-like accuracy
+ cations of it in real-world scenarios.                                with PTQ-like time cost and GPU memory.
+                                                         The efficiency comparisons on other models are reported in
+ 5.3  Ablation Study                                     Appendix D. We also add the ablation experiments of DilateQuant
+                                                                           for time steps and samplers in Appendix C.The ablation experiments are conducted over DDIM on CIFAR-10
+ with 4-bit quantization. We start by analysing the efficacy of each
+                                                6  Conclusion proposed component, as reported in Table 7. Our study adopts the
+ PTQ-based EDA-DM [31] as the baseline, aiming to enhance model      In this work, we propose DilateQuant, a novel QAT framework
+ performance while maintaining quantization efficiency. By incorpo-      for diffusion models that offers comparable accuracy and high
+ rating WD, which effectively alleviates the wide activation range,       efficiency. Specifically, we find the unsaturation property of the
+we achieve a significant improvement in FID, reaching 26.26. Fur-      in-channel weights and exploit it to alleviate the wide range of
+ ther integration of TPQ, our approachs push the performance limits       activations. By dilating the unsaturated channels to a constrained
+ of PTQ-based methods to achieve an FID score of 16.27. The intro-      range, our method steadily minimizes quantization errors and en-
+ duction of BKD transforms the approach into a QAT framework,      sures the convergence of QAT training. Furthermore, we design
+ as it involves retraining the quantized weight of models. By com-     a flexible quantizer and introduce a novel knowledge distillation
+ bining BKD, DilateQuant reduces the FID score to 9.13, achieving a      strategy to further enhance performance while significantly im-
+ generation quality comparable to that of full-precision models.         proving training efficiency. Extensive experiments demonstrate that
+  We also conduct the efficiency analysis of DilateQuant by com-      DilateQuant significantly outperforms existing methods in low-bit
+ paring it with PTQ [31], QAT [4], and variants of QAT (V-QAT) [6,      quantization. More importantly, it provides valuable insights for
+ 51] methods. As reported in Table 8, the PTQ method fails to      designing efficient QAT frameworks.
+
+DilateQuant: Accurate and Efficient Quantization-Aware Training for Diffusion Models via Weight Dilation           MM ’25, October 27–31, 2025, Dublin, Ireland
+
+References                                                                  Computer Vision. 17065–17075.
+ [1] Pengtao Chen, Mingzhu Shen, Peng Ye, Jianjian Cao, Chongjun Tu, Christos-        [24] Zhikai Li, Xuewen Liu, Dongrong Joe Fu, Jianquan Li, Qingyi Gu, Kurt Keutzer,
+     Savvas Bouganis, Yiren Zhao, and Tao Chen. 2024.  Delta-DiT: A Training-           and Zhen Dong. 2025. K-sort arena: Efficient and reliable benchmarking for
+     Free Acceleration Method Tailored for Diffusion Transformers. arXiv preprint             generative models via k-wise human preferences. In Proceedings of the Computer
+     arXiv:2406.01125 (2024).                                                                     Vision and Pattern Recognition Conference. 9131–9141.
+ [2]  Jia Deng, Wei Dong, Richard Socher, Li-Jia Li, Kai Li, and Li Fei-Fei. 2009. Imagenet:        [25] Zhikai Li, Xuewen Liu, Jing Zhang, and Qingyi Gu. 2024. Repquant: Towards
+   A large-scale hierarchical image database. In 2009 IEEE conference on computer             accurate post-training quantization of large transformer models via scale repa-
+      vision and pattern recognition. Ieee, 248–255.                                                rameterization. arXiv preprint arXiv:2402.05628 (2024).
+ [3] Xin Ding, Xiaoyu Liu, Zhijun Tu, Yun Zhang, Wei Li, Jie Hu, Hanting Chen, Yehui        [26] Zhikai Li, Junrui Xiao, Lianwei Yang, and Qingyi Gu. 2023.  Repq-vit: Scale
+     Tang, Zhiwei Xiong, Baoqun Yin, et al. 2023. Cbq: Cross-block quantization for             reparameterization for post-training quantization of vision transformers. In
+     large language models. arXiv preprint arXiv:2312.07950 (2023).                              Proceedings of the IEEE/CVF International Conference on Computer Vision. 17227–
+ [4] Steven K Esser, Jeffrey L McKinstry, Deepika Bablani, Rathinakumar Appuswamy,             17236.
+    and Dharmendra S Modha. 2019. Learned step size quantization. arXiv preprint        [27]  Ji Lin, Jiaming Tang, Haotian Tang, Shang Yang, Wei-Ming Chen, Wei-Chen
+     arXiv:1902.08153 (2019).                                                       Wang, Guangxuan Xiao, Xingyu Dang, Chuang Gan, and Song Han. 2024. AWQ:
+ [5] Ruihao Gong, Xianglong Liu, Shenghu Jiang, Tianxiang Li, Peng Hu, Jiazhen            Activation-aware Weight Quantization for On-Device LLM Compression and
+      Lin, Fengwei Yu, and Junjie Yan. 2019. Differentiable soft quantization: Bridg-             Acceleration. Proceedings of Machine Learning and Systems 6 (2024), 87–100.
+     ing full-precision and low-bit neural networks. In Proceedings of the IEEE/CVF        [28] Tsung-Yi Lin, Michael Maire, Serge Belongie, James Hays, Pietro Perona, Deva
+      international conference on computer vision. 4852–4861.                               Ramanan, Piotr Dollár, and C Lawrence Zitnick. 2014. Microsoft coco: Common
+ [6] Yefei He, Jing Liu, Weijia Wu, Hong Zhou, and Bohan Zhuang. 2023. Efficientdm:             objects in context. In Computer Vision–ECCV 2014: 13th European Conference,
+      Efficient quantization-aware fine-tuning of low-bit diffusion models.  arXiv              Zurich, Switzerland, September 6-12, 2014, Proceedings, Part V 13. Springer, 740–
+      preprint arXiv:2310.03270 (2023).                                                             755.
+ [7] Yefei He, Luping Liu, Jing Liu, Weijia Wu, Hong Zhou, and Bohan Zhuang. 2023.        [29] Luping Liu, Yi Ren, Zhijie Lin, and Zhou Zhao. 2022. Pseudo numerical methods
+    PTQD: Accurate Post-Training Quantization for Diffusion Models. arXiv preprint              for diffusion models on manifolds. arXiv preprint arXiv:2202.09778 (2022).
+     arXiv:2305.10657 (2023).                                                               [30] Xuewen Liu, Zhikai Li, and Qingyi Gu. 2025. Cachequant: Comprehensively
+ [8] Jack Hessel, Ari Holtzman, Maxwell Forbes, Ronan Le Bras, and Yejin Choi. 2021.             accelerated diffusion models. In Proceedings of the Computer Vision and Pattern
+      Clipscore: A reference-free evaluation metric for image captioning. arXiv preprint             Recognition Conference. 23269–23280.
+     arXiv:2104.08718 (2021).                                                               [31] Xuewen Liu, Zhikai Li, Junrui Xiao, and Qingyi Gu. 2024. Enhanced distribution
+ [9] Martin Heusel, Hubert Ramsauer, Thomas Unterthiner, Bernhard Nessler, and            alignment for post-training quantization of diffusion models. arXiv preprint
+     Sepp Hochreiter. 2017. Gans trained by a two time-scale update rule converge to              arXiv:2401.04585 (2024).
+     a local nash equilibrium. Advances in neural information processing systems 30        [32] Christos Louizos, Matthias Reisser, Tijmen Blankevoort, Efstratios Gavves, and
+      (2017).                                                            Max Welling. 2018. Relaxed quantization for discretized neural networks. arXiv
+[10] Jonathan Ho, William Chan, Chitwan Saharia, Jay Whang, Ruiqi Gao, Alexey              preprint arXiv:1810.01875 (2018).
+     Gritsenko, Diederik P Kingma, Ben Poole, Mohammad Norouzi, David J Fleet,        [33] Cheng Lu, Yuhao Zhou, Fan Bao, Jianfei Chen, Chongxuan Li, and Jun Zhu. 2022.
+      et al. 2022. Imagen video: High definition video generation with diffusion models.            Dpm-solver++: Fast solver for guided sampling of diffusion probabilistic models.
+     arXiv preprint arXiv:2210.02303 (2022).                                                  arXiv preprint arXiv:2211.01095 (2022).
+[11] Jonathan Ho, Ajay Jain, and Pieter Abbeel. 2020. Denoising diffusion probabilistic        [34] Xinyin Ma, Gongfan Fang, and Xinchao Wang. 2024. Deepcache: Accelerating
+     models. Advances in neural information processing systems 33 (2020), 6840–6851.               diffusion models for free. In Proceedings of the IEEE/CVF Conference on Computer
+[12] Pieter-Jan Hoedt and Günter Klambauer. 2024. Principled weight initialisation              Vision and Pattern Recognition. 15762–15772.
+     for input-convex neural networks. Advances in Neural Information Processing        [35] Markus Nagel, Rana Ali Amjad, Mart Van Baalen, Christos Louizos, and Tijmen
+     Systems 36 (2024).                                                                        Blankevoort. 2020. Up or down? adaptive rounding for post-training quantization.
+[13] Haocheng Huang, Jiaxin Chen, Jinyang Guo, Ruiyi Zhan, and Yunhong Wang.             In International Conference on Machine Learning. PMLR, 7197–7206.
+     2024. TCAQ-DM: Timestep-Channel Adaptive Quantization for Diffusion Models.        [36] Markus Nagel, Mart van Baalen, Tijmen Blankevoort, and Max Welling. 2019.
+     arXiv preprint arXiv:2412.16700 (2024).                                                    Data-free quantization through weight equalization and bias correction. In Pro-
+[14] Yushi Huang, Ruihao Gong, Jing Liu, Tianlong Chen, and Xianglong Liu. 2024.              ceedings of the IEEE/CVF International Conference on Computer Vision. 1325–1334.
+    Tfmq-dm: Temporal feature maintenance quantization for diffusion models. In        [37] Alexander Quinn Nichol and Prafulla Dhariwal. 2021. Improved denoising diffu-
+     Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition.             sion probabilistic models. In International Conference on Machine Learning. PMLR,
+     7362–7371.                                                                          8162–8171.
+[15] Benoit Jacob, Skirmantas Kligys, Bo Chen, Menglong Zhu, Matthew Tang, Andrew        [38] Chenhao Niu, Yang Song, Jiaming Song, Shengjia Zhao, Aditya Grover, and
+    Howard, Hartwig Adam, and Dmitry Kalenichenko. 2018. Quantization and             Stefano Ermon. 2020. Permutation invariant graph generation via score-based
+     training of neural networks for efficient integer-arithmetic-only inference. In             generative modeling. In International Conference on Artificial Intelligence and
+     Proceedings of the IEEE conference on computer vision and pattern recognition.                Statistics. PMLR, 4474–4484.
+     2704–2713.                                                                            [39] William Peebles and Saining Xie. 2023. Scalable diffusion models with transform-
+[16] Sehoon Kim, Amir Gholami, Zhewei Yao, Nicholas Lee, Patrick Wang, Aniruddha                ers. In Proceedings of the IEEE/CVF International Conference on Computer Vision.
+     Nrusimha, Bohan Zhai, Tianren Gao, Michael W Mahoney, and Kurt Keutzer.            4195–4205.
+     2022. Integer-only zero-shot quantization for efficient speech recognition. In        [40] Robin Rombach, Andreas Blattmann, Dominik Lorenz, Patrick Esser, and Björn
+                                                                          Ommer. 2022. High-resolution image synthesis with latent diffusion models. In    ICASSP 2022-2022 IEEE International Conference on Acoustics, Speech and Signal
+     Processing (ICASSP). IEEE, 4288–4292.                                                       Proceedings of the IEEE/CVF conference on computer vision and pattern recognition.
+[17] Diederik P Kingma and Jimmy Ba. 2014. Adam: A method for stochastic opti-            10684–10695.
+     mization. arXiv preprint arXiv:1412.6980 (2014).                                        [41] Olaf Ronneberger, Philipp Fischer, and Thomas Brox. 2015. U-net: Convolu-
+[18] Alex Krizhevsky, Geoffrey Hinton, et al. 2009. Learning multiple layers of features               tional networks for biomedical image segmentation. In Medical Image Computing
+    from tiny images. (2009).                                                        and Computer-Assisted Intervention–MICCAI 2015: 18th International Conference,
+[19] Haoying Li, Yifan Yang, Meng Chang, Shiqi Chen, Huajun Feng, Zhihai Xu, Qi            Munich, Germany, October 5-9, 2015, Proceedings, Part III 18. Springer, 234–241.
+       Li, and Yueting Chen. 2022. Srdiff: Single image super-resolution with diffusion        [42] Chitwan Saharia, William Chan, Saurabh Saxena, Lala Li, Jay Whang, Emily L
+      probabilistic models. Neurocomputing 479 (2022), 47–59.                                 Denton, Kamyar Ghasemipour, Raphael Gontijo Lopes, Burcu Karagol Ayan, Tim
+[20] Muyang Li, Yujun Lin, Zhekai Zhang, Tianle Cai, Xiuyu Li, Junxian Guo, Enze             Salimans, et al. 2022. Photorealistic text-to-image diffusion models with deep
+     Xie, Chenlin Meng, Jun-Yan Zhu, and Song Han. 2024. Svdqunat: Absorbing            language understanding. Advances in neural information processing systems 35
+      outliers by low-rank components for 4-bit diffusion models.  arXiv preprint               (2022), 36479–36494.
+     arXiv:2411.05007 (2024).                                                               [43] Tim Salimans, Ian Goodfellow, Wojciech Zaremba, Vicki Cheung, Alec Radford,
+[21] Xiuyu Li, Yijiang Liu, Long Lian, Huanrui Yang, Zhen Dong, Daniel Kang, Shang-           and Xi Chen. 2016. Improved techniques for training gans. Advances in neural
+    hang Zhang, and Kurt Keutzer. 2023. Q-diffusion: Quantizing diffusion models. In             information processing systems 29 (2016).
+     Proceedings of the IEEE/CVF International Conference on Computer Vision. 17535–        [44] Yuzhang Shang, Zhihang Yuan, Bin Xie, Bingzhe Wu, and Yan Yan. 2023. Post-
+     17545.                                                                                        training quantization on diffusion models. In Proceedings of the IEEE/CVF Confer-
+[22] Yuhang Li, Ruihao Gong, Xu Tan, Yang Yang, Peng Hu, Qi Zhang, Fengwei Yu, Wei             ence on Computer Vision and Pattern Recognition. 1972–1981.
+    Wang, and Shi Gu. 2021. Brecq: Pushing the limit of post-training quantization        [45] Wenqi Shao, Mengzhao Chen, Zhaoyang Zhang, Peng Xu, Lirui Zhao, Zhiqian
+    by block reconstruction. arXiv preprint arXiv:2102.05426 (2021).                                   Li, Kaipeng Zhang, Peng Gao, Yu Qiao, and Ping Luo. 2023. Omniquant: Omni-
+[23] Zhikai Li and Qingyi Gu. 2023. I-vit: Integer-only quantization for efficient vision              directionally calibrated quantization for large language models. arXiv preprint
+     transformer inference. In Proceedings of the IEEE/CVF International Conference on              arXiv:2308.13137 (2023).
+
+MM ’25, October 27–31, 2025, Dublin, Ireland                                                                                         Xuewen Liu.
+
+
+
+[46] Gil Shomron, Freddy Gabbay, Samer Kurzum, and Uri Weiser. 2021. Post-training
+     sparsity-aware quantization. Advances in Neural Information Processing Systems
+     34 (2021), 17737–17748.
+[47] Junhyuk So, Jungwon Lee, Daehyun Ahn, Hyungjun Kim, and Eunhyeok Park.
+     2023. Temporal Dynamic Quantization for Diffusion Models. arXiv preprint
+     arXiv:2306.02316 (2023).
+[48] Jiaming Song, Chenlin Meng, and Stefano Ermon. 2020. Denoising diffusion
+      implicit models. arXiv preprint arXiv:2010.02502 (2020).
+[49] Yang Song and Stefano Ermon. 2019. Generative modeling by estimating gradients
+     of the data distribution. Advances in neural information processing systems 32
+      (2019).
+[50] Yang Sui, Yanyu Li, Anil Kag, Yerlan Idelbayev, Junli Cao, Ju Hu, Dhritiman
+      Sagar, Bo Yuan, Sergey Tulyakov, and Jian Ren. 2024. Bitsfusion: 1.99 bits weight
+     quantization of diffusion model. arXiv preprint arXiv:2406.04333 (2024).
+[51] Haoxuan Wang, Yuzhang Shang, Zhihang Yuan, Junyi Wu, and Yan Yan. 2024.
+     Quest: Low-bit diffusion model quantization via efficient selective finetuning.
+     arXiv preprint arXiv:2402.03666 (2024).
+[52] Yaohui Wang, Xinyuan Chen, Xin Ma, Shangchen Zhou, Ziqi Huang, Yi Wang,
+    Ceyuan Yang, Yinan He, Jiashuo Yu, Peiqing Yang, et al. 2024. Lavie: High-quality
+     video generation with cascaded latent diffusion models. International Journal of
+     Computer Vision (2024), 1–20.
+[53] Zhaoqing Wang, Xiaobo Xia, Runnan Chen, Dongdong Yu, Changhu Wang,
+    Mingming Gong, and Tongliang Liu. 2024. LaVin-DiT: Large Vision Diffusion
+     Transformer. arXiv preprint arXiv:2411.11505 (2024).
+[54] Daniel Watson, William Chan, Jonathan Ho, and Mohammad Norouzi. 2022.
+     Learning fast samplers for diffusion models by differentiating through sample
+      quality. arXiv preprint arXiv:2202.05830 (2022).
+[55] Xiuying Wei, Yunchen Zhang, Yuhang Li, Xiangguo Zhang, Ruihao Gong, Jinyang
+     Guo, and Xianglong Liu. 2023. Outlier suppression+: Accurate quantization of
+     large language models by equivalent and optimal shifting and scaling. arXiv
+      preprint arXiv:2304.09145 (2023).
+[56] Felix Wimbauer, Bichen Wu, Edgar Schoenfeld, Xiaoliang Dai, Ji Hou, Zijian He,
+     Artsiom Sanakoyeu, Peizhao Zhang, Sam Tsai, Jonas Kohler, et al. 2024. Cache me
+        if you can: Accelerating diffusion models through block caching. In Proceedings of
+      the IEEE/CVF Conference on Computer Vision and Pattern Recognition. 6211–6220.
+[57] Kit Wong, Rolf Dornberger, and Thomas Hanne. 2024. An analysis of weight
+      initialization methods in connection with different activation functions for feed-
+     forward neural networks. Evolutionary Intelligence 17, 3 (2024), 2081–2089.
+[58] Junyi Wu, Haoxuan Wang, Yuzhang Shang, Mubarak Shah, and Yan Yan. 2024.
+    PTQ4DiT: Post-training Quantization for Diffusion Transformers. arXiv preprint
+     arXiv:2405.16005 (2024).
+[59] Guangxuan Xiao, Ji Lin, Mickael Seznec, Hao Wu, Julien Demouth, and Song
+     Han. 2023. Smoothquant: Accurate and efficient post-training quantization for
+     large language models. In International Conference on Machine Learning. PMLR,
+     38087–38099.
+[60] Junrui Xiao, He Jiang, Zhikai Li, and Qingyi Gu. 2023. DCIFPN: Deformable
+      cross-scale interaction feature pyramid network for object detection. IET Image
+     Processing (2023).
+[61] Junrui Xiao, Zhikai Li, Lianwei Yang, and Qingyi Gu. 2023. Patch-wise Mixed-
+     Precision Quantization of Vision Transformer. arXiv preprint arXiv:2305.06559
+      (2023).
+[62] Jiazheng Xu, Xiao Liu, Yuchen Wu, Yuxuan Tong, Qinkai Li, Ming Ding, Jie Tang,
+    and Yuxiao Dong. 2024. Imagereward: Learning and evaluating human prefer-
+     ences for text-to-image generation. Advances in Neural Information Processing
+     Systems 36 (2024).
+[63] Fisher Yu, Ari Seff, Yinda Zhang, Shuran Song, Thomas Funkhouser, and Jianxiong
+     Xiao. 2015. Lsun: Construction of a large-scale image dataset using deep learning
+     with humans in the loop. arXiv preprint arXiv:1506.03365 (2015).
+[64] Luoming Zhang, Wen Fei, Weijia Wu, Yefei He, Zhenyu Lou, and Hong Zhou.
+     2023. Dual Grained Quantization: Efficient Fine-Grained Quantization for LLM.
+     arXiv preprint arXiv:2310.04836 (2023).
+[65] Lvmin Zhang, Anyi Rao, and Maneesh Agrawala. 2023. Adding conditional con-
+      trol to text-to-image diffusion models. In Proceedings of the IEEE/CVF International
+     Conference on Computer Vision. 3836–3847.
+[66] Qinsheng Zhang, Molei Tao, and Yongxin Chen. 2022. gDDIM: Generalized
+     denoising diffusion implicit models. arXiv preprint arXiv:2206.05564 (2022).
+[67] Yuxin Zhang, Nisha Huang, Fan Tang, Haibin Huang, Chongyang Ma, Weiming
+    Dong, and Changsheng Xu. 2023. Inversion-based style transfer with diffusion
+     models. In Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern
+     Recognition. 10146–10156.
+
+DilateQuant: Accurate and Efficient Quantization-Aware Training for Diffusion Models via Weight Dilation           MM ’25, October 27–31, 2025, Dublin, Ireland
+
+       DilateQuant: Accurate and Efficient Quantization-Aware Training for Diffusion Models
+                                         via Weight Dilation
+
+                                     Supplementary Materials
+
+A  Proof of Quantization Error
+                        𝐸(𝑿,𝑾) =∥𝑿𝑾−𝑄(𝑿)𝑄(𝑾)∥1
+                        =∥𝑿𝑾−𝑿𝑄(𝑾) + 𝑿𝑄(𝑾) −𝑄(𝑿)𝑄(𝑾)∥1
+                            ≤∥𝑿(𝑾−𝑄(𝑾))∥1 + ∥(𝑿−𝑄(𝑿))𝑄(𝑾)∥1
+                                                                                                                                                (28)
+                            ≤∥𝑿∥1∥𝑾−𝑄(𝑾)∥1 + ∥𝑿−𝑄(𝑿)∥1∥𝑄(𝑾)∥1
+                            ≤∥𝑿∥1∥𝑾−𝑄(𝑾)∥1 + ∥𝑿−𝑄(𝑿)∥1∥𝑾−(𝑾−𝑄(𝑾))∥1
+                            ≤∥𝑿∥1∥𝑾−𝑄(𝑾)∥1 + ∥𝑿−𝑄(𝑿)∥1 (∥𝑾∥1 + ∥𝑾−𝑄(𝑾)∥1)
+
+B  Detailed Experimental Implementations
+In this section, we present detailed experimental implementations, including the pre-training models, qunatization settings, and evaluation.
+  The pre-training models of DDPM1, LDM2, and DiT-XL/23 are obtained from the official websites. For text-conditional generation with
+Stable-Diffusion, we use the CompVis codebase4 and its v1.4 checkpoint.
+  The LDMs consist of a diffusion model and a decoder model. Following the previous works [6, 31, 51], DilateQuant focus only on the
+diffusion models and does not quantize the decoder models. We empoly channel-wise asymmetric quantization for weights and layer-wise
+asymmetric quantization for activations. The input and output layers of models use a fixed 8-bit quantization, as it is a common practice.
+The weight and activation quantization ranges are initially determined by minimizing values error, and then optimized by our knowledge
+distillation strategy to align quantized models with full-precision models at block level. Since the two compared methods employ non-standard
+settings, we modify them to standard settings for a fair comparison. More specifically, we quantize all layers for EfficientDM, including
+Upsample, Skip_connection, and AttentionBlock's qkvw, which lack quantization in open-source code5. However, when these layers, which
+are important for quantization, are added, the performance of EfficientDM degrades drastically. To recover performance, we double the
+number of training iterations. QuEST utilizes channel-wise quantization for activations at 4-bit precision in the code6, which is not supported
+by hardware. Therefore, we adjust the quantization setting to layer-wise quantization for activations.
+   For experimental evaluation, we use open-source tool pytorch-OpCounter7 to calculate the Model Size and bits operations (Bops) before
+and after quantization. And following the quantization settings, we only calculate the diffusion model part, not the decoder and encoder
+parts. We use the ADM’s TensorFlow evaluation suite guided-diffusion8 to evaluate FID, sFID, and IS, clip-score9 to evaluate CLIP scores, and
+Aesthetic Predictor10 to evaluate Aesthetic Score. As the per practice [31, 51], we employ the zero-shot approach to evaluate Stable-Diffusion
+on COCO-val, resizing the generated 512 × 512 images and validation images in 300 × 300 with the center cropping to evaluate FID score.
+All experiments are performed on one RTX A6000.
+
+C  Robustness of DilateQuant for Samplers and Time Steps
+To assess the robustness of DilateQuant for samplers, we conduct experiments over LDM-4 on ImageNet with three distant samplers,
+including DDIMsampler [48], PLMSsampler [29], and DPMSolversampler [33]. Given that time step is the most important hyperparameter
+for diffusion models, we also evaluate DilateQuant for models with different time steps, including 20 steps and 100 steps. As shown in Table 9,
+our method showcases excellent robustness across different samplers and time steps, leading to significant performance enhancements
+compared to previous methods. Specifically, our method outperforms the full-precision models in terms of FID and sFID at 6-bit quantization,
+and the advantages of our method are more pronounced compared to existing methods at the lower 4-bit quantization.
+
+D  Efficiency Comparisons of Various Quantization Frameworks
+We investigate the efficiency of DilateQuant across data resource, time cost, and GPU memory. We compare our method with PTQ-based
+method [31] and variant QAT-based method [6] on the mainstream diffusion models (DDPM, LDM, Stable-Diffusion). As reported in Table 10,
+our method performs PTQ-like efficiency, while significantly improving the performance of the quantized models. This provides an affordable
+and efficient quantization process for diffusion models.
+
+1https://github.com/ermongroup/ddim
+2https://github.com/CompVis/latent-diffusion
+3https://github.com/facebookresearch/DiT
+4https://github.com/CompVis/stable-diffusion
+5https://github.com/ThisisBillhe/EfficientDM
+6https://github.com/hatchetProject/QuEST
+7https://github.com/Lyken17/pytorch-OpCounter
+8https://github.com/openai/guided-diffusion
+9https://github.com/Taited/clip-score
+10https://github.com/shunk031/simple-aesthetics-predictor
+
+MM ’25, October 27–31, 2025, Dublin, Ireland                                                                                         Xuewen Liu.
+
+
+                          Table 9: The robustness of DilateQuant for time steps and samplers.
+
+                                  Task               Method       Calib.    Prec. (W/A)   FID ↓   sFID ↓     IS ↑
+
+                                                     FP              -         32/32      11.69     7.67     364.72
+                                        EDA-DM †     1024        6/6        11.52     8.02    360.77
+                                                       EfficientDM ★   102.4K       6/6        8.69     8.10     309.52
+                        LDM-4 — DDIM
+                                                       DilateQuant     1024        6/6       8.25    7.66    312.30
+                               time steps = 20
+                                        EDA-DM †     1024        4/4        20.02    36.66    204.93
+                                                       EfficientDM ★   102.4K       4/4        12.08    14.75    122.12
+                                                       DilateQuant     1024        4/4       8.01    13.92   257.24
+
+                                                     FP              -         32/32      11.71     7.08     379.19
+                                        EDA-DM †     1024        6/6        11.27     6.59    363.00
+                                                       EfficientDM ★   102.4K       6/6        9.85     9.36     325.13
+                        LDM-4 — PLMS
+                                                       DilateQuant     1024        6/6       7.68    5.69    315.85
+                               time steps = 20
+                                        EDA-DM †     1024        4/4        17.56    32.63    203.15
+                                                       EfficientDM ★   102.4K       4/4        14.78     9.89     103.34
+                                                       DilateQuant     1024        4/4       9.56    8.12    243.72
+
+                                                     FP              -         32/32      11.44     6.85     373.12
+                                        EDA-DM †     1024        6/6        11.14     7.95    357.16
+                                                       EfficientDM ★   102.4K       6/6        8.54     9.30     336.11
+                      LDM-4 — DPM-Solver
+                                                       DilateQuant     1024        6/6       7.32    6.68    330.32
+                               time steps = 20
+                                        EDA-DM †     1024        4/4        30.86    39.40    138.01
+                                                       EfficientDM ★   102.4K       4/4        14.36    13.82    109.52
+                                                       DilateQuant     1024        4/4       8.98    9.97    247.62
+
+                                                     FP              -         32/32       4.45     6.27     238.39
+
+                                        EDA-DM †     1024        6/6        12.21    12.13     71.50
+                                                       EfficientDM ★   102.4K       6/6       5.57     7.50    165.15
+                        LDM-4 — DDIM
+                                                       DilateQuant     1024        6/6        5.97     7.44    162.93
+                              time steps = 100
+                                        EDA-DM †     1024        4/4      N/A    N/A    N/A
+                                                       EfficientDM ★   102.4K       4/4        20.70    11.79     72.67
+                                                       DilateQuant     1024        4/4       9.85    10.79   147.63
+
+                 Table 10: Efficiency comparisons of various quantization frameworks at 4-bit precision.
+
+                              Model        Method    Calib.   Time Cost (hours)  GPU Memory (MB)   FID ↓
+
+                                     PTQ     5120           0.97                3019          120.24
+                      DDPM
+                                       V-QAT   819.2K          2.98                9546           81.27
+                              CIFAR-10
+                                              Ours     5120           1.08                3439            9.13
+
+                                     PTQ     1024           6.43               13831          20.02
+                      LDM
+                                       V-QAT   102.4K          5.20               22746          12.08
+                             ImageNet
+                                              Ours     1024           6.56               14680           8.01
+
+                                     PTQ      512            7.23               30265          236.31
+                                Stable-Diffusion
+                                       V-QAT    12.8K          30.25               46082          216.43
+                       MS-COCO
+                                              Ours     512            7.41               31942          42.97
+
+E  Thorough Comparison with EfficientDM and QuEST
+EfficientDM [6] and QuEST [51] are two variant QAT-based methods, which achieve 4-bit quantization of diffusion models with effi-
+ciency. However, both of them are non-standard. Specifically, EfficientDM preserves some layers at full-precision, notably the Upsample,
+Skip_connection, and the matrix multiplication of AttentionBlock's qkvw. These layers have been demonstrated to have the most significant
+impact on the quantization of diffusion models in previous works [21, 31, 44]. QuEST employs standard channel-wise quantization for
+weights and layer-wise quantization for activations at 6-bit precision. However, at 4-bit precision, it uses channel-wise quantization for the
+activations of all Conv and Linear layers, which is hardly supported by the hardware because it cannot factor the different scales out of the
+accumulator summation (please see Appendix I for details), leading to inefficient acceleration.
+  To thoroughly compare DilateQuant with EfficientDM and QuEST, we conduct experiments on LSUN-church with standard and non-
+standard quantization settings, as shown in Table 11. When neglecting these layers that are important for quantization, DilateQuant extremely
+
+DilateQuant: Accurate and Efficient Quantization-Aware Training for Diffusion Models via Weight Dilation           MM ’25, October 27–31, 2025, Dublin, Ireland
+
+
+reduces the FID to 8.68 with 4-bit quantization. Compared to the standard setting, the performance improvement is more noticeable. When
+setting channel-wise quantization for activations, DilateQuant also reduces a 2.84 FID compared with QuEST. Conclusively, DilateQuant
+significantly outperforms EfficientDM and QuEST at different quantization precisions for both standard and non-standard settings, which
+demonstrates the stability and standards of DilateQuant.
+
+
+             Table 11: Comparison with EfficientDM and QuEST in both standard and non-standard settings.
+
+                                 Task              Mode           Method      Prec.   Size (MB)   FID ↓
+
+                                                                               -                FP       32/32     1514.5      4.06
+
+                                                                          EfficientDM    6/6      315.0      6.29
+                                              Non-standard
+                                                                         DilateQuant    6/6      315.0     4.73
+                                             Not quantize for all
+                        LSUN-Church [63]             layers           EfficientDM    4/4      222.7      14.34
+                               256 × 256                                DilateQuant    4/4      222.7     8.68
+
+                                                                          EfficientDM    6/6      284.9      6.92
+                          LDM-8             Standard         DilateQuant    6/6      284.9     5.33
+                                   steps = 100                                                Quantize for all layers
+                                     eta = 0.0                                 EfficientDM    4/4      190.3      15.08
+                                                                         DilateQuant    4/4      190.3     10.10
+
+                                              Non-standard       QuEST       4/4      190.3      11.76
+                                                Channel-wise for A     DilateQuant    4/4      190.3     8.94
+
+                                                 Standard         QuEST       4/4      190.3      13.03
+                                                    Layer-wise for A      DilateQuant    4/4      190.3     10.10
+
+
+F  Quantization Error of Activation and Weight
+According to Eq. 6 and 7, the quantization errors for activations and weights can be expressed as:
+
+                     ∥𝑿−𝑄(𝑿)∥1 = Δ𝑥· Exround + Exclip,  ∥𝑾−𝑄(𝑾)∥1 = Δ𝑤· Ewround + Ewclip                               (29)
+
+In Table 12, Eclip and Δ · Eround represent the errors caused by the clip and round functions across all layers of the model when generating a
+single image at 4-bit precision. To eliminate random errors, we set the batch size to 256 for CIFAR-10, LSUN, and ImageNet, set the batch
+size to 512 for MSCOCO, and then compute the average. Considering that the errors introduced by the clipping function are minimal, we
+simplify the quantization errors in this paper as:
+
+                          ∥𝑿−𝑄(𝑿)∥1 = Δ𝑥· Exround,  ∥𝑾−𝑄(𝑾)∥1 = Δ𝑤· Ewround                                      (30)
+
+
+
+                             Table 12: Statistics on quantization errors for different tasks.
+
+                                 Tasks       CIFAR-10  LSUN-Bedroom  LSUN-Church   ImageNet  MSCOCO
+
+                                                 Exclip           4.5%          5.3%             4.7%          5.1%        3.5%
+                        Δ𝑥· Exround       95.5%         94.7%           95.3%         94.9%       96.5%
+                   ∥𝑿−𝑄(𝑿) ∥1     3.48M        4.93M          4.08M        5.21M      6.57M
+
+                                             Ewclip          2.5%          2.1%             2.4%          2.4%        3.0%
+                      Δ𝑤· Ewround       97.5%         97.9%           97.6%         97.6%       97.0%
+                 ∥𝑾−𝑄(𝑾) ∥1     4.08K         7.51K           5.12K         8.65K      10.95K
+
+
+G  Workflow and Effects of Weight Dilation
+The comprehensive workflow of Weight Dilation is illustrated in Algorithm 1. We implement WD in three steps: searching unsaturated
+channels for scaling (Lines 2-3), calculating scaling factor (Lines 5-10), and scaling activations and weights (Line 12). WD alleviates the wide
+range activations for diffusion models through a novel equivalent scaling algorithm. In addition, all operations of WD can be implemented
+simply, making it efficient.
+  We evaluate the effectiveness of WD in a fine-grained manner across different tasks. As reported in Table 13, WD stably maintains
+   ′                         ′
+Δ𝑥< Δ𝑥and Δ 𝑤≈Δ𝑤, indicating that the activation range is effectively reduced while the weight range remains almost unchanged. The
+proportion of 𝑠> 1 represents the proportion of unsaturated in-channel weights.
+
+MM ’25, October 27–31, 2025, Dublin, Ireland                                                                                         Xuewen Liu.
+
+
+Algorithm 1 : Overall workflow of WD
+ Input: full-precision 𝑿∈R𝑁×𝐶𝑖and 𝑾∈R𝐶𝑖×𝐶𝑜
+                                 ′             ′
+ Output: scaled 𝑿 and 𝑾
+   1: searching unsaturated channels for scaling:
+   2:     obtain 𝑾𝑚𝑎𝑥∈R𝐶𝑜and 𝑾𝑚𝑖𝑛∈R𝐶𝑜
+   3:     record in-channel indexes of 𝑾𝑚𝑎𝑥and 𝑾𝑚𝑖𝑛as set A
+   4: calculating scaling factor:
+   5:    for 𝑘= 1 to 𝐶𝑖do
+   6:          if 𝑘∈A:
+   7:              set 𝒔𝑘= 1
+   8:         else:
+   9:             calculate scaling factor 𝒔𝑘with 𝑾𝑚𝑎𝑥and 𝑾𝑚𝑖𝑛as constraints
+  10:    end for
+  11: scaling 𝑿and 𝑾:
+                                    ′                            ′
+  12:     calculate 𝑿 = 𝑿/ 𝒔and 𝑾 = 𝑾· 𝒔
+                          ′             ′
+  13: return 𝑿 and 𝑾
+
+                            Table 13: Effects of WD on different tasks with 4-bit quantization.
+
+                            Tasks              CIFAR-10  LSUN-Bedroom  LSUN-Church   ImageNet  MSCOCO
+
+                             proportion of 𝑠> 1   39.2%       52.4%            32.8%           36.5%       43.8%
+                                                        ′
+                    Δ𝑥/Δ𝑥                0.91         0.92               0.91             0.92         0.90
+                                                        ′
+                    Δ 𝑤/Δ𝑤               1.02         1.02               1.01             1.01         1.02
+
+range
+activation
+
+                      in-channels                                   in-channels                                   in-channels
+
+range
+weight
+
+                     out-channels                                out-channels                                out-channels
+                       (a) original range                                 (b) range after WD                             (c) range after smoothquant
+
+ Figure 7: Visualization of activation and weight ranges across different scaling methods. The average magnitude of activations
+ across all channels decreases from 51.23 to 45.72 before and after WD.
+
+                  Table 14: The results of various equivalent scaling algorithms for DDIM on CIFAR-10.
+
+                           Prec.    Metrics          No scaling  SmoothQuant  OS+  OmniQuant AWQ  DGQ  Ours
+
+                                 proportion of 𝑠> 1     0%         100%      100%     100%     1%    0.5%   39.2%
+                             FID ↓                    9.63           9.99        9.78       9.86       10.34   9.72   9.13
+                W4A4   sFID ↓                   7.08           7.29        7.23       7.34       7.53    7.78   6.92
+                                     IS ↑                      8.45           8.46        8.36       8.50       8.38    8.52   8.56
+
+                                 proportion of 𝑠> 1     0%         100%      100%     100%     1%    0.5%   39.2%
+                             FID ↓                    5.75           5.44        5.81       5.56       5.85    5.09   4.46
+                W6A6   sFID ↓                   4.96           4.87        4.99       4.89       5.19    4.84   4.64
+                                     IS ↑                      8.80           8.86        8.76       8.81       8.78    8.89   8.92
+
+DilateQuant: Accurate and Efficient Quantization-Aware Training for Diffusion Models via Weight Dilation           MM ’25, October 27–31, 2025, Dublin, Ireland
+
+H  Different Equivalent Scaling Algorithms for Diffusion Models
+In this section, we start by analyzing the differences between LLMs and diffusion models in terms of the challenges of activation quantization.
+As shown in Figure 8, the outliers of the diffusion models are present in all channels, unlike in LLMs where the outliers only exist in fixed
+channels. Additionally, the range of activations for diffusion models is also larger than that of the LLMs. Some equivalent scaling algorithms of
+PTQ methods are proposed to smooth out the outliers in LLMs, and these methods have achieved success. SmoothQuant [59] scales all channels
+using a hand-designed scaling factor. OS+ [55] conducts channel-wise shifting and scaling across all channels. OmniQuant [45] proposes
+a learnable equivalent transformation to optimize the scaling factors in a differentiable manner. AWQ [27] only scales a few of channels
+based on the salient weight. DGQ [64] devises a percentile scaling scheme to select the scaled channels and calculate the scaling factors.
+
+   Unfortunately, when we applied these previous equivalent scaling algorithms to QAT
+framework of diffusion models, we find that none of them work. Specifically, we employ these
+five methods for diffusion models as follows: (1) For SmoothQuant, we scale all channelsbefore quantization using a smoothing factor 𝛼= 0.5; (2) For OS+, we perform shifting                      LLM-range
+and scaling across all channels, consistent with the original work; (3) For OmniQuant, we
+modify the scaling factors to be learnable variants and train them block by block with a
+learning rate of 1e-5; (4) For AWQ, we scale 1% of channels based on the salient weight,
+setting smoothing factor the same as SmoothQuant; (5) For DGQ, we scale the top 0.5%
+of quantization-sensitive channels, setting scaling factor based on the clipping threshold.However, as shown in Table 14, all of these methods result in higher FID and sFID scores                   DM-range
+compared to no scaling at 4-bit precision. The reason for this result is that although the
+range of activations decreases, the range of weights also increases significantly (as shown in
+Figure 7), resulting in no change in overall errors. Additionally, the excessive disruption of                          activation channels
+the original weight range makes models more difficult to converge during the QAT training.
+In contrast, the Weight Dilation algorithm searches for unsaturated in-channel weights                                                                                Figure 8: The distribution of activa-
+and dilates them to a constrained range based on the max-min values of the out-channel                                                                                    tion values for LLM (LLaMa-7B) and
+weights. The algorithm reduces the range of activations while maintaining the weights                                                DM (DDIM).
+range unchanged. This effectively reduces the overall quantization errors and ensures model
+convergence, reducting the FID and sFID scores to 9.13 and 6.92 at 4-bit precision, respectively.
+
+
+I  Hardware-Friendly Quantization
+In this section, we investigate the correlation between quantization settings and hardware acceleration. We start with the principle of
+quantization to achieve hardware acceleration. A matrix-vector multiplication, 𝑦= 𝑊𝑥+ 𝑏, is calculated by a neural network accelerator,
+which comprises two fundamental components: the processing elements 𝐶𝑛,𝑚and the accumulators 𝐴𝑛. The calculation operation of
+accelerator is as follows: firstly, the bias values 𝑏𝑛are loaded into accumulators; secondly, the weight values 𝑊𝑛,𝑚and the input values
+𝑥𝑚are loaded into 𝐶𝑛,𝑚and computed in a single cycle; finally, their results are added in the accumulators. The overall operation is also
+referred to as Multiply-Accumulate (MAC):
+
+
+                                  𝐴𝑛= ∑︁ 𝑊𝑛,𝑚𝑥𝑚+ 𝑏𝑛                                                          (31)
+                                     𝑚
+
+
+where 𝑛and 𝑚represent the out-channel and in-channel of the weights, respectively. The pre-trained models are commonly trained using
+FP32 weights and activations. In addition to MAC calculations, data needs to be transferred from memory to the processing units. Both of
+them severely impact the speed of inference. Quantization transforms floating-point parameters into fixed-point parameters, which not only
+reduces the amount of data transfer but also the size and energy consumption of the MAC operation. This is because the cost of digital
+arithmetic typically scales linearly to quadratically with the number of bits, and fixed-point addition is more efficient than its floating-point
+counterpart. Quantization approximates a floating-point tensor 𝒙as:
+
+
+
+                                                   ˆ𝒙= Δ · 𝒙𝑖𝑛𝑡≈𝒙                                                              (32)
+
+
+
+  where 𝒙𝑖𝑛𝑡and ˆ𝒙are integer tensors and quantized tensors, respectively, and Δ is scale factor. Quantization settings have different
+granularity levels. Figure 9 shows the accelerator operation after the introduction of quantization. If we set both activations and weights to
+
+MM ’25, October 27–31, 2025, Dublin, Ireland                                                                                         Xuewen Liu.
+
+                                                            Activation
+                                                                                ∆𝑥𝑥. ො𝑥𝑥𝑖𝑖𝑖𝑖𝑖𝑖
+                                 In-channel                                                      x1    x2    x3    x4
+                             W1,1 W1,2 W1,3 W1,4        C1,1   C1,2   C1,3   C1,4     A1
+
+                                                                             Memory                            W2,1 W2,2 W2,3 W2,4       C2,1   C2,2   C2,3   C2,4     A2                                                                            Out-channel                                                                                                                                                                                                                                                                                                                                                                                                                                 Requantization                            W3,1 W3,2 W3,3 W3,4       C3,1   C3,2   C3,3   C3,4     A3                                                                                                                                                                                                                        ො𝑥𝑥𝑖𝑖𝑖𝑖𝑖𝑖                            W4,1 W4,2 W4,3 W4,4       C4,1   C4,2   C4,3   C4,4     A4
+                               Weight                                       ∆𝑤𝑤.                                                             𝑊𝑊𝑖𝑖𝑖𝑖𝑖𝑖෡
+                  Figure 9: A schematic of matrix-multiply logic in accelerator for quantized inference.
+
+be layer-wise quantization, the new MAC operation can be represented as:
+
+                                         ˆ𝐴𝑛= ∑︁ ˆ𝑊𝑛,𝑚ˆ𝑥𝑚+ 𝑏𝑛
+                                  𝑚
+                                       = ∑︁ (Δ𝑤ˆ𝑊𝑖𝑛𝑡𝑛,𝑚)(Δ𝑥ˆ𝑥𝑖𝑛𝑡𝑚) + 𝑏𝑛
+                                  𝑚
+                                       = Δ𝑤Δ𝑥 ∑︁ ˆ𝑊𝑖𝑛𝑡𝑛,𝑚ˆ𝑥𝑖𝑛𝑡𝑚+ 𝑏𝑛                                                        (33)
+                                      𝑚
+where Δ𝑤and Δ𝑥are scale factors for weights and activations, respectively, ˆ𝑊𝑖𝑛𝑡𝑛,𝑚and ˆ𝑥𝑖𝑛𝑡𝑚are integer values. The bias is typically stored
+in higher bit-width (32-bits), so we ignore bias quantization for now. As can be seen, this scheme factors out the scale factors from the
+summation and performs MAC operations in fixed-point format, which accelerates the calculation process. The activations are quantized
+back to integer values ˆ𝑥𝑖𝑛𝑡𝑛  through a requantization step, which reduces data transfer and simplifies the operations of the next layer.
+  To approximate the operations of quantization to full-precision, channel-wise quantization for weights is widely used, which sets
+quantization parameters to each out-channel. With this setting, the MAC operation in Eq. 33 can be represented as:
+                                         ˆ𝐴𝑛= ∑︁ (Δ𝑤𝑛ˆ𝑊𝑖𝑛𝑡𝑛,𝑚)(Δ𝑥ˆ𝑥𝑖𝑛𝑡𝑚) + 𝑏𝑛
+                                  𝑚
+                                      = Δ𝑤𝑛Δ𝑥 ∑︁ ˆ𝑊𝑖𝑛𝑡𝑛,𝑚ˆ𝑥𝑖𝑛𝑡𝑚+ 𝑏𝑛                                                       (34)
+                                      𝑚
+where Δ𝑤𝑛is scale factor for the 𝑛𝑡ℎout-channel of weights. However, the channel-wise quantization for activations sets quantization
+parameters to each in-channel. This setting is hardly supported by hardware, as the MAC operation is performed as follows:
+                                         ˆ𝐴𝑛= ∑︁ (Δ𝑤ˆ𝑊𝑖𝑛𝑡𝑛,𝑚)(Δ𝑥𝑚ˆ𝑥𝑖𝑛𝑡𝑚) + 𝑏𝑛
+                                  𝑚
+                                      = Δ𝑤 ∑︁ Δ𝑥𝑚ˆ𝑊𝑖𝑛𝑡𝑛,𝑚ˆ𝑥𝑖𝑛𝑡𝑚+ 𝑏𝑛                                                       (35)
+                                    𝑚
+where Δ𝑥𝑚is scale factor for the 𝑚𝑡ℎin-channel of activations. Due to its inability to factor out the different scales from the accumulator
+summation, it is not hardware-friendly, leading to invalid acceleration.
+
+J  Random Samples
+In this section, we visualize the random samples of quantization results in Figure 10 (LSUN-church), 11 (LSUN-Bedroom), and 12 (ImageNet).
+For Stable-Diffusion, we use prompts from the convincing DrawBench benchmark to sample, as shown in Figure 13. As can be seen,
+DilateQuant outperforms previous methods in terms of image quality, fidelity, and diversity.
+
+DilateQuant: Accurate and Efficient Quantization-Aware Training for Diffusion Models via Weight Dilation           MM ’25, October 27–31, 2025, Dublin, Ireland
+
+
+
+
+
+         Full-precision(W32A32)                     DilateQuant(W6A6)                      DilateQuant(W4A4)
+
+                   Figure 10: Random samples of quantized models with DilateQuant on LSUN-Church.
+
+
+
+
+
+         Full-precision(W32A32)                     EfficientDM(W4A4)                       DilateQuant(W4A4)
+
+           Figure 11: Random samples of different quantized models on LSUN-Bedroom with 4-bit quantization.
+
+
+
+
+
+         Full-precision(W32A32)                     EfficientDM(W4A4)                       DilateQuant(W4A4)
+
+              Figure 12: Random samples of different quantized models on ImageNet with 4-bit quantization.
+
+MM ’25, October 27–31, 2025, Dublin, Ireland                                                                                         Xuewen Liu.
+
+                                 A green apple and a                           A sphere with the
+             A pink colored giraffe.         black backpack.       A blue coloured pizza.        texture of kitchen tile.
+                                                  Full-precision
+
+                                        EfficientDM
+
+                                        DilateQuant
+
+
+
+             Figure 13: Random samples of different quantized models on DrawBench with 6-bit quantization.

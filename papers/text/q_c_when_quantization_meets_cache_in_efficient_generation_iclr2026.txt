@@ -1,0 +1,1711 @@
+Published as a conference paper at ICLR 2026
+
+
+Q&C: WHEN QUANTIZATION MEETS CACHE IN EFFI-
+CIENT GENERATION
+
+
+ Xin Ding1   Xin Li1∗  Haotong Qin2   Zhibo Chen13∗
+  1University of Science and Technology of China    2 ETH Zürich
+  3 Zhongguancun Academy
+
+
+                         ABSTRACT
+
+         Quantization and cache mechanisms are typically applied individually in efficient
+         generation tasks, each showing notable potential for acceleration. However, their
+          joint effect on efficiency remains under-explored. Through both empirical inves-
+          tigation and theoretical analysis, we find that that combining quantization with
+        caching is non-trivial, as it introduces two major challenges that severely degrade
+        performance: (i) the sample efficacy of calibration datasets in post-training quanti-
+         zation (PTQ) is significantly eliminated by cache operation; (ii) the joint use of the
+        two mechanisms exacerbates exposure bias in the sampling distribution, leading to
+         amplified error accumulation during generation. In this work, we take advantage
+         of these two acceleration mechanisms and propose a hybrid acceleration method
+        by tackling the above challenges, aiming to further improve the efficiency of tasks
+        while maintaining excellent generation capability. Concretely, a temporal-aware
+          parallel clustering (TAP) is designed to dynamically improve the sample selection
+         efficacy for the calibration within PTQ for different diffusion steps. A variance
+        compensation (VC) strategy is derived to correct the sampling distribution.  It
+         mitigates exposure bias through an adaptive correction factor generation. Exten-
+         sive experiments demonstrate that our method is broadly applicable to diverse
+         generation tasks, achieving up to 12.7× acceleration while preserving competitive
+         generation quality.
+
+1  INTRODUCTION
+The rapid progress of generative models has driven significant breakthroughs across a wide range of
+tasks, such as image generation (Croitoru et al., 2023; Yang et al., 2023; Peebles & Xie, 2023), video
+generation (Liu et al., 2024b; Wang et al., 2025). However, their widespread adoption is hindered
+by the immense computational complexity and large parameter counts. For instance, generating a
+512×512 resolution image using DiTs can take more than 20 seconds and 105 Gflops on an NVIDIA
+RTX A6000 GPU (Wu et al., 2024). This substantial requirement makes them unacceptable or
+impractical for real-time applications, especially as model sizes and resolutions continue to increase
+(Liu & Zhang, 2024; Zhao et al., 2024a).
+
+Quantization (Nagel et al., 2021; 2020; Liu et al., 2023) and cache (Ma et al., 2024b; Wimbauer et al.,
+2024; So et al., 2023) have been independently explored as two effective acceleration mechanisms
+to alleviate the computational burden of generative models (Wu et al., 2024; Ma et al., 2024a; Sel-
+varaju et al., 2024; Chen et al., 2024b). Quantization accelerates inference by converting weights
+and activations into lower-bit representations, thereby reducing both runtime and memory usage.
+Among different paradigms, post-training quantization (PTQ) (He et al., 2023) has received par-
+ticular attention, as it eliminates quantization errors using only a small calibration dataset, making
+it more resource-efficient compared with quantization-aware training (QAT) (Lu et al., 2024). In
+contrast, the cache mechanism accelerates generative models by exploiting the reusability of his-
+torical features in the diffusion process, thereby avoiding redundant computations during inference.
+Common strategies leverage the repetitive nature of denoising steps, storing and reusing intermediate
+representations—such as those from attention and MLP layers—across different timesteps.
+
+Despite the effectiveness of both quantization and cache mechanisms, it remains under-explored
+“whether integrating these two mechanisms can further boost the efficiency of generative models?"
+
+   ∗Corresponding author: xin.li@ustc.edu.cn, chenzhibo@ustc.edu.cn
+
+
+                                       1
+
+Published as a conference paper at ICLR 2026
+
+
+
+
+
+However, when quantization meets cache, a notable decline in generation quality is often observed,
+even though impressive acceleration gains can be achieved. To investigate this phenomenon, we
+conduct an in-depth analysis of the sampling process and identify two crucial factors contributing to
+the performance degradation.
+
+Firstly, as shown in Figure 1, we find that cache operation dramatically increases sample similarity in
+the calibration dataset used for PTQ, leading to a marked reduction in sample efficacy. This effect
+becomes increasingly severe with the number of generative steps, compromising the effectiveness of
+PTQ due to insufficient coverage of the overall distribution. Secondly, the synergy of quantization
+and cache amplifies exposure bias (See Appendix G.1 for a detailed definition) within the sampling
+distribution, a problem that is less pronounced when exploring either quantization or cache individu-
+ally, which can be observed in Figure 2. Furthermore, this exposure bias induces an accumulated
+shift in the variance of denoised outputs as the sampling iterations increase.
+
+To restore the generation capability of models while preserving the acceleration benefits from
+combining quantization and and cache mechanisms, we tackle the above challenges by developing
+two essential techniques, constituting our hybrid acceleration mechanism: (i) temporal-aware parallel
+clustering (TAP) and (ii) distribution variance compensation (VC).
+
+In particular, our TAP aims to restore the reduced sample efficacy in calibration datasets caused
+by cache operation, thereby enabling more accurate identification and correction of quantization
+errors. Notably, a naïve method to overcome the reduction of sample efficacy is to increase the
+dataset size. However, it will introduce excessive redundant data and unnecessary computational
+costs (see Table 12 for supporting experiments). In contrast, TAP dynamically constructs calibration
+datasets by efficiently selecting the most informative and distinguishable samples from large-scale
+datasets through a parallel clustering scheme. Unlike traditional spectral clustering, which suffers
+from prohibitive computational complexity of O(n3) (Yan et al., 2009; Li et al., 2011; Chen & Cai,
+2011) or O(n2) with optimized algorithms (Halko et al., 2011; Feng et al., 2018; Martin et al., 2018).
+TAP integrates temporal sequences with data distribution to enable parallel subsampling of size r,
+thereby reducing the complexity to O(rn), where r ≪n. This design leverages the time-sensitive
+nature of calibration datasets in generative models, as highlighted in recent studies (Li et al., 2023b;
+2024b), allowing TAP to achieve effective clustering and sampling that faithfully represent the overall
+distribution while avoiding excessive redundancy and computational costs.
+
+Our in-depth analysis of the image generation process reveals a strong link between image variance
+and exposure bias, as shown in Sec.2.2. To address this, we propose the VC, a tailored approach
+that adaptively mitigates exposure bias through variance correction. Unlike methods that introduce
+an additional neural network to predict errors in corrupted estimations (Wimbauer et al., 2024), our
+approach requires no additional training. Instead, it utilizes a small batch of intermediate samples
+to compute a reconstruction factor, which adaptively corrects feature variance at each timestep.
+This method effectively reduces exposure bias, resulting in notable improvements in overall model
+performance.
+
+The contributions of this paper can be summarized as follows:
+        • We are the first to systematically investigate the combined use of quantization and caching
+        techniques from both theoretical and empirical perspectives, demonstrating the substantial
+         potential of this approach to alleviate computational burdens.
+
+        • We identify two critical challenges when integrating quantization and cache: (1) the gen-
+         eration of highly redundant samples in calibration datasets; and (2) the emergence of
+        exposure bias caused by distributional variance shifts in the model’s output, which becomes
+        exacerbated over iterations.
+
+        • We propose two novel methods: (1) TAP dynamically selects informative and distinct
+        samples from large-scale datasets to optimize calibration dataset efficacy.  (2) VC, an
+         adaptive approach that mitigates exposure bias by correcting feature variance at each
+         timestep requiring no additional training.
+
+        • Extensive empirical results demonstrate that our approach exhibits strong generalization,
+        being broadly applicable across diverse model architectures, generation tasks, and various
+        combinations of quantization–cache methods and settings, while simultaneously accelerating
+         diffusion-based image generation by up to 12.7× without compromising generative quality.
+
+
+                                       2
+
+Published as a conference paper at ICLR 2026
+
+
+
+
+
+             250-200 Step                   200-150 Step                   150-100 Step                   100-50 Step                  50-0 Step
+
+Figure 1: Cosine similarity analysis across time steps in DiT for calibration data. This visualization
+is based on a 250-step DDIM sampling process. Calibration data were collected both without (up)
+and with (bottom) cache; samples positioned further to the right represent data closer to the final
+step x0. The heatmap reveals high similarity in calibration datasets when quantization meets cache,
+particularly in later diffusion stages. This observation motivates our calibration strategy, highlighting
+a clear requirement to reduce redundancy and improve efficacy. A more detailed theoretical and
+experimental analysis is provided in Appendix D.1.
+
+2  BACKGROUND AND MOTIVATION
+
+2.1  QUANTIZATION AND CACHE
+
+Quantization, a pivotal stage in model deployment, has often been scrutinized for its ability to reduce
+memory footprints and inference latencies. Typically, its quantizer Q(X|b) is defined as follows:
+                        X
+                        Q(X|b) = clip(   + z, 0, 2b −1)                             (1)
+                                          s
+Where s (scale) and z (zero-point) are quantization parameters determined by the lower bound l and
+the upper bound u of X,which are usually defined as follow:
+                                                 l = min(X), u = max(X)                                  (2)
+                       u −l
+                        s =                                   z = clip( −l + z, 0, 2b −1)                          (3)                               2b −1,            s
+Using a calibration dataset and Equation 2and 3, we can derive the statistical information for s and
+z. Previous research (Williams & Aletras, 2024; Lee et al., 2023; Wu et al., 2023; Jaiswal et al.,
+2023) has examined the performance of downstream tasks across a variety of models, compression
+methods, and calibration data sources. Their findings indicate that the choice of calibration data can
+significantly impact the performance of compressed models.
+
+Cache, a technique that leverages the repetitive nature of denoising steps in diffusion models,
+significantly reduces computational costs while maintaining the quality of generated samples. cache
+mechanisms operate by storing and reusing intermediate outputs during the sampling process, avoiding
+the need for redundant calculations at each step. The key parameter in this approach is the cache
+interval N, which dictates how often features are recomputed and cached. Initially, features for all
+layers are cached, and at each time step t, if modN = 0, the model recomputes and updates the
+cache. For the following N −1 steps, the model reuses these cached features, bypassing the need for
+repeated full forward passes. This process efficiently reduces computational overhead, particularly in
+diffusion models, without sacrificing generative quality.
+
+2.2  CHALLENGES IN THE SYNERGY OF QUANTIZATION AND CACHE IN EFFICIENT IMAGE
+    GENERATION
+
+The remarkable performance of quantization and cache naturally leads us to consider the significant
+potential of their combination for enhancing the efficiency of DiTs. To this end, we leverage standard
+quantization (Nagel et al., 2021) and caching mechanism (Ma et al., 2024b) to conduct an in-depth
+analysis, through which we identify two critical issues.
+
+
+                                       3
+
+Published as a conference paper at ICLR 2026
+
+
+
+
+
+Challenge 1: Amplification of Exposure Bias
+Past research has consistently shown that expo-
+sure bias, resulting from the training-inference
+discrepancy, has a profound impact on text and
+image generation models (Ranzato et al., 2015;
+Schmidt, 2019; Rennie et al., 2017; Ning et al.,
+2023). Due to the presence of exposure bias,
+it gradually intensifies with the increase in the
+number of inference sampling steps, becoming
+a major cause of error accumulation (Li et al.,
+2023a; Li & van der Schaar, 2023) (See Ap-
+pendix G.1 for a more detailed definition). To
+explore this further, we compared the changes
+in exposure bias under different acceleration
+methods and were surprised to find that when
+                                             Figure 2: Analysis of exposure bias in DiT mod-quantization meets cache, exposure bias sig-
+                                                         els. The mean squared errors between predictednificantly worsens, whereas it does not occur
+                                            samples and ground truth samples are computed atwhen either quantization or cache is used in
+                                           each time step. While the exposure bias remainsisolation, as shown in Figure 2.
+                                                     relatively stable in both the cached and quantized
+To analyze the underlying causes, we examined  models compared to the 50-timestep DiT, a notice-
+the distributional changes over the generation  able increase in exposure bias is observed when
+process using 5,000 images. We observed that  quantization meets cache, leading to accumulation
+this Amplification is due to a change in variance.  during the generation process.
+Specifically, as shown in Figure 3, at the begin-
+ning of the denoising process, the span of variance is narrow, and the changes in variance remain
+stable, fluctuating around 1. As the noise is gradually removed from the white noise, the variance
+distribution of the ground truth samples spans approximately (0, 0.6), reflecting the diversity of the
+sample distributions. However, when considering the synergy of quantization and cache, the
+distribution shifts to the range of (0.1, 0.7), which aligns closely with the shift trend of exposure
+bias in Figure 2. We conducted the same experiment for the mean, but no similar phenomenon
+was observed, detailed analysis can be found in the Appendix I. This highlights the need to correct
+variance during the later stages of generation to mitigate its negative impact on exposure bias.
+
+
+
+
+
+                                                                                                   ∆var
+
+                                                                                  Var
+              Var
+
+
+
+
+
+                                                                                                   ∆var
+
+                                     Timesteps                                              Timesteps
+
+Figure 3: Comparison of the density distribution of the variance of 5000 ImageNet samples across
+different timesteps. The plots illustrate how the sample distribution variance evolves over time,
+shown without (left) and with (right) quant-cache. Detailed numerical results are reported in Table 14
+in Appendix F. With the incorporation of quant-cache, as denoising progresses, the variance error
+converges to nearly 100%, and the sample distribution variance gradually deviates toward Gaussian
+white noise.
+
+Challenge 2: Degradation in Calibration Dataset Effectiveness  In diffusion quantization, previ-
+ous works (Liu et al., 2024a; Zhao et al., 2024b; Li et al., 2023b) often randomly sample intermediate
+inputs uniformly across all time steps to generate a small calibration set. This strategy leverages the
+smooth transition between consecutive time steps, ensuring that a limited calibration set can still repre-
+sent the overall distribution effectively (Li et al., 2024b). However, when quantization meets cache,
+this balance is disrupted, significantly reducing the effectiveness of the calibration dataset. In
+
+
+                                       4
+
+Published as a conference paper at ICLR 2026
+
+
+
+
+
+Appendix D.1, we provide a more comprehensive and detailed theoretical and experimental analysis
+of this phenomenon.
+
+To visualize this issue, we followed the setup in (Wu et al., 2024) and constructed multiple calibration
+datasets, each consisting of 250-step samples. We then computed the cosine similarity between
+these samples and observed a substantial rise in similarity compared to non-cached scenarios (see
+Figure 1). Furthermore, as the diffusion process approaches the final step x0, sample similarity
+increases dramatically, with some exceeding 60%. Paradoxically, these later-stage samples are more
+reliable and valuable for accurate calibration. This indicates that a large portion of calibration
+samples, despite their computational cost, do not contribute additional useful information for
+quantization, significantly reducing the overall effectiveness of the calibration dataset.
+
+
+3  METHOD
+
+3.1  TEMPORAL-AWARE PARALLEL CLUSTERING FOR CALIBRATION
+
+In this section, we present Temporal-Aware Parallel Clustering (TAP), a novel method that integrates
+both spatial data distribution and temporal dynamics to address clustering challenges in datasets with
+complex feature interactions and inherent temporal patterns. TAP leverages parallel subsampling
+to efficiently combine spatial and temporal similarities, providing a robust approach for generating
+calibrated datasets.
+
+Algorithm Overview  Given a dataset T with
+N samples, TAP reduces computational com-  Algorithm 1: Temporal-Aware Parallel Clus-
+plexity through subsampling, followed by par-  tering (TAP)
+allel processing across multiple subsampled sets.  Input: Dataset T with N samples, samples
+Each subsample is generated via random sam-         per subsample n
+pling, where the probability of selecting a sample  Output: Cluster assignments for dataset T
+is pi = Nn , with n being the number of samples  for i = 1 to m in parallel do
+per subsample. By repeating this process, we ob-     Generate subsample Si from T with
+tain m subsampled sets {S1, S2, . . . , Sm}. The        |Si| = n;
+parallel subsampling approach offers two key ad-     Compute A(i)spatial:;
+vantages: (1) it mitigates potential random noise                                                        for each (xk, xh) ∈Si do
+and distributional biases within the dataset, and                             xk·xh                                                            A(i)spatial,kh ← ∥xk∥∥xh∥;(2) it significantly improves computational effi-
+ciency.                                          Compute A(i)temporal:;
+For each subsampled set, a similarity matrix A(i)final          for each (tk, th) ∈Si do
+is constructed. Next, spectral clustering is applied              A(i)temporal,kh ←exp (−|tk −th|);
+to each weighted similarity matrix Afinal to detect
+communities. First, we compute the normalized     Combine to A(i)final;
+Laplacian matrix for each parallel subsampling     Compute D(i)r  , D(i)c  ;
+set,as follow:
+                                                       L(i) ←(D(i)r )1/2A(i)final(D(i)c  )1/2;
+                                     2 ∈RN×n    (4)      Extract the top k eigenvectors of L(i) and    L(i) = (D(i)r  ) 1              1                     2 A(i)final(D(i)c  )
+                                                 perform k-means clustering on the
+Given the subsampled similarity matrix A(i)final,       eigenvector matrix rows;
+where D is a diagonal matrix with the i-th di-  Aggregate cluster assignments from all
+agonal element being Ph Akh, for 1 ≤k ≤N,   subsamples to produce final results;
+the degree matrices for the subsampled node set
+Si are defined as:
+                    D(i)r = diag n(D(i)r,k)Nk=1 o , D(i)c = diag n(D(i)c,h)Nh=1 o                    (5)
+
+The top k eigenvectors of L are then extracted, and k-means clustering is performed on the rows of
+the resulting eigenvector matrix to produce the final clustering results.
+
+As the entire dataset is divided into k categories, we can uniformly sample from these categories to
+construct the final calibration dataset, ensuring that its data distribution perfectly covers the overall
+distribution of the original dataset. The detailed algorithm flow is shown in Algorithm 1.
+
+
+                                       5
+
+Published as a conference paper at ICLR 2026
+
+
+
+Definition of Similarity Matrices A(i)final  Drawing from the prior work (Li et al., 2023b; He et al.,
+2024), datasets T exhibit complex feature distributions and inherent temporal patterns. To account for
+these aspects, we construct a comprehensive similarity measure by combining spatial and temporal
+similarities. Specifically, for each subset Si, we compute the data similarity matrix A(i)data based on the
+feature space, and the temporal similarity matrix A(i)time, which captures temporal correlations. We
+then construct a weighted similarity matrix for each subsample, which combines Spatio-Temporal
+similarities:
+                               A(i)final = αA(i)spatial + (1 −α)A(i)temporal                              (6)
+where α represents adjustable weights that balance the influence of data spatial and temporal proper-
+ties.
+Spatial Similarity Matrix A(i)spatial captures the similarity between samples in terms of their data
+features. For each pair of samples xk and xh from the subsampled set Si, the element A(i)spatial,kh
+represents how similar these two samples are based on their feature vectors, which could be defined
+as:                                          xk · xh
+                                     A(i)data,kh =                                                 (7)                                       ∥xk∥∥xh∥
+ Temporal Similarity Matrix A(i)temporal captures the similarity between samples based on their temporal
+relationships. For each pair of samples with timestamps tk and th, the element A(i)temporal,kh could be
+defined as:
+                                  A(i)time,kh = exp (−|tk −th|)                                  (8)
+
+
+3.2  VARIANCE COMPENSATION (VC) FOR EXPOSURE BIAS
+
+Assume that a random variable f follows a normal distribution, denoted as f ∼N(µ, σ2), where µ
+represents the mean and σ2 denotes the variance. To alter the variance of f, we can apply a scaling
+transformation. If the objective is to modify the variance to a new value σ2new, the transformation can
+be defined as follows:                                             σnew
+                          Y = µ +     (f −µ)                                     (9)
+                                   σ
+ In this formulation, Y will conform to a new normal distribution given by Y ∼N(µ, σ2new), whereσnew
+ σ  serves as the scaling factor for the variance adjustment. However, in practice, directly determining
+σnew
+ σ may not be feasible. Consequently, we introduce a timestep-dependent reconstruction scaling
+factor K ∈RSt×C within the Intermediate samples ˆx, where St indicates the number of denoising
+steps and C signifies the number of channels corresponding to the estimated noise. The reconstructed
+Intermediate samples ˜xt at timestep t can thus be represented as follows:
+                                                   ˜xt = µt + Kt · (ˆxt −µt)                                (10)
+where (·) represents the channel-wise multiplication. Next, we need to select a suitable optimization
+objective L to efficiently reconstruct ˜xt.
+
+Inspired by existing work(Finkelstein et al., 2019; Nagel et al., 2019; Yao et al., 2024), we adopt the
+following objective to more comprehensively measure the discrepancy between the reconstructed
+feature and the target feature. In this formulation, the inverse root quantization-to-noise ratio (rQNSR)
+(Finkelstein et al., 2019; Yao et al., 2024) is integrated to enhance the MSE criterion’s sensitivity to
+channel-specific noise effects.
+                 Kt = argmin(rQNSR(˜xt, x′t)2 + MSE(˜xt, x′t))                     (11)
+                            Kt
+Equation.11 transforms the optimization problem into minimizing a function with respect to Kt. By
+taking the derivative of the function with respect to Kt and setting the derivative to zero, we can
+obtain the analytical solution for Kt. In Appendix D.2 and D.4, we provide the theoretical foundation
+and detailed derivation of VC, from which the final formula is obtained as follow:
+               PNn (x′t,n −µt)(ˆxt,n −µt) + PNn  ˆxt,n−µtx′t,n
+                Kt =                                                               (12)
+                                                                     ′2+                 PNn (ˆxt,n −µt)2 + PNn  (ˆxt,n−µt)2x                                                                                  t,n
+where N denotes the number of samples across the optimization, and the reference x′ is obtained
+during calibration in the quantization process.
+
+
+                                       6
+
+Published as a conference paper at ICLR 2026
+
+
+
+
+4  EXPERIMENTS
+
+4.1  EXPERIMENTAL SETTINGS
+
+Our experimental setup closely follows the original configuration used in the Diffusion Transformers
+(DiTs) study (Peebles & Xie, 2023). We evaluate the performance of our method on the ImageNet
+dataset (Deng et al., 2009) , using pre-trained, class-conditional DiT-XL/2 models (Peebles & Xie,
+2023) at image resolutions of both 256 × 256 and 512 × 512. The DDPM solver (Ho et al., 2020) with
+250 sampling steps is employed for the primary generation process, while additional evaluations with
+reduced sampling steps of 100 and 50 are conducted to further test the robustness of our approach.
+
+For fair benchmarking, all methods utilize uniform quantizers for all activations and weights, with
+channel-wise quantization for weights and tensor-wise for activations. To create a calibration dataset,
+we generate large-scale samples across the ImageNet classes during the diffusion process, forming a
+dataset Dl. We utilize the TAP algorithm to select a final set for quantization calibration. Specifically,
+three parallel sampling processes are performed, with each sampling selecting only 1/20 of the
+samples. This allows us to split Dl into 100 categories, from which we randomly choose 3-10 samples
+per category, ultimately forming a set of 800 calibration samples—following the implementation of
+previous works (Wu et al., 2024). All experiments are conducted on NVIDIA RTX A100 GPUs, and
+our code is based on PyTorch (Paszke et al., 2019).
+
+To comprehensively assess the quality of generated images, we employ four evaluation metrics:
+Fréchet Inception Distance (FID) (Heusel et al., 2017), spatial FID (sFID) (Salimans et al., 2016;
+Nash et al., 2021), Inception Score (IS) (Salimans et al., 2016; Barratt & Sharma, 2018), and Precision.
+All metrics are computed using the ADM toolkit (Dhariwal & Nichol, 2021). For fair comparison
+across all methods, including the original models, we sample 10,000 images for ImageNet 256×256
+and 5,000 images for ImageNet 512×512, consistent with the standards used in prior studies (Nichol
+& Dhariwal, 2021; Shang et al., 2023).
+
+
+4.2  COMPARISON ON PERFORMANCE
+
+We conduct a comprehensive evaluation of our method against prevalent baselines, being the first
+to explore the combined effects of quantization and cache. Our benchmarking includes PTQ4DM
+(Shang et al., 2023), Q-Diffusion (Li et al., 2023b), PTQD (He et al., 2024), PTQ4DM (Shang
+et al., 2023) , Learn-to-Cache (Ma et al., 2024a), RepQ (Li et al., 2023c), and Fora (Selvaraju et al.,
+2024). All quantization methods use uniform quantizers, applying channel-wise quantization to
+weights and tensor-wise quantization to activations, while cache methods store and reuse outputs
+from self-attention and MLP layers.
+
+Tables 1a and 1b summarize results for large-scale, class-conditional image generation on ImageNet
+at resolutions of 256×256 and 512×512 using DiT, demonstrating our method’s effectiveness across
+different datasets, and timestep settings. Notably, under 8-bit quantization, our method closely
+matches the generative quality of original models while offering substantial computational efficiency.
+
+
+4.3  GENERALITY OF THE METHOD
+
+Generality Across Diverse Tasks  We further extend our comparison to other unconditional gener-
+ation, video generation, and text-conditional generation tasks. Specifically, we conduct experiments
+with LSUN-Bedroom and LSUN-Church datasets (Yu et al., 2015) on LDM (Rombach et al., 2022),
+Sora (Liu et al., 2024b) on VBench (Huang et al., 2024),FLUX.1 (Black-Forest-Labs, 2024) and
+PixArt-Σ (Chen et al., 2024a) on MJHQ-30K (Li et al., 2024a), as well as PartiPrompt (Yu et al.,
+2022) and MS-COCO (Lin et al., 2014) on Stable Diffusion. The corresponding results are reported
+in Tables 1c, 8, and 9, 17 in Appendix B and Appendix K.
+
+
+Generality Across Methods and Settings  We construct diverse baselines by randomly combining
+existing quantization and cache methods to examine the applicability of Q&C under different method
+compositions. The detailed procedures and results are provided in Table 10. In addition, we investigate
+the generalization of Q&C under 4-bit and 6-bit settings, with the results summarized in Table 11 in
+Appendix C.
+
+
+                                       7
+
+Published as a conference paper at ICLR 2026
+
+
+
+Table 1: Performance comparison across multiple datasets, where Q&C∗denotes results using
+PTQ4DiT (Wu et al., 2024) with Deepcache (Ma et al., 2024b), Q&C† denotes results using
+PTQ4DiT (Wu et al., 2024) with learn-to-cache (Ma et al., 2024a), Q&C∗∗denotes APQ-DM (Wang
+et al., 2023) with Deepcache (Ma et al., 2024b).
+
+    (a) ImageNet 256 × 256 with W8A8                         (b) ImageNet 512 × 512 with W4A8
+
+Steps   Method    Speed FID ↓sFID ↓  IS ↑  Precision ↑  Steps Method  Speed FID ↓sFID ↓  IS ↑  Precision ↑
+      DDPM    1×   4.53  17.93 278.50   0.8231      DDPM  1×   9.06  37.58 239.03   0.8300
+     PTQ4DM   2×   21.65 99.98 134.22   0.6342      PTQ4DM 2.5× 70.63 57.73  33.82   0.4574
+       Q-Diffusion   2×   5.57  18.22 227.50   0.7612           Q-Diff  2.5× 62.05 57.02  29.52   0.4786
+       PTQD    2×   5.69  18.42 224.26   0.7594       PTQD   2.5 × 81.17 66.58  35.67   0.5166 250                                                 100        RepQ     2×   4.51  18.01 264.68   0.8076        RepQ   2.5× 62.70 73.29  31.44   0.3606
+      PTQ4DiT   2×   4.63  17.72 274.86   0.8299       PTQ4DiT 2.5× 19.00 50.71 121.35   0.7514
+      FORA    2.06×  5.06  18.12 263.84   0.8152       Q&C∗  3.75× 18.76 50.14 120.31   0.74.95
+      Q&C∗    3.02×  4.75  18.13  265.5   0.8210       Q&C†   4×  19.05 50.71 121.11   0.7533
+       Q&C†     3.12×  4.68  17.84 268.65  0.8195      DDPM  2×  11.28 41.70 213.86   0.8100
+      DDPM     2.5×  5.00  17.65 274.78   0.8068      PTQ4DM 5×  71.69 59.10  33.77   0.4604
+     PTQ4DM   5×   15.36 79.31 172.37   0.6926           Q-Diff  5×  53.49 50.27  38.99   0.5430
+       Q-Diffusion   5×   7.93  19.46 202.84   0.7299       PTQD  5×  73.45 59.14  39.63   0.5508                                                     50 100    PTQD    5×   8.12  19.64 199.00   0.7295        RepQ   5×  65.92 74.19  30.92   0.3542
+        RepQ     5×   5.20  19.87 254.70   0.7929       PTQ4DiT 5×  19.71 52.27 118.32   0.7336
+      PTQ4DiT   5×   4.73  17.83 277.27   0.8270       Q&C∗  6.0× 20.18 52.45 117.34   0.7285
+      Q&C∗    6.95×  4.83  18.24 265.52   0.8056       Q&C†  6.5×  19.71 52.26 118.45   0.7342
+       Q&C†     7.23×  4.75  18.02 267.96   0.8065
+      DDPM    5×   5.22  17.63  237.8   0.8056      (c) The Generality with more datasets (W8A8)
+     PTQ4DM   10×  17.52 84.28 154.08   0.6574
+                                                               LSUN-Bedroom  LSUN-Church       Q-Diffusion   10×  14.61 27.57 153.01   0.6601    Step Method Speed                                                                 FID ↓sFID ↓IS ↑FID ↓sFID ↓IS ↑       PTQD    10×  15.21 27.52 151.60   0.6578
+ 50                                         DDIM  1×  6.39  9.45  2.45 10.98 16.16 2.76        RepQ     10×   7.17  23.67 224.83   0.7496
+                                          PTQ4DM 2×  7.48  12.42 2.23 10.98 17.28 2.76      PTQ4DiT   10×   5.45  19.50 250.68   0.7882
+                                                     100  Q-Diff  2×  7.04  12.24 2.27 12.72 16.96 2.72      Learn-to-Cache 6.3×  5.21  17.60 245.45   0.8122
+      Q&C∗    12.05× 5.56  19.73 248.96   0.7812      APQ-DM 2×  6.46  11.82 2.55 9.04  16.74 2.84                                              Q&C∗∗  3 ×  6.52  11.83 2.55 9.10  16.73  2.83
+       Q&C†     12.7×  5.43  19.52 250.68   0.7895
+
+
+The experimental findings demonstrate that Q&C exhibits strong generalization, being broadly
+applicable across diverse model architectures, generation tasks, and various combinations of quanti-
+zation–cache methods and settings.
+
+4.4  ABLATION STUDY
+Individual Contributions of TAP and VC  To assess the effectiveness of TAP and VC, we
+conducted an ablation study using the W8A8 quantization setup on the ImageNet dataset at a
+resolution of 256 × 256, employing 50 sampling timesteps. We evaluated three method variants: (i)
+Baseline, which leverages the latest quantization and cache techniques, specifically PTQ4DiT (Wu
+et al., 2024) combined with Learn-to-Cache (Ma et al., 2024a) on DiTs; (ii) Baseline + TAP, which
+selects an optimized calibration dataset via TAP; and (iii) Baseline + TAP + VC, incorporating both
+components. The results, presented in Table 2, demonstrate performance improvements with each
+added component, underscoring their effectiveness.
+
+Notably, the results reveal that TAP and VC contribute significantly to the quality of generated outputs,
+indicating that our experiments in Sec.2.2 accurately identified key challenges in the combined use
+of quantization and cache, and that our methods effectively address these issues. Specifically, the
+simple stacking of state-of-the-art quantization and cache methods in the baseline led to a sharp drop
+in generative quality, whereas adding TAP and VC resulted in substantial improvements, reducing
+FID by 8.24 and sFID by 6.34, significantly outperforming the baseline.
+
+                Table 2: Ablation study on ImageNet 256 × 256 for 50 timesteps
+
+                           Method  FID ↓sFID ↓   IS ↑   Precision ↑Speed ↑
+                                               -       5.22  17.63   237.8    0.8056     5x
+                        PTQ4DiT   5.45  19.50  250.68   0.7882    10x
+                                Baseline   13.67  25.86  189.65   0.7124    11.5x
+                          + VC     9.65  22.34  210.35   0.7445    12.1x
+                         + TAP    8.34  21.65  220.67   0.7566    12.3x
+                       +TAP +VC  5.43   19.52  250.68   0.7895    12.7x
+
+Effectiveness of TAP  To demonstrate the superiority of the TAP method, we compare it with
+several common clustering methods on ImageNet 256 × 256, covering representative algorithms
+
+
+                                       8
+
+Published as a conference paper at ICLR 2026
+
+
+
+
+
+from partition-based, density-based, and hierarchical clustering approaches. Specifically, we select
+K-Means (Likas et al., 2003), DBSCAN (Deng, 2020), and Agglomerative (Murtagh & Legendre,
+2014) Clustering for comparison. The results are as Tab 4.
+
+  Table 3: Ablation for similarity Matrices α                                               Table 4: TAP with Different Clustering Methods
+      α  FID ↓sFID ↓  IS ↑   Precision ↑
+                                                     Method     FID ↓  sFID ↓   IS ↑    Precision ↑
+          0.3  5.57  19.58  248.63   0.7823
+                                                 KMeans     10.31   23.65   195.43    0.7332
+          0.4  5.46  19.55  250.62   0.7863
+                                        DBSCAN     10.12   23.21   201.35    0.7365
+          0.5  5.43  19.52  250.68   0.7895
+                                                         Agglomerative   9.56    22.13   202.12    0.7345
+          0.6  5.36  19.56  249.53   0.7875
+                                             TAP (ours)     8.34    21.65   220.67    0.7566
+          0.7  5.45  19.46  248.96   0.7725
+
+
+Hyperparameters in TAP  TAP leverages spatial data distribution and temporal dynamics to
+construct similarity matrices. To assess the impact of the parameter α in Equation.6 , we conducted
+ablation experiments on ImageNet 256 × 256, with the results shown in Table 3
+
+Visualization of VC  To examine whether the VC effectively mitigates exposure bias, we provide
+comprehensive visualizations in the Appendix G.2.
+
+5  DISCUSSION: WHY QAT IS NOT USED AND WHETHER IT SOLVES THE
+   QUANTIZATION–CACHE INTERACTION
+
+Quantization-aware training (QAT) is known to provide higher robustness than post-training quanti-
+zation (PTQ). However, QAT is not a practical option for diffusion transformer (DiT) models in our
+target setting, and it does not resolve the core interaction between quantization and cache reuse. We
+summarize the key reasons below.
+
+(1) QAT is prohibitively expensive for diffusion models.  Performing QAT requires end-to-end
+retraining with simulated quantization throughout the forward pass. For large DiT architectures (e.g.,
+Open-Sora 11B), a single epoch of QAT can cost hundreds of GPU hours. Our goal, in contrast, is to
+enable a lightweight and scalable quantization pipeline that completes within minutes and applies to
+any pre-trained model.
+
+(2) QAT violates the plug-and-play requirement.  The proposed method is designed to support
+drop-in deployment, requiring: (i) no access to original training data, (ii) no fine-tuning or retraining
+pipeline, and (iii) only a small calibration set.
+
+QAT, however, demands access to the full training dataset as well as the full training infrastructure,
+making it impractical in realistic model deployment scenarios.
+
+(3) QAT does not address the quantization–cache consistency issue.  Even with QAT, the
+numerical stability of cached intermediate features across diffusion steps remains unresolved. QAT
+optimizes robustness against quantization noise but does not enforce the step-to-step cache consistency
+required by cache reuse mechanisms. Therefore, QAT is insufficient for stabilizing cached values
+under diffusion dynamics.
+
+Experimental Comparison.  Following prior work Nagel et al. (2021), we conduct QAT on
+DiT/XL-2 for ImageNet 256×256 with 50 diffusion steps. QAT uses the full ImageNet training
+set and is trained on 8 A100 GPUs. In contrast, our Q&C pipeline requires only one A100 and an
+800-sample calibration set. Results are summarized in Table 5.
+
+            Table 5: QAT vs. Q&C on DiT/XL-2 for ImageNet 256×256 (50 steps).
+
+              Method          FID↓  sFID↓    IS↑    Precision↑
+
+           DDPM (FP)         5.22   17.63    237.8     0.8056
+            QAT                5.67   18.42   225.58    0.7565
+            QAT + DeepCache   8.95   23.23   200.15    0.7351
+
+
+
+                                       9
+
+Published as a conference paper at ICLR 2026
+
+
+
+
+
+The results show that QAT alone does not recover full-precision performance, and combining QAT
+with caching leads to further degradation due to unresolved cache–quantization inconsistency. These
+findings indicate that a PTQ-aware cache mechanism remains necessary even in the presence of QAT.
+
+6  RELATED WORK
+Enhancing the efficiency of diffusion models has become increasingly necessary due to the high
+computational cost associated with larger models Gao et al. (2025); Ding et al. (2025); Lu et al.
+(2025); Xie et al. (2025); Li et al. (2025). Quantization and cache mechanisms offer promising
+approaches to improve the computational efficiency of diffusion models.
+
+Quantization  methods such as Post-Training Quantization (PTQ) Ding et al. (2023); Wu et al.
+(2023) have gained attention for their ability to reduce model size and inference time without
+requiring retraining, making them computationally efficient. Unlike Quantization-Aware Training
+(QAT), PTQ only requires minimal calibration and can be implemented in a data-free manner by
+generating calibration datasets using the full-precision model. Techniques like Q-Diffusion (Li
+et al., 2023b) apply PTQ methods proposed by BRECQ (Li et al., 2021) to optimize performance
+across various datasets, while PTQD (He et al., 2024) mitigates quantization errors by integrating
+them with diffusion noise. More recent work, such as EfficientDM (He et al., 2023), fine-tunes
+quantized diffusion models using QALoRA (Xu et al., 2023; Han et al., 2024), while HQ-DiT (Liu
+& Zhang, 2024) adopts low-precision floating-point formats, utilizing data distribution analysis and
+random Hadamard transforms to reduce outliers and enhance quantization performance with minimal
+computational cost.
+
+Cache  aims to mitigate the computational redundancy in diffusion model inference by leveraging
+the repetitive nature of sequential diffusion steps. cache in diffusion models leverages the minimal
+change in high-level features across consecutive steps, enabling reuse of these features while updating
+only the low-level details. For instance, studies (Ma et al., 2024b; Wimbauer et al., 2024) reuse
+feature maps from specific components within U-Net architectures, while (Hunter et al., 2023)
+focuses on reusing attention maps. Further refinements by (Wimbauer et al., 2024; So et al., 2023;
+Ma et al., 2024b) involve adaptive lifetimes for cached features and adjusting scaling to maximize
+reuse efficiency. Additionally, (Zhang et al., 2024) identifies redundancy in cross-attention during
+fidelity improvement steps, which can be cached to reduce computation.
+
+Previous research has accumulated extensive work in both quantization and caching. However, there
+has been little exploration into how these two acceleration mechanisms can be combined effectively
+and the challenges that arise from their integration. This work aims to identify these challenges and
+address them systematically.
+
+7  CONCLUSION
+
+In this paper, we systematically investigated the impact of integrating quantization techniques with
+caching mechanisms in efficient generative models, from both theoretical and empirical perspectives.
+Our study identified key challenges arising when quantization is applied in conjunction with cache,
+particularly redundancy in calibration datasets and the exacerbation of exposure bias. To address
+these issues, we proposed two complementary techniques: Temporal-Aware Parallel Clustering
+(TAP) to enhance calibration efficacy, and a Variance Compensation (VC) strategy to mitigate
+exposure bias. Experimental results demonstrate that the combination of TAP and VC substantially
+improves generation quality while preserving computational efficiency. Furthermore, our findings
+show that the proposed Q&C framework exhibits strong generalization, being broadly applicable
+across diverse model architectures, generation tasks, and various quantization–cache configurations.
+We believe that this work paves the way for more efficient and effective generative pipelines.
+
+ACKNOWLEDGEMENT
+
+This work was supported in part by NSFC under Grant 62371434 and U25B2010, the Postdoctoral
+Fellowship Program of CPSF under Grant Number GZC20252293, the China Postdoctoral Science
+Foundation-Anhui Joint Support Program under Grant Number 2024T017AH, China Postdoctoral
+Science Foundation under Grant Number 2025M783529, Anhui Postdoctoral Scientific Research
+
+
+                                       10
+
+Published as a conference paper at ICLR 2026
+
+
+
+
+
+Program Foundation (No.2025A1015), the Fundamental Research Funds for the Central Universities
+(No. WK2100250064), ZGCA Project-C20250302.
+
+REFERENCES
+
+Shane Barratt and Rishi Sharma. A note on the inception score. arXiv preprint arXiv:1801.01973,
+  2018.
+
+Black-Forest-Labs. Flux.1. https://blackforestlabs.ai/, 2024. 2, 7, 18.
+
+Junsong Chen, Chongjian Ge, Enze Xie, Yue Wu, Lewei Yao, Xiaozhe Ren, Zhongdao Wang, Ping
+  Luo, Huchuan Lu, and Zhenguo Li. Pixart-σ: Weak-to-strong training of diffusion transformer for
+  4k text-to-image generation. In European Conference on Computer Vision, pp. 74–91. Springer,
+  2024a.
+
+Lei Chen, Yuan Meng, Chen Tang, Xinzhu Ma, Jingyan Jiang, Xin Wang, Zhi Wang, and Wenwu
+  Zhu. Q-dit: Accurate post-training quantization for diffusion transformers. In Proceedings of the
+  Computer Vision and Pattern Recognition Conference, pp. 28306–28315, 2025.
+
+Pengtao Chen, Mingzhu Shen, Peng Ye, Jianjian Cao, Chongjun Tu, Christos-Savvas Bouganis,
+  Yiren Zhao, and Tao Chen. Delta-dit: A training-free acceleration method tailored for diffusion
+   transformers. arXiv preprint arXiv:2406.01125, 2024b.
+
+Xinlei Chen and Deng Cai. Large scale spectral clustering with landmark-based representation. In
+  Proceedings of the AAAI Conference on Artificial Intelligence, volume 25, pp. 313–318, 2011.
+
+Florinel-Alin Croitoru, Vlad Hondru, Radu Tudor Ionescu, and Mubarak Shah. Diffusion models
+   in vision: A survey. IEEE Transactions on Pattern Analysis and Machine Intelligence, 45(9):
+  10850–10869, 2023.
+
+Dingsheng Deng. Dbscan clustering algorithm based on density. In 2020 7th international forum on
+   electrical engineering and automation (IFEEA), pp. 949–953. IEEE, 2020.
+
+Jia Deng, Wei Dong, Richard Socher, Li-Jia Li, Kai Li, and Li Fei-Fei. Imagenet: A large-scale
+   hierarchical image database. In 2009 IEEE conference on computer vision and pattern recognition,
+  pp. 248–255. Ieee, 2009.
+
+Prafulla Dhariwal and Alexander Nichol. Diffusion models beat gans on image synthesis. Advances
+   in neural information processing systems, 34:8780–8794, 2021.
+
+Xin Ding, Xiaoyu Liu, Zhijun Tu, Yun Zhang, Wei Li, Jie Hu, Hanting Chen, Yehui Tang, Zhiwei
+  Xiong, Baoqun Yin, et al. Cbq: Cross-block quantization for large language models. arXiv preprint
+  arXiv:2312.07950, 2023.
+
+Xin Ding, Lei Yu, Xin Li, Zhijun Tu, Hanting Chen, Jie Hu, and Zhibo Chen. Rass: Improving
+  denoising diffusion samplers with reinforced active sampling scheduler. In Proceedings of the
+  Computer Vision and Pattern Recognition Conference, pp. 12923–12933, 2025.
+
+Xu Feng, Wenjian Yu, and Yaohang Li. Faster matrix completion using randomized svd. In 2018
+  IEEE 30th International conference on tools with artificial intelligence (ICTAI), pp. 608–615.
+  IEEE, 2018.
+
+Alexander Finkelstein, Uri Almog, and Mark Grobman. Fighting quantization bias with bias. arXiv
+   preprint arXiv:1906.03193, 2019.
+
+Yixin Gao, Xiaohan Pan, Xin Li, and Zhibo Chen. Why compress what you can generate? when gpt-
+  4o generation ushers in image compression fields. In Proceedings of the IEEE/CVF International
+  Conference on Computer Vision, pp. 371–381, 2025.
+
+Nathan Halko, Per-Gunnar Martinsson, and Joel A Tropp.  Finding structure with randomness:
+   Probabilistic algorithms for constructing approximate matrix decompositions. SIAM review, 53(2):
+  217–288, 2011.
+
+
+                                       11
+
+Published as a conference paper at ICLR 2026
+
+
+
+
+
+Zeyu Han, Chao Gao, Jinyang Liu, Sai Qian Zhang, et al. Parameter-efficient fine-tuning for large
+  models: A comprehensive survey. arXiv preprint arXiv:2403.14608, 2024.
+
+Yefei He, Jing Liu, Weijia Wu, Hong Zhou, and Bohan Zhuang. Efficientdm: Efficient quantization-
+  aware fine-tuning of low-bit diffusion models. arXiv preprint arXiv:2310.03270, 2023.
+
+Yefei He, Luping Liu, Jing Liu, Weijia Wu, Hong Zhou, and Bohan Zhuang. Ptqd: Accurate post-
+   training quantization for diffusion models. Advances in Neural Information Processing Systems,
+  36, 2024.
+
+Martin Heusel, Hubert Ramsauer, Thomas Unterthiner, Bernhard Nessler, and Sepp Hochreiter. Gans
+   trained by a two time-scale update rule converge to a local nash equilibrium. Advances in neural
+  information processing systems, 30, 2017.
+
+Jonathan Ho, Ajay Jain, and Pieter Abbeel. Denoising diffusion probabilistic models. Advances in
+  neural information processing systems, 33:6840–6851, 2020.
+
+Ziqi Huang, Yinan He, Jiashuo Yu, Fan Zhang, Chenyang Si, Yuming Jiang, Yuanhan Zhang, Tianxing
+  Wu, Qingyang Jin, Nattapol Chanpaisit, et al. Vbench: Comprehensive benchmark suite for video
+  generative models. In Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern
+  Recognition, pp. 21807–21818, 2024.
+
+Rosco Hunter, Łukasz Dudziak, Mohamed S Abdelfattah, Abhinav Mehrotra, Sourav Bhattacharya,
+  and Hongkai Wen. Fast inference through the reuse of attention maps in diffusion models. arXiv
+  preprint arXiv:2401.01008, 2023.
+
+Ajay Jaiswal, Zhe Gan, Xianzhi Du, Bowen Zhang, Zhangyang Wang, and Yinfei Yang. Compressing
+  llms: The truth is rarely pure and never simple. arXiv preprint arXiv:2310.01382, 2023.
+
+Janghwan Lee, Minsoo Kim, Seungcheol Baek, Seok Joong Hwang, Wonyong Sung, and Jungwook
+  Choi. Enhancing computation efficiency in large language models through weight and activation
+   quantization. arXiv preprint arXiv:2311.05161, 2023.
+
+Daiqing Li, Aleks Kamko, Ehsan Akhgari, Ali Sabet, Linmiao Xu, and Suhail Doshi. Playground v2.
+   5: Three insights towards enhancing aesthetic quality in text-to-image generation. arXiv preprint
+  arXiv:2402.17245, 2024a.
+
+Mingxiao Li, Tingyu Qu, Ruicong Yao, Wei Sun, and Marie-Francine Moens. Alleviating exposure
+   bias in diffusion models through sampling with shifted time steps. arXiv preprint arXiv:2305.15583,
+  2023a.
+
+Mu Li, Xiao-Chen Lian, James T Kwok, and Bao-Liang Lu. Time and space efficient spectral
+   clustering via column sampling. In CVPR 2011, pp. 2297–2304. IEEE, 2011.
+
+Xin Li, Yulin Ren, Xin Jin, Cuiling Lan, Xingrui Wang, Wenjun Zeng, Xinchao Wang, and Zhibo
+  Chen. Diffusion models for image restoration and enhancement: A comprehensive survey. Inter-
+  national Journal of Computer Vision, 133(11):8078–8108, 2025.
+
+Xiuyu Li, Yijiang Liu, Long Lian, Huanrui Yang, Zhen Dong, Daniel Kang, Shanghang Zhang,
+  and Kurt Keutzer. Q-diffusion: Quantizing diffusion models. In Proceedings of the IEEE/CVF
+  International Conference on Computer Vision, pp. 17535–17545, 2023b.
+
+Yangming Li and Mihaela van der Schaar. On error propagation of diffusion models. In The Twelfth
+  International Conference on Learning Representations, 2023.
+
+Yanjing Li, Sheng Xu, Xianbin Cao, Xiao Sun, and Baochang Zhang. Q-dm: An efficient low-bit
+  quantized diffusion model. Advances in Neural Information Processing Systems, 36, 2024b.
+
+Yuhang Li, Ruihao Gong, Xu Tan, Yang Yang, Peng Hu, Qi Zhang, Fengwei Yu, Wei Wang, and Shi
+  Gu. Brecq: Pushing the limit of post-training quantization by block reconstruction. arXiv preprint
+  arXiv:2102.05426, 2021.
+
+Zhikai Li, Junrui Xiao, Lianwei Yang, and Qingyi Gu.  Repq-vit: Scale reparameterization for
+   post-training quantization of vision transformers. In Proceedings of the IEEE/CVF International
+  Conference on Computer Vision, pp. 17227–17236, 2023c.
+
+
+                                       12
+
+Published as a conference paper at ICLR 2026
+
+
+
+
+
+Aristidis Likas, Nikos Vlassis, and Jakob J Verbeek. The global k-means clustering algorithm. Pattern
+  recognition, 36(2):451–461, 2003.
+
+Tsung-Yi Lin, Michael Maire, Serge Belongie, James Hays, Pietro Perona, Deva Ramanan, Piotr
+  Dollár, and C Lawrence Zitnick. Microsoft coco: Common objects in context. In European
+  conference on computer vision, pp. 740–755. Springer, 2014.
+
+Shih-Yang Liu, Zechun Liu, and Kwang-Ting Cheng. Oscillation-free quantization for low-bit vision
+  transformers. In International Conference on Machine Learning, pp. 21813–21824. PMLR, 2023.
+
+Wenxuan Liu and Saiqian Zhang. Hq-dit: Efficient diffusion transformer with fp4 hybrid quantization.
+  arXiv preprint arXiv:2405.19751, 2024.
+
+Xuewen Liu, Zhikai Li, Junrui Xiao, and Qingyi Gu. Enhanced distribution alignment for post-training
+  quantization of diffusion models. arXiv preprint arXiv:2401.04585, 2024a.
+
+Xuewen Liu, Zhikai Li, and Qingyi Gu. Cachequant: Comprehensively accelerated diffusion models.
+  In Proceedings of the Computer Vision and Pattern Recognition Conference, pp. 23269–23280,
+  2025.
+
+Yixin Liu, Kai Zhang, Yuan Li, Zhiling Yan, Chujie Gao, Ruoxi Chen, Zhengqing Yuan, Yue Huang,
+  Hanchi Sun, Jianfeng Gao, et al. Sora: A review on background, technology, limitations, and
+  opportunities of large vision models. arXiv preprint arXiv:2402.17177, 2024b.
+
+Xudong Lu, Aojun Zhou, Ziyi Lin, Qi Liu, Yuhui Xu, Renrui Zhang, Yafei Wen, Shuai Ren, Peng
+  Gao, Junchi Yan, et al.  Terdit: Ternary diffusion models with transformers.  arXiv preprint
+  arXiv:2405.14854, 2024.
+
+Yiting Lu, Wei Luo, Peiyan Tu, Haoran Li, Hanxin Zhu, Zihao Yu, Xingrui Wang, Xinyi Chen,
+  Xinge Peng, Xin Li, et al. 4dworldbench: A comprehensive evaluation framework for 3d/4d world
+  generation models. arXiv preprint arXiv:2511.19836, 2025.
+
+Xinyin Ma, Gongfan Fang, Michael Bi Mi, and Xinchao Wang. Learning-to-cache: Accelerating
+   diffusion transformer via layer caching. arXiv preprint arXiv:2406.01733, 2024a.
+
+Xinyin Ma, Gongfan Fang, and Xinchao Wang. Deepcache: Accelerating diffusion models for
+   free. In Proceedings of the IEEE/CVF conference on computer vision and pattern recognition, pp.
+  15762–15772, 2024b.
+
+Lionel Martin, Andreas Loukas, and Pierre Vandergheynst. Fast approximate spectral clustering for
+  dynamic networks. In International Conference on Machine Learning, pp. 3423–3432. PMLR,
+  2018.
+
+Fionn Murtagh and Pierre Legendre. Ward’s hierarchical agglomerative clustering method: which
+  algorithms implement ward’s criterion? Journal of classification, 31:274–295, 2014.
+
+Markus Nagel, Mart van Baalen, Tijmen Blankevoort, and Max Welling. Data-free quantization
+  through weight equalization and bias correction. In Proceedings of the IEEE/CVF International
+  Conference on Computer Vision, pp. 1325–1334, 2019.
+
+Markus Nagel, Rana Ali Amjad, Mart Van Baalen, Christos Louizos, and Tijmen Blankevoort. Up or
+  down? adaptive rounding for post-training quantization. In International Conference on Machine
+  Learning, pp. 7197–7206. PMLR, 2020.
+
+Markus Nagel, Marios Fournarakis, Rana Ali Amjad, Yelysei Bondarenko, Mart Van Baalen, and Tij-
+  men Blankevoort. A white paper on neural network quantization. arXiv preprint arXiv:2106.08295,
+  2021.
+
+Charlie Nash, Jacob Menick, Sander Dieleman, and Peter W Battaglia. Generating images with
+  sparse representations. arXiv preprint arXiv:2103.03841, 2021.
+
+Alexander Quinn Nichol and Prafulla Dhariwal. Improved denoising diffusion probabilistic models.
+  In International conference on machine learning, pp. 8162–8171. PMLR, 2021.
+
+
+                                       13
+
+Published as a conference paper at ICLR 2026
+
+
+
+
+
+Mang Ning, Enver Sangineto, Angelo Porrello, Simone Calderara, and Rita Cucchiara.  Input
+  perturbation reduces exposure bias in diffusion models. arXiv preprint arXiv:2301.11706, 2023.
+
+Adam Paszke, Sam Gross, Francisco Massa, Adam Lerer, James Bradbury, Gregory Chanan, Trevor
+  Killeen, Zeming Lin, Natalia Gimelshein, Luca Antiga, et al.  Pytorch: An imperative style,
+  high-performance deep learning library. Advances in neural information processing systems, 32,
+  2019.
+
+William Peebles and Saining Xie. Scalable diffusion models with transformers. In Proceedings of
+  the IEEE/CVF International Conference on Computer Vision, pp. 4195–4205, 2023.
+
+Marc’Aurelio Ranzato, Sumit Chopra, Michael Auli, and Wojciech Zaremba. Sequence level training
+  with recurrent neural networks. arXiv preprint arXiv:1511.06732, 2015.
+
+Steven J Rennie, Etienne Marcheret, Youssef Mroueh, Jerret Ross, and Vaibhava Goel. Self-critical
+  sequence training for image captioning. In Proceedings of the IEEE conference on computer vision
+  and pattern recognition, pp. 7008–7024, 2017.
+
+Robin Rombach, Andreas Blattmann, Dominik Lorenz, Patrick Esser, and Björn Ommer. High-
+   resolution image synthesis with latent diffusion models. In Proceedings of the IEEE/CVF confer-
+  ence on computer vision and pattern recognition, pp. 10684–10695, 2022.
+
+Tim Salimans, Ian Goodfellow, Wojciech Zaremba, Vicki Cheung, Alec Radford, and Xi Chen.
+  Improved techniques for training gans. Advances in neural information processing systems, 29,
+  2016.
+
+Florian Schmidt.  Generalization in generation: A closer look at exposure bias. arXiv preprint
+  arXiv:1910.00292, 2019.
+
+Pratheba Selvaraju, Tianyu Ding, Tianyi Chen, Ilya Zharkov, and Luming Liang. Fora: Fast-forward
+  caching in diffusion transformer acceleration. arXiv preprint arXiv:2407.01425, 2024.
+
+Yuzhang Shang, Zhihang Yuan, Bin Xie, Bingzhe Wu, and Yan Yan. Post-training quantization on
+  diffusion models. In Proceedings of the IEEE/CVF conference on computer vision and pattern
+  recognition, pp. 1972–1981, 2023.
+
+Junhyuk So, Jungwon Lee, and Eunhyeok Park. Frdiff: Feature reuse for universal training-free
+  acceleration of diffusion models. arXiv preprint arXiv:2312.03517, 2023.
+
+Changyuan Wang, Ziwei Wang, Xiuwei Xu, Yansong Tang, Jie Zhou, and Jiwen Lu. Towards accurate
+   data-free quantization for diffusion models. arXiv preprint arXiv:2305.18723, 2(5), 2023.
+
+Xingrui Wang, Xin Li, Yaosi Hu, Hanxin Zhu, Chen Hou, Cuiling Lan, and Zhibo Chen. Tiv-diffusion:
+  Towards object-centric movement for text-driven image to video generation. In Proceedings of the
+  AAAI Conference on Artificial Intelligence, volume 39, pp. 7988–7996, 2025.
+
+Miles Williams and Nikolaos Aletras. On the impact of calibration data in post-training quantization
+  and pruning. In Proceedings of the 62nd Annual Meeting of the Association for Computational
+  Linguistics (Volume 1: Long Papers), pp. 10100–10118, 2024.
+
+Felix Wimbauer, Bichen Wu, Edgar Schoenfeld, Xiaoliang Dai, Ji Hou, Zijian He, Artsiom Sanakoyeu,
+  Peizhao Zhang, Sam Tsai, Jonas Kohler, et al. Cache me if you can: Accelerating diffusion models
+  through block caching. In Proceedings of the IEEE/CVF Conference on Computer Vision and
+  Pattern Recognition, pp. 6211–6220, 2024.
+
+Junyi Wu, Haoxuan Wang, Yuzhang Shang, Mubarak Shah, and Yan Yan. Ptq4dit: Post-training
+  quantization for diffusion transformers. arXiv preprint arXiv:2405.16005, 2024.
+
+Junyi Wu, Zhiteng Li, Zheng Hui, Yulun Zhang, Linghe Kong, and Xiaokang Yang. Quantcache:
+  Adaptive importance-guided quantization with hierarchical latent and layer caching for video
+  generation. arXiv preprint arXiv:2503.06545, 2025.
+
+
+                                       14
+
+Published as a conference paper at ICLR 2026
+
+
+
+
+
+Xiaoxia Wu, Haojun Xia, Stephen Youn, Zhen Zheng, Shiyang Chen, Arash Bakhtiari, Michael Wyatt,
+  Reza Yazdani Aminabadi, Yuxiong He, Olatunji Ruwase, et al. Zeroquant (4+ 2): Redefining
+  llms quantization with a new fp6-centric strategy for diverse generative tasks. arXiv preprint
+  arXiv:2312.08583, 2023.
+
+Siyi Xie, Hanxin Zhu, Tianyu He, Xin Li, and Zhibo Chen. Sonic4d: Spatial audio generation for
+  immersive 4d scene exploration. arXiv preprint arXiv:2506.15759, 2025.
+
+Yuhui Xu, Lingxi Xie, Xiaotao Gu, Xin Chen, Heng Chang, Hengheng Zhang, Zhengsu Chen,
+  Xiaopeng Zhang, and Qi Tian. Qa-lora: Quantization-aware low-rank adaptation of large language
+  models. arXiv preprint arXiv:2309.14717, 2023.
+
+Donghui Yan, Ling Huang, and Michael I Jordan. Fast approximate spectral clustering. In Proceedings
+   of the 15th ACM SIGKDD international conference on Knowledge discovery and data mining, pp.
+  907–916, 2009.
+
+Ling Yang, Zhilong Zhang, Yang Song, Shenda Hong, Runsheng Xu, Yue Zhao, Wentao Zhang,
+  Bin Cui, and Ming-Hsuan Yang. Diffusion models: A comprehensive survey of methods and
+   applications. ACM Computing Surveys, 56(4):1–39, 2023.
+
+Yuzhe Yao, Feng Tian, Jun Chen, Haonan Lin, Guang Dai, Yong Liu, and Jingdong Wang. Timestep-
+  aware correction for quantized diffusion models. In European Conference on Computer Vision, pp.
+  215–232. Springer, 2024.
+
+Fisher Yu, Ari Seff, Yinda Zhang, Shuran Song, Thomas Funkhouser, and Jianxiong Xiao. Lsun:
+  Construction of a large-scale image dataset using deep learning with humans in the loop. arXiv
+   preprint arXiv:1506.03365, 2015.
+
+Jiahui Yu, Yuanzhong Xu, Jing Yu Koh, Thang Luong, Gunjan Baid, Zirui Wang, Vijay Vasudevan,
+  Alexander Ku, Yinfei Yang, Burcu Karagol Ayan, et al. Scaling autoregressive models for content-
+   rich text-to-image generation. arXiv preprint arXiv:2206.10789, 2(3):5, 2022.
+
+Wentian Zhang, Haozhe Liu, Jinheng Xie, Francesco Faccio, Mike Zheng Shou, and Jürgen Schmid-
+  huber. Cross-attention makes inference cumbersome in text-to-image diffusion models. arXiv
+   preprint arXiv:2404.02747, 2024.
+
+Tianchen Zhao, Tongcheng Fang, Enshu Liu, Wan Rui, Widyadewi Soedarmadji, Shiyao Li, Zinan
+   Lin, Guohao Dai, Shengen Yan, Huazhong Yang, et al. Vidit-q: Efficient and accurate quantization
+   of diffusion transformers for image and video generation. arXiv preprint arXiv:2406.02540, 2024a.
+
+Tianchen Zhao, Xuefei Ning, Tongcheng Fang, Enshu Liu, Guyue Huang, Zinan Lin, Shengen Yan,
+  Guohao Dai, and Yu Wang. Mixdq: Memory-efficient few-step text-to-image diffusion models
+  with metric-decoupled mixed precision quantization. arXiv preprint arXiv:2405.17873, 2024b.
+
+
+A  LARGE LANGUAGE MODELS (LLMS) IN PAPER WRITING
+
+In this work, Large Language Models (LLMs) were only employed for proofreading, spelling, and
+formatting checks. LLMs did not contribute to any aspect of research idea generation, experimental
+design, or coding.
+
+B  THE COMPARISON WITH CONCURRENT WORK
+
+We provide a systematic comparison between our Q&C method and two representative contem-
+poraneous works—QuantCache (Wu et al., 2025) and CacheQuant (Liu et al., 2025)—from three
+perspectives: problem formulation, technical mechanisms, and empirical performance.
+
+Moreover, the contemporaneous works did not effectively analyze the fundamental issues arising
+from the combination of quantization and caching. Instead, they adjusted the system dynamically to
+achieve a better integration. In contrast, Q&C not only proposes innovative methods to improve the
+synergy between quantization and caching but also conducts extensive experiments to analyze the
+intrinsic phenomena of their interaction.
+
+
+                                       15
+
+Published as a conference paper at ICLR 2026
+
+
+
+
+         Table 6: Differences in Problem Formulation Compared with Concurrent Works
+
+  Comparison        QuantCache           CacheQuant               Q&C
+                                                               Focus on the collaborative conflict problem
+                        Accelerate DiTs      Accelerate diffusion models
+     objectives                                                               of Q&C itself, and the first mechanism
+                     in Video Generation Tasks   in image generation tasks
+                                                                            to identify and deal with its linkage error
+                                                                           Broadly applicable to any task Application scope    Video-level inference        UNet and DiT
+                                                                                         built upon diffusion-based architectures.
+
+        Table 7: Differences in Technical Mechanisms Compared with Concurrent Works
+
+    Comparison           QuantCache           CacheQuant            Q&C
+    Exposure Bias                                           Indirectly mitigated        Explicitly modeled, with VC                            Not addressed
+      Modeling                                          via error correction        correcting distribution shift
+  Quantization-Cache           Focused only             Modeled via           Optimizes calibration quality
+       Synergy             on redundancy        dynamic programming      via TAP, lightweight and direct
+  Training / Scheduling       Requires retraining           Training-free but               Fully training-free,
+     Dependency              or pruning stats         needs path scheduling     no scheduling or model changes
+                                             Complex scheduling,  VC:    first training-free drift correction;    Core Advantage   Reduces cache redundancy only
+                                                            limited flexibility     TAP: boosts robustness & generality
+
+C  THE ANALYSIS OF GENERALIZATION
+
+The Generalization on Different Quantization–Cache Combinations  To further demonstrate
+the generality and robustness of our method across different quantization strategies and cache
+designs, we include six additional baselines and conduct comparisons on both the ImageNet-256 and
+LSUN-Bedroom datasets:
+
+        • Base1: Standard Quantization (Nagel et al., 2021) + DeepCache (Ma et al., 2024b)
+
+        • Base2: PTQ4DiT (Wu et al., 2024) + Learn-to-Cache (Ma et al., 2024a)
+
+        • Base3: APQ-DM (Wang et al., 2023) + DeepCache (Ma et al., 2024b)
+
+        • Base4: PTQ4DiT (Wu et al., 2024) + DeepCache (Ma et al., 2024b)
+
+        • Base5: PTQ4DiT (Wu et al., 2024) + FORA (Selvaraju et al., 2024)
+
+        • Base6: Q-Diff (Chen et al., 2025) + DeepCache (Ma et al., 2024b)
+
+
+The Generalization on Different Quantization Setting  To further demonstrate the robustness and
+generality of our method, we validate Q&C using Q-DiT (Chen et al., 2025) combined with Learn-to-
+Cache (Ma et al., 2024a) under 4-bit and 6-bit settings. The experimental results are presented in
+Table 11.
+
+All experiments were conducted on a single NVIDIA A100 GPU. Note that for the W6A8 setting, due
+to the lack of dedicated hardware acceleration operators, we only provide a theoretical acceleration
+ratio.
+
+
+D  THEORETICAL FOUNDATIONS OF Q&C
+
+D.1  A MORE DETAILED THEORETICAL ANALYSIS OF THE CALIBRATION DATASET
+     DEGRADATION
+
+1. Loss of Diversity Due to Caching  In traditional PTQ setups, intermediate features are sampled
+uniformly from the full diffusion process:
+
+                                Dcalib = {xt = ϵθ(x0, t) | t ∼U(1, T)},                        (13)
+
+which leverages the smooth transition across steps to ensure coverage of diverse feature distributions.
+
+However, when caching is used, the calibration set is reduced to features from a few fixed timesteps:
+
+                             Dcache = {xt | t ∈Tcache, |Tcache| ≪T}.                        (14)
+
+
+                                       16
+
+Published as a conference paper at ICLR 2026
+
+
+
+
+    Table 8: Performance Comparison with CacheQuant on Text-Conditional Generation Tasks
+
+                      Datasets      Image256    MS-COCO PartiPrompts
+                       Metric   FID↓   IS↑  Speed  IS ↑Speed FID↓  Speed
+                 DiT/LDM   6.02  246.24  1x   41.02  1x   27.23   1x
+                   CacheQuant 12.42 173.17 3.08x 39.41 5.18x 27.15   5.2x
+               Q&C     6.23  244.68 3.22x 40.95 5.53x 26.35   5.3x
+
+          Table 9: Performance Comparison with Quantcache on Video-generation task
+
+                          Motion BG.  Subject Aesthetic Imaging Dynamic Scene
+                Open-Sora   98.42  96.44  95.20    60.07    59.66    33.33   41.72
+                Q-DiT    95.72  95.01  91.68    58.68    56.54    38.88   34.06
+              PTQ4DiT   98.02  96.33  96.23    58.40    53.29    37.50   36.36
+               QuantCache  98.52  96.12  94.62    58.57    55.94    31.94   36.92
+            Q&C     98.62  96.34  95.10    59.15    57.33    32.34   38.52
+
+
+Effectively, the calibration distribution becomes concentrated:
+
+                                      pcache(xt) ≈ X  δ(xt).                                (15)
+                                                                 t∈Tcache
+
+We compute cosine similarity between features:
+
+                                                      ⟨xi, xj⟩
+                               Sim(xi, xj) =                                           (16)                                           ∥xi∥· ∥xj∥.
+
+Caching increases E[Sim], indicating high redundancy and reduced diversity.
+
+2. Redundancy in Late-Stage Features  As t →0 (closer to x0), sample variance decreases:
+
+                        lim Var(xt) →0 ⇒   Sim(xi, xj) →1.                       (17)
+                      t→0
+We observe that as the diffusion proceeds towards denoised outputs (closer to x0), the sample
+similarity increases dramatically. In cached settings, late-stage representations are more reliable
+calibration dataset. However, despite their higher reliability, the redundancy among these samples
+grows, with similarity exceeding 60% in some cases. This saturation effect means that many cached
+samples are nearly identical, and thus fail to provide new calibration signal.
+
+3.  Inefficient Use of Calibration Budget A fixed calibration budget (e.g., 250 samples) is
+inefficient when many samples are near-duplicates. The quantization objective:
+                         min Ex∼Dcalib ∥Q(x) −x∥2                               (18)
+                       Q
+
+fails to capture error in underrepresented regions, especially early/mid diffusion steps.
+
+Summary  Caching introduces redundancy and distributional bias in the calibration dataset:
+
+        • Diversity is reduced by over-sampling fixed steps
+        • Late-stage features dominate but offer limited marginal gain
+        • Calibration becomes less representative, hurting quantization accuracy
+
+This raises the following question: Can increasing calibration samples alone resolve the issue? To
+evaluate this, we followed the same setup as PTQ4DiT: 25 timesteps ×32 samples for 256 × 256
+resolution (total 800 samples).
+
+We conducted experiments using DiT-XL/2 (50 steps) on ImageNet with PTQ4DiT+Learn-to-Cache
+(the current state-of-the-art quantization and caching method), increasing the sample count to 1600,
+3200, and 6400.
+
+Even with 6400 samples—requiring over 2.5 days of computation on single A100—the performance
+still lagged behind our proposed Q&C method. This highlights that increasing sample size alone is
+insufficient, and our method achieves better results with far less cost, due to its efficient calibration.
+
+
+                                       17
+
+Published as a conference paper at ICLR 2026
+
+
+
+
+Table 10: Performance under Different Quantization–Cache Combinations, Here, 5× denotes a 5×
+speedup, i.e., using only 50 steps compared to the standard 250-step setting.
+
+                           ImageNet 256                          LSUN-Bed
+        Model   FID↓sFID↓   IS↑   Pre↑  Speed↑    Model    FID↓sFID↓IS↑Speed↑
+         DiT      5.22  17.63  237.8  0.8056  5×    LDM      6.39  9.45  2.45  1×
+         Base1    28.34 102.25 113.34 0.6023 12.1×     Base1     15.56 23.32 1.85  3×
+     Base1+Q&C 14.35  26.55  190.89 0.7082 12.1×  Base1+Q&C  10.21 15.32 2.15  3×
+         Base2    13.67  25.86  189.65 0.7124 12.5×     Base3     11.38 16.55 1.96  3×
+     Base2+Q&C  5.43  19.52  250.68 0.7895 12.7×  Base3+Q&C  6.52  11.83 2.55  3×
+         Base4    14.56  27.71  188.63 0.7066 12.1×     Base6     12.87 17.94 1.95  3×
+     Base4+Q&C  5.56  19.73  248.96 0.7812 12.05× Base6 + Q&C  7.01  12.25 2.31  3×
+         Base5    15.97  27.62  175.35 0.7054 12.2×
+     Base5+Q&C  5.12  18.33  265.55 0.8149 12.3×
+
+           Table 11: Performance under Different Quantization–Cache Combinations
+
+            W/A       Method      FID↓sFID ↓  IS ↑  Precision Speed ↑
+                 16/16        FP          12.40  19.11  116.68  0.6605    1 ×
+                   6/8        Q-DIT        12.21  18.48  117.75  0.6631   2.6 ×
+                   6/8  Q-DIT+learn-to-cache 15.56  21.65  100.56  0.6113   3.58 ×
+                   6/8      Q&C         12.32  18.56  116.56  0.6559   3.77 ×
+                   4/8        Q-DIT        15.76  19.84  98.78   0.6395    4 ×
+                   4/8  Q-DIT+learn-to-cache 18.95  22.34  85.92   0.5685   5.52 ×
+                   4/8      Q&C         16.12  20.05  99.52   0.6385   5.79 ×
+
+
+D.2  THEORETICAL OF VC FOR MITIGATING EXPOSURE BIAS
+
+Let the intermediate feature representation at diffusion step t be a random variable Xt, whose
+distribution during calibration is
+                             Xt ∼N(µt, σ2t ),                                   (19)
+where µt is the mean and σ2t is the variance.
+
+During actual sampling, due to quantization errors and caching mechanisms, the feature distribution
+shifts to
+                                            ˆXt ∼N(ˆµt, ˆσ2t ).                                   (20)
+The distributional drift that causes exposure bias can be written as:
+                      ∆µt = ˆµt −µt,  ∆σ2t = ˆσ2t −σ2t .                          (21)
+where ∆µt and ∆σ2t respectively capture the mean shift and variance shift at timestep t. Extensive
+experiments in Appendix I and Section 2.2 show that the mean drift is generally negligible:
+
+                                      |∆µt| ≈0,                                       (22)
+
+while the variance drift is significant:
+                               |∆σ2t | ≫|∆µt|.                                    (23)
+
+The diffusion process heavily relies on the variance of features to regulate uncertainty and noise scale.
+Variance drift causes inaccurate noise estimation, which accumulates errors step-by-step, leading to
+exposure bias. Specifically:
+
+1.if variance shrinks, the model becomes overconfident and reduces sample diversity;
+
+2.if variance expands, excessive noise destabilizes generation.
+
+To address this, we introduce Variance Correction (VC) by defining a correction factor:
+                                               σt
+                              Kt =     ,                                       (24)
+                                                                       ˆσt
+
+and rescale the sampled feature as
+
+                            Xcorrt  = Kt · (ˆXt −ˆµt) + µt.                             (25)
+
+
+                                       18
+
+Published as a conference paper at ICLR 2026
+
+
+
+
+                      Table 12: Impact of Increasing Calibration Samples
+
+           Model   Num of Sample FID↓sFID ↓  IS ↑  Precision ↑Time(h) (single A100)
+                                        5.22  17.63  237.8   0.8056                 -
+                         800      13.67  25.86  189.65   0.7124           7.97
+                         1600      13.52  25.67  191.34   0.7152           16.85
+        DiT-XL/2-256
+                         3200      11.26  24.42  200.25   0.7226           32.62
+                         6400       8.52  21.25  209.62   0.7345           64.34
+                     Q&C(800)    5.43  19.52  250.68   0.7895           8.18
+
+
+This operation restores the expected variance of the feature distribution, mitigating the adverse effects
+of variance drift. As a result, it significantly reduces error accumulation, enhances sampling stability,
+and improves overall generation quality.
+
+In summary, variance correction offers a lightweight, training-free, and effective mechanism to
+compensate for the dominant form of distribution shift—variance drift—thereby mitigating exposure
+bias without introducing additional model complexity.
+
+
+D.3  THEORETICAL OF SYNERGY BETWEEN TAP AND VC
+
+Let Xt denote the feature distribution at timestep t and let Z be the set of calibration samples.
+
+        • VC estimates a correction term
+
+                         ∆σ = σinference −σZ.
+
+        • The effectiveness of VC depends on the accuracy of σZ in approximating σinference.
+        • TAP enhances this approximation by minimizing the distributional shift
+                                 Et∼T [σZt] −σinference  2
+         across all relevant timesteps T .
+
+Thus, TAP indirectly reduces the correction magnitude needed by VC and stabilizes the estimation
+of variance across channels.
+
+D.4  THE DETAILED DERIVATION OF THE TRANSFORMATION PARAMETER Kt
+
+We define the optimal transformation parameter Kt by minimizing a combined objective of the
+relative quadratic normalized squared residual (rQNSR)(Finkelstein et al., 2019; Yao et al., 2024)
+and mean squared error (MSE) between the transformed prediction ˜xt and the reference x′t:
+
+                 Kt = argmin rQNSR(˜xt, x′t)2 + MSE(˜xt, x′t)                      (26)
+                            Kt
+
+where N denotes the number of samples used during optimization, ˜xt is defined as the affine-
+transformed prediction:
+                                             ˜xt,n = Kt(ˆxt,n −µt) + µt
+
+Substituting equation 26 into the expanded objective, we obtain the loss function:
+
+
+
+                           N
+                                1                                   2
+              L(Kt; ˆxt,n, x′t,n) = X  Kt(ˆxt,n −µt) + µt −x′t,n
+                    N
+                                  n=1
+
+                                  1                             N    Kt(ˆxt,n −µt) + µt −x′t,n  2                    + X                                             (27)
+                     N                                                              x′t,n                                   n=1
+
+Expanding the terms gives:
+
+
+                                       19
+
+Published as a conference paper at ICLR 2026
+
+
+
+
+
+                    N                 N
+                       1                     1       (ˆxt,n −µt)2
+             L(Kt) = X (ˆxt,n −µt)2 · K2t + X                     · K2t
+              N                            N                                                                   (x′t,n)2                         n=1                                               n=1
+
+                      N
+            −2 X (ˆxt,n −µt)(x′t,n −µt) · Kt
+               N
+                           n=1
+                      N  (ˆxt,n −µt)(x′t,n −µt)            −2 X                                    · Kt
+               N                                               x′t,n                           n=1
+
+                      N
+                         1                                           1                                    N  (x′t,n −µt)2
+              + X (x′t,n −µt)2 + X                                  (28)
+               N                          N                                                                (x′t,n)2                           n=1                                             n=1
+
+
+Since this is a convex quadratic function with respect to Kt, the optimal solution can be obtained by
+taking the derivative and setting it to zero:
+
+
+                               ∂L(Kt)
+                           = 0                                     (29)
+                              ∂Kt
+
+Solving equation 29 leads to the following closed-form solution:
+
+              PNn=1(x′t,n −µt)(ˆxt,n −µt) + PNn=1 (ˆxt,n−µt)x′t,n
+              Kt =                                                                 (30)
+                PNn=1(ˆxt,n −µt)2 + PNn=1 (ˆxt,n−µt)2(x′t,n)2
+
+
+E  RUNTIME OVERHEAD OF TAP
+
+
+We conducted experiments on a single A100 GPU using PTQ4DiT as an example, with the DiT-XL/2-
+256 model under sampling steps of 50, and 100. We report the runtime breakdown to show the actual
+cost of each component. The comparison reveals that TAP brings substantial improvements while
+having minimal impact on the overall runtime—it accounts for only a small fraction (just 2%-3%) of
+the total quantization time.
+
+
+                             Table 13: Runtime overhead of TAP
+   Method   Calibration weightquant_init Activationquant_init Reconquant OverheadT AP
+ PTQ4DiT_50      14.75            16.57                13.67            433.23          0
+   Q&C           27.6            16.57                13.67            433.23       2.6%
+ PTQ4DiT_100       25.3            16.57                13.67            433.23          0
+   Q&C           40.4            16.57                13.67            433.23       2.9%
+
+
+F  EVOLUTION OF SAMPLE VARIANCE WITH QUANT-CACHE
+
+
+We provide a table of numerical changes to more clearly illustrate this effect. As denoising progresses,
+we observe that the variance error approaches nearly 100%, highlighting the significant impact of
+the quantization-cache interaction.
+
+
+                             Table 14: Runtime overhead of TAP
+                                Variance                      50  40  30  20  10   0
+                           DiT                           0.98 0.95 0.84 0.58 0.38 0.21
+        Quantization (Nagel et al., 2021) + cache (Ma et al., 2024b) 0.98 0.96 0.92 0.71 0.52 0.38
+
+
+                                       20
+
+Published as a conference paper at ICLR 2026
+
+
+
+
+G  ANALYSIS OF EXPOSURE BIAS IN DIT MODELS WITH OUR METHODS.
+
+G.1  BACKGROUND OF EXPOSURE BIAS
+
+Exposure bias is a well-known issue observed in generative models, such as diffusion models and
+autoregressive text generation models. This bias stems from discrepancies between training and
+inference phases, which can lead to significant performance degradation during sampling.
+
+When comparing the training and inference processes in diffusion models, such as in line 4 of
+Algorithm 2 and line 8 of Algorithm 3, a fundamental difference emerges. During training, diffusion
+models use ϵθ(xt, t),where xt is a ground truth sample, to predict the noise. However, during
+inference ϵθ(ˆxt, t) is deployed, where ˆxt is derived from the model’s output at the prior step t + 1.
+this lead to a discrepancy known as traingin-inference mismatch, where training relies on ground-truth
+sequences, while inference conditions on previously generated outputs (Ranzato et al., 2015; Schmidt,
+2019; Rennie et al., 2017; Ning et al., 2023).
+
+
+Algorithm 2: DDPM Training                 Algorithm 3: DDPM Sampling
+repeat                                    Sample ˆxT ∼N(0, I)
+   x0 ∼q(x0)                                   for t = T to 1 do
+    t ∼Uniform({1, . . . , T})                                  if t > 1 then
+    ϵ ∼N(0, I) Compute xt                        Sample z ∼N(0, I)
+   Take a gradient descent step on                     else
+    ∇θ∥ϵ −ϵθ(xt, t)∥2                                 Set z = 0
+until                                                     ˆxt−1 =
+converged                                                1         1−αt
+                                               √αt   ˆxt − √1−¯αt ϵθ(ˆxt, t) + σtz
+                                             return ˆx0
+
+
+
+
+G.2  VISUALIZATION OF METHOD EFFECTIVE
+
+Visualization of Exposure Bias in DiT Models Using VC  We conducted experiments on exposure
+bias using our methods and found that our approach significantly mitigates the exacerbation of
+exposure bias caused by the combined use of quantization and cache mechanisms.
+
+
+
+
+
+              Figure 4: Analysis of exposure bias in DiT models with our methods.
+
+
+
+Visualization of Sample Efficacy in the Calibration Dataset for DiT Models Using TAP  To
+demonstrate the improvement of the quantization calibration dataset after applying TAP, we conducted
+the following visualization experiment on DiT: First, we followed the current SOTA PTQ4DiT
+calibration dataset generation method to compute the cosine similarity matrices under both cached
+
+
+                                       21
+
+Published as a conference paper at ICLR 2026
+
+
+
+
+
+and non-cached settings. Then, we applied TAP and computed the improved cosine similarity matrix.
+It can be observed that the effectiveness of the calibration dataset is improved after applying TAP.
+
+H  EXPERIMENTAL EVALUATION OF THE EFFECTIVENESS OF SIMILARITY
+   MATRICES A(i)FINAL
+
+TAP leverages spatial data distribution and temporal dynamics to construct similarity matrices. To
+assess the impact of the Spatial Similarity Matrix A(i)spatial and Temporal Similarity Matrix A(i)tem, we
+conducted ablation experiments, with the results presented in Table. 15. This fully demonstrates the
+superiority of our similarity matrices design.
+
+            Table 15: Ablation study on ImageNet 256 × 256 for similarity Matrices
+
+
+                         method       FID ↓  sFID ↓    IS ↑    Precision ↑
+                             Baseline        13.67   25.86   189.65    0.7124
+                   w/ A(i)spatial w/o A(i)temporal   5.89   20.67   245.63    0.7713
+                   w/ A(i)spatial w/ A(i)temporal    5.43    19.52   250.68    0.7895
+
+
+
+I  SUPPLEMENTARY EXPERIMENT FOR CHALLENGE 2: ANALYSIS OF MEAN
+   DISTRIBUTION ACROSS THE GENERATION PROCESS.
+
+To comprehensively analyze the distributional changes over the generation process, we also examined
+the change in the mean of the sample distribution. As shown in Figure 5, regardless of the method
+used, at the beginning of the denoising process, the span of variance is narrow, and the changes in
+mean remain stable, fluctuating around 0. As the noise is gradually removed from the white noise,
+the variance distribution of the ground truth samples spans approximately (0, 0.6). This indicates
+that the mean does not exhibit significant shifts during the process and highlights the need to correct
+variance during the later stages of generation to mitigate its negative impact on exposure bias.
+
+
+
+
+
+                              Timesteps                                     Timesteps
+
+
+Figure 5: Comparision of the density distribution of the mean of 5000 samples from Imagenet across
+difference time steps. They illustrate the change in sample distribution mean at various time steps,
+shown for case without (left) and with (right) quant-cache. As the diffusion progresses, the variance
+of sample distribution starts to deviate towards Gassian white noise.
+
+
+
+
+
+                                       22
+
+Published as a conference paper at ICLR 2026
+
+
+
+
+
+   (1x)                                                                                                                       (1x)
+
+
+
+
+
+Figure 6: Efficiency-versus-efficacy trade-off across different settings. Bubble size represents the
+ratio of relative speed-up to generative quality compared to the DDPM baseline at 250 timesteps. We
+compare various methods in terms of FID (left) and sFID (right) performance across 50, 100, and
+250 timesteps. Our method consistently appears in the upper-left region across all settings, achieving
+maximum acceleration while preserving generative quality.
+
+
+Figure 6 in the appendix further illustrates the efficiency–efficacy trade-off across different configu-
+rations, showing that our approach achieves performance comparable to original models (e.g., 250
+timesteps, DDPM) but with markedly reduced computational costs (up to a 12.7× improvement),
+providing a practical solution for high-quality image generation. Across all tested settings, our
+method consistently occupies the upper-left region of the performance–efficiency space, surpassing
+mainstream alternatives and reinforcing its effectiveness and adaptability.
+
+
+J  SPEED-UP COMPUTATION AND NON-MULTIPLICATIVE EFFECTS.
+
+The overall acceleration reported in our paper is measured end-to-end relative to the FP16 250-step
+diffusion baseline without cache reuse. Accordingly, the final acceleration integrates the contributions
+from (i) diffusion step reduction, (ii) PTQ4DiT quantization, and (iii) cache reuse:
+
+  Total Speed-up = (Step Reduction Speed-up) × (Quantization Speed-up) × (Cache Speed-up).
+
+Thus, the reported 12.7× speed-up already reflects the combined improvements of all three compo-
+nents.
+
+Measurement Setup.  For clarity and reproducibility, all latency measurements follow the configu-
+ration below:
+
+        • Hardware: NVIDIA A100-SXM-80GB
+
+        • Batch size: 1
+
+        • Resolution: 256×256
+
+        • Latency metric: end-to-end
+
+        • Framework: PyTorch 2.3 with CUDA Graphs
+
+The measured latencies are summarized in Table 16.
+
+              Model      FP16  W8A8  W4A8  Learn-to-Cache
+
+                 Latency (%)   100     51      39          78
+
+             Table 16: Measured latency ratios under the standard evaluation setup.
+
+
+Correspondingly, the quantization-only speed-ups are:
+
+             W8A8: 1.96×,  W4A8: 2.56×,   Learn-to-Cache: 1.28 × .
+
+
+                                       23
+
+Published as a conference paper at ICLR 2026
+
+
+
+
+K  GENERALIZATION TO FLUX AND PIXART-Σ.
+
+To further demonstrate the strong generalization ability of Q&C, we additionally evaluate the
+method on two recent high-quality diffusion models: FLUX.1 (Black-Forest-Labs, 2024) and PixArt-
+Σ (Chen et al., 2024a). As shown in Table 17, Q&C consistently restores or improves performance
+across all metrics, even when the underlying INT4 quantizer and DeepCache introduce severe
+degradation.
+
+
+                                    MJHQ Metrics
+  Method
+                                     FID (↓)  IR (↑)  LPIPS (↓)  PSNR (↑)
+
+  SVDQuant (FLUX.1) (INT W4A4)              19.9     0.935     0.223        21.0
+  SVDQuant + DeepCache (FLUX.1)            23.85    0.890     0.277        18.9
+  SVDQuant + DeepCache + Q&C (FLUX.1)     20.5     0.93      0.23        20.6
+
+  SVDQuant (PixArt-Σ) (INT W4A4)             19.2     0.878     0.323        17.6
+  SVDQuant + DeepCache (PixArt-Σ)            25.6     0.762     0.585        14.3
+  SVDQuant + DeepCache + Q&C (PixArt-Σ)    20.1     0.87      0.323        17.9
+
+                         Table 17: Evaluation on FLUX.1 and PixArt-
+
+These results confirm that both the observed inconsistency problem and our proposed Q&C solution
+generalize reliably across architectures, quantizers, and model families.
+
+L  IMAGE GENERATIONS WITH OUR METHOD ON DIT.
+
+Figure 7 Supplementary visualization results of our method, accelerated by 12.7 × compared to the
+250-step DiT model, on ImageNet 256×256. Our method generates outputs that closely resemble
+those of the 250-step model, maintaining high fidelity to the original results.
+
+
+
+
+
+                                       24
+
+Published as a conference paper at ICLR 2026
+
+
+
+
+
+                                                                                                                                       DiT
+
+
+
+                                                                                                                                                                                                                                                                                                                                               12.7x
+
+
+
+
+
+                                                                                                    Q&C
+
+
+                                                                                                                                        DiT
+
+
+
+                                                                                                                                                                                                                                                                                                                                               12.7x
+
+
+
+
+
+                                                                                                     Q&C
+
+
+
+                                                                                                                                        DiT
+
+
+
+                                                                                                                                                                                                                                                                                                                                               12.7x
+
+
+
+
+
+                                                                                                    Q&C
+
+
+
+                                                                                                                                        DiT
+
+
+
+                                                                                                                                                                                                                                                                                                                                               12.7x
+
+
+
+
+
+                                                                                                    Q&C
+
+Figure 7: Image generations with our method on DiT. The image sizes are 256 × 256. The control
+group consists of images generated using DDPM with 250 steps.
+
+
+
+
+
+                                       25

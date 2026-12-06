@@ -1,0 +1,841 @@
+         QuantWAMs: Calibrating at the Right Granularity for
+                       World Action Models
+
+
+
+
+                                   Jiacheng Zhou1   Jinfan Lv1  Ruixuan Li1  Yan Wang3
+                                       Longtai Zhang1  Wenqiang Zhang1,2   Lizhe Qi1
+                              1College of Intelligent Robotics and Advanced Manufacturing, Fudan University
+                                       2Shanghai Key Lab of Intelligent Information Processing,
+                                College of Computer Science and Artificial Intelligence, Fudan University
+                                3School of Data Science and Engineering, East China Normal University
+
+                                                Project page: https://quantwams.github.io
+
+2026                    World Action Models (WAMs) jointlyAbstractpredict future observations and actions,
+                               but their iterative denoising and closed-loop execution make efficient deployment
+                                  costly. Existing post-training quantization (PTQ) methods are poorly suited toJul
+                  WAMs because they rely on open-loop objectives, homogeneous model assump-
+30                            tions,QuantWAMs,and calibrationa PTQ frameworkdistributionsthatthatalignsdo notquantizationreflect deployment.decisions withWe presentthe cal-
+                                 ibration context defined by model structure, rollout distribution, and task objec-
+                                     tive. QuantWAMs introduces three strategies: shared-basis outlier calibration,
+                          which pools activation evidence only across coordinate-compatible modules; co-
+                                 training-objective saliency, which computes empirical-Fisher scores from the joint
+                             video–action gradient and assigns weight precision at a calibration-stable layer[cs.AI]                          granularity; and fixed-intervention rollout auditing, which revises denoising-step
+                                protection schedules using reachable closed-loop states without changing the pre-
+                                cision budget. We evaluate QuantWAMs on Fast-WAM and LingBot-VA across
+                         RoboTwin 2.0, LIBERO, and real-robot manipulation with an AgiBot G2. Under
+                             a W4A4-dominant setting, the reported simulation means differ from FP16 by
+                               0.2–0.7 percentage points. Real-robot trials further establish deployment feasibility
+                          on three manipulation tasks. For the targeted video and action blocks, QuantWAMs
+                             reduces peak weight-and-activation memory to about 29% of FP16 and provides
+                           1.4–1.6× block-level speedups.
+
+
+
+
+
+                                                            (a) Raw x                 (b) After Smoothing + Hadamard Rotation       (c) Per-context Top-K at low N    (d) QuantWAMs Pooled squared-energy Top-K
+
+
+
+
+                                                                                 3                                            3                                            3                                            3
+
+                                                                                 2                                            2                                            2                                            2                                                                                 1    |activation|                                       1    |activation|                                       1    |activation|                                       1    |activation|arXiv:2607.28405v1
+                                                                                 0                                            0                                            0                                            0
+                                                                                                                                                                                                                     25
+                                                                             20                                           20                                           20                                           20
+                                              0
+                                                                                                                                                                                         20                                                   20                                                                                                20                                                                                                                                            20                                                                        5                                                                                                                    5                                                                                                                                                                 5                                                                                                                                                                                                              5                                                                                                                                                                                               40                                                         40                                                                                                     40                                                                                                                                                  40                                                                         10token15             0                                                                                                                      10token15             0                                                                                                                                                                   10token15             0                                                                                                                                                                                                                10token15
+                                                                                                                                                                                                     60     0                                                               60     0                                                                                                           60     0                                                                                                                                                        60     0                                        channel                                                                            channel                                                                                                                 channel                                                                                                                                                     channel
+
+                     Figure 1: Outlier evolution on self_attn.o. (a) Raw activation shows persistent per-channel outliers.
+                        (b) Joint Smoothing + Hadamard rotation disperses magnitude across channels. (c) Per-context Top-K
+                          at low N samples noise yields unstable masks and lower recovered energy. (d) QuantWAMs preserves
+                       the pooled-energy Top-K channels in FP16 and quantizes others to A4.
+
+1  Introduction
+
+World Action Models integrate a video diffusion world model with a diffusion action expert to
+jointly predict future observations and the actions that realize them, a promising paradigm for general
+purpose robotic manipulation that is costly to deploy Yuan et al. [2026], Li et al. [2026], Ye et al.
+[2026], Bi et al. [2025], Cen et al. [2025], Liang et al. [2025]. Each control cycle requires iterative
+denoising, and proceeds in closed loop, where every generated action changes the observations used
+by later predictions Chi et al. [2025], Peebles and Xie [2023], Li et al. [2026], Ye et al. [2026].
+Post-training quantization is therefore a natural route to real-robot deployment.
+
+Yet most PTQ methods rely on two assumptions that fail for WAMs. They optimize open loop
+objectives such as perplexity or single image reconstruction, where each forward pass is scored
+independently, and they assume a homogeneous transformer Frantar et al. [2022], Xiao et al. [2023],
+Lin et al. [2025], Chen et al. [2025a], He et al. [2023], So et al. [2023], Shang et al. [2023], Li
+et al. [2023]. WAMs instead propagate early quantization error into later states through closed loop
+interaction Ross et al. [2011], and distribute computation across coupled pathways, either dual stream
+Mixture of Transformers or a shared diffusion backbone Yuan et al. [2026], Li et al. [2026], Ye
+et al. [2026], Bi et al. [2025]. A static single stream proxy may mis-allocate precision even when its
+calibration loss remains low.
+
+During our experiments to transfer quantization algorithms from classic large models and DiT models
+to WAMs, we found that every PTQ decision is a finite-sample estimate fixed before deployment
+under a calibration context: the scope G over which evidence is pooled, the state distribution bD on
+which it is measured, and the objective L under which it is scored. A decision is useful only if all three
+remain appropriate at deployment. A structural mismatch pools evidence across members without a
+common coordinate system, or splits it until sampling noise dominates. A distributional mismatch
+profiles sensitivity on states unreachable in closed loop, producing phantom denoising-step peaks that
+misdirect the precision budget. An objective mismatch scores a single stream, or fuses streams after
+squaring, discarding a coordinatewise interaction present in the joint video–action gradient. The three
+are not separate heuristics but one requirement applied along structural, distributional, and objective
+axes. We screen each decision at the granularity supported by the available calibration data.
+
+Based on this principle, we propose QuantWAMs, a PTQ algorithm for WAMs. We evaluate it
+on RoboTwin 2.0Chen et al. [2025b], LIBEROLiu et al. [2023] and real-robot manipulation with
+AgiBot G2 using two released WAM implementations Yuan et al. [2026], Li et al. [2026]. The
+same calibration procedure applies to both implementations with architecture-specific grouping
+rules. Under the W4A4-dominant setting, its reported simulation means differ from FP16 by 0.2–0.7
+percentage points. Our contributions are threefold:
+
+        • We formulate post-training quantization for WAMs around the structural, distributional, and
+         objective contexts that determine a deployment-time precision decision.
+
+        • We derive when activation evidence may be pooled across modules or modes and characterize
+         the sample-heterogeneity crossover governing Top-K mask recovery.
+
+        • We jointly score video–action gradients at a calibration-stable layer granularity and use fixed-
+         intervention replay on real rollouts to revise denoising-step schedules at a fixed precision
+         budget.
+
+
+2  Related Work
+
+Post-training quantization.  PTQ for large models follows four main directions. Weight-only
+methods Frantar et al. [2022] use second-order error compensation, while Zhao et al. [2024b]
+protects salient channels through activation-aware scaling.  Weight-activation methods include
+SmoothQuantXiao et al. [2023], which migrates activation outliers into weights, and Zhao et al.
+[2024a], which calibrates timestep-varying distributions in diffusion transformers. For activation of-
+floading, we retain Atom’s square-sum channel statistic and mixed-precision execution primitiveZhao
+et al. [2024b]; our contribution is to determine the calibration contexts over which this statistic may
+be pooled. Weight-precision allocation is treated separately through a joint-objective empirical-Fisher
+score.
+
+
+                                       2
+
+              Shared-Basis Outlier Calibration                  Co-Train-Guided Saliency          Real-Rollout Counterfactual Audit
+
+                                                                                       1                                             Linear          Shared                    basis                                                                                shared                                                                           mask                                                                                                                                         "#$%&                                                                                                              ⨀*                                                    0    1   2       C-1                                                                                                                                                                                                  Recorded rollout                                                               =                                     output                                                   proj.                                                           1                                                                                                      Sℓ    (Common               Head-spacce)                                                                                                            Fℓ"#$%&, ∆𝑊ℓ,(!                                                                                                      ⨀* −∆𝑊ℓ,("                                          M                                                                                                                                                                                                           Acceptance                                                                                                                                                                                        Audit • Fixed K • Closed-loop                                                                                       2
+                                                0
+                                                                                                     Video                                                                                                                                                                                                        Layer                                                                                                                                                                                               Ranking                                                                                                                                                                                                                 →highertop-rankedpercisionlayers      0                                                                                                         branch                                                                        1                                                                                                                                                                                                     1                                                                                                                                                                                                                                            one-step                                                                                                                                                                                                                                            Top-K                                                                                                                                                                                                                                                                                    Audit                                             Linear         1                                                                                                                                                                                                                                                   replay
+                                                                                                                                                                                                     2                                     output                                                   proj.                                         2
+                                                                                                                                                                              saliency                                                                                                                                                                          joint                                                                                                                                                                                                         2                                                                                                                                                                                                            3                                                                                                                                                                            T                                                                                                                                                                                                     1
+                                                                                                                                                                                                     3                                                                                                                                                                                                                                                                                       siblings(N)                                                                                       Top-K                                                                                                                                                         objective                                                                                                                                           ℓ
+                                                                                   Mask                                                                                                                                                                                                            K protected steps
+       C-1                                                                                                              Action                                             layer
+                                                                                                         branch                                             Linear             C-1
+         Channels（C）            output proj. N        Pooled channels stats                                   Measure Importance Under The Joint Objective                             localize Candidates; Validate on Full Closed-loop Rollouts
+
+                                                                                                                                                          joint objective                  single stream                activationgrad-freeonly                      Synthetic               Observational             Counterfactual
+    MoT      Shared-backbone     Q / K / V                                                                                         𝐷"#$ + 𝑞%        𝐷& + 𝑞'           𝐷()* + 𝑞%
+      shared V         shared output              private steams      pooling wins                                                                                                    phantomwrong statespeaks             phantomwrong statespeaks              phantomwrong statespeaks
+    output proj.         across block          →no sharing      when 𝑵< 𝑵∗
+                                                                                                                                                                                                                    1   2   3              L          1   2   3              L          1   2   3              L
+                      Share where basis is common                                        True ranking             Mis-ranking               Noisy
+
+  V. Token
+                                                                                                                                                     Action Decoder → 𝒄𝒉𝒖𝒏𝒌 𝟎𝒄𝒉𝒖𝒏𝒌 𝟏𝒄𝒉𝒖𝒏𝒌𝟐 | ⋯
+                                                                                                                            _attn.k                                                                                                                                                             _attn.k                                                                                                                              fnn.0       fnn.2                                                                              fnn.2  A. Token                      self_attn.q             self_attn.k              self_attn.v               self_attn.o                       cross_attn.q      cross                cross_attn.v                cross_attn.o                                                                                                                  self_attn.q             self_attn.k                         cross_attn.q      cross
+
+                               Video DiT Block                    30×                Action DiT Block     30×
+
+Figure 2: Overview of QuantWAMs.  Shared-basis calibration pools activation statistics only
+across coordinate-compatible modules; co-training-guided saliency allocates precision using joint
+video–action gradients; and fixed-intervention rollout auditing revises denoising-step schedules for
+coupled video and action DiT blocks.
+
+Quantizing robot policies.  Recent work compresses vision-language-action models for embodied
+deployment, establishing that low-bit manipulation policies are feasibleZhang et al. [2026], Xu et al.
+[2026], Park et al. [2025]. These methods target a single vision-language backbone with an action
+head and validate on open-loop surrogates such as action reconstruction error. Neither which modules
+may share calibration evidence nor how error compounds across a control loop arises there.
+
+World Action Models.  World Action Models introduce two properties absent from these settings.
+Deployment is closed loop, so early quantization error shifts the states encountered later and fidelity
+on a fixed input distribution need not predict task success Yuan et al. [2026], Li et al. [2026], Ye et al.
+[2026], Ross et al. [2011]. Multi-stream and shared-backbone architectures couple heterogeneous
+paths Yuan et al. [2026], Li et al. [2026], Ye et al. [2026], Bi et al. [2025], so whether two modules
+may share a calibration statistic is fixed by the deployment distribution rather than by convenience.
+
+3  Method
+
+Key PTQ decisions, including outlier preservation, layerwise weight-bit allocation, and timestep
+protection, constitute finite-sample estimates established prior to deployment.
+
+3.1  Shared-Basis Outlier Calibration
+
+Outlier-aware activation quantization preserves K = ⌊ρd⌋input channels at high precision. We
+retain Atom’s mixed-precision channel-offloading primitive and study only how its static mask should
+be shared. A context i specifies a module, execution mode, and depth. Let A(n)i  ∈RTi,n×d be its
+activation on trajectory n before the offline transforms. The runtime quantizer receives
+
+                                                                                                    (1)                                         eA(n)i =  A(n)i R S−1i   ,
+where the Hadamard rotation R is common within an admissible group and Si is a context-specific
+diagonal smoothing matrix. All statistics below are collected from this transformed input:
+
+                                           Ti,n
+                           1              2
+                      z(n)i  (c) =                                                                                                   i   (c)],          X  eA(n)i     t,c ,     ei(c) = E[z(n)                                 Ti,n                                  t=1
+
+                                 Ni
+                           1
+                = X z(n)i  (c),     eg(c) = X πiei(c),                      (2)                             bei(c)   Ni                             n=1                      i∈g
+                                            beg(c) = X πibei(c).
+                                                i∈g
+
+
+                                       3
+
+Here Pi πi = 1, and πi encodes the intended deployment exposure rather than token count. Under
+an equal-cost energy surrogate, the shared-constrained oracle and its estimator are
+
+                       Ω⋆g = arg max X πi X ei(c),
+                                     |Ω|=K
+                                                  i∈g   c∈Ω
+                                                                                                    (3)
+                   = TopKK(eg),
+                                    bΩg = TopKK(beg).
+This optimality is restricted to the stated surrogate and does not imply optimal closed-loop perfor-
+mance.
+
+Coordinate admissibility. A literal index can be shared only when it denotes the same quantizer-
+input coordinate in every member. Let a common representation Z ∈Rn×d in a fixed ordered basis
+and Ai = PiZ, where Pi acts only on token rows. For a column selector EΩand the restricted
+diagonal matrix Si,Ω,
+                         eAiEΩ= Pi(ZR)EΩS−1i,Ω.                                   (4)
+Thus the common rotation fixes one ordered basis throughout the group, while the context-specific
+diagonal scaling changes magnitudes but not coordinate identity. A context-specific dense rotation
+would invalidate literal index sharing unless an explicit map to a common basis were supplied. In
+Fast-WAM, the shared value pathway aligns paired output projections, whereas expert-private residual
+streams do not license cross-expert Q/K/V sharing. In the released shared-backbone LingBot-VA,
+modes reuse the input columns of the same physical Linear, making cross-mode sharing admissible
+when post-fusion column transforms are shared or coordinate-preserving. None of these statements
+implies distributional equality. Pooling across depth is a separate exchangeability assumption.
+
+For a coordinate-admissible group, model each channel statistic as
+
+                             z(n)i  (c) = µg(c) + τcηi(c) + σcξ(n)i   (c),                                                                                                    (5)
+                                ei(c) = µg(c) + τcηi(c),
+
+where τ c2 is cross-member heterogeneity and σ2c is within-member sampling variation. Under the
+balanced working model with m = |g|, equal weights, N independent trajectory units per member,
+and independent sampling errors across members, the expected member-fidelity risks are
+
+                                                       σ2c                           Rind,c := X πiEh     −ei(c) 2i =                                                          bei(c)        N ,
+                                      i∈g
+                          Rpool,c := X πiEh      −ei(c) 2i ,                               (6)                                                       beg(c)
+                                      i∈g
+                 m −1  2   σ2c
+                  =       τ c +        .
+                  m    mN
+Proposition 1 (Pooling crossover). For τ c2 > 0, pooling lowers risk exactly when
+                              ⋆   σ2c            mN
+           N < Nc =      ,      Neff,c =                                 .                     (7)
+                                 τ 2c             1 + (m −1)Nτ2c /σ2c
+If τ c2 = 0, pooling dominates for every finite N.
+
+Lower energy risk need not recover a member’s preferred mask. Let Ω⋆i = TopKK(ei), ∆i =
+ei,(K) −ei,(K+1), and βi = ∥eg −ei∥∞. If βi < ∆i/2 and the centered pooled error is channel-wise
+sub-Gaussian with proxy s2g, then
+
+                          h                     Pr                         ≤2d exp −(∆i/2 −βi)2   .                         (8)                                             bΩg̸ = Ω⋆i i                                                                       2s2g
+
+The architecture first supplies candidate groups. For each benchmark, the same fixed set of 32 training
+trajectories is used to estimate the group statistics, fit the mask, and calibrate the remaining quantizer
+
+
+                                       4
+
+parameters. We form a rank window Hg around K and compute                           b
+                    Hg =  c : rank↓    −K ≤h   ,                      b                   beg(c)
+                                ⋆                    c                                              (9)               N                  = median                                                           bσ2                      bg                                                                                 2c , ε).                              c∈bHg                                       max(bτ
+                                                                   ⋆ without degrading bootstrapWe pool only coordinate-admissible groups satisfying Ncal < N                                                bg
+mask stability. The bootstrap resamples complete trajectories and preserves the paired observations
+across contexts; it is a stability analysis of the same 32-trajectory calibration set, not a second fitting
+split. The final mask is TopKK(beg) on all 32 trajectories. Proofs, estimators, the covariance-awarebootstrap, and architecture-specific grouping rules appear in Appendix A.
+
+3.2  The Weight Axis: Co-Training-Objective Saliency
+
+The preceding section determines where calibration evidence may be pooled; here the same principle
+determines the granularity of weight-precision decisions. For a Linear yL = WLxL, we evaluate
+perturbations under the video–action co-training objective used by the pretrained WAM,
+                                         ℓco = λvℓv + λaℓa.                                  (10)
+For each of the 32 paired calibration trajectories, let gm,L = ∇yLℓm, m ∈{v, a}, and define
+                  ΣL = E[xLx⊤L],   GmL = E[gm,Lg⊤m,L].                       (11)
+Computing the empirical Fisher after combining the two losses gives
+                        GjointL  = E (λvgv,L + λaga,L)(λvgv,L + λaga,L)⊤
+                = λ2vGvL + λ2aGaL + λvλa ΞL + Ξ⊤L   ,                        (12)
+                      GfusionL  = λ2vGvL + λ2aGaL,    ΞL = E[gv,Lg⊤a,L].
+Under the diagonal approximation used for scoring, the retained difference has the explicit form
+                      diag  GjointL   −GfusionL   = 2λvλaE[gv,L ⊙ga,L].                    (13)
+
+Thus, post-hoc Fusion uses both marginal objectives but omits their coordinatewise alignment before
+the outer product. Our saliency uses GL = GjointL    , with loss weights and normalizers fixed to their
+training-time values. This is a gradient-assisted PTQ step: it requires the original co-training targets
+and a backward pass, but it does not update the pretrained weights.
+Let ϵ(b)L = Qb(WL) −WL. A Kronecker-factored empirical-Fisher approximation Martens and
+Grosse [2015] gives the bit-specific distortion
+                                  1  h                        DL(b) =   tr GLϵ(b)L ΣL(ϵ(b)L )⊤i .                           (14)                                  2
+The benefit of upgrading layer L from blo to bhi is
+                      BL = DL(blo) −DL(bhi).                               (15)
+Layerwise mixed precision is selected by
+                  max X zLBL,      s.t. X zLcL ≤B.                      (16)
+                          zL∈{0,1}
+                           L               L
+The implementation uses a count budget over the candidate Linears: cL = 1 and B = ⌊0.2|L|⌋. It
+therefore upgrades the top 20% of candidate Linears by BL; the budget is not weighted by the number
+of parameters in a Linear. Under diagonal factors, each scalar contributes
+                             1             h                        sL(i, j) =                     (ϵ(lo)L,ij)2 −(ϵ(hi)L,ij)2i .                    (17)                              2(GL)ii(ΣL)jj
+Element-, column-, and layer-level scores are obtained by summing sL(i, j) over the scalars contained
+in the corresponding allocation unit. In particular, CL(j) = Pi sL(i, j) is the column score.
+Finite calibration makes fine-grained rankings unstable when adjacent scores are close. We therefore
+use layer totals for the precision assignment and retain column totals only as an ordering heuristic
+inside GPTQ; element-level scores are not allocation units. The corresponding top-budget ranking
+bound and the distinction between full-ranking recovery and selection stability are given in Appendix
+B. GPTQ compensation remains governed by ΣL. The common Hadamard rotation is fused into the
+weights, whereas smoothing statistics and diagonal scales may differ by context.
+
+
+                                       5
+
+3.3  Fixed-Intervention Real-Rollout Auditing
+
+Diffusion PTQ is known to require timestep-aware calibration because its activation distributions vary
+along the denoising trajectory. In a WAM, however, the mismatch is stronger: actions produced by
+earlier calls change later observations. A sensitivity profile built from synthetic or open-loop inputs
+can therefore measure the right local discrepancy on the wrong states.
+Let q = {qt}Tt=1 be a deployed precision schedule and let q0 denote the unprotected baseline, in
+which every target module uses the low precision. Here t indexes the inner denoising step; the outer
+control-call index is suppressed. For a recorded FP16 rollout snapshot xt—including its observation
+history, chunk position, and persistent cache—define
+                                  ℓt(xt; a) = ∥fa(xt) −ffp(xt)∥22 .                            (18)
+
+The following profiles share this discrepancy but differ in the state distribution and intervention:
+                                Ssyn(t) = Ext∼Dsynt  [ℓt(xt; q0)],
+                                Sobs(t; q) = Ext∼Dqt [ℓt(xt; qt)],                             (19)
+                                Sreplayref    (t) = Ext∼Dreft  [ℓt(xt; q0)].
+
+Ssyn omits reachable rollout histories; Sobs uses real states but is self-masked by the active protection
+schedule: a protected step may appear insensitive because qt is already active. The fixed-intervention
+profile instead replays every recorded state under the same unprotected intervention q0. We restore
+the complete immutable FP16 snapshot before each branch, deep-copy persistent state, and match
+stochastic seeds between fq0 and ffp. Since the reference trajectories are generated by the full-
+precision model, we write Dreft = Dfpt  rather than calling it the quantized deployment distribution. A
+distribution-shift diagnostic can compare this profile with replay on all-low-bit rollout states through
+
+                            ∆prof(t) =  SreplayDfp   (t) −SreplayDq0  (t)  .                          (20)
+
+This remains a one-call diagnostic. If sj is the outer closed-loop state and ϵj the local model error,
+then to first order
+                                δsj+1 = Ajδsj + Bjϵj,                                (21)
+so downstream task impact also depends on products of transition Jacobians, not on ℓt alone. We
+therefore use profile values to propose a controlled schedule repair, never as estimates of marginal
+task gain.
+
+We use the profile only to audit an existing K-step schedule. Let Tq be its protected set and define
+
+                     Treplay = TopKt∈[T ] Sreplayref    (t),      |Treplay| = |Tq| = K.               (22)
+
+The repaired schedule replaces Tq by Treplay without changing the precision levels or their counts. For
+each benchmark, the profile is estimated from 32 FP16 closed-loop rollouts that are trajectory-disjoint
+from the 32-trajectory PTQ calibration set. The resulting benchmark-level schedule is evaluated on
+a separate schedule-validation set and frozen before final testing. Validation and test trajectories,
+including their initial-state seeds, are disjoint from the two 32-rollout sets; task identities may overlap
+because this is benchmark-specific calibration rather than held-out-task transfer. Profile magnitudes
+are not interpreted as marginal closed-loop gains. Appendix C gives the complete data flow, and
+Appendix D specifies snapshot replay and schedule freezing.
+
+4  Experiments
+
+4.1  Experimental Settings
+
+We study two released WAM implementations with different coupling patterns. Fast-WAM uses
+a dual-stream Mixture-of-Transformers design in which the video DiT and action expert interact
+through shared attention. LingBot-VA uses the officially released shared-backbone checkpoint, in
+which video and action tokens traverse the same DiT weights. We use the official checkpoints and
+retain the task definitions and evaluation procedures of their released repositories.
+
+
+                                       6
+
+       Table 1: RoboTwin 2.0 and LIBERO benchmark quantization results on Fast-WAM.
+
+                              RoboTwin 2.0                                 LIBERO
+ Method        Precision                                Speedup ↑                                                  Speedup ↑  Mem. (GB) ↓
+                         Clean ↑  Random ↑  Average ↑              Goal ↑    Spatial ↑   Object ↑   Long ↑   Average ↑
+
+ Full Precision    FP16     91.9 ± 0.2   91.8 ± 0.6    91.9 ± 0.3     1.0×     98.2 ± 0.3   99.8 ± 0.2   97.0 ± 0.3   95.2 ± 0.4   97.6 ± 0.2     1.0×         14.4
+
+ GPTQ       W4A16   91.2 ± 0.3   90.6 ± 0.6    90.9 ± 0.4     1.2×     95.6 ± 0.5   97.5 ± 0.4   95.8 ± 0.5   95.1 ± 0.6   96.0 ± 0.4     1.3×           5.5
+ SmoothQuant   W8A8    91.6 ± 0.3   91.0 ± 0.4    91.3 ± 0.3     1.4×     96.6 ± 0.4   97.9 ± 0.3   96.3 ± 0.4   94.8 ± 0.5   96.4 ± 0.3     1.5×           7.2
+
+ SVDQuant    W4A4    63.8 ± 0.7   58.4 ± 1.0    61.1 ± 0.8     1.6×     73.0 ± 0.8   75.1 ± 0.9   74.4 ± 0.9   72.3 ± 1.0   73.7 ± 0.7     1.7×           3.6
+ SVDQuant∗   W4A4    66.3 ± 0.7   65.5 ± 0.8    65.9 ± 0.7     1.5×     75.5 ± 0.7   76.6 ± 0.8   75.7 ± 0.8   73.2 ± 0.9   75.3 ± 0.6     1.5×           4.2
+
+ Atom        W4A4    71.5 ± 0.7   71.9 ± 0.8    71.7 ± 0.6     1.6×     75.5 ± 0.7   77.6 ± 0.7   76.3 ± 0.8   75.2 ± 0.9   76.2 ± 0.7     1.6×           3.8
+ Atom∗       W4A4    78.0 ± 0.6   76.4 ± 0.8    77.2 ± 0.6     1.5×     81.7 ± 0.6   84.4 ± 0.7   82.0 ± 0.7   80.1 ± 0.8   82.1 ± 0.5     1.6×           4.2
+
+ QuantWAMs  W4A4   91.8 ± 0.2  91.6 ± 0.5   91.7 ± 0.3    1.4×    98.0 ± 0.3  99.6 ± 0.2  96.8 ± 0.3  95.0 ± 0.4  97.4 ± 0.2    1.6×           4.2
+
+
+
+Table 2: RoboTwin 2.0 and LIBERO benchmark quantization results on LingBot-VA. Since the offi-
+cially released LingBot-VA weights support only LIBERO-Long, results on the other LIBERO
+suites are not reported.
+
+                              RoboTwin 2.0                               LIBERO
+ Method        Precision                                Speedup ↑                                               Speedup ↑  Mem. (GB) ↓
+                         Clean ↑  Random ↑  Average ↑             Goal ↑  Spatial ↑  Object ↑   Long ↑   Average ↑
+
+ Full Precision    FP16     92.9 ± 0.3   91.6 ± 0.5    92.3 ± 0.3     1.0×     N/A    N/A     N/A     98.5 ± 0.2   98.5 ± 0.2     1.0×         13.5
+
+ GPTQ       W4A16   90.9 ± 0.4   90.3 ± 0.6    90.6 ± 0.4     1.3×     N/A    N/A     N/A     97.0 ± 0.3   97.0 ± 0.3     1.4×           5.6
+ SmoothQuant   W8A8    91.5 ± 0.3   90.9 ± 0.5    91.2 ± 0.3     1.5×     N/A    N/A     N/A     97.5 ± 0.3   97.5 ± 0.3     1.6×           6.8
+
+ SVDQuant    W4A4    65.8 ± 0.8   64.0 ± 1.0    64.9 ± 0.8     1.5×     N/A    N/A     N/A     73.8 ± 0.9   73.8 ± 0.9     1.6×           3.4
+ SVDQuant∗   W4A4    69.9 ± 0.7   68.5 ± 0.9    69.2 ± 0.7     1.4×     N/A    N/A     N/A     79.6 ± 0.8   79.6 ± 0.8     1.5×           3.9
+
+ Atom        W4A4    73.0 ± 0.7   72.8 ± 0.9    72.9 ± 0.7     1.6×     N/A    N/A     N/A     76.9 ± 0.8   76.9 ± 0.8     1.7×           3.6
+ Atom∗       W4A4    77.0 ± 0.6   75.5 ± 0.8    76.3 ± 0.6     1.4×     N/A    N/A     N/A     81.5 ± 0.7   81.5 ± 0.7     1.5×           3.9
+
+ QuantWAMs  W4A4   92.3 ± 0.3  90.9 ± 0.5   91.6 ± 0.3    1.4×     N/A    N/A     N/A    98.0 ± 0.3  98.0 ± 0.3    1.6×           3.9
+
+
+
+Simulation experiments use RoboTwin 2.0 and LIBERO. RoboTwin 2.0 contains more than 50 dual-
+arm tasks and provides 2,500 clean and 25,000 randomized demonstrations. LIBERO contains the
+Spatial, Object, Goal, and Long suites, with ten tasks per suite. The released LingBot-VA checkpoint
+provides a LIBERO-Long model only; the unavailable suites are marked N/A rather than filled by a
+separately trained checkpoint.
+
+
+4.2  Experimental Details
+
+Data separation.  For every architecture–benchmark pair, we separate PTQ fitting, rollout profiling,
+schedule validation, and final testing. The PTQ calibration set Dcal contains 32 complete trajectories
+sampled at random from the benchmark training split. The same 32 trajectories are used for activation
+statistics, shared-group screening and mask fitting, smoothing, co-training-objective saliency, and
+GPTQ calibration. Group selection and mask fitting therefore do not use hidden selection and refit
+subsets; trajectory-level bootstrap resampling is used only to assess the stability of the decision.
+
+The profile set Dprof contains another 32 closed-loop rollouts generated by the FP16 model. It is
+disjoint from Dcal and is used only to construct the fixed-intervention replay profile. The profile pro-
+poses one benchmark-level precision schedule, which is checked on a separate full-rollout validation
+set Dval and then frozen. For each protocol seed, the replay profile on D(r)prof produces a single Top-K
+candidate. D(r)val is used only for a pre-specified accept–reject comparison against the incumbent
+schedule. The accepted schedule is then frozen before evaluation on D(r)test; no schedule search is
+performed on the test set. We therefore evaluate a proposal-and-validation procedure rather than an
+oracle timestep search.
+
+The four roles are trajectory-disjoint, including initial-state seeds; task identities may recur across
+roles. Thus the protocol is benchmark-specific and in-distribution, but it does not use final-test
+trajectories or outcomes for PTQ fitting or schedule selection. Simulation and real-robot experiments
+follow the same separation.
+
+Simulation results use end-to-end protocol seeds r ∈{42, 43, 44}. For each r, we independently
+draw D(r)cal, D(r)prof, and D(r)val, rerun PTQ fitting and schedule selection, and pair all compared methods
+on identical final-test initial states. Across the three seeds, each method is evaluated on 15,000
+RoboTwin 2.0 episodes, 6,000 episodes across the four Fast-WAM LIBERO suites, and 1,500
+
+
+                                       7
+
+        (a) Pooling crossover under trajectory resampling    (b) Recovered energy vs. full-calibration per-context reference
+                                                                              1.00                                                      attn.o ̂N⋆= 56-64             FastWAM attn.o, ̂N ⋆= 64
+                                                                                                                                per-context -> member reference     101       LingBotVA                               attn.o,                       ⋆=                                 56                                                ̂N                                                                                                                                                                ratio 0.99               LingBotVA                       ⋆=                                8                            Q/K/V, ̂N                                                                                              low-N variance advantage
+                                                                                                                                      pooled masks saturate
+                                                                              0.98  Rg(N)
+
+     100                                                                      0.97  ratio
+
+                                                                              0.96  Risk                                      Rg(N) = m                                                           1 + mm−1 NN⋆                                                                                                            recovered-energy
+
+                                                                              0.95    10−1                                                                                                                  Mean                       FastWAM pooled          LingBotVA pooled
+                                                                                                   FastWAM per-context      LingBotVA per-context
+                                                                              0.94
+        4          8         16         32         64        128          4          8         16         32         64        128
+             Trajectory draws per bootstrap resample N                     Trajectory draws per bootstrap resample N
+
+Figure 3: Pooling lowers finite-sample risk and improves recovered Top-K energy under trajectory-
+level bootstrap resampling.
+
+
+episodes on LingBot-VA LIBERO-Long; each LIBERO-Long ablation configuration also uses 1,500
+episodes.
+
+
+Quantization configuration.  The default path uses W4A4. Within each admissible activation
+group, every member uses the same Hadamard rotation and may use its own diagonal smoothing scale;
+statistics are collected after both transforms. The top 2% input channels use the BF16 exception path.
+Weight precision is upgraded to W8A8 for the top 20% of candidate Linears by count. Fast-WAM
+protects one of ten action-denoising steps at A8. LingBot-VA protects two of twenty video steps and
+six of fifty action steps at A8. These schedules are fixed per benchmark, not per task or evaluation
+trajectory.
+
+The W/A entries under “Avg. Bits” describe this nominal execution schedule. In particular, 4.8 weight
+bits is the count average 0.8 × 4 + 0.2 × 8 over candidate Linears; it is not a parameter-weighted
+model-size estimate. The activation entry also includes the 2% BF16 bypass and the protected-step
+fractions. Indices, scales, and other metadata are excluded from this descriptor. We report measured
+weight-plus-activation memory separately and give the accounting convention in Appendix E.
+
+
+Baselines and calibration information.  All methods use the same checkpoint, task configuration,
+and Dcal trajectory identifiers. For the matched-budget controls, SVDQuant∗and Atom∗use the same
+candidate modules, count-based W8 budget, activation outlier fraction, and protected-step counts
+as QuantWAMs while retaining their respective quantizers. The asterisk therefore denotes matched
+nominal precision allocation, not an identical calibration algorithm. QuantWAMs additionally uses
+the original video–action co-training targets for a backward pass and uses Dprof and Dval for schedule
+auditing; the conventional PTQ baselines do not receive those signals.
+
+
+Backend and measurement scope.  We implement hybrid precision on SM120 Blackwell GPUs:
+candidate W4 layers use NVFP4 W4A4 kernels, upgraded layers use FP8 W8A8 kernels, and
+preserved outlier channels use a BF16 bypass. RoboTwin 2.0 and LIBERO experiments run on
+NVIDIA RTX PRO 5000 Blackwell GPUs. “Mem. (GB)” is the measured peak weight-plus-activation
+memory of the targeted video and action blocks; it excludes embedding, projection, VAE, and the
+remainder of the control pipeline. “Speedup” is the latency ratio for those blocks in one model call.
+Neither quantity is an end-to-end control-loop or robot-cycle metric. Appendix C–E records the split,
+replay, and measurement procedures.
+
+
+4.3  Results in RoboTwin 2.0 and LIBERO
+
+We compare with GPTQ, SmoothQuant, Atom, and the diffusion-model method SVDQuant, and
+evaluate every method through closed-loop task success. Tables 1 and 2 report the accuracy–resource
+trade-off on the two WAMs. Under the W4A4-dominant configuration, QuantWAMs differs from the
+corresponding FP16 mean by 0.2 and 0.2 percentage points on Fast-WAM for RoboTwin 2.0 and
+LIBERO, and by 0.7 and 0.5 points on LingBot-VA. Success rates are reported as mean ± sample
+standard deviation in percentage points over the three paired protocol seeds. These comparisons are
+not formal non-inferiority or equivalence tests.
+
+
+                                       8
+
+           IoU: V[i] vs A[j] — self_attn.o                IoU: V[i] vs A[j] — cross_attn.o                                            Layer-level cotrain-loss-aligned Σ_c[Σ_o grad²[o,c] · act²[c]]  (Fisher × act²)
+       diagonal-dominant → per-block locality         near-uniform → NO per-block locality                                   W8 overlay: Top-20% by gradsq_act
+     0                                                     0                                                                0.7                       video.self_attn.qvideo.self_attn.k
+                                                                                                                                                                      video.self_attn.v
+     5                                                     5                                                                0.6                    video.cross_attn.qvideo.self_attn.o                                                                                       −2
+                                                                                                                                         0.5 IoU                 video.cross_attn.kvideo.cross_attn.v
+    10                                                    10                                                                                                                                                              video.cross_attn.o                                                                                       −4
+                                                                                                                                                                           video.ffn.0                                                                                                                                         0.4
+                                                                                                                                                                           video.ffn.2 block                                                                                                         block                                                                                                                                                                                                                                   −6     (gradsq_act)    15                                                          15                                                                                                                                                                                                                                                                                                                        channel                                  Operator×  action.self_attn.q
+                                                                                                                                                                     action.self_attn.k                                                                                                                                         0.3 video                                                                                                         video                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       score                                                                                                                                                                       action.self_attn.v                                                                                                                                                                                                                               top-K                                                                                                                                                                                                                                                                                                           Expert                                                                                                                                                                       action.self_attn.o                                                                                       −8    20                                                          20                                                                                                                                         0.2                                                                                                                                                             action.cross_attn.q                                                                                                                                      V/A                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       log₁₀
+                                                                                                                                                             action.cross_attn.k
+    25                                                    25                                                                0.1                    action.cross_attn.vaction.cross_attn.o                                                                                         −10
+                                                                                                                                                                             action.ffn.0
+                                                                                                                                         0.0                             action.ffn.2
+       0       5      10      15      20      25             0       5      10      15      20      25                                                 0  1  2  3  4  5  6  7  8  9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29
+                        action block                                         action block                                                  W8 (top-20% by score, n=120)    Block index (0 – 29)    W4 (rest, n=480)
+
+Figure 4: V×A IoU matrices. Pairwise top-K    Figure 5: Cotrain-loss-aligned per-Linear grad²
+channel IoU between video block i and action    score across video, action×10 operators×30
+block j; self.o diagonal-dominant (per-block lo-   blocks; red boxes overlay the W8-escalated
+cality), cross.o near-uniform.                    Linears(top-20% by score assignment).
+
+   Table 3: Fixed-order cumulative ablation on LIBERO-Long under matched precision budgets.
+
+                                     Enabled component  LIBERO-Long success (%) ↑
+
+                                    Shared
+                   Configuration       Basis   Joint  Replay  Fast-WAM    LingBot-VA
+
+                 Base               –     –     –     80.8 ± 0.7     80.2 ± 0.9
+          + Shared-Basis    ✓     –     –     89.1 ± 0.6     89.6 ± 0.8
+          + Joint (Synthetic)  ✓   ✓     –     90.9 ± 0.7     91.8 ± 0.8
+
+          + Replay (Full)   ✓   ✓   ✓   95.0 ± 0.4    98.0 ± 0.3
+
+
+The matched-budget variants SVDQuant∗and Atom∗control for differences in precision allocation.
+Their lower success rates show that the same nominal mixed-precision budget does not by itself
+reproduce the QuantWAMs result. This control does not, however, match the additional gradients and
+closed-loop rollouts used by QuantWAMs, nor does it isolate any single component.
+
+For the targeted Fast-WAM blocks, the reported peak weight-plus-activation memory is 29% of FP16.
+The measured speedups are 1.4–1.6× across the targeted video and action blocks. As specified above,
+these are block-level measurements rather than end-to-end deployment metrics.
+
+
+4.4  Controlled Ablations
+
+All ablation experiments in this section were conducted on LIBERO-Long with matched calibration
+data and precision budgets. They provide controlled comparisons of the design choices but do not, by
+themselves, establish causal attribution.
+
+4.4.1  Shared-Basis Pooling: From Recovery to Closed-Loop Success
+
+Figure 3(a) tests the random-effects prediction using trajectory-level resamples of the fixed calibration
+set. For M siblings,
+                              MSEpool    1  M −1 N
+                   R(N) =      =  +          ⋆,                             MSEper  M   M  N
+so the working model predicts a crossover at R = 1 when N = N ⋆. Figure 3(b) compares pooled and
+per-Linear masks with a high-N reference using recovered-energy ratio. Pooling improves recovery
+at small N and saturates according to Neff. These resampling curves diagnose finite-sample behavior
+on Dcal; they are not an independent validation split. Appendix A gives the working-model derivation
+and the covariance-aware bootstrap used for the grouping decision.
+
+Figure 3 validates the intermediate predictions of the pooling analysis, whereas Table 4 tests their
+closed-loop consequence. We fix the calibration trajectories, quantizer, mask size, precision budget,
+and denoising schedule, varying only mask grouping. An intermediate within-depth control shares
+only paired attn.o masks inside each block while retaining separate masks across depths, separating
+cross-stream sharing from depth collapse in this controlled comparison. Screened pooling is compared
+with per-context masks and an unscreened global collapse that ignores coordinate validity and the
+
+
+                                       9
+
+Table 4: Matched-budget structural allocation   Table 5: Matched-budget saliency-source and
+ablations on LIBERO-Long.                      schedule-selection ablations on LIBERO-Long.
+
+
+                        LIBERO-Long success (%) ↑                              LIBERO-Long success (%) ↑
+
+Ablation variant            Fast-WAM    LingBot-VA       Ablation variant              Fast-WAM    LingBot-VA
+
+Mask grouping                                                  Saliency source
+   Per-context, no pooling      82.7 ± 0.7     82.1 ± 0.8          Video-only                  85.4 ± 0.7     83.1 ± 0.8
+  Paired-attn.o pooling       84.5 ± 0.6     81.3 ± 0.8          Action-only                  87.1 ± 0.6     86.5 ± 0.7
+  Unscreened global          86.2 ± 0.8     85.8 ± 0.7          Post-hoc fusion               91.4 ± 0.5     92.8 ± 0.6
+
+Weight-allocation granularity                                  Schedule selection
+  Element                  72.1 ± 0.9     69.8 ± 1.0           Synthetic Top-K              90.9 ± 0.7     91.8 ± 0.8
+  Column                   82.1 ± 0.7     81.9 ± 0.6          Observational Top-K          93.5 ± 0.5     93.7 ± 0.6
+
+Screened group + Layer allocation 95.0 ± 0.4    98.0 ± 0.3          Joint co-training + Fixed-Intervention 95.0 ± 0.4    98.0 ± 0.3
+
+
+
+crossover test. The resulting success rates connect finite-sample mask recovery to deployment
+performance.
+
+
+4.4.2  Co-Training Saliency and Allocation Granularity
+
+We evaluate the two axes of our method under matched scalar-bit budgets. For each allocation
+granularity, we compute saliency on the same 32-trajectory calibration set. Trajectory-level bootstrap
+resamples of this set are used to assess ranking stability; there is no second fitting split. Table 4 shows
+that element-level allocation is unstable and performs poorly in closed loop, whereas layer-level
+allocation provides the most reliable precision decision. Column-level scores are therefore retained
+only for GPTQ ordering.
+
+We next vary only the saliency objective while fixing the checkpoint, calibration trajectories, candidate
+layers, quantizer, and precision budget. Joint constructs the empirical-Fisher factor from the combined
+co-training gradient, whereas post-hoc fusion combines the two stream-specific factors after the outer
+product and therefore omits the cross-stream term in Eq. (12). Loss weights and normalizers are fixed
+to their training-time values.
+
+At the same precision budget, Joint improves over Fusion by 3.6 and 5.2 percentage points on
+Fast-WAM and LingBot-VA, respectively. The variants use identical data, loss weights, and marginal
+objectives. Their difference is consistent with retaining the coordinatewise cross-objective term
+in Eq. (13) under our diagonal approximation, but the closed-loop result alone does not establish
+a causal attribution to that term. Joint also outperforms the two single-stream objectives and the
+gradient-free activation baseline.
+
+
+4.4.3  Fixed-Intervention Rollout Scheduling
+
+Fast-WAM protects K = 1 of its 10 action-denoising steps at A8. LingBot-VA protects K = 2 of
+20 video-denoising steps and K = 6 of 50 action-denoising steps at A8. The compared schedules
+use the same precision levels, protected-step counts, and fitted quantization parameters; only the
+protected indices differ. Table 5 reports point-estimate differences of scheduling on Fast-WAM and
+LingBot-VA. Since only the protected indices change, this is a budget-neutral comparison of schedule
+placement. The replay profiles are constructed from the 32 FP16 rollouts in Dprof; the selected
+schedule is checked on Dval and fixed before Dtest.
+
+
+4.4.4  Cumulative Component Ladder
+
+Table 3 reports a fixed-order cumulative ablation on LIBERO-Long under matched calibration data
+and precision budgets. Base uses per-context masks, post-hoc fusion, and Synthetic Top-K. We
+then enable Shared-Basis calibration, replace post-hoc fusion with Joint saliency while retaining the
+synthetic schedule, and finally replace Synthetic Top-K with Fixed-Intervention Replay to obtain
+the full method. Within each protocol seed, all configurations use matched calibration draws and
+identical final-test initial states.
+
+
+                                       10
+
+           Third-view Camera
+
+
+     Robotic Arms             Pickup apple             Stack three blocks                          Fold a towel
+
+
+
+             Gripper Cameras
+
+
+
+
+                 Figure 6: Real-world system AgiBot G2 and the task examples.
+
+                         Table 6: Real-world success rate comparison.
+
+                                  One-Arm         Dual-Arm
+                  Method     Setting                                           Avg.  SpeedUp ↑
+                                       Pickup apple  Stack blocks  Fold a towel
+
+                 Fast-WAM    FP16       8/10          6/10          5/10     63.3%    1.0×
+                  Atom∗    W4A4       5/10          4/10          3/10     40.0%    1.4×
+              +QuantWAMs W4A4      8/10          5/10          4/10     56.7%    1.4×
+
+
+4.5  Performance on Real-World Robot Tasks
+
+Real-World Environment Setup.  We used AgiBot G2 as a real-world robot validation platform
+to perform operational tasks in a real-world environment. The upper half of the G2 consists of
+a dual-arm, 7 DoF robotic arm equipped with an end-effector gripper and a three-camera system
+mounted on the head and wrist.
+
+Tasks and Datasets.  We evaluate one single-arm task, placing an apple in a basket, and two dual-
+arm tasks, stacking three blocks and folding a towel. The corresponding training collections contain
+200, 500, and 700 trajectories. These numbers describe the training data, not the final evaluation
+budget. For real-robot PTQ, Dcal is a random 32-trajectory subset of the training collection. A
+separate set of 32 FP16 robot rollouts forms Dprof; schedule validation and the ten final trials per
+task use further disjoint trajectories.
+
+Results.  In real-world tasks, we used Fast-WAM to evaluate the performance of our quantization
+algorithm in a real-world pipeline. We selected Atom∗, which performed best in the simulation envi-
+ronment, as our baseline for comparison. Table 6 presents the results of our real-world experiments.
+FP16 succeeds in 19 of 30 trials, QuantWAMs in 17 of 30, and Atom∗in 12 of 30. With ten trials
+per task, these results establish that the quantized policy can execute all three tasks, but they do not
+support an equivalence or non-inferiority claim relative to FP16. The reported 1.4× ratio is measured
+on the targeted WAM blocks and is not an end-to-end robot-cycle speedup.
+
+5  Conclusion
+
+We presented QuantWAMs, a post-training quantization framework tailored to the closed-loop, multi-
+pathway nature of World Action Models. QuantWAMs restricts activation pooling to coordinate-
+compatible modules, uses the joint video–action objective for weight saliency, and revises denoising-
+step schedules with fixed-intervention replay on FP16 rollout states. Across the two evaluated WAMs,
+the W4A4-dominant configurations give simulation point estimates close to their FP16 counterparts
+while reducing the resource use of the targeted blocks.
+
+6  Limitations
+
+QuantWAMs optimizes local surrogates rather than closed-loop performance and requires labels,
+one backward pass, FP16 rollouts, and schedule validation. Results are limited to two WAMs,
+benchmark-specific calibration, a Blackwell backend, and block-level efficiency measurements, with-
+out establishing transfer to unseen tasks or end-to-end gains. The ten-trial robot study demonstrates
+feasibility but is underpowered for comparison with FP16.
+
+
+                                       11
+
+References
+
+Hongzhe Bi, Hengkai Tan, Shenghao Xie, Zeyuan Wang, Shuhe Huang, Haitian Liu, Ruowen Zhao,
+  Yao Feng, Chendong Xiang, Yinze Rong, et al. Motus: A unified latent action world model. arXiv
+  preprint arXiv:2512.13030, 2025.
+
+Jun Cen, Chaohui Yu, Hangjie Yuan, Yuming Jiang, Siteng Huang, Jiayan Guo, Xin Li, Yibing Song,
+  Hao Luo, Fan Wang, et al. Worldvla: Towards autoregressive action world model. arXiv preprint
+  arXiv:2506.21539, 2025.
+
+Lei Chen, Yuan Meng, Chen Tang, Xinzhu Ma, Jingyan Jiang, Xin Wang, Zhi Wang, and Wenwu
+  Zhu. Q-dit: Accurate post-training quantization for diffusion transformers. In Proceedings of the
+  Computer Vision and Pattern Recognition Conference, pages 28306–28315, 2025a.
+
+Tianxing Chen, Zanxin Chen, Baijun Chen, Zijian Cai, Yibin Liu, Zixuan Li, Qiwei Liang, Xianliang
+  Lin, Yiheng Ge, Zhenyu Gu, et al. Robotwin 2.0: A scalable data generator and benchmark
+  with strong domain randomization for robust bimanual robotic manipulation.  arXiv preprint
+  arXiv:2506.18088, 2025b.
+
+Cheng Chi, Zhenjia Xu, Siyuan Feng, Eric Cousineau, Yilun Du, Benjamin Burchfiel, Russ Tedrake,
+  and Shuran Song.  Diffusion policy: Visuomotor policy learning via action diffusion.  The
+  International Journal of Robotics Research, 44(10-11):1684–1704, 2025.
+
+Elias Frantar, Saleh Ashkboos, Torsten Hoefler, and Dan Alistarh. Gptq: Accurate post-training
+  quantization for generative pre-trained transformers. arXiv preprint arXiv:2210.17323, 2022.
+
+Yefei He, Luping Liu, Jing Liu, Weijia Wu, Hong Zhou, and Bohan Zhuang. Ptqd: Accurate post-
+   training quantization for diffusion models. Advances in Neural Information Processing Systems,
+  36:13237–13249, 2023.
+
+Lin Li, Qihang Zhang, Yiming Luo, Shuai Yang, Ruilin Wang, Fei Han, Mingrui Yu, Zelin Gao, Nan
+  Xue, Xing Zhu, et al. Causal world modeling for robot control. arXiv preprint arXiv:2601.21998,
+  2026.
+
+Xiuyu Li, Yijiang Liu, Long Lian, Huanrui Yang, Zhen Dong, Daniel Kang, Shanghang Zhang,
+  and Kurt Keutzer. Q-diffusion: Quantizing diffusion models. In Proceedings of the IEEE/CVF
+  International Conference on Computer Vision, pages 17535–17545, 2023.
+
+Junbang Liang, Pavel Tokmakov, Ruoshi Liu, Sruthi Sudhakar, Paarth Shah, Rares Ambrus, and Carl
+  Vondrick. Video generators are robot policies. arXiv preprint arXiv:2508.00795, 2025.
+
+Ji Lin, Jiaming Tang, Haotian Tang, Shang Yang, Guangxuan Xiao, and Song Han. Awq: Activation-
+  aware weight quantization for on-device llm compression and acceleration. GetMobile: Mobile
+  Computing and Communications, 28(4):12–17, 2025.
+
+Bo Liu, Yifeng Zhu, Chongkai Gao, Yihao Feng, Qiang Liu, Yuke Zhu, and Peter Stone. Libero:
+  Benchmarking knowledge transfer for lifelong robot learning. Advances in Neural Information
+  Processing Systems, 36:44776–44791, 2023.
+
+James Martens and Roger Grosse. Optimizing neural networks with kronecker-factored approximate
+  curvature. In International conference on machine learning, pages 2408–2417. PMLR, 2015.
+
+Seongmin Park, Hyungmin Kim, Sangwoo Kim, Wonseok Jeon, Juyoung Yang, Byeongwook Jeon,
+  Yoonseon Oh, and Jungwook Choi. Saliency-aware quantized imitation learning for efficient
+  robotic control. In Proceedings of the IEEE/CVF International Conference on Computer Vision,
+  pages 13140–13150, 2025.
+
+William Peebles and Saining Xie. Scalable diffusion models with transformers. In Proceedings of
+  the IEEE/CVF international conference on computer vision, pages 4195–4205, 2023.
+
+Stéphane Ross, Geoffrey Gordon, and Drew Bagnell. A reduction of imitation learning and structured
+   prediction to no-regret online learning. In Proceedings of the fourteenth international conference on
+   artificial intelligence and statistics, pages 627–635. JMLR Workshop and Conference Proceedings,
+  2011.
+
+
+                                       12
+
+Yuzhang Shang, Zhihang Yuan, Bin Xie, Bingzhe Wu, and Yan Yan. Post-training quantization on
+  diffusion models. In Proceedings of the IEEE/CVF conference on computer vision and pattern
+  recognition, pages 1972–1981, 2023.
+
+Junhyuk So, Jungwon Lee, Daehyun Ahn, Hyungjun Kim, and Eunhyeok Park. Temporal dynamic
+  quantization for diffusion models. Advances in neural information processing systems, 36:48686–
+  48698, 2023.
+
+Guangxuan Xiao, Ji Lin, Mickael Seznec, Hao Wu, Julien Demouth, and Song Han. Smoothquant:
+  Accurate and efficient post-training quantization for large language models.  In International
+  conference on machine learning, pages 38087–38099. PMLR, 2023.
+
+Yuhao Xu, Yantai Yang, Zhenyang Fan, Yufan Liu, Yuming Li, Bing Li, and Zhipeng Zhang.
+  Qvla: Not all channels are equal in vision-language-action model’s quantization. arXiv preprint
+  arXiv:2602.03782, 2026.
+
+Seonghyeon Ye, Yunhao Ge, Kaiyuan Zheng, Shenyuan Gao, Sihyun Yu, George Kurian, Suneel
+  Indupuru, You Liang Tan, Chuning Zhu, Jiannan Xiang, et al. World action models are zero-shot
+   policies. arXiv preprint arXiv:2602.15922, 2026.
+
+Tianyuan Yuan, Zibin Dong, Yicheng Liu, and Hang Zhao. Fast-wam: Do world action models need
+   test-time future imagination? arXiv preprint arXiv:2603.16666, 2026.
+
+Jingxuan Zhang, Yunta Hsieh, Zhongwei Wan, Haokun Lin, Xin Wang, Ziqi Wang, Yingtie Lei,
+  and Mi Zhang. Quantvla: Scale-calibrated post-training quantization for vision-language-action
+  models. arXiv preprint arXiv:2602.20309, 2026.
+
+Tianchen Zhao, Tongcheng Fang, Haofeng Huang, Enshu Liu, Rui Wan, Widyadewi Soedarmadji,
+  Shiyao Li, Zinan Lin, Guohao Dai, Shengen Yan, et al. Vidit-q: Efficient and accurate quantization
+  of diffusion transformers for image and video generation. arXiv preprint arXiv:2406.02540, 2024a.
+
+Yilong Zhao, Chien-Yu Lin, Kan Zhu, Zihao Ye, Lequn Chen, Size Zheng, Luis Ceze, Arvind
+  Krishnamurthy, Tianqi Chen, and Baris Kasikci. Atom: Low-bit quantization for efficient and
+  accurate llm serving. Proceedings of Machine Learning and Systems, 6:196–209, 2024b.
+
+
+
+
+
+                                       13

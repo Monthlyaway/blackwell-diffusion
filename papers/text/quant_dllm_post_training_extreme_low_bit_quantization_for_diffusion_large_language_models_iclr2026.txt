@@ -1,0 +1,848 @@
+Published as a conference paper at ICLR 2026
+
+
+QUANT-DLLM: POST-TRAINING EXTREME LOW-BIT
+QUANTIZATION FOR DIFFUSION LARGE LANGUAGE
+MODELS
+
+
+  Tianao Zhang1,2∗, Zhiteng Li1∗, Xianglong Yan1, Haotong Qin3, Yong Guo4, Yulun Zhang1†
+ 1Shanghai Jiao Tong University, 2Zhiyuan College, SJTU, 3ETH Z¨urich, 4Huawei
+
+                         ABSTRACT
+         Diffusion large language models (dLLMs), which offer bidirectional context and
+          flexible masked-denoising generation, are emerging as a compelling alternative to
+         autoregressive (AR) LLMs. However, like AR LLMs, their model sizes continue
+         to grow, motivating weight compression for deployment. Although post-training
+         quantization (PTQ) is effective for AR LLMs, directly transferring it to dLLMs at
+          2-bit leads to unsatisfactory performance. To tackle these challenges, we propose
+       Quant-dLLM, an ultra-low-bit PTQ framework tailored to dLLMs. Since masked-
+        denoising activations in dLLMs differ from the fully visible signals assumed by
+        standard PTQ methods, we introduce Masked Calibration Simulation (MCS) to
+         align calibration with the timestep-dependent masking, which yields more reliable
+         calibrations. Moreover, we propose a Data-aware Any-order Quantizer (DAQ)
+          that learns ultra-low-bit weight representations via an optimization algorithm. It
+        performs iterative approximation guided by our simulated calibration data. In
+         addition, under a strict 2-bit budget, we introduce Adaptive Blockwise Mixed
+         Precision (ABMP), a sensitivity-based precision allocation scheme that adaptively
+         assigns bit width across channel groups. When restricted to 2-bit precision, Quant-
+     dLLM consistently achieves higher accuracy than state-of-the-art (SOTA) AR-
+         transfer PTQ methods on dLLMs. The code and models will be available at
+      https://github.com/ZTA2785/Quant-dLLM
+
+
+1  INTRODUCTION
+
+Transformer-based   large  language  models              Model Performance Comparison
+(LLMs) (Vaswani, 2017) have achieved strong                                                              70      GPTQ
+results across a wide range of natural language              GPTAQ
+                                                                                      Slim-LLM
+processing and text generation tasks.  Recent     60       ours
+advances are led by autoregressive systems such                                                     (%)50as LLaMA (Touvron et al., 2023) and Qwen (Yang
+et al., 2025), driven by scaling model size to     40
+billions of parameters. Recently, diffusion-based                                                                                                                                              Accuracy
+large language models (dLLMs) have emerged as     30
+a promising alternative (Nie et al., 2025; Ye et al.,  Avg.                                                              20
+2025). They generate text by iteratively denoising
+masked sequences with bidirectional context and     10
+a timestep-dependent visibility schedule, which
+                                                               0supports parallel token recovery and fine-grained              llada    llada instruct  llada 1.5    dream dream instruct
+                                                                         Modelcontrol of structure. Efficient dLLM deployment
+remains  difficult as multi-step denoising and  Figure 1: dLLMs’ performance on 7 general
+large parameter counts increase memory. Thus,  tasks. Our Quant-dLLM yields the best accuracy
+training-free weight compression is essential.       at equal memory cost.
+
+In recent years, a large body of work explores compression for autoregressive large language models,
+including weight quantization (Frantar et al., 2023; Lin et al., 2024; Ashkboos et al., 2024), low
+rank factorization (Zhang et al., 2024; Yuan et al., 2023), network pruning (Sun et al., 2024; Frantar
+& Alistarh, 2023), and knowledge distillation (Zhong et al., 2024; Gu et al., 2024). Among these
+
+   ∗Equal contribution
+   †Corresponding author: Yulun Zhang, yulun100@gmail.com
+
+
+                                       1
+
+Published as a conference paper at ICLR 2026
+
+
+
+
+
+approaches, post-training quantization (PTQ) is especially attractive because it avoids finetuning and
+scales to billion-parameter models. On autoregressive models, PTQ has advanced with curvature-
+aware error control and with layout or rotation techniques that reduce outliers, and it delivers strong
+accuracy at low-bit precision with simple deployment. Recently, Lin et al. (2025) systematically
+transfers classic low-bit PTQ methods from autoregressive LLMs to diffusion language models and
+reports that weight-only 4-bit performs well, whereas 3-bit shows noticeable degradation on math
+and code tasks. Building on these observations, we extend weight-only PTQ to a 2-bit budget and
+find that performance drops sharply, which highlights the mismatch with diffusion-style inference.
+
+This work focuses on 2-bit weight-only PTQ for dLLMs. Inspired by DB-LLM (Chen et al., 2024),
+we encode each weight matrix as a combination of binarized matrices with row–column scaling.
+This keeps bitwise-friendly execution and increases expressiveness under the same 2-bit budget. In
+dLLMs, we observe that it has lower reconstruction error than fixed 2-bit codes and more stable
+fitting under masked, timestep-dependent activations. The parameterization also reveals structured
+sparsity that reduces memory usage, making it a natural foundation for our diffusion-aligned PTQ.
+
+In this work, we develop a training-free, weight-only PTQ pipeline tailored to dLLMs under a 2-bit
+budget. Our analysis finds two main sources of error at 2 bits. (i)Timestep and mask schedules shift
+the activation distribution away from fully visible calibration. (ii)Quantization errors accumulate
+across denoising steps and become larger at later stages. To address these issues, we first propose
+a diffusion-aligned calibration simulation that takes the inference visibility schedule: calibration
+batches are drawn with explicit coverage over timesteps and masking ratios. Building on these
+calibrated statistics, we develop a data-aware any-order quantizer that reconstructs each weight matrix
+as a combination of binarized matrices with row-column scaling. It is optimized with a Data-aware
+Objective Reformulation and Row-column Successive Re-scaling. The order K can be increased
+while preserving binary-friendly execution (§3.3). Finally, under a strict 2-bit weight budget, we
+introduce adaptive blockwise mixed precision that assigns different orders to blocks by importance,
+granting higher effective precision to a small set of sensitive regions while keeping the majority 2-bit.
+This stabilizes late denoising steps without changing activation precision(§3.4).
+
+Our key contributions can be summarized as follows:
+        • Masked Calibration Simulation (MCS). We construct timestep-aware, partially visible
+         calibration inputs that mirror the diffusion denoising process, reducing the distribution
+       mismatch between calibration and inference.
+        • Data-aware Any-order Quantizer (DAQ). We introduce a row-column scaled multi-
+         binary parameterization with Data-aware Objective Reformulation (DOR) and Row-column
+        Successive Re-scaling (RSR), and extend it to an any-order composition.
+        • Adaptive Blockwise Mixed Precision (ABMP). We propose an importance-guided, per-
+        block order assignment that adheres to a strict 2-bit average budget, concentrating represen-
+          tational capacity on the most critical model components.
+        • Quant-dLLM. We present Quant-dLLM, which seamlessly integrates MCS, DAQ, and
+     ABMP into standard PTQ pipelines, achieving state-of-the-art (SOTA) 2-bit weight-only
+        accuracy on recent dLLMs. We will release the code soon.
+
+2  RELATED WORKS
+
+2.1  DIFFUSION LANGUAGE MODELS
+Diffusion models have seen remarkable success in generating continuous data such as images, video,
+and audio by learning to reverse a forward noise process. However, extending this framework to
+language introduces a unique set of challenges due to the inherently discrete and structured nature
+of textual data. Early work addressed this by modeling the reverse dynamics of a discrete diffusion
+process with an absorbing state (He et al., 2022; Austin et al., 2021a). More recently, Masked
+Diffusion Models (MDMs) (Lou et al., 2023; Ou et al., 2024; Shi et al., 2024) have gained increasing
+attention by adopting a simpler forward process that gradually replaces input tokens with a designated
+[MASK] token. This year, efforts have successfully scaled these models to the billion-parameter
+regime. Notable examples include LLaDA (Nie et al., 2025), which uses a bidirectional transformer
+as a denoiser to achieve performance comparable to autoregressive LLMs, and Dream (Ye et al.,
+2025), which is initialized from a pre-trained autoregressive model and demonstrates competitive
+generation capabilities. These advancements confirm the viability of diffusion-based approaches as
+an alternative to autoregressive models for large-scale language modeling.
+
+
+                                       2
+
+Published as a conference paper at ICLR 2026
+
+
+
+
+         (a) Masked Calibration Simulation                              (b) Data-aware Any-order Quantizer
+   Calibration Set                         Calibration Data
+                                                               Copy                     𝐖𝐟𝐩
+                  t = 0                                                                                                              𝛼%(#)
+                              ΣK Mask Predictor     Sampling                                            Remask    Initialization            W" =     ⨂    ⊙
+                  t = 1                                                                                                  𝛼!(#)                       𝐵(#)
+                                 Simulated Calibration Data
+                                                                                              Importance Matrix Z            Importance Mask Λ       Objective
+                                                             Data-aware
+                                                                      Objective                     (μ,σ)=Normalize(Z)          𝜀= |𝐖𝑿−𝐖' 𝑿|!"                            Block-wise Bit-widths
+       𝐖𝐟𝐩                                                      16     16     16     16     16          Reformulation                   3-Sigma Rule                                  Reformulate
+                                                                         2-bit quantization                                   𝜀= |Λ⊙(𝐖−𝐖' )|!"
+                                                                                                                                                                    i-th order                                                                                            2      2                             K−order𝐬 W"
+                    Importance Matrix Z               2      2      2                                                                                                                          𝛼'(%)                                                                   Reallocate
+     Simulated
+                                                                                                                                                               per-order  Re-scaling   Calibration            Data                                               1      2      2      2      3        Row-column
+                                                                 Successive                                                                                                                                                  𝛼#(%), 𝛼'(%)        Re-rounding𝐵(%)
+                                                                  Re-scaling
+                                    More important
+                                                                                                                        𝛼#(%)      𝐵(%)       (c) Adaptive Blockwise                         Mixed Precision
+
+Figure 2: Overview of our Quant-dLLM. Masked Calibration Simulation: Aligns calibration with
+diffusion by simulating masked, timestep-aware inputs. Adaptive Blockwise Mixed Precision:
+Assigns binary orders by importance under a 2-bit average. Data-aware Any-order Quantizer:
+Builds multi-binary RC forms with data-aware optimization.
+
+Despite these encouraging results, the deployment of dLLMs remains constrained by the computa-
+tional demands of their billions of parameters. While some recent works propose caching strategies
+to accelerate dLLM inference (Wu et al., 2025; Liu et al., 2025; Ma et al., 2025), our research takes a
+different, complementary approach. We explore the potential PTQ techniques to dLLMs, aiming to
+reduce quantized model memory footprint while preserving generation quality.
+
+2.2  WEIGHT-ONLY QUANTIZATION
+Weight-only quantization is a primary strategy for compressing LLMs, typically categorized into
+quantization-aware training (QAT) and post-training quantization (PTQ). While QAT integrates
+quantization into the training process to achieve low-bit representations, it often demands significant
+computational resources and extensive training time. In contrast, PTQ applies quantization directly to
+a pre-trained model’s weights, making it a faster and more resource-efficient alternative.
+
+Recent advancements in PTQ for autoregressive LLMs include methods like GPTQ (Frantar et al.,
+2023) and GPTAQ that leverage Hessian-guided error compensation, as well as approaches such as
+Slim-LLM (Huang et al., 2024b), which employs mixed-precision schemes to enhance the perception
+of important weight information. Other techniques like AWQ Lin et al. (2024) use activation-aware
+scaling to achieve strong performance at low bitwidths. For extreme compression, binarization
+methods like BiLLM (Huang et al., 2024a) and ARB-LLM (Li et al., 2025b) push the boundaries
+to 1-bit, demonstrating competitive results. Sub-1-bit methods (Dong et al., 2025; Yan et al., 2025)
+push compression further by lowering average bitwidths while maintaining strong accuracy. A recent
+study by Lin et al. (2025) explored transferring these PTQ methods to dLLMs. While effective at 3-4
+bits, we found that performance degraded severely at 2-bit precision, highlighting a notable challenge
+in ultra-low-bit quantization for dLLMs. To address this gap, we develop a tailored 2-bit weight-only
+PTQ framework, achieving significant improvement over the SOTA method for autoregressive LLMs.
+
+3  METHOD
+
+Overview. Figure 2 summarizes our pipeline. Section 3.1 reviews masked diffusion for language
+models and binarization. Section 3.2 introduces Masked Calibration Simulation (MCS), aligning
+calibration with timestep-dependent masking. Section 3.3 presents the Data-aware Any-order Quan-
+tizer (DAQ), which fits RC-scaled binary matrices via data-aware closed-form successive ee-scaling.
+Section 3.4 introduces Adaptive Blockwise Mixed Precision (ABMP), reallocating precision by
+importance, upgrading key blocks to 3-bit and reducing others to 1-bit under a strict 2-bit budget.
+
+3.1  PRELIMINARY
+Masked diffusion for language models. We consider a diffusion decoder that operates exclusively
+on masked token positions. For a token sequence y ∈{e1, . . . , eK}L, an absorbing token m (i.e.,
+[MASK]), and a monotonic visibility schedule αt ∈[0, 1], the forward noising process is defined as:
+                             q(yt | y) = Cat αt y + (1 −αt) m  .                            (1)
+The decoding (denoising) process proceeds from t=1 →0, where visible tokens are copied and
+masked tokens are predicted via πθ(yt) = softmax(fθ(yt)).
+
+
+                                       3
+
+Published as a conference paper at ICLR 2026
+
+
+
+
+Binarization. Given a weight matrix W ∈Rn×m, we row-centered matrix W = W −µ with
+       1                             fµ = m Pmj=1 W:,j and approximate it by a binary carrier B ∈{−1, +1}n×m modulated by
+separable row-column scales: Wˆ = (αr α⊤c ) ⊙B, αr ∈Rn, αc ∈Rm. The scales and carrier are
+obtained by
+                                                                 2
+                         min W                              −(αr α⊤c ) ⊙B F ,                               (2)                 f                              αr,αc,B
+This is typically solved via closed-form alternating updates for αr, αc and sign rounding for B (see
+§3.3). The single-scale case recovers the classic solution B = sign(fW), (αr)i = m1 Pj | Wijf    |.
+
+Algorithm 1 MCS: Masked Calibration Simulation
+
+func MCS(X, T, γ, α(t))                               6:    α ←α(t)
+Input: X — full sequences; T — total timesteps;    7:      for i = 1 to L do
+γ — prefix ratio; α(t) — visibility schedule         8:          ri ←1 if i ∈P else Bernoulli(α)
+Output: Masked calibration set Dcalib                9:          ˜xi(t) ←xi if ri = 1 else [MASK]
+  1: Dcalib ←∅                                      10:     end for
+  2: for all x ∈X do                               11:       Dcalib ←Dcalib ∪{˜x(t)}
+  3:  L ←length of x                             12:   end for
+  4:  P ←{1, . . . , ⌊γ · L⌋}                       13: end for
+  5:    for t = 1 to T do                            14: return Dcalib
+
+3.2  MASKED CALIBRATION SIMULATION (MCS)
+Conventional calibration techniques assume autoregressive activations and static token visibility.
+However, such assumptions fail to capture the distributional shift introduced by timestep-dependent
+masking in dLLMs, leading to inaccurate quantization statistics and performance degradation. To
+address this, we propose Masked Calibration Simulation (MCS), a method that aligns the calibration
+process with the model’s native denoising mechanism, as detailed in Algorithm 1.
+
+MCS simulates activation distributions by constructing timestep-aware batches that jointly stratify
+across time and visibility ratio. This simulates the temporal uncertainty and partial token observations
+encountered during inference. Given a fully visible sequence x ∈VL, we first fix a deterministic
+visible prefix: P = {1, . . . , ⌊γ · L⌋}. For each timestep t ∼π(t), we first compute the corresponding
+visibility ratio α(t), which determines the expected proportion of visible tokens. Then, we construct
+a binary mask r ∈{0, 1}L such that tokens in the always-visible set P are assigned ri = 1, while the
+remaining positions are independently sampled from a Bernoulli distribution with probability α(t),
+i.e., ri = zi ∼Bernoulli(α(t)) for i /∈P. Finally, we set the masked input as ˜xi(t) = xi if ri = 1,
+and ˜xi(t) = [MASK] otherwise.
+
+Applying this over a grid of T timesteps yields a calibration dataset whose activation statistics
+closely match masked denoising. We then aggregate second-order statistics over this set. In §3.3,
+we further convert these into an elementwise importance mask to weight positions adaptively. For
+implementation, we discretize [0, 1] into T uniform timesteps, use a default γ = 0.25, and fix random
+seeds to ensure full experimental reproducibility.
+
+3.3  DATA-AWARE ANY-ORDER QUANTIZER (DAQ)
+
+To effectively parameterize weights under the masked activation statistics from MCS, we introduce
+the Data-aware Any-order Quantizer (DAQ). Instead of mapping weights to a small set of fixed
+quantization levels, DAQ approximates each weight matrix as a combination of several binary
+matrices, each modulated by its own separable row-column scaling factors (αr α⊤c ). This formulation,
+expressed as a superposition of binarized components, preserves the computational efficiency of
+binary operations while significantly expanding the model’s representational capacity:
+                 K
+       Wˆ = X  α(k)r  α(k)⊤c   ⊙Bk,   Bk ∈{−1, +1}n×m.                  (3)
+                       k=1
+The integer K denotes the order of the representation, which directly corresponds to the bit-width
+assigned to a weight block (§3.4).
+
+We begin by analyzing the first-order case (K = 1), where a single row-column scale pair modulates
+one binary matrix: Wˆ = (αr α⊤c ) ⊙B. While minimizing weight reconstruction error is a common
+proxy, a more direct objective is to minimize the error on the layer’s output, thereby better aligning
+
+
+                                       4
+
+Published as a conference paper at ICLR 2026
+
+
+
+
+
+the quantization process with the model’s behavior during inference. To this end, we incorporate
+the simulated calibration data X from MCS and define the data-aware quantization error as: L2 =
+||WX −cWX||2F . However, directly computing this objective is computationally prohibitive due to
+the large number of matrix multiplications involving the calibration data X. To create a tractable
+objective, we follow prior work (Li et al., 2025b) and reformulate the error. By pre-computing the
+uncentered second moment of the simulated activations:
+           SMCS = Et∼πh X ˜Xb(t) ˜Xb(t)⊤i ≈  1                 X X ˜Xb(t) ˜Xb(t)⊤,              (4)
+                                                      |T |
+                                       b                       t∈T   b
+the objective can be expressed as an efficient quadratic form: L2 = Tr (W−cW) SMCS (W−cW)⊤  .
+While this reformulation is efficient, directly optimizing the quadratic objective remains challenging.
+Therefore, we develop the following strategies to create a tractable yet effective approximation.
+
+Algorithm 2 DAQ: Data-aware any-order Quantizer
+
+func DAQ(W, Z, K, T, λ)                     func binary rc init(X)
+Input W, Z ∈Rn×m, K, T ∈N, λ > 1             1: αr ←1m |X| 1m
+Output                                                            2: αc ←1n |X|⊤diag(αr)−1 1n
+          K                                        3: B ←sign(X)
+  Wˆ = X  α(k)r  α(k)⊤c    ⊙B(k)             4: return αr, αc, B
+            k=1                              func update αr(X,B,αc,Λ)  1: Λ := build importance mask(Z, λ)
+  2: Wˆ := 0n×m                                        1: u ←(Λ2 ⊙X ⊙B) αc
+                                                            2: v ←(Λ2 diagαc) αc + ε 1n  3: for k = 1, 2, . . . , K do
+  4:  R ←W −ˆW                                   3: return u ⊘v
+                                               func update αc(X,B,αr,Λ)  5:   α(k)r   , α(k)c   , B(k) ←binary rc init(R)
+                 ⊤                            1: u ←(Λ2 ⊙X ⊙B)⊤αr  6:    S(k) ←α(k)r   α(k)c
+                                                            2: v ←(Λ2)⊤ diag(αr) αr + ε 1m
+  7: Wˆ ←ˆW + S(k) ⊙B(k)                       3: return u ⊘v
+  8: end for
+                                              func update B W, {α(k)r }Kk=1, {α(k)c }Kk=1  9: for t = 1, 2, . . . , T do
+10:    for k = 1, 2, . . . , K do                         1: for i = 1, . . . , n do
+11:    W\kˆ ←Pq̸=k  S(q) ⊙B(q)                2:    for j = 1, . . . , m do
+                                                 K
+12:     R(k) ←W −ˆW\k                          3:      s ←  (α(k)r  )i(α(k)c  )j k=1
+13:     α(k)r  ←update αr(R(k), B(k), α(k)c   , Λ)  4:    b ←search Wij, s
+                                                            5:      for k = 1, . . . , K do
+14:     α(k)c  ←update αc(R(k), B(k), α(k)r   , Λ)  6:        (B(k))ij ←bk
+                   ⊤                         7:     end for
+15:      S(k) ←α(k)r   α(k)c                              8:   end for
+16:   end for                                           9: end for
+17:   {B(k)}Kk=1 ←update B W, {α(k)r }Kk=1, 10: return {B(k)}Kk=1
+                                              func build importance mask(Z, λ)
+                   {α(k)c }Kk=1                      1: µ ←mean(Z),  σ ←std(Z)
+18: Wˆ ←PKk=1 S(k) ⊙B(k)                      2: M ←I |Z −µ| > 3σ
+19: end for                                              3: return 1n×m + (λ −1) M
+20: return Wˆ
+Data-aware Objective Reformulation (DOR). Our analysis reveals that quantization error is
+not uniformly distributed but concentrates on a small, critical subset of weights.  This insight
+allows us to distill the complex, data-dependent information from SMCS into a computationally
+efficient proxy. We construct a importance matrix Z ∈Rn×m with the same shape as W. Let
+d = diag (SMCS + γ Im)−1 ∈Rm and D = diag(d). We normalize W column-wise by D−1
+and square elementwise: Z = (WD−1) ⊙(WD−1). We then standardize Z along a chosen block
+on the calibration set and detect outliers with the 3σ rule:
+                                 eZ = (Z −µ) ⊘σ,  Π = I |eZ| > 3  .                           (5)
+The 3σ threshold isolates the small heavy-tailed portion of high-importance weights that drives most
+of the error, while keeping the selected fraction compact and stable across layers. Finally, we form
+the importance mask: Λ = 1n×m + (λ −1) Π, which means elements beyond 3σ receive weight
+λ> 1 and the others receive weight 1. Therefore, we distill the effect of SMCS into Λ and optimize
+
+
+                                       5
+
+Published as a conference paper at ICLR 2026
+
+
+
+
+
+the data-aware Frobenius proxy:
+                       = Tr (Λ ⊙(W −ˆW)) (Λ ⊙(W −ˆW))⊤  .    (6)      bLΛ(αr, αc) = Λ ⊙(W −ˆW) 2F
+When Λ = 1n×m, this objective reduces to the standard Frobenius reconstruction error.
+
+Row-column Successive Re-scaling (RSR). We minimize the data-aware Frobenius proxy using an
+iterative method RSR. The optimization objective is given by:
+                                                                        2
+                      bLΛ(αr, αc) = Λ ⊙ W −(αrα⊤c ) ⊙B  F .                        (7)
+The RSR algorithm operates by alternately optimizing one set of scaling factors while holding the
+other fixed. By differentiating bLΛ with respect to each set of scales and setting the gradient to zero,
+we obtain closed-form update rules that guarantee a monotonic decrease in the objective:
+              αr = (Λ2⊙W⊙B) αc ⊘  (Λ2(diag(αc) αc) + ε 1n  ,                 (8)
+              αc = (Λ2⊙W⊙B)⊤αr ⊘  (Λ2(diag(αr) αr) + ε 1m  .                 (9)
+Following the updates to the scaling factors, the binary matrix B is refined through a per-entry
+minimal-error search:
+                         Bij = arg min   Wij −  αr,iαc,j  b  .                        (10)
+                                    b∈{±1}
+Here, ⊙and ⊘denote element-wise product and division, respectively. diag(·) forms a diagonal
+matrix, 1n, 1m are all-ones vectors, and ε > 0 is a small constant to stabilize division.
+
+K-order extension. The K-order representation is constructed through a greedy, iterative process
+that extends the single-order framework. We begin by finding the optimal first-order approximation
+W(1).ˆ    Then, we compute the residual R(1) = W −ˆW(1) and apply the same RSR procedure to find
+the optimal approximation for this residual. This process is repeated K times, with each new binary
+component fitting the residual from the previous stage. This formulation naturally extends to any
+order K, progressively optimizing the approximation. The full procedure is detailed in Algorithm 2.
+
+Algorithm 3 ABMP: Adaptive Blockwise Mixed Precision
+  1: Given block partition G and importance Z
+  2: Compute sg = P(i,j)∈g Zij for all g ∈G
+  3: Set k ←⌊0.05 |G|⌋and sort blocks by sg
+  4: Assign bg =3 to top-k, bg =1 to bottom-k, others bg =2  ( |G|1 Pg bg = 2 )
+  5: Apply DAQ quantization to each block using its assigned order K = bg.
+
+
+3.4  ADAPTIVE BLOCKWISE MIXED PRECISION (ABMP)
+
+The DAQ representation from §3.3 provides a flexible multi-binary parameterization. However, a
+uniform application of order K is inherently suboptimal. Such a strategy fails to differentiate between
+model components of varying importance, leading to a misallocation of the bit budget, which means
+highly salient regions suffer from performance degradation due to insufficient precision, while less
+critical regions consume more bits than necessary.
+
+To address this, we introduce Adaptive Blockwise Mixed Precision (ABMP), a strategy that in-
+telligently redistributes the quantization budget at a block level. The core principle of ABMP is
+to strategically reallocate precision under a strict per-layer budget, ensuring the model’s average
+bit-width remains exactly at 2-bit:
+                          1
+          X bg = 2,     bg ∈{1, 2, 3}.                          (11)
+                               |G|
+                              g∈G
+This approach concentrates representational capacity where it is most impactful, enhancing model
+fidelity without increasing the overall memory footprint. The allocation process is guided by the
+importance of each block. To quantify this importance, we leverage the elementwise importance
+matrix Z (from §3.3) to compute an aggregate importance score sg = P(i,j)∈g Zij for each block
+g ∈G. We then rank all blocks within a layer based on these scores. To enforce the 2-bit average
+budget, the number of blocks assigned a higher precision (3-bit) is precisely matched by an equal
+number of blocks assigned a lower precision (1-bit). Specifically, we allocate 3-bit precision to the
+top-k most important blocks and 1-bit precision to the bottom-k.
+
+
+                                       6
+
+Published as a conference paper at ICLR 2026
+
+
+
+
+
+Based on our experimental analysis, we set the default reallocation ratio to 5% per layer (i.e.,
+k = ⌊0.05 |G|⌋). As detailed in our ablation studies, this ratio provides a robust balance between
+performance and stability, with diminishing returns observed beyond 10%. The complete procedure
+is outlined in Algorithm 3. By dynamically adapting the bit-width at a structured, block-wise level,
+ABMP effectively preserves critical information in dLLMs, which is particularly crucial for stabilizing
+performance during the later, more sensitive stages of the denoising process.
+
+3.5  QUANT-DLLM PIPELINE
+As illustrated in Figure 2, our proposed Quant-dLLM framework is composed of three key compo-
+nents: Masked Calibration Simulation (MCS), Data-aware Any-order Quantizer (DAQ), and Adaptive
+Blockwise Mixed Precision (ABMP). The end-to-end pipeline operates in a layer-wise manner,
+requiring only a pre-trained dLLM and a small set of calibration data.
+
+The workflow begins by first processing the calibration data with MCS (§3.2) to generate a timestep-
+aware dataset whose activation statistics align with the diffusion-denoising process. Subsequently, the
+framework proceeds layer by layer. For each target layer, we first compute an importance matrix Z
+from the simulated calibration data. This matrix is then passed to ABMP (§3.4), which determines the
+optimal per-block bit-width assignment {bg} under a strict 2-bit average budget. Finally, DAQ (§3.3)
+quantizes the layer’s weight matrix according to the bit-widths allocated by ABMP. This process is
+repeated for all targeted layers until the entire model is quantized. Since both quantization and bit
+allocation are performed layer-wise, our framework maintains a low memory overhead and avoids
+any gradient-based updates, making it a highly efficient PTQ solution.
+
+4  EXPERIMENTS
+4.1  EXPERIMENTAL SETTINGS
+All experiments are conducted on a single NVIDIA A800-80GB GPU using the PyTorch and
+Huggingface frameworks. As a post-training quantization (PTQ) framework, Quant-dLLM does
+not require any training or gradient backpropagation. We use 128 calibration samples from the C4
+dataset, with each sequence having a length of 4096 tokens, and the group size is fixed at 128 for all
+experiments. For evaluation, we use recent dLLMs, including LLaDA-8B-Base (Nie et al., 2025),
+LLaDA-8B-Instruct (Nie et al., 2025), LLaDA-1.5 (Zhu et al., 2025), Dream-7B-Base Ye et al. (2025),
+and Dream-7B-Instruct (Ye et al., 2025). We evaluate Quant-dLLM on three task categories:
+        • General-knowledge QA: MMLU (Hendrycks et al., 2020), ARC-E/C (Clark et al., 2018),
+       HellaSwag (Zellers et al., 2019), WinoGrande (Sakaguchi et al., 2020), PIQA (Bisk et al.,
+        2020), and BBH (Suzgun et al., 2022).
+        • Mathematical and scientific reasoning: GSM8K (Cobbe et al., 2021), MATH (Hendrycks
+          et al., 2021), and GPQA (Rein et al., 2024).
+        • Code generation: HumanEval (Chen et al., 2021) and MBPP (Austin et al., 2021b).
+General tasks are evaluated in an n-shot setting with 128 Monte Carlo samples, while code tasks report
+the Pass@1 metric. We compare our method against three strong PTQ baselines tailored for low-bit
+regimes: GPTQ (Frantar et al., 2023), a traditional block-wise weight-only quantization method;
+GPTAQ (Li et al., 2025a), a variant of GPTQ that incorporates activation into its compensation; and
+Slim-LLM (Huang et al., 2024b), a mixed-precision weight-only SOTA PTQ method. Baselines use
+the same calibration data and sequence length as ours.
+
+4.2  MAIN RESULTS
+Table 1 reports the weight-only quantization results for GPTQ, GPTAQ, Slim-LLM, and our Quant-
+dLLM on five different dLLM models across seven general knowledge tasks. Our method consistently
+delivers the highest average accuracy among 2-bit baselines on all five models, surpassing GPTQ,
+GPTAQ, and Slim-LLM by a clear margin. Averaged over all models, our method improves the mean
+score from 36.5 (GPTQ), 35.6 (GPTAQ), and 40.9 (Slim-LLM) to 51.3.
+
+On a per-model basis, our approach consistently improves the average score over Slim-LLM. For
+LLaDA-8B-Base, the average score rises from 42.39 to 54.06, an improvement of over 27%. Our
+method also preserves a large fraction of the full-precision performance on the LLaDA series under
+the same extreme 2-bit constraints. For example, on LLaDA-8B-Base, our average score reaches
+87.72% of the full-precision score. Beyond the average, our method provides consistent per-task
+improvements over Slim-LLM and achieves the best score on all seven general benchmarks for all
+
+
+                                       7
+
+Published as a conference paper at ICLR 2026
+
+
+
+
+Table 1: Results of GPTQ, GPTAQ, Slim-LLM, and our Quant-dLLM with 2-bit weight quantization
+among 7 tasks on LLaDA-Base, LLaDA-Instruct, LLaDA-1.5, Dream-Base, and Dream-Instruct. The
+numbers in parentheses represent the number used for evaluation. Best results are marked in bold.
+
+  Model             Method      MMLU(5)   Wino.(5)  PIQA(0)  ARC-C(0)  ARC-E(0)   Hella.(0)  BBH(0)   Avg
+
+                   FP                65.76       74.59      74.70       44.11       74.20       54.27     42.60    61.46
+
+                 GPTQ            34.75       57.85      57.45       22.44       37.04       33.77      4.06    35.34
+  LLaDA-8B-Base
+                 GPTAQ           34.73       59.04      56.42       22.27       38.17       35.13      5.34    35.87
+                    Slim-LLM         47.98       60.85      62.46       26.11       53.41       39.25      6.64    42.39
+                  Quant-dLLM     56.87       68.19      69.75       36.26       68.69       46.45     32.18    54.06
+
+                   FP                63.91       72.30      74.43       53.24       79.34       53.95     47.89    63.58
+
+                 GPTQ            42.15       58.88      61.21       27.22       51.18       37.46      3.93    40.29
+  LLaDA-8B-Instruct
+                 GPTAQ           44.94       60.22      61.04       29.01       52.44       37.18      4.55    41.34
+                    Slim-LLM         50.35       60.69      65.72       34.73       65.57       41.34     27.48    49.41
+                  Quant-dLLM     54.07       65.67      70.73       43.86       71.97       47.39     35.02    55.53
+
+                   FP                64.21       54.38      74.54       54.27       79.80       54.38     56.27    62.55
+
+                 GPTQ            48.48       37.47      61.48       30.20       52.90       37.47      6.91    39.27
+  LLaDA-1.5
+                 GPTAQ           47.26       35.89      58.81       28.41       51.39       35.89      5.38    37.58
+                    Slim-LLM         44.99       41.86      65.89       33.70       64.86       41.86     24.90    45.44
+                  Quant-dLLM     54.32       47.82      71.16       47.18       73.06       47.82     38.09    54.21
+
+                   FP                69.43       73.56      74.59       55.38       82.58       54.42     50.12    65.73
+
+                 GPTQ            23.84       50.51      53.86       19.88       28.70       29.69      3.08    29.94
+  Dream-7B-Base
+                 GPTAQ           23.90       52.49      55.88       20.82       30.43       30.98      4.00    31.21
+                    Slim-LLM         25.54       51.62      54.24       20.05       31.14       30.83      4.18    31.09
+                  Quant-dLLM     40.22       59.19      63.71       29.35       54.29       40.87     25.59    44.75
+
+                   FP                69.71       72.93      75.14       57.25       83.80       54.43     57.92    67.31
+
+                 GPTQ            23.96       50.59      54.90       18.52       30.77       30.11      5.32    30.60
+  Dream-7B-Instruct
+                 GPTAQ           24.32       49.72      56.42       20.73       31.82       30.97      5.11    31.30
+                    Slim-LLM         25.29       51.93      56.09       20.56       36.99       31.55      7.61    32.86
+                  Quant-dLLM     43.14       57.93      66.59       33.62       62.96       41.36     30.35    47.99
+
+                  Mathematics & Science Performance                                     Code Performance
+     102                                                                                                                               102
+                                                                                                                                                                       Full Precision                                                                                                                                                                            Full Precision
+                                                                                                       GPTQ                                                                                                               GPTQ
+                                                                                                          GPTAQ                                                                                                                  GPTAQ
+(%)                                                                                                                         Slim-LLMours                                                                                                                                          Slim-LLMours
+Accuracy                                                                                                                                 101
+Avg.                                                                                                                                 100
+     101
+
+          llada     llada instruct   llada 1.5     dream  dream instruct           llada     llada instruct   llada 1.5     dream  dream instruct
+                              Model                                                         Model
+Figure 3: Average accuracy of mathematical & scientific reasoning, and code generation datasets on
+LLaDA series and Dream series.
+
+five models tested. These results demonstrate that under strict 2-bit weight quantization, our approach
+delivers robust and transferable accuracy improvements across different dLLM families.
+
+In Figure 3, we further illustrate our method’s superiority on mathematics, science, and code tasks.
+Previous methods show a significant performance collapse, while our Quant-dLLM is the only method
+that effectively retains accuracy, providing a robust solution for a wide range of applications. For
+example, on the LLaDA-Instruct model, our method achieves an average accuracy of over 30% for
+mathematics and science tasks, while all baselines remain below 12%. For code generation, our
+method achieves over 15% accuracy on LLaDA-Instruct and LLaDA-1.5, while baselines hover
+near 0%. This remarkable resilience highlights that our Quant-dLLM pipeline achieves a significant
+performance increase compared to prior methods.
+
+4.3  ABLATION STUDY
+Unless otherwise specified, all ablation studies are conducted on LLaDA-8B-Base and Dream-7B-
+Base, reporting the 5-shot accuracy on MMLU under a strict 2-bit average budget, where group size
+and block size are both 128. We vary one factor at a time while keeping all other settings fixed.
+
+Effectiveness of MCS.   To verify the effectiveness of our Masked Calibration Simulation (MCS),
+we compare the performance of Quant-dLLM with and without MCS. As shown in Table 2a, on the
+LLaDA-8B-Base model, the MMLU accuracy is improved from 52.10% to 56.87% when using MCS.
+On the Dream-7B-Base model, the MMLU accuracy improves from 37.81% to 40.22%. These results
+demonstrate that aligning the calibration data with the denoising process of the diffusion model, MCS
+effectively reduces distribution mismatch, thereby significantly improving quantization performance.
+
+
+                                       8
+
+Published as a conference paper at ICLR 2026
+
+
+
+
+ Table 2: Ablation studies on LLaDA-8B-Base and Dream-7B-Base. We report MMLU in 5 shots.
+           (a) Effectiveness of MCS                             (b) Effectiveness of ABMP
+
+   Model      MCS MMLU(5) ↑      Model      ABMP 0%  5%  10% 15%
+                 ✗      52.10                       ✗    54.32   –     –     –
+    LLaDA-8B-Base  ✓      56.87         LLaDA-8B-Base  ✓     –   56.87 55.87 53.01
+                 ✗      37.81                       ✗    32.75   –     –     –
+    Dream-7B-Base  ✓      40.22         Dream-7B-Base   ✓     –   34.50 40.22 31.11
+               (c) Ablation Study for DAQ                    (d) Ablation Study for Calibration Set Size.
+
+    Model      DAQ Component MMLU(5) ↑      Model           Calib. Data Size MMLU(5) ↑
+
+                            baseline         39.26                              64           54.49
+    LLaDA-8B-Base  RSR w/o DOR      48.32         LLaDA-8B-Base      128          56.87
+                RSR w/ DOR      56.87                             256          55.59
+
+                            baseline         27.84                              64           38.24
+    Dream-7B-Base  RSR w/o DOR      34.73         Dream-7B-Base       128          40.22
+                RSR w/ DOR      40.22                             256          39.64
+
+Effectiveness of ABMP.  We investigate the impact of enabling ABMP and varying its bit allocation
+ratio. As shown in Table 2b, simply enabling ABMP provides a significant improvement over the
+uniform 2-bit baseline. On LLaDA-8B-Base, a 5% reallocation ratio achieves the best MMLU
+accuracy of 56.87%, surpassing the 54.32% baseline. On Dream-7B-Base, a 10% ratio performs best,
+increasing accuracy from 32.75% to 40.22%. This confirms that strategically reallocating precision
+to the most critical regions is a highly effective strategy for boosting overall performance.
+
+Ablation Study for DAQ.  We conduct a breakdown study to evaluate the contributions of the core
+components within our DAQ, as shown in Table 2c. The baseline represents a simple quantizer without
+our proposed enhancements. By introducing RSR without the data-aware objective, performance
+substantially increases, with MMLU accuracy rising from 39.26% to 48.32% on LLaDA-8B-Base.
+Incorporating the full DAQ with the data-aware objective (RSR w/ DOR) provides another major
+boost to 56.87%. A similar trend is observed on Dream-7B-Base. This clearly indicates that both the
+iterative re-scaling and the data-aware objective are crucial for DAQ’s state-of-the-art performance.
+
+Ablation Study for Calibration Set Size.  We evaluate the impact of the calibration set size on
+Quant-dLLM’s performance. As shown in Table 2d, using 128 samples, each with a sequence length
+of 4,096, yields the best performance. On LLaDA-8B-Base, increasing from 64 to 128 samples
+improves the MMLU accuracy from 54.49% to 56.87%. A further increase to 256 samples leads to a
+slight drop to 55.59%. Once a moderate threshold is met, using more samples doesn’t significantly
+improve performance. This shows Quant-dLLM is practical for resource-limited environments.
+
+4.4  MODEL SIZE ANALYSIS
+
+Efficient model size reduction is critical for deploying  Table 3: Model size of LLaDA-8B-
+dLLMs on resource-constrained hardware. We evaluate  Base under different methods.
+LLaDA-8B-Base under different quantization schemes and    Model      Method        Bit  Memory (GB)
+observe that Quant-dLLM achieves the smallest model size               FP16         16       16.09
+while maintaining accuracy. This advantage comes from our    LLaDA-8B  GPTQ         2         3.70
+row–column scaling factor design, which imposes less mem-               Slim-LLMQuant-dLLM   22         3.723.69
+ory overhead than the conventional zero-point and scaling
+factor used in typical low-bit quantization. The detailed comparison is summarized in Table 3.
+
+5  CONCLUSION
+
+In this paper, we propose Quant-dLLM, a novel 2-bit PTQ framework that effectively addresses the
+unique challenges of quantizing dLLMs. By introducing Masked Calibration Simulation to handle
+timestep-dependent inputs, and developing a Data-aware Any-order Quantizer and an importance-
+guided Adaptive Blockwise Mixed Precision strategy, our method significantly mitigates quantization
+errors. Extensive experiments demonstrate that Quant-dLLM consistently outperforms SOTA 2-bit
+PTQ methods, establishing a new SOTA in 2-bit weight-only quantization for dLLMs and enabling
+efficient deployment on resource-constrained environments.
+
+
+                                       9
+
+Published as a conference paper at ICLR 2026
+
+
+
+
+ACKNOWLEDGMENTS
+
+This work is supported by the National Natural Science Foundation of China (62501386, 625B1025)
+and also sponsored by CCF-Tencent Rhino-Bird Open Research Fund.
+
+ETHICS STATEMENT
+
+The research conducted in the paper conforms, in every respect, with the ICLR Code of Ethics.
+
+REPRODUCIBILITY STATEMENT
+
+We have provided implementation details in Section 4. We will also release all the code and models.
+
+LLM USAGE STATEMENT
+
+Large Language Models (LLMs) were used solely for polishing writing. They did not contribute to
+the research content or scientific findings of this work.
+
+REFERENCES
+
+Saleh Ashkboos, Amirkeivan Mohtashami, Maximilian L Croci, Bo Li, Pashmina Cameron, Martin
+   Jaggi, Dan Alistarh, Torsten Hoefler, and James Hensman. Quarot: Outlier-free 4-bit inference in
+   rotated llms. In NeurIPS, 2024.
+
+Jacob Austin, Daniel D Johnson, Jonathan Ho, Daniel Tarlow, and Rianne Van Den Berg. Structured
+  denoising diffusion models in discrete state-spaces. In NeurIPS, 2021a.
+
+Jacob Austin, Augustus Odena, Maxwell Nye, Maarten Bosma, Henryk Michalewski, David Dohan,
+  Ellen Jiang, Carrie Cai, Michael Terry, Quoc Le, et al. Program synthesis with large language
+  models. arXiv preprint arXiv:2108.07732, 2021b.
+
+Yonatan Bisk, Rowan Zellers, Jianfeng Gao, Yejin Choi, et al. Piqa: Reasoning about physical
+  commonsense in natural language. In AAAI, 2020.
+
+Hong Chen, Chengtao Lv, Liang Ding, Haotong Qin, Xiabin Zhou, Yifu Ding, Xuebo Liu, Min
+  Zhang, Jinyang Guo, Xianglong Liu, et al. Db-llm: Accurate dual-binarization for efficient llms.
+  arXiv preprint arXiv:2402.11960, 2024.
+
+Mark Chen, Jerry Tworek, Heewoo Jun, Qiming Yuan, Henrique Ponde De Oliveira Pinto, Jared
+  Kaplan, Harri Edwards, Yuri Burda, Nicholas Joseph, Greg Brockman, et al. Evaluating large
+  language models trained on code. arXiv preprint arXiv:2107.03374, 2021.
+
+Peter Clark, Isaac Cowhey, Oren Etzioni, Tushar Khot, Ashish Sabharwal, Carissa Schoenick, and
+  Oyvind Tafjord. Think you have solved question answering? try arc, the ai2 reasoning challenge.
+  arXiv preprint arXiv:1803.05457, 2018.
+
+Karl Cobbe, Vineet Kosaraju, Mohammad Bavarian, Mark Chen, Heewoo Jun, Lukasz Kaiser,
+  Matthias Plappert, Jerry Tworek, Jacob Hilton, Reiichiro Nakano, Christopher Hesse, and John
+  Schulman. Training verifiers to solve math word problems. arXiv preprint arXiv:2110.14168,
+  2021.
+
+Peijie Dong, Lujun Li, Yuedong Zhong, Dayou Du, Ruibo Fan, Yuhan Chen, Zhenheng Tang, Qiang
+  Wang, Wei Xue, Yike Guo, et al. Stbllm: Breaking the 1-bit barrier with structured binary llms. In
+  ICLR, 2025.
+
+Elias Frantar and Dan Alistarh. Sparsegpt: Massive language models can be accurately pruned in
+   one-shot. In ICML, 2023.
+
+Elias Frantar, Saleh Ashkboos, Torsten Hoefler, and Dan Alistarh. Gptq: Accurate post-training
+   quantization for generative pre-trained transformers. In ICLR, 2023.
+
+
+                                       10
+
+Published as a conference paper at ICLR 2026
+
+
+
+
+
+Yuxian Gu, Li Dong, Furu Wei, and Minlie Huang. Knowledge distillation of large language models.
+  In ICLR, 2024.
+
+Zhengfu He, Tianxiang Sun, Kuanning Wang, Xuanjing Huang, and Xipeng Qiu.  Diffusion-
+   bert: Improving generative masked language models with diffusion models.  arXiv preprint
+  arXiv:2211.15029, 2022.
+
+Dan Hendrycks, Collin Burns, Steven Basart, Andy Zou, Mantas Mazeika, Dawn Song, and Jacob
+   Steinhardt. Measuring massive multitask language understanding. In ICLR, 2020.
+
+Dan Hendrycks, Collin Burns, Saurav Kadavath, Akul Arora, Steven Basart, Eric Tang, Dawn Song,
+  and Jacob Steinhardt. Measuring mathematical problem solving with the math dataset. arXiv
+  preprint arXiv:2103.03874, 2021.
+
+Wei Huang, Yangdong Liu, Haotong Qin, Ying Li, Shiming Zhang, Xianglong Liu, Michele Magno,
+  and Xiaojuan Qi. Billm: Pushing the limit of post-training quantization for llms. In ICML, 2024a.
+
+Wei Huang, Haotong Qin, Yangdong Liu, Yawei Li, Qinshuo Liu, Xianglong Liu, Luca Benini,
+  Michele Magno, Shiming Zhang, and Xiaojuan Qi. Slim-llm: Salience-driven mixed-precision
+  quantization for large language models. arXiv preprint arXiv:2405.14917, 2024b.
+
+Yuhang Li, Ruokai Yin, Donghyun Lee, Shiting Xiao, and Priyadarshini Panda. Gptaq: Efficient
+   finetuning-free quantization for asymmetric calibration. In ICML, 2025a.
+
+Zhiteng Li, Xianglong Yan, Tianao Zhang, Haotong Qin, Dong Xie, Jiang Tian, Linghe Kong, Yulun
+  Zhang, Xiaokang Yang, et al. Arb-llm: Alternating refined binarizations for large language models.
+  In ICLR, 2025b.
+
+Haokun Lin, Haobo Xu, Yichen Wu, Ziyu Guo, Renrui Zhang, Zhichao Lu, Ying Wei, Qingfu Zhang,
+  and Zhenan Sun. Quantization meets dllms: A systematic study of post-training quantization for
+   diffusion llms. arXiv preprint arXiv:2508.14896, 2025.
+
+Ji Lin, Jiaming Tang, Haotian Tang, Shang Yang, Wei-Ming Chen, Wei-Chen Wang, Guangxuan
+  Xiao, Xingyu Dang, Chuang Gan, and Song Han. Awq: Activation-aware weight quantization for
+  on-device llm compression and acceleration. In MLSys, 2024.
+
+Zhiyuan Liu, Yicun Yang, Yaojie Zhang, Junjie Chen, Chang Zou, Qingyuan Wei, Shaobo Wang, and
+  Linfeng Zhang. dllm-cache: Accelerating diffusion large language models with adaptive caching.
+  arXiv preprint arXiv:2506.06295, 2025.
+
+Aaron Lou, Chenlin Meng, and Stefano Ermon. Discrete diffusion modeling by estimating the ratios
+  of the data distribution. arXiv preprint arXiv:2310.16834, 2023.
+
+Xinyin Ma, Runpeng Yu, Gongfan Fang, and Xinchao Wang. dkv-cache: The cache for diffusion
+  language models. arXiv preprint arXiv:2505.15781, 2025.
+
+Shen Nie, Fengqi Zhu, Zebin You, Xiaolu Zhang, Jingyang Ou, Jun Hu, Jun Zhou, Yankai Lin, Ji-
+  Rong Wen, and Chongxuan Li. Large language diffusion models. arXiv preprint arXiv:2502.09992,
+  2025.
+
+Jingyang Ou, Shen Nie, Kaiwen Xue, Fengqi Zhu, Jiacheng Sun, Zhenguo Li, and Chongxuan Li.
+  Your absorbing discrete diffusion secretly models the conditional distributions of clean data. arXiv
+  preprint arXiv:2406.03736, 2024.
+
+David Rein, Betty Li Hou, Asa Cooper Stickland, Jackson Petty, Richard Yuanzhe Pang, Julien Dirani,
+   Julian Michael, and Samuel R Bowman. Gpqa: A graduate-level google-proof q&a benchmark. In
+  First Conference on Language Modeling, 2024.
+
+Keisuke Sakaguchi, Ronan Le Bras, Chandra Bhagavatula, and Yejin Choi.  Winogrande: An
+   adversarial winograd schema challenge at scale. In AAAI, 2020.
+
+Jiaxin Shi, Kehang Han, Zhe Wang, Arnaud Doucet, and Michalis Titsias. Simplified and generalized
+  masked diffusion for discrete data. In NeurIPS, 2024.
+
+
+                                       11
+
+Published as a conference paper at ICLR 2026
+
+
+
+
+
+Mingjie Sun, Zhuang Liu, Anna Bair, and J Zico Kolter. A simple and effective pruning approach for
+   large language models. In ICLR, 2024.
+
+Mirac Suzgun, Nathan Scales, Nathanael Sch¨arli, Sebastian Gehrmann, Yi Tay, Hyung Won Chung,
+  Aakanksha Chowdhery, Quoc V Le, Ed H Chi, Denny Zhou, et al. Challenging big-bench tasks
+  and whether chain-of-thought can solve them. arXiv preprint arXiv:2210.09261, 2022.
+
+Hugo Touvron, Thibaut Lavril, Gautier Izacard, Xavier Martinet, Marie-Anne Lachaux, Timoth´ee
+  Lacroix, Baptiste Rozi`ere, Naman Goyal, Eric Hambro, Faisal Azhar, et al. Llama: Open and
+   efficient foundation language models. arXiv preprint arXiv:2302.13971, 2023.
+
+A Vaswani. Attention is all you need. In NeurIPS, 2017.
+
+Chengyue Wu, Hao Zhang, Shuchen Xue, Zhijian Liu, Shizhe Diao, Ligeng Zhu, Ping Luo, Song
+  Han, and Enze Xie. Fast-dllm: Training-free acceleration of diffusion llm by enabling kv cache
+  and parallel decoding. arXiv preprint arXiv:2505.22618, 2025.
+
+Xianglong Yan, Tianao Zhang, Zhiteng Li, and Yulun Zhang. Progressive binarization with semi-
+   structured pruning for llms. arXiv preprint arXiv:2502.01705, 2025.
+
+An Yang, Anfeng Li, Baosong Yang, Beichen Zhang, Binyuan Hui, Bo Zheng, Bowen Yu, Chang
+  Gao, Chengen Huang, Chenxu Lv, et al. Qwen3 technical report. arXiv preprint arXiv:2505.09388,
+  2025.
+
+Jiacheng Ye, Zhihui Xie, Lin Zheng, Jiahui Gao, Zirui Wu, Xin Jiang, Zhenguo Li, and Lingpeng
+  Kong. Dream 7b: Diffusion large language models. arXiv preprint arXiv:2508.15487, 2025.
+
+Zhihang Yuan, Yuzhang Shang, Yue Song, Qiang Wu, Yan Yan, and Guangyu Sun. Asvd: Activation-
+  aware singular value decomposition for compressing large language models.  arXiv preprint
+  arXiv:2312.05821, 2023.
+
+Rowan Zellers, Ari Holtzman, Yonatan Bisk, Ali Farhadi, and Yejin Choi. Hellaswag: Can a machine
+   really finish your sentence? In ACL, 2019.
+
+Mingyang Zhang, Hao Chen, Chunhua Shen, Zhen Yang, Linlin Ou, Xinyi Yu, and Bohan Zhuang.
+  Loraprune: Pruning meets low-rank parameter-efficient fine-tuning. In ACL, 2024.
+
+Qihuang Zhong, Liang Ding, Li Shen, Juhua Liu, Bo Du, and Dacheng Tao. Revisiting knowledge
+   distillation for autoregressive language models. In ACL, 2024.
+
+Fengqi Zhu, Rongzhen Wang, Shen Nie, Xiaolu Zhang, Chunwei Wu, Jun Hu, Jun Zhou, Jianfei
+  Chen, Yankai Lin, Ji-Rong Wen, et al. Llada 1.5: Variance-reduced preference optimization for
+   large language diffusion models. arXiv preprint arXiv:2505.19223, 2025.
+
+
+
+
+
+                                       12

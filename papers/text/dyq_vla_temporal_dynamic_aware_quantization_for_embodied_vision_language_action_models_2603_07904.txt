@@ -1,0 +1,1724 @@
+                      Preprint. Under review.
+
+
+         DyQ-VLA: DYNAMIC QUANTIZATION AND COMPEN-
+         SATION FOR VLA MODELS WITH RUNTIME ERROR
+        AWARENESS
+
+
+                  Zihao Zheng1∗Hangyu Cao2∗Chibang Tao3  Zhihao Mao1
+                  Lingyue Zhang4  Maoliang Li1  Jiayu Chen1  Hailong Zou1
+                 Xuanzhe Liu1  Donggang Cao1  Hong Mei1  Xiang Chen1,†
+                      1School of Computer Science, Peking University, Beijing, China
+                      2School of Software and Microelectronics, Peking University, Beijing, China
+                      3School of Computer Science, Northwestern Polytechnical University, Xi’an, China
+                      4School of Electronics Engineering and Computer Science, Peking University, Beijing, China
+2026                                     ABSTRACT
+
+                             Vision-language-action (VLA) models achieve favorable task performance, yet run-Oct                           time errors in closed-loop execution evolve with alternating updates of actions and
+4                         observations. Existing VLA quantization methods mainly trade off inference speed
+                         and model performance while rarely investigating how quantization alters runtime
+                                errors. By comparing error distributions between full-precision and quantized
+                           models, we identify distinct evolutionary patterns for the two types of errors: quan-
+                                tization enlarges the variance of translation error distributions and increases their
+                               dispersion, whereas the distribution center of rotation errors gradually shifts across
+                            execution steps, demonstrating cumulative drift. Motivated by this observation, we[cs.LG]                              rethink the optimal quantization strategy for VLA models and propose DyQ-VLA, a
+                             runtime-error-aware quantization framework, which dynamically selects activation
+                             precision according to execution steps and tracks as well as compensates rota-
+                              tion errors via accumulated quantization residuals. Corresponding operators and
+                           runtime adaptation strategies are devised within the framework to enable dynamic-
+                              precision execution. Experiments show that DyQ-VLA achieves a 1.88× to 1.93×
+                             inference speedups while maintaining comparable or higher average task success
+                                  rates. Moreover, it reduces mean execution steps by 17.7% to 19.8%. Our code is
+                              here: https://anonymous.4open.science/r/DyQ-VLA-7F51/.
+
+
+              1  INTRODUCTION
+
+                   Vision-Language-Action (VLA) models unify visual perception, language understanding, and action
+                    generation within a single framework (Brohan et al., 2023; Kim et al., 2024). Their strong performance
+                     across diverse robotic manipulation tasks has established them as a mainstream approach to embodiedarXiv:2603.07904v3
+                      intelligence (Physical Intelligence et al., 2025; Zhang et al., 2025; Din et al., 2025).
+
+                    In practical VLA execution, deviations between actual and expected trajectories (e.g., human-centric
+                   demonstration trajectories) give rise to runtime errors, as shown in Fig. 1 (a). A model may still
+                   complete the task by correcting these errors, but repeated corrections increase the number of inference
+                     steps and task completion time. As current errors affect subsequent observations and actions, they
+                   evolve into a dynamic action-error correlation. Existing methods, such as FLARE (Zhao et al.,
+                  2026) and REPO-VLA (Liufu et al., 2026), seek to correct execution errors online, yet this correlation
+                   remains difficult to characterize explicitly.
+
+                 Meanwhile, quantization reduces VLA memory use and inference latency, becoming a popular
+                    optimization methods for VLA real-time application (Xu et al., 2026c; Zhang et al., 2026a). Existing
+                   approaches (e.g. QVLA (Xu et al., 2026c), QuantVLA (Zhang et al., 2026a) and ActQuant (Akbari
+                       et al., 2026)) typically assess whether faster inference preserves task success, but give less attention
+                      to how quantization changes the action-error correlation and the corrections it requires. We therefore
+
+                       ∗Equal contribution.  †Corresponding author: xiang.chen@pku.edu.cn.
+
+
+                                                        1
+
+Preprint. Under review.
+
+
+
+
+(a)         Action–Error Correlation            (b) Existing VLA Quantization
+                              “Pick up the bottle on the desk”                          Precision Configuration   fixed bit-width                                                           Offline
+                  VLA                      iterative               analysis                          2-bit   A8  A8  A8      . . .
+              VLM    tokens   DiT             sensitivity                                 Error           Error                                                                                                          8-bit                                                       relevance                 channels                                    Uncontrolled
+                                                                                                          4-bit    Altered                                 Impact
+   observation                 Quantization              DyQ-VLA (Ours)
+               Expected trajectory      Subsequent actions                                                                 Online Metrics        Error Control      dynamic bit-width
+                                                Translation                                                              Rotation
+                                                    Ry Rz            response       Error-Constrained     A4  A16  A8      . . .                           X  Y Z   Rx
+                                                                  sensitivity      Precision Selection
+                  Actual                         trajectory                                        Action deviation                                                                                                   Compensate                                                                                                                        Error                                                             quantization                                                                                         Residual-guided             Runtime                     Error                                                                                                                               Controlled                                                                                      Compensation                                                               residuals      Error        Repeated corrections increase inference steps
+
+Figure 1: Action-Error Correlation and DyQ-VLA Overview. (a) Runtime errors and actions
+interaction of VLA Models. (b)Runtime-Error-Aware VLA Quantization Framework – DyQ-VLA.
+
+
+
+
+ask: How does quantization alter action-error correlation, and how can this understanding guide a
+quantization strategy that reduces overall task completion time?
+
+In this paper, we first analyze how runtime errors evolve and how quantization changes their relation-
+ship with subsequent actions. Decomposing action errors into translation and rotation reveals distinct
+patterns: translational errors vary substantially around a relatively stable mean, while rotational
+errors persist more consistently across steps. Quantization further disperses the translational error
+distribution but only slightly alters the rotational error distribution. To characterize these effects
+at runtime, we introduce metrics for the action response to existing errors and for the accumulated
+rotational error. These findings motivate two key insights: dynamic activation precision to control
+translational error dispersion and residual compensation to mitigate rotational drift.
+
+Based on the foregoing analysis, we propose DyQ-VLA, a runtime-error-aware dynamic quantization
+framework for VLA models. This framework incorporates two core mechanisms: (1) dynamic selec-
+tion of activated quantization precision at each inference step with static weight precision preserved
+to effectively regulate translation error distribution; (2) continuous residual-based compensation
+for rotation error distribution during execution for effective rotation error control. Moreover, we
+implement runtime adaptations for DyQ-VLA, including dynamically precise quantization operators,
+efficient operator fusion strategies, and system-level scheduling optimization.
+
+In summary, our contributions are below:
+
+
+• We explicitly analyze action-error correlation, identify error distribution characteristics of its
+  different components, and reveal quantization’s effect on error distributions, offering key insights
+  to rethink VLA quantization strategies.
+
+
+• Based on these observations, we rethink the optimal quantization strategy for VLA models and
+  propose DyQ-VLA, the first runtime-error-aware VLA quantization framework to our knowledge.
+ DyQ-VLA integrates a dynamic activation quantization strategy to mitigate translational error
+  components and a residual-based compensation mechanism to suppress rotational components,
+  with runtime optimization and adaptation.
+
+
+• We perform simulation and real-world tests on DyQ-VLA and show that it outperforms SOTA
+  methods in runtime error control and inference speed, which further validates that VLA quantization
+  should be investigated from the perspective of runtime error.
+
+
+On popular simulation benchmarks and real-world scenarios, DyQ-VLA achieves up to 1.93×
+speedups and reduces mean translation and rotation runtime errors to 78.5% - 87.0% and 59.4% -
+82.5%, respectively. Moreover, it reduces mean execution steps by 17.7% to 19.8%.
+
+
+                                       2
+
+Preprint. Under review.
+
+
+
+     Actual             actual obs.              Correlation Distribution        Translation        Rotation     Expected
+
+                                               decrease         5.0                                                                                                  progressive
+                                                                                                         2.0                          shift
+   Trajectory                            a0’  a1’  a2’                 retained                                                                  Step                                                  1.0                                Step
+                    Runtime Error                                                      0.5
+                                                increase              0.0            stable
+                                                                                   center
+
+                   a0  a1  a2                                  actions          Action                                                                                         Error Action                                                                                                             Error                                                                Error      Action                                  deviation                                                          deviation                                                                                                                      deviation                                                                                                deviation  expected obs.      (a)                                   (b)                                    (c)
+
+Figure 2: Action–Error Correlation in Closed-Loop VLA Execution. (a) Runtime errors alter
+observations and subsequent actions, which in turn change runtime errors. (b) Joint distributions of
+correlation changes in both center and shape across steps. (c) The distribution for translation remains
+dispersed around a stable center, while rotation stays concentrated and shifts toward larger errors.
+
+
+
+2  BACKGROUND
+
+
+
+2.1  RUNTIME ERROR IN VLA MODELS
+
+
+Runtime Error Between Execution and Expected in VLA Inference. During VLA execution,
+runtime error denotes the deviation of actual trajectories from desired ones such as human demon-
+stration trajectories. Due to model robustness and environmental fault tolerance, such errors do not
+necessarily lead to task failure, yet extra planning for error correction increases inference steps and
+task completion time (Wang et al., 2026a;b). Accordingly, VLA acceleration demands both lower
+per-inference cost (Xu et al., 2026a) and fewer error-triggered extra inferences (Wang et al., 2026b;
+Li et al., 2025), constituting two complementary optimization directions.
+
+Action-Error Correlation in VLA Models. In VLA models, runtime errors interfere with subse-
+quent action generation covering translation (X, Y , Z), rotation (RX, RY , RZ) and gripper control,
+while action execution alters future errors and forms a dynamically coupled action-error correlation.
+Current research targets runtime error analysis and mitigation via learning-based methods such as
+FLARE (Zhao et al., 2026) and REPO-VLA (Liufu et al., 2026), which lack explicit characterisa-
+tion of action-error feedback relationships and remain under investigation regarding their stepwise
+evolutionary mechanisms.
+
+
+
+
+2.2 VLA MODEL QUANTIZATION
+
+
+Precision Selection and Accuracy-Speed Trade-off for VLA Model Quantization. Quantization
+cuts storage and computational costs and speeds up inference by decreasing the numerical precision
+of model parameters, acting as an effective optimization strategy for VLA models. Existing research
+on VLA model quantization mainly explores precision selection and the accuracy-speed tradeoff,
+such as QVLA (Xu et al., 2026c), DA-PTQ (Xu et al., 2026b), and ActQuant (Akbari et al., 2026).
+These methods achieve certain effects for VLA real-time deployment.
+
+Quantization Impact on Action-Error Correlation in VLA Models. However, quantization per-
+forms low-precision transformations on parameters, alters the distribution of internal representations,
+distorts the model’s input-output mapping, and affects runtime errors (Zhang et al., 2026a). Thus,
+quantization raises the complexity of the relationship between errors and actions (Wang et al., 2026c),
+which prevents the direct application of original correlation-based error analysis and compensation
+to quantized models. Current works cannot analyze quantization’s effects on runtime errors and
+overlook extended inference steps induced by runtime errors, leading to suboptimal speedup (Sanchez
+et al., 2026; Kim et al., 2026). Additional related work is provided in Appendix A.
+
+
+                                       3
+
+Preprint. Under review.
+
+
+
+
+3  RUNTIME ERROR ANALYSIS FOR VLA MODEL QUANTIZATION
+
+3.1  ANALYSIS OF ACTION-ERROR CORRELATION IN FULL-PRECISION VLA
+
+Complexity of Action-Error Correlation. During closed-loop VLA execution, runtime errors alter
+subsequent input observations and thereby affect subsequent action predictions. Executing these
+actions in turn changes runtime errors, forming a complex coupled action–error correlation. As shown
+in Fig. 2 (a), the error at step t alters the observation and predicted action sequence, resulting in a
+larger error at t + H. The current runtime error thus depends on both the current action and historical
+errors. Such cross-step dependence complicates the analysis and modeling of runtime errors.
+
+Joint Distribution for Modeling Action-Error Correlation. To model action-error correlation,
+we investigate the joint distribution of action deviations and runtime errors over steps via repeated
+rollouts with equal-magnitude perturbations at a fixed execution step. As illustrated in Fig. 2 (b), the
+centroid of the correlation distribution varies across steps and presents error amplification, attenuation
+or relative retention. Its width also expands or contracts with steps, and variations in both centroid
+and width characterize the complexity of this correlation distribution.
+
+Error Decomposition in terms of Translation/Rotation Distribution. Due to complex variations in
+the above distribution, further analysis is challenging. To reveal its inherent rules, we decompose ac-
+tions into translational and rotational components and separately analyse their action-error correlation
+distributions. As illustrated in Fig. 2 (c), both correlation distributions concentrate on small values
+initially; the rotational distribution is relatively compact, while the translational one is more dispersed.
+As execution continues, the rotational distribution stays concentrated, and its mean gradually shifts
+toward larger errors in a consistent direction. By contrast, the translational distribution maintains
+dispersion around a stable mean throughout all steps. These observations demonstrate divergent
+evolution patterns of action-error correlation for different motion components.
+Observation ①: Action-Error Correlation exhibits distinct component-wise patterns: the translational
+distribution has high variance and a relatively stable central value, while the rotational distribution
+has low variance and a center that progressively shifts in the same direction toward larger errors.
+
+
+3.2  QUANTIZATION IMPACT ON ACTION-ERROR CORRELATION IN VLA MODELS
+
+Sensitivity of Translation/Rotation Distribution to Quantization. However, quantization will
+further affects aforementioned correlation. To investigate the impact of quantization on such cor-
+relation, we group samples by action direction and compare error distributions before and after
+quantization at each step. We define sensitivity as the change in subsequent action predictions per unit
+runtime error as shown in Eq. (1). Here, A(j) and A denote predictions from matched perturbed and
+unperturbed executions at the same precision, h is the prediction horizon, and ε(j)t   is the normalized
+error magnitude in direction j. Differences in sensitivity before and after quantization measure its
+impact on action-error correlation.
+
+               v   h
+                              1 u 1                         2               u             X                                                                                                    (1)                          St,j =               t                                            A(j)t+1,i −At+1,i  2.                              h
+                                           i=1                                        ε(j)t
+
+Quantization Impact on the Translation Error Distribution. Fig. 3 (a) shows that quantization
+substantially alters the translation error distribution and increases its variance. Quantization further
+amplifies some large errors into more pronounced outliers and shifts the distribution center toward
+larger errors. Sensitivity analysis further reveals a stronger action response per unit translation error
+after quantization, with sensitivity varying across steps. This indicates that quantization significantly
+alters the translation action-error correlation, increasing error variance and shifting the distribution
+center toward larger errors, with varying effects on sensitivity across steps.
+
+Quantization Impact on the Rotation Error Distribution. Fig. 3 (b) shows that under identical
+conditions, the overall distribution pattern of rotation errors changes slightly before and after quanti-
+zation, with weaker amplification of extreme errors than in translation. Using the same sensitivity
+metric, we find that the action response per unit rotation error changes only slightly after quantization,
+with little fluctuation across execution steps. This indicates that quantization has a limited effect
+
+
+                                       4
+
+Preprint. Under review.
+
+
+
+
+
+Figure 3: Quantization Effects and Online Tracking. (a) Quantization increases translation error
+variance and response sensitivity. (b) Rotation error distributions and sensitivity change only slightly.
+(c) Residual and feedback metrics track rotational error and translational sensitivity, respectively.
+
+
+
+on the rotation action-error correlation, with smaller distribution changes and weaker single-step
+response amplification than in translation.
+Observation ②: Quantization increases translation error variance and response sensitivity, with its
+impact on sensitivity varying across steps. In contrast, rotation error distributions and response
+sensitivity change only slightly after quantization.
+
+
+
+3.3  RESIDUAL METRIC FOR QUANTIZATION IMPACT ON ACTION-ERROR CORRELATION
+
+
+Quantization Residuals for Tracking Rotation Errors. To support compensation for progressive
+shifts in the rotation error distribution, we project the difference between activations and their
+quantized reconstructions onto rotational action components. We accumulate these signed projections
+across steps in a common coordinate frame to construct a cumulative quantization residual metric:
+
+
+
+                      t−1                   t−1
+                               + 2 X  ⟨ζRi  , ζRj ⟩.               (2)                        = X ζRk  22         RRt = X ζRk ,   RRt  22
+                    k=0                 k=0          0≤i<j<t
+
+Here, ζRk denotes the signed rotational projection of the activation quantization residual at query k.
+Positive and negative cross terms capture reinforcement and cancellation across steps, respectively.
+By preserving historical direction information, this metric provides an online proxy for the current
+net residual of rotation errors.
+
+Execution Feedback for Characterizing Response Sensitivity. To constrain the single-step amplifi-
+cation of translation errors, we estimate the response sensitivity defined in Sec. 3.2 using deviations
+between actual and planned translation, together with changes in rotational actions. At each step, this
+estimate characterizes the change in subsequent action predictions per unit translation error, providing
+an online signal for constraining extreme action responses.
+
+Online Metrics for Guiding Quantization Control. Fig. 3 (c) presents the tracking results for both
+metrics. The cumulative quantization residual closely follows rotation runtime error measured against
+the matched reference trajectory, while the feedback metric tracks changes in measured translation
+response sensitivity across steps. Accordingly, cumulative residuals can guide compensation direction
+and magnitude to suppress continuous drift in the rotation error distribution. The estimated translation
+response sensitivity guides per-step deviation bounds and precision selection within these bounds,
+helping limit further amplification of extreme translation errors. We extend the above analyses across
+multiple scenarios and observe consistent patterns, supporting the generality (Appendix. C).
+
+Key Insights for VLA Quantization Design: The proposed metrics characterize and track quantiza-
+tion effects on both distributions. We should use these metrics to guide runtime dynamic precision
+adjustment for translation error control and effective rotation error compensation.
+
+
+                                       5
+
+Preprint. Under review.
+
+
+
+
+     Quantized VLA           2 Rotational residual compensation                 Offline calibration
+     Translation   Rotation              FP        Low-bit      Step           Compensation                      FP     Quantized
+                                                                          Residual         Before            a1 a2 a3 a4 a5 a6 a7                          quant                t1 t2 t3
+                                                                                                                                                                             trajectory      Compensate                                         a4                                                             a5                     compensate                                         Error & Latency
+      Action expert  W4                              a6         sum    0                               Profiles  A2  A4  A8  A16
+         Attention      MLP                                                     error reduced          Translation
+                                                                                    Remaining                            Rotation
+                                                       residual     proj.                                                       Latency
+        Activation
+                                                                                Next step
+    VLM backbone  W4           1 Dynamic activation quantization                    Precision selection
+         Attention      MLP               Feedback Metric            Error               Error    Residual   Limit
+                                              Translation                  constraints             A2   A4   A8   A16        Activation                                                   Planned
+                                                                              Translation       Dynamic
+                                                                          estimate                        Select
+    Tokenizer     ViT + proj.               Actual    Shortfall                 New error           Translation
+                                                                              action                                                                          chunk      Rotation                                          Planned rotation     “ Put         apple                                                                                                                     Rotation                                                                    Plan    Tail                                                                           estimate    into         plate                 ”
+                                                                                          History   New                            Fastest
+
+Figure 4: Framework of DyQ-VLA. Runtime feedback guides dynamic activation quantization for
+translation error control, while cumulative residuals guide rotation error compensation.
+
+
+4  RUNTIME ERROR AWARE DYNAMIC QUANTIZATION FRAMEWORK
+
+4.1  DYNAMIC QUANTIZATION STRATEGY FOR TRANSLATION ERROR CONTROL
+
+Offline Error and Latency Profiling. Aformentioned analysis reveals that translation error dis-
+tribution at each step can be controlled by regulating quantization precision, while rotation error
+distribution can be corrected via continuous compensation. First, we explore that precision selection
+requires error and latency estimates for candidate configurations. Since quantization loss mainly
+arises from activations (Lin et al., 2024b), we retain static weight quantization and profile activation
+precision configurations offline, avoiding per-candidate evaluation at runtime. Sepcifically, we esti-
+mate Ed(b) using high quantiles of translational and rotational errors and record inference latency
+L(b). The reference configuration provides the calibration error baseline τd.
+
+Runtime-Error-Aware Quantization Precision Selection. Our analysis shows that quantization
+increases translation error variance, making the distribution more dispersed and harder to track.
+Existing studies overlook this issue and use static activation quantization. We therefore dynamically
+select activation precision to constrain this variance at each step. Before inference t, we estimate
+the normalized response sensitivity bst,d from the previous execution’s translation shortfall relativeto its plan and rotation variations in the existing motion plan. Using offline profiles, we select the
+configuration minimizing inference latency under translation and rotation error constraints:
+
+                  arg min L(b)   s.t.   max   bst,d Ed(b) + rt−1,d ≤1.                   (3)
+                    b∈B              d∈{T,R}          τd
+
+Here, B is the set of candidate activation precision configurations, and T and R denote translation
+and rotation, respectively. To account for persistent historical errors, rt−1,R denotes the estimated
+magnitude of the projected rotation residual remaining after the previous compensation, on the
+same scale as ER(b); rt−1,T = 0. Higher sensitivity or larger residuals tighten the error bound.
+Selection uses table lookup and constraint checks, with a predefined fallback if no candidate is
+feasible. Together, these mechanisms mitigate quantization effects on the translation error distribution
+while reducing unnecessary high-precision computation.
+
+
+4.2  RESIDUAL COMPENSATION STRATEGY FOR ROTATION ERROR CONTROL
+
+Historical Rotation Residual Estimation. Our analysis shows that the rotation error distribution is
+concentrated and little affected by quantization, yet its center continuously drifts in one direction,
+causing large accumulated errors late in execution. Existing methods apply global compensation,
+overlooking differences in distribution evolution across motion components and risking under- or
+over-compensation. To determine the correction direction and magnitude, we estimate the current net
+residual of historical rotation errors using the cumulative quantization residual metric in Sec. 3.3.
+
+
+                                       6
+
+Preprint. Under review.
+
+
+
+
+
+Residual-Guided Action Compensation. Using this signed residual estimate, we apply corrections
+in the opposite direction to counteract the drift. We express the rotational residual estimate bet androtation command at,i in a common coordinate system and normalized scale. To respect action
+bounds, we limit the compensation ratio and distribute the correction across the h actions executed
+in the current round, as shown in Eq. (4). Here, η ∈(0, 1] controls compensation strength, and
+absolute values and inequalities are evaluated componentwise. To avoid repeated compensation, we
+update the historical residual estimate using the actual rotation command corrections. The remaining
+estimated residual guides the next round of precision selection and action compensation. Together,
+residual estimation and bounded action compensation suppress persistent drift of the rotation error
+distribution, keeping its center at a low error level.
+
+                      α             n                             o                          ≤1, ∀i              α : |at,i| +      αt = η max                                                                          ,     = at,i −αt       i = 1, . . . , h.    (4)           0≤α≤1          h |bet|                         eat,i        h bet,
+
+4.3  RUNTIME OPTIMIZATION FOR DyQ-VLA FRAMEWORK
+
+Dynamic Quantization Kernels with Shared Weights. Dynamic activation precision with fixed
+W4 weights requires matching different Tensor Core operand formats while preserving shared
+weight storage. We implement dedicated A2/A4/A8/A16 kernels: A2 uses structured sparse INT4
+computation, while A4 uses dense INT4 computation. The A8 path expands W4 fragments to INT8
+in registers, and A16 reconstructs W4 tiles as BF16 in shared memory. All paths access the same
+resident W4 allocation through zero-copy views, keeping format conversions on chip and avoiding
+additional global weight copies or repacking.
+
+Kernel Flow Fusion and System-Level Scheduling Optimization. To reduce intermediate data
+movement, we fuse dequantization and compatible RoPE, GELU, gating, and residual operations
+with GEMM, using epilogue fusion where applicable. Intermediate results stay in registers or shared
+memory where possible, reducing HBM writes and reads. Fixed-shape kernels and preallocated
+buffers support CUDA Graph replay of the selected precision path, reducing repeated scheduling and
+host kernel launch overhead. Details and illustrations of overall runtime optimization are presented in
+Appendix D. Together, these optimizations enable low-overhead precision switching and translate
+dynamic quantization into practical GPU acceleration.
+
+5  EXPERIMENTS
+
+5.1  EXPERIMENTAL SETUP
+
+We evaluate DyQ-VLA on π0.5 (Physical Intelligence et al., 2025) and GR00T-N1.5 (Bjorck et al.,
+2025) on LIBERO (Liu et al., 2023), with additional π0.5 tests on RoboTwin 2.0 (Chen et al., 2025)
+and an Agilex Piper-X arm. We compare against BF16, five general PTQ methods (Frantar et al.,
+2022; Lin et al., 2024b; Shao et al., 2024; Xiao et al., 2023; Lin et al., 2024a), and four VLA
+quantization baselines (Akbari et al., 2026; Xu et al., 2026c; Zhang et al., 2026a; Wang et al., 2026c)
+(Tab. 1). All experiments run on an NVIDIA A100 GPU; DyQ-VLA uses W4 weights with dynamic
+A2/A4/A8/A16 activations. SR covers all rollouts; execution steps and end-effector errors relative to
+matched demonstrations are averaged over successful episodes. See more details in Appendix B.
+
+
+5.2  EVALUATING RESULTS
+
+Simulation Results. On LIBERO (Tab. 1), DyQ-VLA achieves the highest average SR among
+quantized methods: 97.8% on π0.5 and 88.5% on GR00T-N1.5, exceeding the corresponding BF16
+results by 0.8 and 2.4 percentage points, respectively. Compared with QuantVLA W4A8, the
+strongest baseline by average SR (97.7% and 87.7%, respectively), DyQ-VLA maintains comparable
+performance on π0.5, while its improvement on GR00T-N1.5 comes primarily from Long, where SR
+increases from 73.4% to 80.8%. On RoboTwin 2.0 (Tab. 2), π0.5 with DyQ-VLA achieves 82.9% and
+76.5% SR under Clean and Randomized settings, respectively. These results surpass the strongest
+quantized baseline in each setting—QuantVLA W4A8 and HoloQ-VLA—by 1.5 and 1.3 percentage
+points, respectively. Relative to BF16, SR is 0.2 percentage points higher under Clean and 0.3
+percentage points lower under Randomized. These results support the ability of DyQ-VLA to maintain
+task performance across different backbones and simulation environments.
+
+
+                                       7
+
+Preprint. Under review.
+
+
+
+
+           Table 1: Quantization Results on the LIBERO Simulation Benchmark.
+
+
+                              π0.5                              GR00T-N1.5
+
+  Method        Success rate (%) ↑              Error ↓          Success rate (%) ↑              Error ↓
+                                         Steps↓                                            Steps↓
+               Spa.  Obj. Goal Long Avg.         Trans.  Rot.     Spa.  Obj. Goal Long Avg.         Trans.  Rot.
+
+BF16 ref.      98.4  97.8  98.4 93.4 97.0  159.7  60.37  14.19    87.4  91.8  89.4 75.8 86.1  237.2  85.40  18.35
+ W4A16
+GPTQ         15.0  39.0  10.0  0.0  16.0  248.0 161.19 27.62    43.0  73.0  49.0 60.0 56.3  320.0 160.32 26.91
+AWQ          4.0  29.0  11.0  2.0  11.5  255.0 171.22 29.26    38.0  74.0  51.0 64.0 56.8  322.0 167.18 28.03
+OmniQuant    8.0  23.0  10.0  0.0  10.3  260.0 176.23 29.93    39.0  65.0  43.0 53.0 50.0  338.0 176.80 29.52
+ActQuant      98.8  99.0  96.4 91.6 96.5  191.2  72.08  15.52    87.8  93.0  86.8 73.8 85.4  275.1 102.56 19.65
+QVLA        98.0  97.2  96.4 91.8 95.9  193.0  72.58  14.56    86.0  90.4  86.6 72.6 83.9  272.5 106.46 20.35
+ W4A8
+SmoothQuant  98.2  98.4  95.6 93.4 96.4  169.6  72.50  18.81    82.6  91.6  88.2 78.8 85.3  255.4 103.16 22.31
+DuQuant      94.6  98.0  93.8 91.0 94.4  168.2  74.94  19.06    73.4  86.6  81.2 77.8 79.8  263.0 113.46 23.05
+QuantVLA    98.7  98.0  98.0 96.0 97.7  186.4  70.33  18.17    93.6  93.2  90.4 73.4 87.7  267.2  97.77  21.86
+ W4A4
+SmoothQuant  83.0  88.0  40.0 26.0 59.3  211.0 139.02 28.22    85.2  84.8  81.6 79.4 82.8  259.0 147.25 28.80
+DuQuant      96.2  98.2  93.4 88.6 94.1  171.5  91.47  20.75    64.4  74.8  63.2 79.0 70.4  284.0 148.33 28.89
+QuantVLA    96.0 100.0 98.0 86.0 95.0  168.6  85.19  19.88    63.2  71.8  60.8 67.4 65.8  269.5 154.74 29.81
+HoloQ-VLA   97.0 100.0 96.0 94.0 96.8  189.6  84.72  16.64    86.8  90.8  90.0 79.2 86.7  263.8 106.84 20.40
+ W4 / Dynamic activation precision
+DyQ-VLA     98.8  98.4  98.0 96.0 97.8  149.5  55.20  13.23    89.4  93.4  90.4 80.8 88.5  219.8  85.07  18.04
+∗Note: Translation/rotation errors are in mm/degrees. Bold/underline denote the best/second-best results.
+
+     Table 2: Task Performance and Inference Efficiency on RoboTwin 2.0 and LIBERO.
+
+                          RoboTwin 2.0 / π0.5                   LIBERO
+  Method    Prec.       Clean       Randomized          Speedup↑        π0.5        GR00T-N1.5
+                                                      Steps↓
+                   SR↑Trans. Rot. SR↑Trans. Rot.        Step Rollout Step Rollout Mem.↓Step Rollout Mem.↓
+
+BF16 ref.    BF16  82.7 32.53 8.77  76.8 39.82 12.27 155.7 1.00  1.00   1.00  1.00   6.71   1.00  1.00   5.45
+
+ActQuant   W4A16 80.9 41.65 12.10 74.2 52.38 16.48 186.4 1.11  0.93   1.10  0.92   2.63   1.09  0.94   4.03
+QVLA     W4A16 80.5 42.18 10.92 73.7 51.74 15.28 188.2 1.09  0.90   1.08  0.89   2.70   1.07  0.93   4.10
+QuantVLA  W4A8  81.4 40.36 15.24 74.9 50.81 20.31 181.7 1.30  1.11   1.32  1.13   3.50   1.23  1.09   4.27
+HoloQ-VLA W4A4  81.0 46.73 13.57 75.2 58.92 18.61 184.8 1.16  0.98   1.17  0.99   3.54   1.10  0.99   3.99
+
+DyQ-VLA  W4/Adyn 82.9 34.08 9.06  76.5 42.37 12.68 147.4 1.80  1.90   1.81  1.93   3.49   1.74  1.88   4.26
+
+
+DyQ-VLA reduces rollout inference cost through fewer execution steps. Tab. 2 compares complete
+inference systems, including quantization methods and operator implementations, with rollout
+speedup measured from cumulative model inference time. Lower per-step latency supports timely
+policy updates, but quantization-induced deviations may require additional corrective steps even
+when policy robustness and task tolerance preserve success. For π0.5 on LIBERO, ActQuant and
+QuantVLA achieve per-step speedups of 1.10× and 1.32×, yet longer executions reduce their rollout
+speedups to 0.92× and 1.13×, respectively.
+
+Compared with QuantVLA W4A8, DyQ-VLA reduces mean execution steps per successful episode
+by 19.8%, 17.7%, and 18.9% for π0.5 and GR00T-N1.5 on LIBERO and π0.5 on RoboTwin 2.0,
+respectively. Steps also decrease by 6.4%, 7.3%, and 5.3% relative to BF16. BF16 itself deviates
+from the reference demonstrations, so full precision does not guarantee the fewest execution steps.
+Combining fewer steps with faster per-step inference, DyQ-VLA achieves measured rollout speedups
+of 1.88×-1.93× over BF16, exceeding its per-step speedups of 1.74×-1.81×. Rollout inference is
+70.8%-72.5% faster than QuantVLA W4A8, the fastest baseline, at comparable static full-model
+weight footprints on LIBERO: 3.49 versus 3.50 GB for π0.5 and 4.26 versus 4.27 GB for GR00T-N1.5.
+
+
+
+
+
+                                       8
+
+Preprint. Under review.
+
+
+
+Short
+
+   Task: Place banana into the beige plate    Task: Insert cup into the other cup       Task: Insert banana into the cup
+ Multi-stage     Task: Place the apple and banana on their plates          Task: Place the orange in the case and close the lid
+
+     Figure 5: Real-World Setup and Task Examples. Details can be found in Appendix F.
+
+
+
+
+
+  Table 3: Real-world performance of DyQ-VLA, quantization baselines, and the BF16 reference.
+
+
+                                     Short-horizon                   Multi-stage
+                                                              SR     Task
+  Method       Prec.    Banana   Cup   Banana  Apple    Orange   Ordered                                                                           (%)↑   Spd.↑
+                              Plate   Insertion  Cup     Plate     Packing  Placement
+
+BF16 ref.      BF16      9/10     6/10     8/10     8/10       7/10       7/10       75.0     1.00
+
+QuantVLA    W4A8      8/10     6/10     8/10     8/10       6/10       5/10       68.3     1.16
+ActQuant    W4A16     8/10     6/10     8/10     8/10       6/10       5/10       68.3     1.08
+QVLA      W4A16     8/10     4/10     8/10     8/10       5/10       5/10       63.3     1.04
+HoloQ-VLA   W4A4      8/10     6/10     8/10     8/10       7/10       6/10       71.7     1.11
+DyQ-VLA   W4/Adyn    8/10     7/10     8/10     7/10       7/10       7/10       73.3     1.59
+
+
+
+
+
+Real-World Evaluation. Across six real-world tasks spanning short-horizon and multi-stage ma-
+nipulation (Tab. 3), DyQ-VLA achieves the highest average SR among quantized methods at 73.3%,
+close to BF16’s 75.0%. On each of the two multi-stage tasks, DyQ-VLA succeeds in 7 out of 10 trials,
+matching BF16. While maintaining this task performance, DyQ-VLA achieves a 1.59× end-to-end
+task completion speedup over BF16, compared with 1.16× for QuantVLA, the fastest quantized
+baseline, demonstrating its efficiency advantage in real-world execution.
+
+
+
+
+
+5.3  DISCUSSION
+
+
+Runtime Error Evaluation.  Tab. 4 shows that DyQ-       BF16           ActQuant        Ours
+VLA achieves the lowest translation and rotation errors        HoloQ-VLA    QuantVLA
+and requires the fewest steps on average across all four
+LIBERO suites, with pronounced gains on long-horizon
+tasks. On LIBERO-Long, DyQ-VLA and QuantVLA W4A8
+both achieve 96.0% SR, but DyQ-VLA reduces translation
+and rotation errors relative to demonstrations by 32.1% and
+47.2%, respectively, and execution steps from 224.5 to 163.3,
+a 27.3% reduction. Fig. 6 plots SR against the execution
+step budget. Under a limited budget, DyQ-VLA achieves
+higher SR, indicating that more tasks are completed within
+the same number of steps. The curve complements the final
+SR comparison by showing differences in execution length,
+consistent with the lower step counts reported in the table.        Figure 6: SR versus steps.
+
+
+                                       9
+
+Preprint. Under review.
+
+
+
+
+     Table 4: Runtime evaluation on LIBERO (π0.5).                Translation              Rotation
+                                                                                   Dynamic precision             Compensation
+                                                                                               w/o        w/
+                        Spatial                   Object
+Method
+            SR↑Trans.↓Rot.↓Steps↓  SR↑Trans.↓Rot.↓Steps↓
+
+ ActQuant     98.8  63.82  12.42 177.0   99.0  64.95  14.56 174.0
+QuantVLA   98.7  61.44  13.74 174.0   98.0  66.18  15.08 171.0                                                                                                                                                                                         Step
+HoloQ-VLA  97.0  76.80  13.18 176.0  100.0  82.20  14.21 174.0
+DyQ-VLA    98.8  53.58  11.45 145.0   98.4  55.85  13.18 143.0                         constrainedvariance                    eliminated
+                                                                                                                                                                                           shift
+                     Goal                  Long
+                                                                                                                           Action               Error       Action               Error
+ ActQuant     96.4  65.70  15.18 181.0   91.6  93.85  19.92 235.8                   Deviation                             Deviation
+QuantVLA   98.0  61.72  17.26 177.0   96.0  91.98  26.60 224.5
+HoloQ-VLA  96.0  80.40  15.62 179.0   94.0  99.48  23.55 231.1   Figure 7: Translational and Rotational
+DyQ-VLA    98.0  48.91  14.25 147.0   96.0  62.45  14.04 163.3   Error Distribution Ablation.
+
+Ablation Study.   Compensation (Comp.)  Table 5: Ablation on π0.5 across LIBERO suites.
+raises W4A4 SR from 94.1% to 96.3% (Tab. 5).  Rollout denotes measured speedup over BF16.
+With dynamic precision,  it raises SR from
+97.2% to 97.8%, reduces mean steps from                             Error ↓
+                                                 Prec.    Comp. SR ↑              Steps ↓Rollout ↑
+155.1 to 149.5, and improves rollout speedup                           Trans.  Rot.
+from 1.89× to 1.93×. Shuffling precision or-
+                                      BF16 ref.  —   97.0  60.37 14.19  159.7    1.00
+der (Ashuf) with compensation increases errors
+                                W4A8    ×   94.4  74.94 19.06  168.2    1.29and steps, reducing SR to 96.7% and rollout
+                                W4A4    ×   94.1  91.47 20.75  171.5    1.44speedup to 1.82×. Fig. 7 shows that dynamic
+                                W4A4   ✓   96.3  68.72 15.81  160.8    1.49
+precision constrains translation error variance,
+                                        W4/Adyn  ×   97.2  61.84 14.47  155.1    1.89
+while compensation suppresses shifts in rota-                                            W4/Ashuf  ✓   96.7  65.84 15.26  158.4    1.82
+tion error distributions across steps.                                     W4/Adyn ✓   97.8  55.20 13.23  149.5    1.93
+
+
+6  CONCLUSION
+
+This paper analyzes the correlation between actions and errors in closed-loop VLA execution,
+revealing that quantization disperses the translation error distribution and induces cumulative drift
+in rotation errors. Based on this observation, we propose DyQ-VLA, which dynamically selects
+activation precision and compensates accumulated residuals to simultaneously control quantization
+overhead and runtime errors. We believe DyQ-VLA facilitates future VLA deployment.
+
+
+
+
+
+                                       10
+
+Preprint. Under review.
+
+
+
+
+AI USE STATEMENT
+
+We use AI solely for language polishing and improving the clarity of the manuscript. All technical
+content, experimental design, analysis, and conclusions were developed and verified by the authors.
+
+REFERENCES
+
+Arash Akbari, Arman Akbari, Masih Eskandar, Qitao Tan, Yixiao Chen, Jingwu Luo, Bertha
+  Pangaribuan, Liyun Zhang, Jennifer Dy, Geng Yuan, et al. Actquant: Sub-4-bit action-guided
+   quantization for vision-language-action models. arXiv preprint arXiv:2605.24011, 2026.
+
+Johan Bjorck, Fernando Castañeda, Nikita Cherniadev, Xingye Da, Runyu Ding, Linxi Fan, Yu Fang,
+   Dieter Fox, Fengyuan Hu, Spencer Huang, et al. Gr00t n1: An open foundation model for generalist
+  humanoid robots. arXiv preprint arXiv:2503.14734, 2025.
+
+Anthony Brohan, Noah Brown, Justice Carbajal, Yevgen Chebotar, Xi Chen, Krzysztof Choromanski,
+   Tianli Ding, Danny Driess, Avinava Dubey, Chelsea Finn, et al. Rt-2: Vision-language-action
+  models transfer web knowledge to robotic control. arXiv preprint arXiv:2307.15818, 2023.
+
+Tianxing Chen, Zanxin Chen, Baijun Chen, Zijian Cai, Yibin Liu, Zixuan Li, Qiwei Liang, Xianliang
+   Lin, Yiheng Ge, Zhenyu Gu, et al. Robotwin 2.0: A scalable data generator and benchmark
+  with strong domain randomization for robust bimanual robotic manipulation.  arXiv preprint
+  arXiv:2506.18088, 2025.
+
+Muhayy Ud Din, Waseem Akram, Lyes Saad Saoud, Jan Rosell, and Irfan Hussain. Vision language
+   action models in robotic manipulation: A systematic review. arXiv preprint arXiv:2507.10672,
+  2025.
+
+Hengyu Fang, Yijiang Liu, Yuan Du, Li Du, and Huanrui Yang. Sqap-vla: A synergistic quantization-
+  aware pruning framework for high-performance vision-language-action models. arXiv preprint
+  arXiv:2509.09090, 2025.
+
+Elias Frantar, Saleh Ashkboos, Torsten Hoefler, and Dan Alistarh. Gptq: Accurate post-training
+   quantization for generative pre-trained transformers. arXiv preprint arXiv:2210.17323, 2022.
+
+Titong Jiang, Xuefeng Jiang, Yuan Ma, Xin Wen, Bailin Li, Kun Zhan, Peng Jia, Yahui Liu, Sheng
+  Sun, and Xianpeng Lang. The better you learn, the smarter you prune: Towards efficient vision-
+  language-action models via differentiable token pruning. arXiv preprint arXiv:2509.12594, 2025.
+
+Kinam Kim, Namiko Saito, Heecheol Kim, Katsushi Ikeuchi, Jaegul Choo, and Yasuyuki Mat-
+   sushita.  Object-centric residual rl for zero-shot sim-to-real vla enhancement. arXiv preprint
+  arXiv:2606.18953, 2026.
+
+Moo Jin Kim, Karl Pertsch, Siddharth Karamcheti, Ted Xiao, Ashwin Balakrishna, Suraj Nair,
+  Rafael Rafailov, Ethan Foster, Grace Lam, Pannag Sanketi, et al. Openvla: An open-source
+  vision-language-action model. arXiv preprint arXiv:2406.09246, 2024.
+
+Moo Jin Kim, Chelsea Finn, and Percy Liang. Fine-tuning vision-language-action models: Optimizing
+  speed and success. arXiv preprint arXiv:2502.19645, 2025.
+
+Xuanlin Li, Kyle Hsu, Jiayuan Gu, Karl Pertsch, Oier Mees, Homer Rich Walke, Chuyuan Fu, Ishikaa
+  Lunawat, Isabel Sieh, Sean Kirmani, Sergey Levine, Jiajun Wu, Chelsea Finn, Hao Su, Quan
+  Vuong, and Ted Xiao. Evaluating real-world robot manipulation policies in simulation. arXiv
+   preprint arXiv:2405.05941, 2024. URL https://simpler-env.github.io/.
+
+Ziwen Li, Xin Wang, Hanlue Zhang, Runnan Chen, Runqi Lin, Xiao He, Han Huang, Yandong Guo,
+  Fakhri Karray, Tongliang Liu, et al. Posa-vla: Enhancing action generation via pose-conditioned
+  anchor attention. arXiv preprint arXiv:2512.03724, 2025.
+
+Haokun Lin, Haobo Xu, Yichen Wu, Jingzhi Cui, Yingtao Zhang, Linzhan Mou, Linqi Song, Zhenan
+  Sun, and Ying Wei.  Duquant: Distributing outliers via dual transformation makes stronger
+  quantized llms. Advances in Neural Information Processing Systems, 37:87766–87800, 2024a.
+
+
+                                       11
+
+Preprint. Under review.
+
+
+
+
+
+Ji Lin, Jiaming Tang, Haotian Tang, Shang Yang, Wei-Ming Chen, Wei-Chen Wang, Guangxuan
+  Xiao, Xingyu Dang, Chuang Gan, and Song Han. Awq: Activation-aware weight quantization for
+  on-device llm compression and acceleration. Proceedings of machine learning and systems, 6:
+  87–100, 2024b.
+
+Bo Liu, Yifeng Zhu, Chongkai Gao, Yihao Feng, Qiang Liu, Yuke Zhu, and Peter Stone. Libero:
+  Benchmarking knowledge transfer for lifelong robot learning. Advances in Neural Information
+  Processing Systems, 36:44776–44791, 2023.
+
+Weijia Liufu, Xiaoyu Guo, Ruiyi Chen, Jingzhi Liu, Kaidong Zhang, Xiwen Liang, Jianqi Lin,
+  Dawei Sun, Yuze Wang, Rongtao Xu, et al. Repo-vla: Recovery-driven policy optimization for
+  vision-language-action models. arXiv preprint arXiv:2605.09410, 2026.
+
+Soroush Nasiriany, Abhiram Maddukuri, Lance Zhang, Adeet Parikh, Aaron Lo, Abhishek Joshi,
+  Ajay Mandlekar, and Yuke Zhu. RoboCasa: Large-scale simulation of everyday tasks for generalist
+   robots. In Robotics: Science and Systems (RSS), 2024. URL https://robocasa.ai/.
+
+Open X-Embodiment Collaboration. Open X-embodiment: Robotic learning datasets and RT-X
+  models. In 2024 IEEE International Conference on Robotics and Automation (ICRA), pp. 6892–
+  6903, 2024. URL https://robotics-transformer-x.github.io/.
+
+Karl Pertsch, Kyle Stachowicz, Brian Ichter, Danny Driess, Suraj Nair, Quan Vuong, Oier Mees,
+  Chelsea Finn, and Sergey Levine. Fast: Efficient action tokenization for vision-language-action
+  models. arXiv preprint arXiv:2501.09747, 2025.
+
+Physical Intelligence, Kevin Black, Noah Brown, James Darpinian, Karan Dhabalia, Danny Driess,
+  Adnan Esmail, Michael Equi, Chelsea Finn, Niccolo Fusai, et al. π0.5: a Vision-Language-Action
+  model with Open-World generalization. arXiv preprint arXiv:2504.16054, 2025.
+
+Navin Ranjan and Andreas Savakis. Mix-qvla: Task-evidence-aware mixed-precision quantization of
+  vision-language-action models. arXiv preprint arXiv:2606.19565, 2026.
+
+Robert Ramirez Sanchez, Daniel J Evans, Dylan P Losey, and Siddarth Jain. Volt: Vision and language
+   trajectory segmentation for faster-than-demonstration policies. arXiv preprint arXiv:2606.06323,
+  2026.
+
+Wenqi Shao, Mengzhao Chen, Zhaoyang Zhang, Peng Xu, Lirui Zhao, Zhiqian Li, Kaipeng Zhang,
+  Peng Gao, Yu Qiao, and Ping Luo. Omniquant: Omnidirectionally calibrated quantization for large
+  language models. In The Twelfth International Conference on Learning Representations, 2024.
+  URL https://openreview.net/forum?id=8Wuvhh0LYW.
+
+Mustafa Shukor, Dana Aubakirova, Francesco Capuano, Pepijn Kooijmans, Steven Palma, Adil Zoui-
+   tine, Michel Aractingi, Caroline Pascal, Martino Russi, Andres Marafioti, et al. Smolvla: A vision-
+  language-action model for affordable and efficient robotics. arXiv preprint arXiv:2506.01844,
+  2025.
+
+Guodong Wang, Chenkai Zhang, Qingjie Liu, Jinjin Zhang, Jiancheng Cai, Junjie Liu, and Xinmin Liu.
+  Libero-x: Robustness litmus for vision-language-action models. arXiv preprint arXiv:2602.06556,
+  2026a.
+
+Hanzhen Wang, Jiaming Xu, Yushun Xiang, Jiayi Pan, Yongkang Zhou, Yong-Lu Li, and Guohao
+  Dai. Specprune-vla: Accelerating vision-language-action models via action-aware self-speculative
+  pruning. arXiv preprint arXiv:2509.05614, 2025a.
+
+Hongyu Wang, Chuyan Xiong, Ruiping Wang, and Xilin Chen. Bitvla: 1-bit vision-language-action
+  models for robotics manipulation. arXiv preprint arXiv:2506.07530, 2025b.
+
+Songsheng Wang, Rucheng Yu, Zhihang Yuan, Chao Yu, Feng Gao, Yu Wang, and Derek F Wong.
+  Spec-vla: speculative decoding for vision-language-action models with relaxed acceptance. In
+  Proceedings of the 2025 Conference on Empirical Methods in Natural Language Processing, pp.
+  26916–26928, 2025c.
+
+
+                                       12
+
+Preprint. Under review.
+
+
+
+
+
+Xianghui Wang, Feng Chen, Wenbo Zhang, Hua Yan, Zixuan Wang, Changsheng Li, and Yinjie Lei.
+  Policytrim: Boosting intrinsic policy efficiency of vision-language-action models. In European
+  Conference on Computer Vision, pp. 93–110. Springer, 2026b.
+
+Xinyu Wang, Mingze Li, Sicheng Lyu, Dongxiu Liu, Kaicheng Yang, Ziyu Zhao, Yufei Cui, Xiao-
+  Wen Chang, and Peng Lu. Holoq-vla: Uniform w4a4 quantization of vision-language-action
+  models, 2026c. URL https://arxiv.org/abs/2605.28803.
+
+Junjie Wen, Yichen Zhu, Jinming Li, Minjie Zhu, Zhibin Tang, Kun Wu, Zhiyuan Xu, Ning Liu, Ran
+  Cheng, Chaomin Shen, et al. Tinyvla: toward fast, data-efficient vision-language-action models
+   for robotic manipulation. IEEE Robotics and Automation Letters, 10(4):3988–3995, 2025.
+
+Guangxuan Xiao, Ji Lin, Mickael Seznec, Hao Wu, Julien Demouth, and Song Han. Smoothquant:
+  Accurate and efficient post-training quantization for large language models.  In International
+  conference on machine learning, pp. 38087–38099. PMLR, 2023.
+
+Siyu Xu, Yunke Wang, Chenghao Xia, Dihao Zhu, Tao Huang, and Chang Xu. Vla-cache: Efficient
+  vision-language-action manipulation via adaptive token caching. Advances in Neural Information
+  Processing Systems, 38:164448–164473, 2026a.
+
+Siyuan Xu, Tianshi Wang, Fengling Li, Lei Zhu, and Heng Tao Shen. Da-ptq: Drift-aware post-
+   training quantization for efficient vision-language-action models. arXiv preprint arXiv:2604.11572,
+  2026b.
+
+Yuhao Xu, Yantai Yang, Zhenyang Fan, Yufan Liu, Yuming Li, Bing Li, and Zhipeng Zhang.
+  Qvla: Not all channels are equal in vision-language-action model’s quantization. arXiv preprint
+  arXiv:2602.03782, 2026c.
+
+Yantai Yang, Yuhao Wang, Zichen Wen, Luo Zhongwei, Chang Zou, Zhipeng Zhang, Chuan Wen,
+  and Linfeng Zhang. Efficientvla: Training-free acceleration and compression for vision-language-
+  action models. Advances in Neural Information Processing Systems, 38:40891–40914, 2026.
+
+Yang Yue, Yulin Wang, Bingyi Kang, Yizeng Han, Shenzhi Wang, Shiji Song, Jiashi Feng, and Gao
+  Huang. Deer-vla: Dynamic inference of multimodal large language models for efficient robot
+  execution. Advances in Neural Information Processing Systems, 37:56619–56643, 2024.
+
+Dapeng Zhang, Jing Sun, Chenghui Hu, Xiaoyan Wu, Zhenlong Yuan, Rui Zhou, Fei Shen, and
+  Qingguo Zhou. Pure vision language action (vla) models: A comprehensive survey. arXiv preprint
+  arXiv:2509.19012, 2025.
+
+Jingxuan Zhang, Yunta Hsieh, Zhongwei Wan, Haokun Lin, Xin Wang, Ziqi Wang, Yingtie Lei,
+  and Mi Zhang. Quantvla: Scale-calibrated post-training quantization for vision-language-action
+  models. arXiv preprint arXiv:2602.20309, 2026a.
+
+Rongyu Zhang, Menghang Dong, Yuan Zhang, Liang Heng, Xiaowei Chi, Gaole Dai, Li Du, Dan
+  Wang, Yuan Du, and Shanghang Zhang. Mole-vla: Dynamic layer-skipping vision language
+  action model via mixture-of-layers for efficient robot manipulation. In Proceedings of the AAAI
+  Conference on Artificial Intelligence, volume 40, pp. 18764–18772, 2026b.
+
+Ganlong Zhao, Zijia Tang, Xingping Chen, Zhanghui Kuang, Ye Tian, and Guanbin Li.  Flare:
+ A failure-aware framework for autonomous correction and recovery in visual-language robotic
+  manipulation. In Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern
+  Recognition, pp. 22391–22401, 2026.
+
+Zihao Zheng, Zhihao Mao, Maoliang Li, Jiayu Chen, Xinhao Sun, Zhaobo Zhang, Donggang Cao,
+  Hong Mei, and Xiang Chen. Kerv: Kinematic-rectified speculative decoding for embodied vla
+  models. arXiv preprint arXiv:2603.01581, 2026.
+
+
+
+
+
+                                       13
+
+Preprint. Under review.
+
+
+
+
+A  EXTENDED RELATED WORK
+
+
+A.1  EFFICIENT INFERENCE FOR VLA MODELS.
+
+To reduce the computational and memory costs of VLA inference, existing studies explore three
+broad directions: (1) model compression, (2) runtime optimization, and (3) architectural design.
+
+Model Compression. Compression methods reduce redundant computation in action prediction
+through visual token selection and model layer pruning (Yang et al., 2026; Wang et al., 2025a; Jiang
+et al., 2025). For example, LightVLA learns token selection through differentiable pruning, retaining
+visual information useful for task execution (Jiang et al., 2025).
+
+Runtime optimizations. Runtime optimizations improve how computation is executed and reused.
+Speculative decoding reduces sequential decoding costs by rapidly drafting action tokens and verifying
+them in parallel (Wang et al., 2025c; Zheng et al., 2026). Caching methods reuse visual computation
+across observations or intermediate features across diffusion denoising steps (Xu et al., 2026a; Yang
+et al., 2026). Early exiting and dynamic layer skipping further adapt the executed model depth to
+computational budgets or inputs (Yue et al., 2024; Zhang et al., 2026b).
+
+Architecture Design. Architectural approches reduce model costs through compact multimodal
+backbones and dedicated action modules, as exemplified by TinyVLA (Wen et al., 2025) and
+SmolVLA (Shukor et al., 2025). Action representations and prediction mechanisms are also re-
+designed: FAST compresses action token sequences (Pertsch et al., 2025), while OpenVLA-OFT
+combines action chunking with parallel decoding to accelerate action generation (Kim et al., 2025).
+
+
+A.2  QUANTIZATION OF VISION-LANGUAGE-ACTION MODELS
+
+To improve the accuracy-speed trade-off of low-precision VLA inference, existing studies explore
+three directions: (1) distribution-aware quantization, (2) sensitivity-aware quantization, and (3)
+trajectory-aware quantization.
+
+Distribution-Aware Quantization. Distribution-aware methods mitigate quantization distortion
+through representation adaptation and numerical calibration. BitVLA (Wang et al., 2025b) combines
+quantization with distillation to preserve model capabilities, while QuantVLA (Zhang et al., 2026a)
+calibrates attention temperatures and residual output scales. HoloQ-VLA (Wang et al., 2026c)
+addresses weight and activation distortion through composite rotations and denoising-step-dependent
+scaling. SQAP-VLA (Fang et al., 2025) further coordinates quantization with visual token pruning,
+accounting for the effects of quantized representations on token selection.
+
+Sensitivity-Aware Quantization. Sensitivity-aware methods assign different bit widths to model
+components according to their influence on action prediction. QVLA (Xu et al., 2026c) uses action
+output sensitivity to guide channel-wise bit allocation and validates this sensitivity measure over short
+horizons. ActQuant (Akbari et al., 2026) similarly allocates precision according to action relevance,
+assigning a bit width to each weight matrix based on its contribution to action prediction.
+
+Trajectory-Aware Quantization. Trajectory-aware methods further incorporate trajectory drift and
+execution-stage information into offline precision allocation. DA-PTQ (Xu et al., 2026b) combines
+representation compensation with drift-aware layerwise bit allocation, using offline estimates of
+trajectory drift to identify components that require higher precision. Mix-QVLA (Ranjan & Savakis,
+2026) uses task evidence and phase-dependent sensitivity to guide layerwise precision selection,
+accounting for changes in layer importance across task execution. Both methods use trajectory
+or temporal information during calibration to determine precision configurations that remain fixed
+during deployment.
+
+
+A.3  CORE DIFFERENCES BETWEEN DyQ-VLA AND PRIOR WORKS
+
+SOTA Quantization Works. Prior studies follow conventional approaches to large-model quanti-
+zation, focusing primarily on precision selection and the accuracy-speed trade-off. Although some
+methods consider the closed-loop nature of VLA execution, how runtime errors evolve and how
+quantization alters the action-error correlation remain insufficiently characterized.
+
+
+                                       14
+
+Preprint. Under review.
+
+
+
+
+
+DyQ-VLA’s Key Innovation. In contrast, we explicitly analyze the action-error correlation, reveal its
+distinct characteristics in the translational and rotational components, and characterize the impact of
+quantization on this correlation. Building on these findings, we rethink quantization strategy design
+for VLA models and propose DyQ-VLA, a runtime-error-aware dynamic quantization framework.
+
+B  DEFINITIONS AND MEASUREMENT OF RUNTIME ERROR
+
+B.1  SOURCES AND MEASUREMENT OF RUNTIME ERROR
+
+Runtime error can arise from imperfect action prediction. VLA models learn a mapping from
+observations to actions using finite demonstration data. Limited data coverage and imperfect model
+fitting can cause predicted translation and rotation actions to differ from reference actions during
+deployment. Executing these actions can therefore produce poses that deviate from the reference
+trajectory. Finite controller tracking accuracy and contact constraints can also cause actual motion to
+differ from commanded motion. These deviations alter subsequent observations, potentially leading
+to states poorly covered by demonstrations and affecting later action predictions. Quantization
+approximates weights and activations, further altering action outputs and the evolution of execution
+deviations. We measure runtime error through the discrepancy between the actual and reference poses
+of the end effector. We measure this deviation using end-effector poses after each execution chunk.
+Let t index policy queries, with the first h predicted actions executed before the next query. Denote
+the resulting position and unit quaternion by pt and qt, and the corresponding reference pose in the
+same coordinate frame by ¯pt and ¯qt. Translation and rotation errors are defined as
+                            eTt = ∥pt −¯pt∥2,
+                                                                                                    (5)
+                        eRt = 2 arccos min 1, q⊤t ¯qt      .
+The rotation error is the shortest angle between the two orientations. The absolute value accounts
+for quaternion sign ambiguity, while clipping prevents numerical round-off from producing invalid
+inputs to arccos. Translation and rotation errors are computed in meters and radians and reported in
+millimeters and degrees, respectively.
+
+On LIBERO, h = 5 for π0.5 and h = 1 for GR00T-N1.5. The query index t is distinct from control-
+step and internal flow-step indices. For action–error analysis, the error measured after executing the
+actions from query t is paired with the action predictions at query t + 1.
+
+B.2  REFERENCE TRAJECTORIES
+
+Task evaluation uses matched and aligned demonstration trajectories as references for both BF16
+and quantized models. Success rate is computed over all episodes, whereas runtime errors and
+execution steps are averaged over successful episodes. In the LIBERO main table, errors are averaged
+equally across the four suite-level means, while execution steps are aggregated using the number of
+successful episodes in each suite as weights. Action–Error Correlation and sensitivity analyses use
+unperturbed rollouts at the same precision as references. The reference and perturbed branches share
+the same initial state and matched policy randomness, and each proceeds in a closed loop using its
+own observations after the perturbation. We pair pose deviations at corresponding execution steps
+with action-prediction differences at the next policy query, and characterize the effects of quantization
+through changes in the joint distributions and sensitivities across precision settings.
+
+B.3  ACTION-ERROR JOINT DISTRIBUTIONS
+
+Following the paired rollout protocol in Appendix B.2, we inject action perturbations of equal
+magnitude at a fixed policy query and record subsequent execution errors and differences in action
+predictions. The normalized error after executing query t and action discrepancy at the next query are
+               s       2          2
+                                   eTt       eRt
+                                εt =      +             ,
+                                   sT       sR
+                                                                                                    (6)              v   h   6                        2
+              u 1            at+1,i,d −¯at+1,i,d
+                  ∆At+1 = ut X X                                   .                           h                                            sAd                                       i=1 d=1
+
+
+                                       15
+
+Preprint. Under review.
+
+
+
+
+
+Here, a and ¯a denote commands for the end effector passed to the LIBERO controller by the perturbed
+and reference branches, respectively, both operating at the same precision. The six channels comprise
+three translation and three rotation components, excluding the gripper. The scales sT , sR, and sAd
+are calibrated as described in Appendix B.6 and held fixed across comparisons. Each paired rollout
+contributes a sample (∆At+1, εt) at query t. For temporal comparisons, we retain a fixed set of N
+paired rollouts with valid records at every displayed checkpoint.
+At a fixed query, let xn = ∆A(n)t+1 and yn = ε(n)t   . We estimate their joint density using Gaussian
+kernels with reflection at the zero boundaries:
+           N
+           1
+  ˆpt(x, y) = X Kx(x −xn) + Kx(x + xn)  Ky(y −yn) + Ky(y + yn) ,     x, y ≥0,  (7)
+       N
+             n=1
+where
+                                     1                        Kx(u) = √     exp −u2     ,
+                                  2πσx         2σ2x
+and Ky is defined analogously. Each bandwidth is the corresponding coordinate’s standard deviation
+pooled across checkpoints, multiplied by N −1/6, with a lower bound equal to the larger of 2% of
+its pooled maximum and 10−4. Bandwidths remain fixed across checkpoints for each component.
+Distribution centers and dispersion are measured by the means and variances of the original samples.
+
+We further extract translation and rotation components from the same paired rollouts. Let DT =
+{1, 2, 3} and DR = {4, 5, 6} denote the corresponding action channels. For X ∈{T, R}, we define
+                v   h                              2                u                                     1                                                                at+1,i,d                                                                     −¯at+1,i,d                 eXt             X               X                u                                                                                                                       .              (8)            εXt =                                      ,   ∆AXt+1 =                t h                                                   sA                 sX                                                                   d                                             i=1 d∈DX
+Applying the same density estimator to (∆ATt+1, εTt ) and (∆ARt+1, εRt ) yields the translation and
+rotation action-error distributions, respectively, for comparing their centers and dispersion across
+execution.
+
+B.4  SIGNED ROTATIONAL RESIDUALS
+
+Let xk,n,i denote the monitored activation for action i at flow step n of query k. The signed
+quantization residual is
+                                    δk,n,i = QDQ(xk,n,i) −xk,n,i,                                (9)
+where QDQ denotes quantization followed by dequantization at the current precision. We project
+these residuals onto rotational components and accumulate them across queries:
+                             Nf      h                   t−1
+                 ζRk = BR X ∆τn X δk,n,i,   RRt = X ζRk .                    (10)
+                            n=1     i=1                k=0
+Here, Nf is the number of flow steps and ∆τn is the sampler’s signed integration coefficient. The
+fixed matrix BR averages local Jacobians from monitored activations to rotational flow outputs
+over calibration samples and flow steps. Accumulation uses a common coordinate frame and fixed
+scales, preserving reinforcement and cancellation between residuals. For error tracking, we pair
+eRt , measured after executing query t’s actions, with ∥RRt+1∥2, which includes the current query’s
+contribution.
+
+B.5  RESPONSE SENSITIVITY
+
+At each precision, response sensitivity measures the change in subsequent action predictions per unit
+normalized execution error. For paired samples with perturbation direction j,
+                  X   ∆At+1            St,j =            ,   X ∈{T, R},  εXt > 0.                      (11)
+                          εXt
+Here, ∆At+1 and εXt  follow Appendix B.3. The numerator includes both translation and rotation
+action changes to capture responses across components, while the denominator uses the corresponding
+normalized error. We compare FP and quantized sensitivities by query and perturbation direction
+under matched tasks, initial states, and perturbation conditions, using identical normalization scales
+to characterize quantization effects on action-error responses.
+
+
+                                       16
+
+Preprint. Under review.
+
+
+
+
+
+B.6  CALIBRATION OF SCALES
+
+We calibrate scales using 512 FP LIBERO rollouts per backbone, initialized from training demon-
+strations without injected perturbations, approximately balanced across analyzed tasks, and separate
+from evaluation. For each execution chunk c in the calibration set C, let ∆pc and ∆θc denote the
+translation and rotation magnitudes between its initial and final poses, computed using Eq. (5). With
+Qα denoting the empirical α quantile, we define:
+
+                             sT = Q0.95({∆pc : c ∈C}) ,
+                          sR = Q0.95({∆θc : c ∈C}) ,
+                                                                                            (12)
+                                    Q0.99(ad) −Q0.01(ad)
+                          sAd =                                   .
+                                          2
+
+Here, ad contains the executed values of action channel d, whose scale follows percentile normaliza-
+tion (Kim et al., 2024; Pertsch et al., 2025). For each backbone, scales remain fixed across precision
+settings, queries, and perturbation conditions. Normalized differences are not clipped.
+
+
+C  ADDITIONAL RUNTIME ERROR ANALYSIS
+
+C.1  TRAJECTORY VISUALIZATIONS.
+
+We provide trajectory visualizations to complement the runtime error analysis in Sec. 3. Fig. 8 (a)
+compares the FP reference, open-loop evaluation, and closed-loop execution trajectories, illustrating
+how action errors evolve through feedback between the policy and its environment. In Fig. 8 (b), the
+same action offset is injected at different execution steps, producing distinct trajectories: one rollout
+recovers from the resulting error, while the other fails. Fig. 8 (c) fixes the injection step and offset
+magnitude while varying the direction, yielding different trajectories and task outcomes. Even offsets
+of the same magnitude affect subsequent behavior differently depending on the execution state and
+offset direction.
+
+
+C.2  ACTION-ERROR DISTRIBUTIONS ACROSS MODELS AND BENCHMARKS
+
+We extend the analysis in Sec. 3.1 to GR00T-N1.5 on the four LIBERO suites and π0.5 on RoboTwin
+2.0 under Clean and Randomized settings, examining whether the component differences persist
+across models and environments under full precision. Following the paired rollout and density
+estimation procedures in Sec. B.3, we construct joint distributions of runtime error and subsequent
+action discrepancy for translation and rotation, and compare their evolution across policy queries.
+
+Fig. 9 shows a consistent pattern across all six settings. Translation distributions remain relatively
+dispersed around stable centers, whereas rotation distributions are more concentrated and their centers
+progressively shift toward larger errors. These results support Observation ①in Sec. 3.1 across model
+backbones, task types, and benchmark settings.
+
+
+(a)      open-loop       FP model    (b) Z           Step 17       Trajectory         (c)
+          closed-loop                                                         Same Perturb Magnitude,
+                                        Same Error                             Different Directions
+ Z-Dim             state &
+                observation drift                                             Succeed                Failed
+                                                                  Step 64               end-point              end-point
+                                                                               Z-Dim   match         Z-Dim mismatch                                   0      20     40     60     80     100
+                                      Step                 Step
+                                    64                  64
+         Runtime Error                                           Failed
+           Dynamics
+                        Y-Dim              Recovered       X-Dim                                   Different Impact               X-Dim         Y-Dim     X-Dim      Y-Dim
+
+Figure 8: Trajectory Visualizations of Runtime Error Dynamics and Their Behavioral Impact.
+(a) FP reference, open-loop evaluation, and closed-loop execution trajectories. (b) Identical action
+offsets at different steps, with trajectories projected onto the yz plane. (c) Offsets of equal magnitude
+in different directions at the same step.
+
+
+                                       17
+
+Preprint. Under review.
+
+
+
+
+
+            Figure 9: Action-Error Distributions Across Models and Benchmarks.
+
+
+
+C.3  TRACKING RUNTIME ERROR WITH QUANTIZATION RESIDUALS
+
+We evaluate whether quantization residuals track rotational runtime error using 200 trajectories across
+four LIBERO suites, with 10 tasks per suite and five initial states per task. We compare current
+residual magnitude, unsigned accumulation, and signed accumulation, aligned with the rotational
+error eRt measured after executing query t. For each trajectory, we compute Spearman correlations
+with error levels and with error changes between successive queries. Fig. 10(a) shows that unsigned
+and signed accumulation both correlate strongly with error levels. However, unsigned accumulation
+tracks error changes less consistently, with median change correlations near zero on Object and Long,
+whereas signed accumulation maintains high correlations across all suites (Fig. 10(b)).
+
+This difference follows from how residual history is aggregated. Current magnitude ignores historical
+contributions, while unsigned accumulation discards directional information. Let ut = Ptk=0 ∥ζRk ∥2
+denote unsigned accumulation and st = ∥RRt+1∥2 denote the magnitude of signed accumulation,
+
+
+
+             Current Magnitude        Unsigned Accumulation        Signed Accumulation
+
+
+
+
+
+                𝝆↑                 𝝆↑
+
+
+                     (a)                                (b)                                             (c)
+
+Figure 10: Tracking Rotational Runtime Error. (a) Spearman correlation with rotational runtime
+error. (b) Spearman correlation between signal changes and error changes. (c) NRMSE of normalized
+changes for error decreases ≥0.5◦; the dashed line marks the zero-change baseline. Dots denote
+trajectories; boxes show medians and interquartile ranges, with 1.5 IQR whiskers.
+
+
+                                       18
+
+Preprint. Under review.
+
+
+
+
+
+both including query t. The residual definition in Eq. (10) gives
+
+                            ut −ut−1 = ∥ζRt ∥2 ≥0,
+                                                                                            (13)
+                             s2t −s2t−1 = ∥ζRt ∥22 + 2 D RRt , ζRt E .
+
+Unsigned accumulation cannot decrease, even when it correlates strongly with overall error levels.
+Signed accumulation retains the interaction between current and historical residuals: aligned contri-
+butions reinforce each other, while sufficiently strong opposing contributions reduce the accumulated
+magnitude. It therefore captures both reinforcement and cancellation across queries.
+
+We further test whether this ability to decrease corresponds to observed error reductions. Each signal
+and eRt  is divided by its own trajectory maximum. At checkpoints where the unnormalized rotation
+error decreases by at least 0.5◦, NRMSE is the RMS difference between normalized signal and error
+changes, divided by the RMS normalized error change. Here, normalized error changes are negative,
+whereas changes in unsigned accumulation remain nonnegative. Consequently, NRMSEu ≥1,
+where one is the baseline for predicting zero change. In Fig. 10(c), signed accumulation achieves
+median NRMSE below this baseline in every suite, showing that it follows decreases in measured
+rotational runtime error.
+
+
+C.4  FEEDBACK ESTIMATION OF RESPONSE SENSITIVITY
+
+
+Fig. 11 shows that feedback estimates track                         Temporal        Directional
+the relative strength of translation response                                                                    𝝅𝟎.𝟓
+sensitivity across both backbones and all four
+LIBERO suites. Median Spearman correla-
+tions range from 0.83 to 0.92 across queries
+(Temporal) and from 0.77 to 0.87 across per-
+turbation directions (Directional). We evaluate                                           𝑮𝑹𝟎𝟎𝑻−𝑵𝟏. 𝟓
+40 trajectories per backbone and suite, for 320
+trajectories in total. Measured sensitivity fol-
+lows Eq. (11) with X = T: the subsequent
+action response, including translation and ro-
+tation components, per unit normalized trans-
+lation error. Temporal correlations hold the    Figure 11:  Feedback Sensitivity Estimation.
+perturbation direction fixed, while Directional   Spearman correlations with measured translation
+correlations hold the query fixed. These results    response sensitivity across queries (Temporal) and
+show that the estimates distinguish sensitivity    perturbation directions (Directional). Bars show
+across both execution stages and perturbation   medians across 40 trajectories per backbone and
+directions.                          LIBERO suite; error bars span the 25th to 75th
+                                                    percentiles.
+
+The controller derives feedback scores from executed motion and the remaining action plan. Let aTt,i
+and aRt,i denote translation and rotation commands at query t. After executing the first h actions,
+
+                              h
+                           ct = X aTt,i,     dt = pt −pt−1,
+                               i=1                                                        (14)
+                       d⊤t ct
+                             gt =           Gt = max{Gt−1, gt, ϵ}.                              ∥ct∥22 + ϵ,
+
+Here, gt measures execution gain along the commanded direction, Gt is its running maximum
+initialized to zero, and ϵ = 10−12. The normalized scores are
+
+                                       [1 −gt/(Gt + ϵ)]+
+                               bst+1,T =        θT             ,
+                                          2h−1                                        (15)
+                                  1
+                             bst+1,R = θR(h −1) X ∥aRt,i+1 −aRt,i∥2.
+                                         i=h+1
+
+
+                                       19
+
+Preprint. Under review.
+
+
+
+
+Here, [x]+ = max(x, 0) and θT , θR > 0 are fixed normalization thresholds. Lower execution gain
+and greater rotation variation in the unexecuted tail increase the respective scores, tightening the
+constraints in Eq. (3) without additional policy evaluations.
+
+For correlation analysis, the feedback estimate S                                            T formed after query t is compared with the                    ct,j
+measured sensitivity St,jT of the subsequent action response:
+                           ρTemporal(j) = Spearmant Sct,j,T St,jT    ,
+                                                                                            (16)
+                              ρDirectional(t) = Spearmanj Sct,j,T St,jT    .
+The correlations support feedback-based sensitivity ordering across queries and perturbation directions
+for dynamic precision selection (Sec. 4.1).
+
+D  METHOD AND IMPLEMENTATION DETAILS
+
+D.1  ALGORITHM OVERVIEW
+
+Algorithm 1 summarizes the offline preparation and online execution of DyQ-VLA. Offline, we
+quantize the target weights to 4 bits, calibrate the rotational residual projection, and prepare the
+execution paths for candidate activation configurations. We profile their error estimates Ed(b) and
+inference latencies L(b), and calibrate the thresholds τd using the reference configuration. These
+quantities remain fixed during online execution.
+
+Before each policy query, the controller selects a configuration using the sensitivity estimated from
+previous execution feedback and the residual remaining after compensation. Following Eq. (3), it
+chooses the lowest-latency configuration that passes the calibrated test, or uses the predefined fallback
+if none passes. The selected path produces an action chunk and activation residual records Qt. Their
+rotational projection is combined with the historical state Ht−1 to obtain bet. The rotation commandsare then corrected according to Eq. (4).
+
+After execution, we update the signed residual state using the actual command corrections. Both the
+residual contribution and the correction are computed over the executed prefix of length mt ≤h,
+accounting for early termination. The map ρR converts the updated state to the scalar residual scale
+used by the selection criterion, while Ψ estimates the next query’s sensitivity from execution feedback.
+This completes the connection between precision selection, rotation compensation, and subsequent
+execution.
+
+D.2  QUANTIZED KERNELS WITH SHARED WEIGHTS
+
+Fig. 12 shows how the A2, A4, A8, and A16 paths share W4 storage on NVIDIA SM80. Quantized
+weights are packed as two signed INT4 codes per byte, with FP32 scales per output channel. Modules
+access a single device allocation through views, while each kernel converts its weight tiles into the
+required operand format on chip.
+
+The A2 path quantizes activations to ternary values and retains two adjacent pairs within each group
+of eight. The selected values and position metadata form a pairwise 4:8 sparse INT4 operand for
+mma.sp. The A4 path directly uses dense INT4 multiplication. The general A8 path expands W4
+fragments to signed INT8 in registers and evaluates each K = 64 slice with two INT8 matrix opera-
+tions. The A16 path reconstructs BF16 weight tiles in shared memory and uses BF16 multiplication
+with FP32 accumulation. These conversions remain local to the current tile, avoiding additional
+resident weight copies.
+
+The integer paths accumulate into INT32 registers and apply activation-row and weight-column scales
+before BF16 output rounding. The A16 path follows its corresponding weight-scaling and rounding
+convention. Thus, activation precision can change while the resident weights remain in W4 format.
+
+D.3  KERNEL FUSION AND RUNTIME SCHEDULING
+
+As illustrated in Fig. 12, we fuse activation preparation and output processing to reduce intermediate
+memory traffic. The activation producer combines normalization, affine transformation, row-scale
+
+
+                                       20
+
+Preprint. Under review.
+
+
+
+
+
+Algorithm 1 Runtime Error Control with DyQ-VLA
+
+Require: Model π, instruction ℓ, calibration data Dcal; candidate configurations B, reference bref, fallback
+     bfb ∈B; execution horizon h, gain η ∈(0, 1]; calibrated sensitivity estimator Ψ, residual-scale map ρR,
+    and initial sensitivity bs1 ≥0.Ensure: Action chunks executed with dynamic precision and rotation compensation.
+ 1: Offline preparation
+ 2: W4 ←QUANTIZEWEIGHTS(π, Dcal)
+ 3: BR ←CALIBRATEPROJECTION(π, Dcal)
+ 4: {Gb}b∈B ←PREPARERUNTIME(π, W4, B, Dcal)
+ 5: Profile Ed(b) ≥0 and L(b) for b ∈B and d ∈{T, R}.
+ 6: Calibrate positive thresholds τd using bref.
+ 7: Online execution
+ 8: H0 ←0, r0,T ←0, r0,R ←0, t ←1
+ 9: while the task is not terminated do
+10:    ot ←OBSERVE()
+       (               b ∈B :  max   bst,d Ed(b) + rt−1,d ≤1 )11:   Bt ←
+                     d∈{T,R}          τd
+12:     if Bt̸ = ∅then
+13:       bt ←arg minb∈Bt L(b)
+14:    else
+15:       bt ←bfb {No candidate passed the calibrated test.}
+16:   end if
+17:   (At, Qt) ←REPLAY(Gbt, ot, ℓ)
+18:      bet ←Ht−1 + PROJECTRESIDUAL(Qt, BR, h)
+19:    eAt,1:h ←COMPENSATEROTATION(At,1:h, bet, η) using Eq. (4).
+20:    (Ft, Aapplt,1:mt, mt) ←EXECUTEANDRECORD(eAt,1:h)
+                 mt
+21:   ∆aR,applt  ← X  aR,applt,i  −aRt,i
+                   i=1
+22:   Ht ←Ht−1 + PROJECTRESIDUAL(Qt, BR, mt) + ∆aR,applt
+23:    rt,R ←ρR(Ht), rt,T ←0
+24:    bst+1 ←Ψ(Ft, At)25:    t ←t + 1
+26: end while
+
+
+
+
+
+computation, and packing. Normalized values remain in registers, and the kernel writes packed
+activations and their scales for the subsequent GEMM.
+
+GEMM epilogues preserve the model’s operation order and BF16 rounding boundaries. The QKV
+epilogue applies RoPE to Q and K and writes K/V directly to the cache. The GateUp epilogue
+combines the model’s tanh-based GELU with multiplication, producing a compact product instead of
+separate Gate and Up tensors. O and Down epilogues combine scaling, gating, and residual addition
+into the final output store. Where supported, Down quantizes its input during tile loading, eliminating
+an additional packed-activation write and read.
+
+We specialize scheduling for the different Prefix and Flow matrix shapes. Asynchronous copies and
+multiple shared-memory stages overlap tile loading with computation. For the small-row Flow Down
+projection, split-K execution increases parallelism, with INT32 partial sums stored in a preallocated
+workspace and reduced in a fixed order before output processing.
+
+For the fixed π0.5 deployment, a Prefix graph and a Flow graph containing ten unrolled flow steps
+execute through CUDA Graph replay. Inputs, caches, outputs, and workspaces retain fixed addresses.
+Precision paths are prepared before execution, removing allocation, weight repacking, compilation,
+and backend search from replay.
+
+
+                                       21
+
+Preprint. Under review.
+
+
+
+
+
+                        Activations                  Weights                     Compute path
+                     Fused epilogues             Avoided HBM writes          Skipped compute
+  (a) Fused input and staging
+
+  Fused quantization                                     Packed inputs      Load–compute overlap
+                                              HBM / L2
+                                  absmax                                             async  Shared memory
+   BF16 X                                                        Packed A + scale       copy                           registers
+           RMS                       quantize & pack                                                     T
+                                               W4 + scale             Load                             BF16 Y
+                No dense write                                                                  Compute                                                                 One W4 copy
+  (b) Native precision paths                                     (c) Fused on-chip epilogues
+  T           Activation                Tensor Core    Accum.   QKV       Q                              Q′ to attention
+     A2                    +         Sparse INT4                    rescale      K      RoPE
+                                         metadata                                       V
+          INT2 (Packed)                  ×             INT32
+                       Activation                                                No QKV write            KV cache
+     A4                           Dense INT4            GateUp
+                                       ×
+                    Native INT4                                                        INT32         rescale         gu     GELU     ×
+                                Register                                                                 Down input
+             W4                   INT8 × 2
+     A8                                                              No Gate/Up write
+                                       ×
+                 Unpack                                INT32
+                                                                                                           gate        residual
+             W4      Shared Memory      BF16             Down
+     A16                                       ×                             rescale         ×       +
+                                                        FP32                                               BF16 Y
+                 Dequantize in SMEM
+                             One path per call                                projected write       gated write
+
+          Figure 12: Implementation details of the Proposed DyQ-VLA Framework.
+
+
+E  EXTENDED EXPERIMENTS
+
+
+E.1  EXPERIMENTAL SETUP
+
+Models and Benchmarks. We evaluate π0.5 (Physical Intelligence et al., 2025) and GR00T-
+N1.5 (Bjorck et al., 2025) on the Spatial, Object, Goal, and Long suites of LIBERO (Liu et al.,
+2023). We additionally evaluate π0.5 on RoboTwin 2.0 (Chen et al., 2025) under Clean and Random-
+ized settings. We use official checkpoints and benchmark protocols, with 50 evaluation rollouts per
+LIBERO task and 1000 rollouts per suite. Inference runs on an NVIDIA A100 GPU.
+
+Baselines and Calibration. BF16 serves as the full-precision reference. On LIBERO, we compare
+five general-purpose post-training quantization methods (Frantar et al., 2022; Lin et al., 2024b; Shao
+et al., 2024; Xiao et al., 2023; Lin et al., 2024a) and four VLA-specific methods (Akbari et al., 2026;
+Xu et al., 2026c; Zhang et al., 2026a; Wang et al., 2026c); the latter are also evaluated on RoboTwin
+2.0. All quantized methods share 60 LIBERO calibration trajectories, which are used to configure
+quantization rather than counted as evaluation rollouts. Baselines retain their original configurations,
+while DyQ-VLA uses 4-bit weights and selects activation precision from {2, 4, 8, 16} bits during
+execution.
+
+
+E.2  EVALUATION METRICS
+
+Task Success and Execution Steps. For an evaluation set containing N rollouts, let si ∈{0, 1}
+indicate whether rollout i succeeds and let Ki denote its execution-step count. Success Rate (SR)
+includes all rollouts, whereas the reported execution steps average only successful episodes, as shown
+in Eq. (17). Failed rollouts therefore reduce SR but do not contribute to the reported mean completion
+steps. Since each LIBERO suite contains the same number of evaluation rollouts, the four-suite mean
+SR also equals the success rate pooled across the four suites. Overall execution steps are weighted
+by the number of successful episodes in each suite, rather than averaged equally across suite-level
+means.
+                          N
+                             100                            PNi=1 siKi           X                  SR =                                                                                                     .                        (17)                                                 si,   K =
+                  N                                     i=1        PNi=1 si
+
+
+                                       22
+
+Preprint. Under review.
+
+
+
+
+
+Runtime Errors. We measure end-effector deviations from matched and aligned demonstration
+trajectories after each executed action chunk. Translation error is the Euclidean distance between the
+executed and reference positions, and rotation error is the shortest angular distance between their
+orientations. The reported units are millimeters and degrees, respectively. Only successful episodes
+contribute to the task-evaluation error statistics, so the reported errors characterize deviations during
+task completion and are interpreted together with SR. For LIBERO, the overall error is the arithmetic
+mean of the four suite-level error means, giving each suite equal weight. The executed chunk contains
+five actions for π0.5 and one action for GR00T-N1.5 on LIBERO. These execution checkpoints are
+distinct from the internal integration steps used to generate actions.
+
+Inference Efficiency. Step speedup measures model inference time per policy query, while Rollout
+speedup measures cumulative model inference time over an episode. If an episode contains Q policy
+queries with inference times ℓ1, . . . , ℓQ, its cumulative inference time is PQt=1 ℓt. Both speedups
+normalize the corresponding BF16 inference time by that of the evaluated method, so a value greater
+than one indicates faster inference. Rollout speedup captures the combined effects of query latency
+and the number of policy queries required during execution. Consequently, a method with faster
+individual queries can still have a rollout speedup below one if task execution requires sufficiently
+more queries. The memory values in the LIBERO efficiency comparison represent static full-model
+weight footprints in GB.
+
+
+E.3  RUNTIME ERRORS ACROSS LIBERO SUITES
+
+Suite-Level Results. Tab. 4 reports SR, translation error, rotation
+error, and execution steps for π0.5 across all four LIBERO suites.
+Among the methods listed, DyQ-VLA achieves the lowest translation
+and rotation errors and the fewest execution steps in each suite. On
+LIBERO-Long, both DyQ-VLA and QuantVLA achieve 96.0% SR,
+while translation error decreases from 91.98 to 62.45 mm, rotation
+error from 26.60 to 14.04 degrees, and mean execution steps from
+224.5 to 163.3. Thus, the same final success rate can accompany
+substantially different trajectory deviations and execution lengths.
+
+Runtime Error Distributions. Fig. 13 compares the translation and
+rotation error distributions on LIBERO-Long. DyQ-VLA exhibits
+a more concentrated translation-error distribution and a rotation-
+error distribution centered at smaller values. These distributions                                                                 Figure 13: Error Densities.
+complement the suite-level averages by showing the dispersion and
+location of the observed errors.
+
+
+F  REAL-WORLD EVALUATION DETAILS
+
+We evaluate DyQ-VLA on real-world tabletop manipulation tasks to examine whether its inference
+efficiency translates into faster task completion while preserving task performance. This section
+describes the robotic platform, task coverage, policy configurations, and evaluation protocol.
+
+
+F.1  ROBOTIC PLATFORM AND WORKSPACE
+
+Hardware Setup. The experiments use an Agilex Piper-X robotic arm equipped with a one-degree-
+of-freedom gripper and an Orbbec Dabai camera. Fig. 14 (a) identifies the arm, gripper, camera, and
+camera holder in the tabletop workspace. The manipulation objects include fruit models, plates, cups,
+and a case with a lid. These objects support both individual placement and insertion operations and
+tasks that combine several successive operations.
+
+
+F.2  TASK DESIGN
+
+Evaluation Setting. Existing robotic resources support different aspects of policy learning and evalu-
+ation. Open X-Embodiment (Open X-Embodiment Collaboration, 2024) provides demonstrations
+from multiple robot embodiments, RoboCasa (Nasiriany et al., 2024) provides simulated kitchen
+
+
+                                       23
+
+Preprint. Under review.
+
+
+
+
+                                 (a) Real-World Setup                                       (b) End-Effector Config
+                                                                                 Data collection    Experiments                                                            Orbbec Dabai
+                                                            camera
+
+
+                                                        Camera holder
+
+
+                                                            1-DoF gripper
+
+
+                                                                     AgileX PIPER
+                                                                           (6 DoF)            Handheld teaching                                                                                               1-DoF gripper                                                                                                      display
+
+
+Figure 14: Real-World Platform And End-Effector Configurations. (a) Tabletop Workspace And
+Hardware Components. (b) Configurations for Demonstration Collection And Task Execution.
+
+
+                  Table 6: Overview of Robotic Data And Evaluation Settings.
+
+
+Resource        Setting       Scope                       Primary Role
+
+OXE            Real-world     Demonstrations across multiple    Robot learning data
+                                  robot embodiments
+
+RoboCasa        Simulation     Household manipulation in        Task environments and demonstration
+                                  kitchen environments              data
+
+SimplerEnv      Simulation     Manipulation setups               Policy evaluation in simulation
+                                corresponding to real robots
+
+Our setup        Real-world     Six tabletop tasks on a single      Task success and completion-time
+                                   robotic platform                    evaluation
+
+
+
+manipulation environments and demonstration data, and SimplerEnv (Li et al., 2024) evaluates
+policies in simulation setups corresponding to real robots. Tab. 6 summarizes these roles. Our
+tabletop platform supports direct evaluation of task success and task completion time during physical
+execution.
+
+Task Coverage. We consider four short-horizon tasks and two multi-stage tasks. The short-horizon
+tasks involve placing a banana or an apple on a plate, inserting one cup into another, and inserting
+a banana into a cup. The multi-stage tasks extend this coverage to orange packing followed by lid
+closure and placement of two objects in a specified order. Tab. 7 lists the objective of each task, and
+Fig. 15 illustrates representative execution sequences.
+
+
+F.3  DATA COLLECTION AND POLICY SETUP
+
+Teaching And Execution Configurations. Fig. 14 (b) distinguishes the two end-effector config-
+urations used for data collection and experiments. The handheld teaching configuration provides
+an interface for manually guided demonstrations, whereas the gripper configuration supports object
+manipulation during task execution. This distinction separates demonstration acquisition from the
+autonomous executions used to evaluate the policy.
+
+Policy Backbone. The real-world evaluation uses π0.5 (Physical Intelligence et al., 2025), with its
+BF16 execution serving as the reference for task performance and completion time. All comparisons
+use this backbone under the precision configurations described below.
+
+
+F.4  QUANTIZATION AND ONLINE EXECUTION
+
+Precision Configurations. We compare DyQ-VLA with QuantVLA (Zhang et al., 2026a), Ac-
+tQuant (Akbari et al., 2026), QVLA (Xu et al., 2026c), and HoloQ-VLA (Wang et al., 2026c). Their
+evaluated configurations are W4A8, W4A16, W4A16, and W4A4, respectively, where W and A
+denote weight and activation precision. DyQ-VLA maintains 4-bit weights and selects activation
+
+
+                                       24
+
+Preprint. Under review.
+
+
+
+
+                         Table 7: Real-World Tasks And Objectives.
+
+
+Task Group         Task                    Objective
+
+Short-horizon        Banana plate              Place the banana on the beige plate.
+
+                 Cup insertion               Insert one cup into the other cup.
+
+                   Banana cup                 Insert the banana into the cup.
+
+                    Apple plate               Place the apple on the plate.
+
+Multi-stage          Orange packing           Place the orange in the case and close the lid.
+
+                    Ordered placement          First place the apple on the beige plate, then place the
+                                            banana on the blue plate.
+
+∗Note: Each method is evaluated in ten trials per task. Performance results are reported in Tab. 3.
+
+
+
+
+
+Figure 15: Representative Real-World Task Sequences. The examples show banana insertion,
+apple placement, and ordered placement of the apple and banana on their respective plates.
+
+
+
+
+precision from {2, 4, 8, 16} bits during execution. Thus, the comparisons cover fixed precision
+configurations and the dynamic activation precision used by DyQ-VLA.
+
+Calibration Protocol. All quantized methods use the same 60 LIBERO calibration trajectories. For
+DyQ-VLA, offline calibration records the error levels and inference latency of the candidate activation
+configurations. These statistics support precision selection through table lookup and constraint
+evaluation during execution.
+
+Runtime Error Control. Before each policy query, DyQ-VLA uses estimated response sensitivity and
+historical rotational residuals to select the lowest-latency configuration satisfying the error constraints.
+Selection uses precomputed calibration statistics rather than running every candidate configuration
+online. The rotational components of the actions to be executed are then adjusted using residual-based
+compensation. Precision-specific operators and fused execution support this dynamic inference
+path. Together, these components connect numerical precision selection with action generation and
+compensation during execution.
+
+
+                                       25
+
+Preprint. Under review.
+
+
+
+
+
+F.5  EVALUATION PROTOCOL
+
+Trials And Task Success. Each method is evaluated in ten trials per task, giving 60 trials across
+the six tasks. For each task, we report the successful-trial count out of ten, and compute the overall
+success rate by dividing the total number of successful trials by 60. Because every task has the
+same number of trials, this overall rate also equals the arithmetic mean of the six task-level success
+rates. Both successful and unsuccessful trials contribute to this metric; the task objectives and their
+grouping are listed in Tab. 7. DyQ-VLA succeeds in 44 of 60 trials (73.3%), compared with 45 of 60
+trials (75.0%) for BF16.
+
+Task Completion Time. We report end-to-end task completion speedup relative to BF16 as Task
+Spd. This metric measures the time required for physical task completion. Step and Rollout speedups
+instead measure model inference time per query and cumulative model inference time per episode,
+respectively. DyQ-VLA achieves a 1.59× task completion speedup over BF16, compared with 1.16×
+for QuantVLA, the fastest quantized baseline.
+
+
+
+
+
+                                       26

@@ -1,0 +1,1152 @@
+            FLASHRT: FAST KERNELS ARE NOT FAST PIPELINES
+                         FOR PHYSICAL AI
+
+
+
+                                 Liang Su  David Chen  Jason Li  Kevin Guo  Teresa Lv
+
+                                                  AnyDevice AI & Alps Lab
+
+
+                                  ABSTRACT
+            Vision-language-action (VLA), video-action (VA), and world action models (WAMs) form the backbone of
+          modern physical AI systems, yet their real-time single-batch inference remains a defining bottleneck. Latency is
+           dominated not by individual kernel computation, but by system-level overhead: thousands of short kernel launches,2026             intermediate data movement across operator boundaries, and redundant recomputation across consecutive decisions.
+            General-purpose graph compilers cannot address these costs, as they optimize individual calls in isolation and lack
+               visibility into cross-call state semantics and global pipeline structure. We present FlashRT, a low-latency inferenceNov       engine built around model-hardware pipeline co-design rather than isolated kernel optimization. FlashRT
+12      combinesand launchthreegaps;corean executionmechanisms:contractdeepformalizeskernel fusionthe withpipeline’slaunchstageoverlapDAG,eliminatesupdate rates,inter-operatorand namedboundariesbuffers to
+            enable cross-decision state reuse and selective refresh; and execution-state capsules enable fast snapshot, restore,
+           and fork of persistent pipeline state. The system also supports drop-in acceleration of unmodified PyTorch models
+             via parity- and latency-gated kernel replacement. Evaluation covers six policies on RTX 5090 and four on Jetson
+       AGX Thor. At matched 16-bit precision, FlashRT is 1.3–3.7× faster than official compiled paths. Combining
+             pipeline co-design with reduced precision delivers 3.38–12.66× speedup over official eager implementations.[cs.AI]
+            In LIBERO-10, four-bit π0.5 achieves 94.04% success on Thor and 93.32% on RTX 5090, compared with 92.4%
+             for the measured official FP16 reference. FlashRT is open source, distributed via Hugging Face Kernel Hub, and
+                its opt-in π0.5 kernels have been adopted into the LeRobot framework.
+
+     1  INTRODUCTION                       We present FLASHRT, an inference engine for low-latency
+                                                                    physical AI, guided by a simple principle: fast kernels are
+       Physical AI places learned policies in robot control loops:                                                                  necessary but not sufficient (Dehghani et al., 2021). For each
+     VLAs map images and instructions to actions (Physical In-                                                          model–hardware pipeline, FLASHRT decides what can be
+        telligence et al., 2025; NVIDIA et al., 2025), VAs generate                                                                       fused, overlapped, or reused across decisions; an execution
+       video and actions autoregressively (Li et al., 2026a), and                                                                     contract makes those choices executable. Four limitations
+    WAMs jointly denoise future video and actions (Black For-                                                                  motivate these choices.
+         est Labs, 2026; NVIDIA et al., 2026; Bi et al., 2026). Each
+        call returns an action chunk; its inference budget depends     First, small kernels repeatedly materialize intermedi-
+      on the host’s observation and action-update schedule. We    ates; deep kernel fusion removes selected boundaries.
+                                                        At batch size one, separate normalization, residual, acti-arXiv:2610.24349v2   study this inference component on edge and workstation
+      GPUs, with task-level checks in LIBERO simulation.          vation, and quantization kernels between general matrix
+                                                                      multiplications (GEMMs) can write values that the next
+      Growing policies such as π0.7 and FLUX 3 Action have                                                                   kernel immediately reads. TensorRT (NVIDIA, 2026g),
+      5–7B parameters (Physical Intelligence et al., 2026; Black                                                     torch.compile (Ansel et al., 2024), and TVM (Chen
+       Forest Labs, 2026). On Thor, official π0.5 takes 222.64 ms                                                                             et  al., 2018) already fuse common patterns, but some
+       eager and 129.17 ms compiled; FLUX 3 Action takes 1.35 s                                                                boundaries depend on deployment-specific facts, such as
+      on RTX 5090 (Table 3). Reducing latency must also pre-                                                               a validated quantization scale and the next GEMM’s in-
+        serve action fidelity, since numerical drift can change robot                                                                 put layout. FLASHRT uses these facts to hand-write the
+        behavior.                                                             producer–consumer path, folding quantization into the pro-
+       Closing this gap takes more than faster individual kernels.    ducer where precision and hardware permit.  In π0.5 on
+                                                                 Thor, its FP8 decoder layer uses 12 kernels versus 20 for
+            Preliminary work. Under review by the Machine Learning                                                     torch.compile+FP8 (§3.2).
+       and Systems (MLSys) Conference. Do not distribute.
+
+Second, remaining kernel dependencies need not seri-          cision, producer–consumer layouts, fusion, and launch
+alize all work; launch overlap hides part of their cost.         overlap. Rather than stopping at isolated operator tun-
+A successor can load weights before it needs its predeces-         ing, the design also accounts for stage boundaries,
+sor’s output, but an ordinary graph dependency waits for         input-update cadence, and state reuse. Its kernels sup-
+the predecessor to finish. At eligible boundaries, FLASHRT         port checked integration into existing PyTorch hosts
+marks where the successor may start and where it must wait,        while retaining their control loop and fallback path (§3,
+then applies CUDA’s Programmatic Dependent Launch          §5).
+(PDL) (NVIDIA, 2026b). PDL is CUDA’s mechanism;
+FLASHRT supplies the safe kernel points and pipeline order.        • Three complementary mechanisms for small-batch
+On top of the already fused π0.5 NVFP4 path, it further         inference. Deep kernel fusion removes selected inter-
+shortens each decoder layer on Thor (§3.3).                       operator memory round-trips, and launch overlap re-
+                                                           duces waiting at the boundaries that remain.  The
+Third, values needed by later decisions are often re-                                                               execution contract records stage dependencies, input-
+computed; frozen execution state keeps them valid                                                              update methods, and named buffers for cross-decision
+and reusable.  In the official π0.5 implementation, step-                                                                reuse and selective refresh. Execution-state capsules
+dependent conditioning is rebuilt on every call; LingBot-VA                                                                  snapshot, restore, and fork declared continuation state
+similarly recomputes cross-attention keys and values de-                                                            through device-local memory copies.  In controlled
+rived from an unchanged instruction. CUDA Graph replay                                                               π0.5/Thor runs, reuse reduces decision latency from
+gives stable addresses but not the application’s rules for                                                            37.05 to 21.61 ms; restoring context and generating
+when such values become stale. FLASHRT names its fixed                                                                  the next action takes 9.73 ms instead of 21.48 ms for
+and persistent buffers, and records each one’s owner and                                                                    rebuilding it. Reused and restored actions are bit-exact
+refresh rule in the execution contract. It can replay captured                                                                      (§3.4, §4.4).
+stages without per-kernel host dispatch and reuse prompt-
+or step-dependent values across decisions. These named        • Multi-policy evaluation and open-source impact.
+buffers also form an execution-state capsule that can be        Across six policies on RTX 5090 and four on Thor,
+copied to snapshot, restore, or fork a session (§3.4).                evaluated paths are 3.38–12.66× faster than official ea-
+                                                                ger implementations and 1.3–3.7× faster than officialFourth, optimized kernels are hard to adopt; checked re-
+                                                          compiled paths at matched 16-bit precision. Pairedplacements let an existing host use them selectively. Fast
+                                             LIBERO task checks cover π0.5 and LingBot-VA.TensorRT deployments for policies such as π0.5 and GR00T
+                                             FLASHRT is open source, with kernels distributedrequire model-specific integration (NVIDIA, 2026f;d), and
+                                                            through the Hugging Face Kernel Hub, opt-in π0.5an existing PyTorch host needs a way to check a replace-
+                                                                     integration adopted in LeRobot, and public developerment before using it. FLASHRT packages each replaceable
+                                                         and vendor acknowledgments (§4–§6).region with a PyTorch reference and its kernels; the host
+keeps its own path unless the replacement matches the refer-
+ence and lowers end-to-end latency (§5). FLASHRT kernels   2  BACKGROUND AND MOTIVATION
+are distributed through the Hugging Face Kernel Hub, and
+LeRobot adopted an opt-in π0.5 kernel integration (LeRobot    2.1  Three Classes of Policy Calls
+contributors, 2026).                                                           Figure 1 illustrates one decision cycle for each policy class.
+We evaluate FLASHRT on a Jetson AGX Thor for robot-    In π0.5 (Figure 1a), a 27-layer SigLIP encoder embeds each
+side inference and an RTX 5090 for workstation inference.   camera view, an 18-layer PaliGemma language model reads
+Latency and numerical fidelity use fixed or recorded in-    the image and prompt tokens (a prefix of about 500 to 800
+puts offline; closed-loop task success is evaluated for π0.5    tokens) and writes its key/value cache, and an 18-layer ac-
+and LingBot-VA in LIBERO simulation. We compare offi-    tion expert attends to that cache while integrating ten flow-
+cial implementations, torch.compile, and available Ten-   matching steps over a chunk of ten action tokens (Black
+sorRT deployments (§4), and report public adoption (§6).       et al., 2024; Physical Intelligence et al., 2025; Lipman et al.,
+                                                            2022). GR00T N1.7 has the same overall structure (NVIDIA
+1.1  Contributions                                               et al., 2025). A VA generates video and actions autoregres-
+                                                                     sively, one chunk at a time. In LingBot-VA (Figure 1b), a
+This paper makes three contributions:                           text encoder reads the instruction once per prompt, a VAE
+                                                      encodes the observed frames, and the backbone denoises
+   • An inference engine built around model–hardware    the video and action tokens of the next chunk while at-
+     pipeline co-design. We present FLASHRT, an infer-    tending to a key/value cache over earlier chunks; the cache
+     ence engine that bridges policy models and production     persists from one decision to the next and grows up to a
+    deployment through joint choices of GEMM tiling, pre-    fixed window (Li et al., 2026a). A WAM also starts from
+
+                  (a) VLA: π0.5                                                            (b) VA: LingBot-VA                                                          (c) WAM: FLUX 3 Action
+
+        per                      instruction, time and                                                             text encoder               text condition                       Qwen3-VL-4B              text condition
+    prompt                   style tables (precomputed)        static buffers                            (once per prompt)                 (static)                              (once per prompt)                 (static)
+
+
+        per    images        SigLIP (27 layers)             prefix K/V             frames        VAE encode            past-chunk K/V           views             video VAE             frame latents
+ observation     (swap)     + prefix LM (18 layers)             (state)               (swap)          observed frames              (state, grows)            (swap)             encode                       (static)
+
+
+
+
+        per      noise       action expert, 10 tokens           actions                 noise        video + action tokens            actions                 noise       7B DiT, 32 actions              actions
+     decision     (swap)    ×10 steps (small, many)         (readback)              (swap)    ×N steps (heavy, few)         (readback)              (swap)    ×N steps (heavy, few)         (readback)
+
+                                      captured graph, replayed per decision                                                       captured graph, replayed per decision                                                       captured graph, replayed per decision
+
+
+Figure 1. One decision of (a) a VLA, (b) a VA, and (c) a WAM, with work grouped by how often it has to run. Results of the upper rows
+are kept in static buffers and state regions that the per-decision stage only reads; inputs and outputs pass through swap windows, buffers
+whose contents are replaced without touching the captured graphs. The rows are the same for all three kinds of policy; what differs is the
+cost of a denoising step and the state: the VA keeps a key/value cache over earlier chunks that grows across decisions. A monolithic graph
+replayed unchanged reruns the per-prompt row at every decision. Dashed outlines mark captured CUDA Graphs. FLASHRT records this
+structure in the execution contract (§3.4).
+
+
+a video generation model. In FLUX 3 Action (Figure 1c),
+                                                                Table 1. Estimated time breakdown of one π0.5 decision with the
+a frozen Qwen3-VL-4B encodes the instruction, a frozen
+                                                                               official OpenPI eager implementation on Jetson AGX Thor. Ker-
+video VAE encodes the camera frames, and a 7B diffusion                                                                     nels between GEMMs are the small kernels that normalize, add
+transformer denoises future frames together with a chunk     residuals, change layouts, or convert precision; gaps are the time
+of 32 actions (Black Forest Labs, 2026). Cosmos and Mo-   when no kernel runs. Because profiling inflates the gaps, we es-
+tus follow the same pattern with other backbones (NVIDIA     timate them as the unprofiled total latency minus the measured
+et al., 2026; Bi et al., 2026).                                      kernel time.
+                                                                                  ms   %
+All the policy calls share three structural properties: First,
+parts of the call change at different rates: the instruction         Kernel execution                    172.50  77.48
+                                                                           of which, kernels between GEMMs   70.10  31.49
+once per task, the observation once per decision, and the
+                                                           Gaps between kernels (estimated)       50.14  22.52
+denoising loop several times within each decision. Second,
+                                                                          Total                               222.64   100a deployment fixes the number of views, context-length
+bucket, action horizon, and denoising-step count. These
+constraints allow fixed-shape stages to be prepared once and    Observation 1: materialized intermediates cost time and
+replayed. Third, shapes vary widely within one call. The     traffic. The kernel trace records 70.10 ms in non-matrix
+π0.5 action expert processes ten rows per step, whereas VA    kernels between GEMMs, about 31.49% of the unprofiled
+and WAM backbones process thousands of video and action    decision latency in this estimate. They normalize, add a
+tokens. These workloads need different GEMM tiling and     residual, transform a layout, or convert precision. Each sep-
+fusion choices; a VA also carries history state across deci-    arate kernel must start and move its intermediate through
+sions. Fixed shapes make replay possible, but they do not by   memory. Folding eligible operations into neighboring ker-
+themselves determine the fastest execution path. For these     nels reduces launches and intermediate memory traffic. Fig-
+policies, action shapes, the formats exchanged between ad-    ure 3 shows that the problem remains after compilation:
+jacent kernels, and the lifetime of prepared values guide the    with torch.compile and FP8, one action-expert layer still
+design choices below.                                      runs 20 kernels. Whether a boundary can be removed de-
+                                                       pends on the producer’s output and its consumer’s precision
+2.2  Kernel Boundaries and Cross-Decision Reuse        and layout (§3.2).
+
+More capable models alone do not solve physical AI de-   Observation 2: a remaining dependency need not seri-
+ployment. On both edge devices and workstation GPUs,    alize all work. Estimated gaps account for 22.52% of an
+policy calls remain small-batch and latency-sensitive. Three    eager decision (Table 1), and fewer kernels leave fewer gaps
+costs recur at batch size one: intermediate traffic between     (§3.2). Some boundaries must remain, however. At each of
+kernels, waiting at the boundaries that remain, and recom-    them, a plain dependency makes the next kernel wait for its
+putation of unchanged values across calls. Table 1 profiles    predecessor to end before it starts any work, even setup or
+intermediate-kernel costs in one complete π0.5 decision of    weight loading that does not need the predecessor’s output.
+the official OpenPI PyTorch eager implementation on Jet-    Figure 3 bottom shows that such independent work can start
+son AGX Thor; Figure 3 separately tests launch overlap.    early while the dependency is still respected (§3.3).
+Within-call timing cannot show whether a value needed by
+                                                     Observation 3: results needed later can be lost at a call
+the next decision was retained or recomputed.
+                                                   boundary. Figure 1 shows that an unchanged instruction
+
+can supply many decisions. Yet a call-scoped path may            Workflow             FlashRT inference engine
+                                                                                                                                Build the pipeline                   once per model × GPU
+recompute the embeddings, tables, or K/V derived from it                  (safetensorsCheckpoint                        Weight spec + loader
+on every call, or recycle an intermediate buffer as soon as                                 / Orbax)                                                                                                                                                                                  Level
+                                                                                                                                                                                                1:its last consumer in that call finishes. In the official π0.5                                              Pipelineupdate constructionrates, shapes,(§3.1):buffer rolesstages,
+                                                                                                                             Build the                                                                                                                                              fast
+                                                                                                                                   Deep                                                                                                                                                                         kernelimplementation,                  for example,                              the                               time                                     conditioning                                                  of each                                                                                                                                pipeline                                                                                                                                                           for                                                                                                                                               Precision by                                                                                                                                                                   region;                                                                                                                                                                                                  (§3.2):                                                                                                                                                                                      csrc                                                                                                                                                                                          kernels                                                                 × GPU                                                                                                                                             model-level                                                                                                                                                                        validation                                                                                                                                                                                                                    for pipeline                                                                                                                                                                                      regionsdenoising step depends                      only                        on                                 the step                                          index, yet                                                                             it is              model                                                                                                                                                                            fusion                                              inference
+recomputed at every step of every call. Keeping such values                                         Calibration and precomputation of slower-changing values
+cuts a decision from 37.05 to 21.61 ms (§4.4). Discarding
+such values repeats work; retaining them without a refresh                                Freeze                               once per deployment
+rule     risks          using                   stale                      data after the                                      instruction                                               or frame                                                                                                                                                       Execution                                                                                                                                                                             contract
+                                                                                                                                             stage graphs;                                                                                                                        Capture                                                                                                             Capture
+                                                                                                                                                                                                  (§3.3):                                                                                                                                                                           stage                                                                                                                                                  DAG,
+                                                                                                                                                       select replay                                                                                                                           exportchanges.       The             missing                     information                                          is                          how long each                                                 value               and                                                                                                                                                        plan        named                                                                                                                                                                                                         buffers,                                                                                                                                                                                        export                                                                                                                                                                     ABI
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 Levelremains valid and who may overwrite it (§3.4).                        Setup                                                                                                                                                                contract, adopted once
+                                                                                                                                                                                                2:                                                                                                  Decision
+These opportunities require scale, shape, and layout for                  Robot      Run  Host writes swap              Host readseverybackcontrol tick           fast
+fusion; safe trigger and wait points for overlap; and update                    control loop        windows (images, noise)            the action chunk
+
+                                                                                                     DAG                                                                                                                                                                   replay                                                                                                                                                                over                                                                                                                                                             frozenrates, validity rules, and owners for reuse (§3.2–§3.4).                                                Stage                                                                                                                                                              execution                                                                                deployment
+                                                                                                                                                                                                                                 full                                                                                                                                                 graph                                                                                                                                                                            or context                                                                                                                                          →action                                                                                                                                                              state:
+
+3  DESIGN OF FLASHRT                                                                           Sessioncapsulemanager:(snapshotschedule/ restoreby/ cadence;fork)
+
+FLASHRT chooses stage boundaries, update rates, shapes,                        model-specific          hardware-specific       generic mechanism     data and I/O
+layouts, precision, and capture granularity together. Hand-
+written kernels implement fusion and launch overlap; an    Figure 2. Building and running a FLASHRT model–hardware
+execution contract then records the completed stage DAG     pipeline. Setup constructs the pipeline from a checkpoint, chooses
+                                                                    stage boundaries and precision, validates the model, and capturesand buffer rules for replay and capsules. The FLASHRT
+                                                                      the selected stages. The execution contract records the stage DAG,
+engine owns the captured graphs and fixed-address buffers.
+                                                     named buffers, and export interface. At each control tick, the host
+A session manager uses the exported contract to select stage
+                                                                                            fills swap windows and reads the action chunk while the session
+replays when the application reports changed inputs, and                                                          manager schedules replay over frozen execution state and can copy
+copies declared state for capsules.                               declared state for capsules.
+
+3.1  Architecture and Model Integration                   3.2  Deep Kernel Fusion
+
+Figure 2 maps a loaded checkpoint into stages with de-   FLASHRT fuses memory-bound work around compute-
+clared inputs, outputs, shapes, buffer roles, and update rates.   heavy kernels: examples include residual addition with
+Instruction-dependent work runs at prompt setup; vision,    normalization and output quantization, RoPE with QKV
+prefix, and action work run per decision. Setup selects ker-     split and cache write, and patch embedding with layout con-
+nels and precision, calibrates scales, checks fidelity, prepares    version. Compute-heavy GEMMs and attention keep their
+slower-changing values, and chooses launch boundaries. It    specialized implementations. We select a fused boundary
+captures the full decision or split context/action stages, then   when a supported fixed shape and layout let the producer
+exports the contract.                                       emit the consumer’s required format, all consumers remain
+                                                                   valid, and the complete path passes fidelity and latencyAt decision time, the robot loop fills swap windows with
+                                                            checks. Other boundaries remain separate.observations and noise; the session manager replays the
+selected captured stages over fixed-address buffers; and the    Let the action shape determine the GEMM tile. The
+host reads the action chunk. Declared state regions can     π0.5 action expert has ten activation rows, while the stock
+be copied as capsules. Integration into an existing host is   NVFP4 GEMM tile reserves space for 128. For selected
+described in §5.                                          decoder projections, FLASHRT swaps the operand roles so
+                                                                  that the large tile dimension carries weights and the shortAcross models, the reusable components are the buffer roles,
+                                                      dimension carries the ten action rows. The output storecontract and kernel interfaces, and qualification procedure.
+                                                                also matches the next kernel’s input layout, avoiding a sepa-Stage decomposition, precision, layouts, and trigger/wait
+                                                                    rate transpose. The deployment shape therefore determinesplacement are designed and validated per model–hardware
+                                                        both the GEMM tile and the producer–consumer interfacepipeline; the contract records those choices after design.
+                                                     (Appendix A.3).
+
+                                                Choose fusion and the consumer’s layout together. For
+                                                      an encoder FFN, FLASHRT packs gate/up weights together
+                                                        so the GEMM can apply the gated activation and produce
+
+                                                q, k proj., RoPE, K concat                                 O proj.                  gate, up GEMM             down GEMM
+      PyTorch, torch.compile + FP8
+
+      20 kernels; retained compiler baseline
+                          layer period 193.2 µs                                      attention (+ v proj., V concat)                    res.+norm                     GeLU×         res.+norm
+                                               qkv, RoPE+KV     O proj.            gate/up, GeGLU                 res.+norm
+                  FLASHRT, FP8                                                                                       −88.0 µs (45.5%)
+
+      12 main kernels; layer period 105.2 µs
+            layer 8, same native observations                attention     res.+norm                     down GEMM
+                                            qkv, RoPE+KV    O   gate/up + GeGLU
+               FLASHRT, NVFP4                                              −43.1 µs (41.0%)
+
+       11 main kernels; layer period 62.1 µs
+      GeGLU + Q4 in the GEMM epilogue          attention  res.+norm         down
+                                             qkv, RoPE+KV          gate/up + GeGLU         PDL: layer −16.1%
+          FLASHRT, NVFP4 + PDL                                          FFN: 33.92 →27.30 µs (−19.5%)
+                                       O
+ same 11 main kernels; FFN + adjacent PDL
+                           layer period 52.1 µs
+
+                                                           attention res.+norm    down
+                                                                                52.1   62.1                          105.2                                                          193.2
+                        whole-layer time (µs)
+                                      0              25              50              75             100             125             150             175             200
+
+                memory-bound kernel    GEMM (projection or attention matmul)           kernel boundary: intermediate written to global memory and read by the next kernel
+
+                PDL: next kernel starts early, waits for its input
+
+
+Figure 3. Kernel timelines for one π0.5 action-expert decoder layer on Jetson AGX Thor (10 action rows), drawn on one time axis.
+The upper rows compare the PyTorch FP8 baseline with FLASHRT’s FP8 and NVFP4 pipelines. Bars show measured CUPTI traces
+under CUDA Graph replay, and hatching marks kernel boundaries. The bottom pair holds the 11-kernel NVFP4 path fixed and enables
+programmatic dependent launch (PDL) at the FFN and adjacent O/QKV boundaries; green marks overlap. Separately, the PyTorch step
+recomputes 37 AdaRMS modulation projections in a 1.87 ms FP32-weight kernel; FLASHRT prepares them once per prompt.
+
+
+packed four-bit values directly. The first fused version wrote    resource contention.  At eligible pairs, FLASHRT uses
+a full-width result and doubled the next GEMM’s weight   CUDA’s programmatic dependent launch (PDL) to start
+traffic, making the feed-forward chain slower. A compact,    a successor GEMM’s weight loading before its activation
+half-width output preserved the consumer’s original shape     is ready, then waits before reading that activation. The
+and made the chain faster.  It also quantized the interme-    pipeline selects the pair, and the kernels mark safe trigger
+diate once rather than twice. The useful optimization is    and wait points that an ordinary graph dependency does
+the complete producer–consumer path: fewer launches help    not expose (NVIDIA, 2026b). PDL permits overlapping
+only when the output format also suits the next kernel. Ap-    execution but does not guarantee it; the successor still waits
+pendix A.3 gives the layout details.                          before it reads the predecessor’s output. In the bottom two
+                                                    rows of Figure 3, enabling PDL at the FFN and adjacent
+Figure 3 traces a complete π0.5 action-expert decoder
+                                       O/QKV boundaries shortens the already fused 11-kernel
+layer on Jetson AGX Thor.  At FP8 GEMM precision,
+                                         NVFP4 layer from 62.1 to 52.1 µs with the same kernels
+FLASHRT reduces the layer from 20 kernels in the Py-
+                                                    and precision. CUDA supplies PDL; our design chooses
+Torch torch.compile path to 12. It fuses the small opera-
+                                                      and validates the model-specific trigger and wait points. Ap-
+tions around the FFN’s two GEMMs: residual addition, nor-
+                                                       pendix A.4 gives three cases, including boundaries where
+malization, and input quantization share one kernel, while
+                                                 more overlap does not help.
+GeGLU and output quantization share another (§4.3). The
+NVFP4 path also folds GeGLU into a GEMM epilogue,
+                                                             3.4  Execution Interface and Reusable Stateleaving 11 kernels per layer. At the fused quantization
+boundaries in Figure 3, the producer emits the GEMM input   The execution contract exposes a completed pipeline
+and its scale without a separate activation read/write pass.    through a shared execution interface. Reuse is valid only
+This requires a supported precision, shape, and layout; π0.5    while the inputs that produced a retained value are un-
+still has an attention-output path with separate quantization.    changed.  The interface records stage order, supported
+Selected low-bit paths use activation-aware weight scal-    shapes, and named buffers with owners, sizes, and update
+ing (Lin et al., 2024). Scales are calibrated before capture,    methods. The engine checks stage references and selects a
+cached by checkpoint and sequence length, and checked    captured replay for the requested shape. Appendix A.1 gives
+against model-level fidelity results (§4.5).                     the execution rules, interface fields, and a worked π0.5 plan.
+                                                                  Static buffers hold prepared values; swap windows hold re-
+3.3  Launch Overlap                                       placeable inputs and outputs at fixed addresses; state regions
+                                                                    retain mutable state between stages or decisions. The engine
+Fusion leaves some producer–consumer boundaries intact.
+                                                                 allocates these buffers once and captures selected stages as
+Overlap requires input-independent successor work, a safe
+                                    CUDA Graphs keyed by shape.
+wait before dependent reads, and a measured gain despite
+
+           (a) Inside decision d
+         decision order                         fixed GPU buffers                      Table 2. Policies evaluated. Steps: denoising steps per decision
+        ⃝Fill1    image and noise                images: ⃝fill;1   ⃝read2                        (video/action for LingBot-VA); actions: actions returned per deci-
+                                                                        sion; views: cameras (Thor/RTX 5090 for GR00T N1.7).
+      ⃝Run2      context (image +               noise →actions: ⃝fill;1  ⃝3
+         prompt)                                update; ⃝read4                                          Class  Model               Params    Steps  Actions  Views
+
+      ⃝Run3      action stage (denoise)         encoder K/V: ⃝write;2     ⃝read3                   VLA   π0.5                 3.35B      10      10      2
+                                               across denoising steps                             GR00T N1.7           3B       4      16     1/2
+
+                                              prepared                                                        once:                                                            VA    LingBot-VA            5.3B   20/50      16      2      ⃝Read4        action chunk
+                                             prompt embeddings:                                               ⃝read2
+                                                 step tables: ⃝read3                     WAM FLUX 3 Action         7B 4+CFG      32      3
+                  refilled buffer             retained K/V          prepared once                                          Cosmos3-Edge-Policy    4B       4      32      3
+                                                                        call boundary                                         Motus            ∼8B      10      16      3
+
+                                                      (b) Across calls: decision d + 1
+        ⃝Fill1    new image and noise        Same instruction; fresh image
+
+
+      ⃝Run          2      context (image +              reuse prompt embeddings                 sion. The export lists region names, offsets, and lengths;         prompt)
+                                                            loading checks the schema and plan fingerprint, and resump-
+      ⃝Run3      action stage (denoise)          reuse step tables                       tion must respect the model’s chunk boundaries. For π0.5,
+      ⃝Read4       next action chunk         New image →new encoder K/V             the capsule holds the context K/V, the prompt embedding,
+                                                     and the decoder position table (14 MB). For LingBot-VA, it
+                                                                also holds the history K/V, the VAE cache, and the random-
+Figure 4. Fixed-buffer reuse in π0.5.  (a) Circled numbers link                                                  number state (1.4 GB). After another session overwrites the
+stages to their buffer accesses; yellow K/V is shared by the de-
+                                                     working buffers, restoring the capsule reproduces the next
+noising steps within a call. (b) The next call processes a fresh
+                                                             actions bit for bit, without recapture and without rebuild-image and rebuilds K/V, while reusing the unchanged instruction’s
+                                                          ing the history (§4.4). Capsules remain process-local andembeddings and fixed step-conditioning tables. The connector
+carries these prepared values across the call boundary.               plan-specific because captured graphs contain device ad-
+                                                                dresses; they support compatible sessions within a process.
+                                                                 Integration defines the complete continuation state and valid
+The interface records stage order, input-update methods,
+                                                         resumption points; the session manager copies the declared
+and the buffer regions needed for continuation.  In π0.5,                                                                regions.
+instruction embeddings can be reused while the instruction
+is unchanged, whereas a new observation requires rebuilding
+image-conditioned K/V. If another session overwrites the   4  EVALUATION
+working buffers, restoring the saved regions lets the original
+                                                             4.1  Setup
+session continue without rebuilding its completed context.
+                                             GPUs. We evaluate a Jetson AGX Thor (SM110, 128 GB
+Within a decision. Figure 4 (a) shows the split π0.5 plan.
+                                                                 unified memory, MAXN mode) for robot-side inference and
+The host fills image and noise buffers; context encodes the
+                                                       an RTX 5090 (SM120, 32 GB, fixed clocks) for workstation
+image and prompt into K/V; action reads that K/V through-
+                                                               inference. Both are Blackwell GPUs supporting FP8 and
+out its denoising steps and transforms the noise buffer into
+                                              NVFP4.
+the action chunk. Shared named buffers let successive cap-
+tured stages consume results directly. The session manager     Policies. Table 2 lists six policies: two VLAs, one VA,
+orders stage replays according to the contract; captured    and three WAMs. All six run on RTX 5090; Thor covers
+stages use fixed addresses without replay-time allocation or     π0.5, GR00T N1.7, LingBot-VA, and Cosmos3-Edge-Policy.
+host-dependent choices. The full-call plan and the split plan    Checkpoints and official code revisions are listed in the
+return identical actions for identical inputs and noise.         supplementary material.
+
+Across decisions. Figure 4 (b) carries prepared values into    Baselines. All baselines are official open-source implemen-
+the next call. The normal π0.5 inference path uploads the     tations: OpenPI on Thor and the existing LeRobot reference
+supplied images and reruns vision and context on every    on RTX 5090 for π0.5, Isaac-GR00T for GR00T N1.7, and
+call; it reuses unchanged instruction embeddings and fixed    the official releases of LingBot-VA, FLUX 3 Action, Cos-
+step-conditioning tables. Even the encoder’s text-token K/V    mos, and Motus (Physical Intelligence, 2025; Hugging Face,
+depends on the image and is rebuilt. Prompt and robot-state    2024; NVIDIA, 2025; Li et al., 2026a; Black Forest Labs,
+updates enter through the model’s supported input methods.    2026; NVIDIA et al., 2026; Bi et al., 2026), each run eagerly
+A host driving context and action separately must refresh    and with its compiled or CUDA Graph path where one runs.
+context for the current inputs before generating the next     Official TensorRT deployments exist for π0.5 and GR00T
+action. At a stage boundary, snapshot copies declared    N1.7 on Thor (NVIDIA, 2026f;e). Corresponding baseline
+restorable regions into an execution-state capsule; restore    paths were also tested locally under aligned task protocols;
+copies them back, and fork copies them into another ses-    published reference values are presented in Table 3.
+
+Protocol. Experiments run offline on fixed or recorded    per decision, and Figure 3 gives a measured layer trace and
+inputs, excluding physical action execution, network trans-   an isolated PDL off/on comparison.
+fer, loading, calibration, and capture. These measurements
+                                                           Precision tiers. Table 4 compares the official compiled path
+characterize warmed-up inference; control-loop timing de-
+                                                          with FLASHRT at 16, 8, and 4 bits. Already at 16 bits, with-
+pends on the application’s replanning schedule. Compar-
+                                                           out lower precision, FLASHRT is 1.3–3.7× faster than the
+isons use matching timing boundaries within each model–
+                                                                       official compiled path. This deployment comparison com-
+hardware pipeline; host-specific intervals are described in
+                                                           bines specialized kernels, fusion, graph replay, and value
+Appendix A.2. Paired mechanism experiments use identical
+                                                           reuse (§4.4). The table compares pipeline configurations
+preprocessed inputs and pinned noise. Warm-up reaches up
+                                                                     at each precision; the 4-bit entries match Table 3. Preci-
+to 300 calls on Thor to avoid a lower clock state. Table 3
+                                                                   sion, layout, fusion, and launch scheduling are co-designed:
+marks published reference values; other latencies are mea-
+                                                       changing one can require conversions or a different kernel
+sured locally. Compiled paths follow the available official
+                                                            schedule. We therefore interpret these rows as complete
+implementations. Fidelity uses matched noise and the ref-
+                                                              configurations, rather than independent gains to add. The
+erences specified in Table 7. No result uses approximate
+                                                             paired PDL and reuse experiments hold the accompanying
+denoising-step caching such as TeaCache (Liu et al., 2024).
+                                                       implementation fixed to measure those changes within a
+Appendix A.2 reports the verified sampling and timing de-
+                                                                valid pipeline.
+tails for the controlled experiments.
+                                                       Fusion. Table 5 counts the GPU kernels in one decision.
+4.2  Deployment latency                            The complete FLASHRT pipelines run 59–93% fewer ker-
+                                                               nels than official eager paths; the reduction includes fusion
+Table 3 compares FLASHRT with the official eager, com-                                                      and removal of repeated work. In the layer trace of Figure 3,
+piled, and TensorRT paths, with published deployment ref-                                                             the torch.compile+FP8 path takes 193.2 µs per layer
+erences marked separately. For π0.5, FLASHRT is 10.95×                                                        (20 kernels), while the FLASHRT FP8 path takes 105.2 µs
+faster than official eager on Thor and 12.66× faster on                                                        (12 kernels). Both use FP8 GEMMs; the FLASHRT layer
+RTX 5090. GR00T N1.7 is 5.36× faster on RTX 5090;                                                    combines fewer intermediate boundaries with specialized
+its 24.39 ms Thor result compares with the published ea-                                GEMM implementations. This comparison measures the
+ger reference of approximately 126 ms (about 5.2×). For                                                         co-designed layer. The NVFP4 path takes 62.1 µs with 11
+LingBot-VA on Thor, a chunk takes 0.92 s instead of 9.31 s                                                                  kernels, combining its precision choice with a fused GeGLU
+(10.11×), and on the RTX 5090 it is 5.72× faster. Among                                                              epilogue.
+the WAMs, FLUX 3 Action and Motus are 4.91× and 7.10×
+faster on the RTX 5090, and Cosmos3-Edge-Policy is 3.38×   Launch overlap. The bottom two rows of Figure 3 isolate
+faster on Thor and 4.84× faster on the RTX 5090. LingBot-   PDL on Thor: the same NVFP4 path replays the same 11
+VA/RTX 5090 uses FP8 video-step and INT4 weight-only    kernels with PDL off and then on at the FFN and adjacent
+action-step GEMMs, with the same mixed-precision con-   O/QKV boundaries. The layer period falls from 62.1 to
+figuration in the latency and fidelity tables. Appendix A.2    52.1 µs, and the FFN window within it falls from 33.92
+specifies the operator precisions. In the Compile column,    to 27.30 µs. In an unprofiled measurement of the whole
+the official torch.compile paths are 3.3% slower than ea-    decoder, enabling PDL at these boundaries lowers the me-
+ger for Cosmos/Thor and 2.2% slower for LingBot-VA/RTX    dian from 10.124 to 9.207 ms, and enabling it at all decoder
+5090. LingBot-VA uses the official default compiler settings,    boundaries lowers it to 9.009 ms. With PDL at all decoder
+which leave parts of the pipeline in eager execution.           boundaries, the full call falls from 21.960 to 21.044 ms.
+                                                          All paths run the same kernels at the same precision, a
+Published Thor TensorRT deployments report approxi-                                                4.2% whole-call gain in the paired PDL experiment (Ap-
+mately 49 ms for π0.5 and 39.9 ms for GR00T N1.7,                                                       pendix A.2). On the RTX 5090, PDL shortens one FFN
+compared with FLASHRT’s locally measured 20.33 and                                                        block of the action expert from 14.56 to 12.09 µs. The
+24.39 ms, respectively. For π0.5/Thor, the deployment run                                                           whole-call gain is smaller because launch overlap changes
+has a 20.54 ms p95 over 1000 timed calls after 200 warm-                                                        only eligible action-expert boundaries; it does not shorten
+ups, versus a 20.33 ms median.                                                              the other stages or host work.
+
+4.3  Deep fusion and launch overlap
+
+Observations 1 and 2 (§2.2) identify intermediate-kernel
+costs and independent work across dependent kernels. Deep     Takeaway: Fast kernels can still form a slow pipeline.
+kernel fusion removes boundaries; launch overlap may hide      Separate kernels still move intermediate data and wait for de-
+part of the cost at the boundaries that remain.  Table 4      pendencies. Fusion removes selected boundaries; launch over-
+reports latency at each precision tier, Table 5 counts kernels       lap reduces waiting at those that remain.
+
+Table 3. Reported deployment latency (ms). Speedup is eager/FLASHRT for each model and GPU, combining pipeline and precision
+changes. † marks published values and ratios computed from them; other latencies are measured locally. –: no result. Timing intervals:
+Appendix A.2.
+
+                                                                  Jetson AGX Thor                          RTX 5090
+
+              Class   Model                   Eager  Compile    TRT  FLASHRT  Speedup    Eager  Compile  TRT  FLASHRT  Speedup
+
+         VLA   π0.5                   222.64    129.17  ∼49†       20.33     10.95    104.21     58.26     –        8.23     12.66
+                GR00T N1.7       ∼126†  ∼105†   39.9†       24.39  ∼5.2†     41.10     32.01     –        7.67      5.36
+
+         VA     LingBot-VA            9309.53   6721.44       –       920.9     10.11  2608.53   2666.62     –      455.70      5.72
+
+       WAM  FLUX 3 Action              –        –       –          –        –  1353.57   1148.95     –      275.51      4.91
+                    Cosmos3-Edge-Policy   1223.00   1263.49       –      362.15      3.38    586.28    514.93     –      121.25      4.84
+                   Motus                     –        –       –          –        –  1186.10   1403.15     –      167.08      7.10
+
+                                   Host timing intervals, mixed-precision settings, and sampling are detailed in Appendix A.2.
+
+
+Table 4. Latency (ms) across pipeline configurations at 16, 8, and 4 bits. The 16-bit comparison matches FP16/BF16 precision; lower tiers
+change precision and kernels. Baseline sources follow Table 3.
+
+                                                       π0.5       GR00T N1.7       LingBot-VA    FLUX 3 Action
+
+                                 Configuration             Thor    5090     Thor    5090     Thor     5090           5090
+
+                                     Official compile, 16-bit    129.17   58.26   ∼105   32.01  6721.44  2666.62         1148.95
+                        FLASHRT 16-bit          67.47   25.08    54.77   18.85  3174.26    726.10          900.34
+                        FLASHRT 8-bit            40.71   13.85    36.98   12.91  2029.42    532.69          423.92
+                        FLASHRT 4-bit            20.33     8.23    24.39     7.67     920.9    455.70          275.51
+
+                                   16-bit vs. 16-bit compile  1.91×  2.32×  ∼1.9×  1.70×   2.12×   3.67×         1.28×
+                                     4-bit vs. 16-bit compile   6.35×  7.08×  ∼4.3×  4.17×   7.30×   5.85×         4.17×
+
+
+                                                 Reuse across decisions. We run π0.5 on Thor with the
+Table 5. GPU kernels per decision of the official eager implemen-
+                                                       deployed NVFP4 engine over eight recorded observations
+tation and FLASHRT, counting every kernel inside CUDA Graphs.
+                                                            of one task. Both paths replay the same captured graphs;
+        Policy       GPU         Eager  FLASHRT   Reduction
+                                                             the baseline also recomputes the prompt embedding and
+       π0.5           Thor        13,414       2,610      81%
+                 RTX 5090    13,134       2,216      83%          the time conditioning of every denoising step into the same
+      GR00T N1.7     Thor          5,190       2,148      59%           buffers. Keeping these values reduces the mean decision
+                 RTX 5090     4,978       1,579      68%
+       LingBot-VA     Thor       180,245      27,089      85%          latency from 37.05 to 21.61 ms, and the actions stay bit for
+                 RTX 5090  220,504      35,557      84%            bit the same. The baseline uses the existing preparation
+     FLUX 3 Action  RTX 5090    18,759       1,268      93%
+                                                      code rather than a separately optimized implementation.
+
+                                                     Restore after an interruption. Persistent values can re-
+Table 6. Benefits of frozen execution state (ms): reusing values                                                  main in place while one session runs uninterrupted. When
+across decisions and resuming a session after another session over-
+                                                             sessions share captured graphs and fixed working buffers,
+writes its buffers, with the cost of capsule copies. Paired experi-
+                                                       however, another session may overwrite them. At a stage
+ment protocol: Appendix A.2.
+                                                          boundary, snapshot copies the declared state regions into
+Use                 Policy/GPU       Baseline Frozen state Speedup
+                                                     an execution-state capsule; restore copies them back be-
+Reuse values          π0.5/Thor          37.05       21.61   1.71×
+Resume after overwrite π0.5/Thor          21.48        9.73   2.21×         fore replay resumes. If each session permanently retains
+Resume after overwrite LingBot-VA/Thor  1809.32      925.27   1.96×            its own working buffers, no restore is needed. Capsules
+Capsule copy cost                MB    Snapshot  Restore  Fork    serve suspended sessions or rollout branches that share one
+π0.5                Thor                14.40        0.48     0.13  0.50    working set: a saved branch retains declared state without
+LingBot-VA          Thor             1410.65       18.77    11.29 36.03    duplicating the entire workspace. Table 6 reports the state
+                                                                 footprint and snapshot, restore, and fork times.
+4.4  Frozen execution state                                                      For π0.5, we interrupt a session after its context stage, run
+                                                          another session over the shared buffers, and then resumeObservation 3 (§2.2) showed that values needed by later
+                                                              the original session. Rebuilding its instruction- and image-decisions are often recomputed.  Frozen execution state
+                                                           conditioned state and generating the action takes 21.48 ms.makes these values explicit: the execution contract names
+                                                          Restoring its 14.40 MB capsule and generating the sametheir buffers, owners, and refresh rules. This lets FLASHRT
+                                                             action takes 9.73 ms. The saved context computation wasretain unchanged values and copy declared state regions
+                                                        completed before the interruption; a fresh image would stillinto an execution-state capsule at a stage boundary. Table 6
+                                                               require a new context stage.summarizes these two uses.
+
+                 Rerun past chunks       Rebuild K/V       Restore
+                                                                Table 7. Action agreement: global / worst-sample cosine under
+             (ms)                                                  matched noise. n marks per-input scores; Motus gives the range
+                 ready  104                                                   over four inputs. c: six arm channels, 717 chunks, official FP32
+       is                                                             reference; full actions: Appendix A.2.1. d: FP16 frontend refer-
+                 state                                                          ence. Bottom: LIBERO-10 success (100 matched episodes for
+          102                                                 LingBot-VA). Protocols: Appendix A.2.                 until                                                                                        Class  Model                          Thor       RTX 5090
+             Time                                                  VLA   π0.5                 .999713 / .999360  .999850 / .999201d
+                  1        2        4        8       16                         GR00T N1.7               .9997 (n=1)     .99999d (n=1)
+                                                           VA    LingBot-VA, BF16     .999949 / .999920  .999502 / .952046c                              History length (chunks)
+                                                                                        LingBot-VA, 4-bit mix  .995361 / .993777  .998907 / .941478c
+Figure 5. LingBot-VA on Thor: time until the history state is ready      WAM FLUX 3 Action                     –   .999850 / .998939
+                                                                                        Cosmos3-Edge-Policy  .998533 / .976768   .998138 / .988953
+again after another session overwrites it (log scale, median of 10                Motus (n=4)                      –      .99991–.99994
+runs). Generating the next chunk (0.78–0.92 s) is not included.
+                                                                      LIBERO-10 success (%)                  Thor       RTX 5090
+                                                                                    π0.5, official FP16                             92.4
+                                                                                    π0.5, FLASHRT 4-bit                     94.04              93.32
+                                                                                 LingBot-VA, official BF16                   –                98.0
+                                                                                 LingBot-VA, FP8/INT4                     –                97.0
+
+LingBot-VA carries history across action chunks.  After
+another session overwrites its working buffers, our rebuild
+baseline re-encodes the saved observations and actions to
+reconstruct the historical K/V, while skipping the earlier
+                                          5  DEPLOYMENTdenoising computations. At 16 committed chunks, this re-
+construction takes 894.71 ms, whereas restoring the capsule                                           FLASHRT offers native C++, a Python frontend, and selec-
+takes 11.29 ms. Both paths must then generate the next ac-                                                                       tive PyTorch-host replacement. All use its kernels; captured-
+tion chunk. Including that work, time to the next action is                                                             stage exports share the execution contract (§3.4). Pipeline
+1809.32 ms after reconstruction and 925.27 ms after restora-                                                       ownership determines the optimization scope.
+tion, a 1.96× speedup. Forking the LingBot-VA state into a
+new session takes 36.03 ms. Figure 5 shows that K/V recon-    Native engine and frontend. The native engine owns the
+struction grows from 79.88 ms after one chunk to 894.71 ms     pipeline, fixed buffers, and captured graphs. The host fills
+after 16, while restoration remains about 11.2 ms because    swap windows and reports changed inputs; the session man-
+the current implementation copies a fixed allocated state    ager schedules replay and capsule copies. C++ avoids per-
+region. Rerunning all past chunks is more expensive still,    kernel host dispatch. The Python frontend uses the same ker-
+reaching 14.4 s at 16 chunks.                                  nels and stages for integration and evaluation, with Python
+                                                                 orchestration, input preparation, and output conversion.
+
+                                                         Existing PyTorch hosts. Each replaceable region has a
+ Takeaway: Useful state can outlive an inference call.            specification and PyTorch reference. Qualification checks
+  Prepared values remain reusable until their inputs change. Af-      inputs, outputs,  state, shapes, and loop count;  tensor-
+  ter an interruption, restoring saved state can avoid rebuilding     dependent host branches prevent capture. After host-side
+  completed context.                                                                  calibration, activation requires reference agreement and
+                                                       lower whole-call latency, otherwise retaining the original
+4.5  Fidelity and task success                               path. Kernels ship through the Kernel Hub. Graph-safe
+                                                                stages can use capture(fn, windows) and export replay
+Table 7 reports matched-input, matched-noise action agree-
+                                                     and capsule interfaces. The host retains its control loop; lo-
+ment against the official implementation, except for the
+                                                                cal edits may remove synchronization or enable capture.
+FP16-frontend references marked d. LingBot-VA/RTX 5090
+                                                     Host module boundaries limit fusion, and preprocessing,
+is evaluated on held-out traces without sample filtering. Its
+                                                             postprocessing, and tensor creation remain outside capture.
+six arm channels are reported here; full-action scores includ-
+ing the gripper appear in Appendix A.2.1. On LIBERO-    Integration work.  Engineers specify stage boundaries,
+10, π0.5 on FLASHRT with 4-bit precision succeeds in     buffer lifetimes, precision/layout interfaces, and kernel vari-
+94.04% of trials on Thor and 93.32% on RTX 5090, com-    ants, then validate the complete policy. Loading, calibration,
+pared with 92.4% for the measured official FP16 reference.   and graph capture execute the specified setup; they do not
+LingBot-VA’s evaluated FP8/INT4 path succeeds in 97/100    automatically discover this design. Shared kernels and con-
+episodes on RTX 5090, versus 98/100 for official BF16, us-     tract interfaces reduce repeated implementation, but a new
+ing matched seeds and initial states across ten LIBERO-10    model–hardware pipeline still requires model-specific de-
+tasks.                                                       sign and validation.
+
+                                                                      et al., 2025). Separately, token pruning (Yang et al., 2025),
+Table 8. Public uses of FLASHRT as of October 2026. Links beside
+                                                       approximate feature caching (Xu et al., 2025; Liu et al.,
+project names open the corresponding public sources.
+                                                          2024), and fewer-step distillation (Prasad et al., 2024; Ak-
+     Project            How it uses FLASHRT
+                                                                   bari et al., 2026) reduce policy computation, while real-time
+   MindOn Mind-1 [link]   Inference backend for a robot model
+    EagleVLA-Edge [link]  Edge VLA engine that plugs into FLASHRT          chunking (Black et al., 2025) overlaps inference with action
+    LeRobot [link]          Optional FP8 kernels for π0.5                    execution. FLASHRT applies reuse to instruction, step-
+    FineART-VLA [link]    Optional kernels for training and inference
+     Jetson AI Lab [link]     TensorRT guide for π0.5, inspired by FLASHRT        conditioning, K/V, VAE, and RNG regions with different
+    APXInf [link]         Edge inference engine that credits FLASHRT         update rates in a robot loop, under explicit ownership and
+                                                                valid resumption boundaries; it avoids recomputing values
+                                                  whose inputs are unchanged and is complementary to these
+ Takeaway: Integration can erase kernel speedups.
+                                                         model-side and scheduling methods.
+  Extra conversion and synchronization can offset a faster kernel.
+  Evaluate replacements within the complete application path,     Kernels and LLM runtimes. CUTLASS and FlashAt-
+  preserving output agreement and the existing control loop.         tention supply GEMM and attention kernels (NVIDIA,
+                                                       2026c; Dao, 2024); FlashInfer adds customizable, graph-
+6  ECOSYSTEM ADOPTION AND IMPACT        compatible attention (Ye et al., 2025), Marlin optimizes
+                                            FP16×INT4 GEMM (Frantar et al., 2024), and TensorRT-
+FLASHRT is an open-source inference engine (https://  LLM integrates optimized kernels and LLM request schedul-
+github.com/flashrt-project/FlashRT), with    ing (NVIDIA, 2026h);  these  libraries can implement
+kernels on the Hugging Face Kernel Hub. The October 2026   FLASHRT’s stages.
+repository snapshot records 658 GitHub stars and 89 forks,
+                                   VLA inference systems and vendor deployments. Maalongside the public integrations in Table 8. Its public uses
+                                                                        et al. (2025b) reduce inference overheads for 30 Hz π0-classspan robot-model developers, host frameworks, and vendor
+                                                            execution; BLURR combines prefix caching, mixed preci-deployment guides. Beyond NVIDIA GPUs, it supports
+                                                                  sion, and single-step rollout (Ma et al., 2025a); EagleVLAAMD Instinct and Ascend; an external team extended the
+                                                    combines a llama.cpp engine with foresight-aligned asyn-AMD backend from MI350X to MI300X. Table 8 lists uses
+                                                      chronous inference on Orin (Yang et al., 2026), and itsdocumented publicly as of October 2026; latency figures
+                                                         engine is a FLASHRT provider (PKU SEC Lab, 2026); Re-are reported by the adopters under their respective setups.
+                                                                   flex adds batched visual encoding and graph replay (Chen
+MindOn reports 82 to 32 ms mean latency for Mind-1 us-    et al., 2026); FlashDrive co-designs a driving VLA’s al-
+ing FLASHRT (MindOn, 2026). LeRobot’s separate PR    gorithm and system (Li et al., 2026b). NVIDIA supplies
+setup reports 89.4 to 46.7 ms for opt-in π0.5 on RTX 5090:    π0.5 and GR00T TensorRT paths (NVIDIA, 2026f;d) and
+a bit-exact denoising loop reaches 79.3 ms, followed by    reports Cosmos3-Edge-Policy at 15 Hz on Thor (NVIDIA,
+FP8 feed-forward kernels from the Kernel Hub (LeRobot    2026a); DreamZero combines two-GPU parallelism, compi-
+contributors, 2026; Hugging Face, 2026). The option is dis-    lation, kernels, quantization, and caching (Ye et al., 2026).
+abled by default with BF16 fallback. Jetson AI Lab credits   Some of these change model computation, and all require
+FLASHRT’s Thor results as motivation for its π0.5 TensorRT    model-specific integration; FLASHRT preserves architec-
+deployment (NVIDIA, 2026f), used as our published base-    ture and denoising schedule across VLA, VA, and WAM
+line.                                                          pipelines and shares contract and kernel interfaces, with
+                                                            public EagleVLA-Edge and APXInf integrations listed in
+7  RELATED WORK                                 Table 8.
+
+Graph compilers. TVM, TensorRT, and torch.compile
+                                          8  LIMITATIONS AND CONCLUSION
+provide fusion, layouts, autotuning, and CUDA Graph re-
+play (Chen et al., 2018; NVIDIA, 2026g; Ansel et al., 2024;    Limitations. FLASHRT targets small-batch, fixed-shape
+NVIDIA, 2024). FLASHRT supplies model–hardware preci-    inference; new shapes need recapture, and capsules resume
+sion/layout interfaces and explicit cross-decision state rules,    compatible sessions within one process (§3.4). The current
+then records the resulting pipeline in a contract; compiler-    evaluation covers warmed-up inference on two Blackwell
+generated regions can use the same interface.            GPUs and task success in LIBERO simulation.
+
+Reuse, serving, and model-side compute. PagedAtten-    Conclusion. Fast kernels are necessary but not sufficient.
+tion, SGLang, Prompt Cache, and Hydragen share or reuse   FLASHRT co-designs their interfaces, launch dependencies,
+text-prefix attention state (Kwon et al., 2023; Zheng et al.,   and state lifetimes, recording the result in an execution
+2024; Gim et al., 2024; Juravsky et al., 2024); Marconi     contract. Across four policies on Thor and six on RTX 5090,
+manages hybrid KV/recurrent prefix reuse and HCache ac-    evaluated paths are 3.38–12.66× faster than official eager
+celerates contextual KV restoration (Pan et al., 2025; Gao
+
+paths and 1.3–3.7× faster than compiled paths at matched    Kevin Black, Manuel Y. Galliker, and Sergey Levine. Real-
+16-bit precision. FLASHRT has delivered tangible impact      time execution of action chunking flow policies. arXiv
+across industry and the open-source research community       preprint arXiv:2506.07339, 2025.
+(§6): it is open source, its kernels are distributed through
+                                                     Black Forest Labs.  FLUX 3 Action: A world ac-the Hugging Face Kernel Hub, and its opt-in kernels have
+                                                                  tion model for robot control.  https://bfl.ai/been adopted in LeRobot.
+                                             models/flux-3-action, 2026.
+Next, we aim to automate pipeline optimization so new
+physical-AI models can run efficiently across diverse hard-    Tianqi Chen, Thierry Moreau, Ziheng Jiang, Lianmin Zheng,
+ware with minimal manual effort.                            Eddie Yan, Meghan Cowan, Haichen Shen, Leyuan Wang,
+                                                     Yuwei Hu, Luis Ceze, Carlos Guestrin, and Arvind Krish-
+                                                          namurthy. TVM: An automated end-to-end optimizing
+REFERENCES                                                          compiler for deep learning.  In 13th USENIX Sympo-
+Arman Akbari, Ci Zhang, Arash Akbari, Lin Zhao, Yix-      sium on Operating Systems Design and Implementation
+   iao Chen, Weiwei Chen, Xuan Zhang, Geng Yuan, and      (OSDI), 2018.
+  Yanzhi Wang. Flash-WAM: Modality-aware distillation
+                                                 Yuxuan Chen, Wanruo Zhang, and Xiao Li. Reflex: En-   for world action models. arXiv:2606.05254, 2026.
+                                                              abling fast and predictive vision-language-action mod-
+                                                                        els for reaction-critical manipulation. arXiv:2608.14379,Jason Ansel, Edward Yang, Horace He, Natalia Gimelshein,
+                                                           2026.  Animesh Jain, Michael Voznesensky, Bin Bao, Peter Bell,
+  David Berard, Evgeni Burovski, Geeta Chauhan, Anjali                                                                 Tri Dao. FlashAttention-2: Faster attention with better paral-
+  Chourdia, Will Constable, Alban Desmaison, Zachary                                                                  lelism and work partitioning. In International Conference
+  DeVito, Elias Ellison, Will Feng, Jiong Gong, Michael                                                     on Learning Representations (ICLR), 2024.
+  Gschwind, Brian Hirsh, Sherlock Huang, Kshiteej Kalam-
+   barkar, Laurent Kirsch, Michael Lazos, Mario Lezcano,    Mostafa Dehghani, Anurag Arnab, Lucas Beyer, Ashish
+  Yanbo Liang, Jason Liang, Yinghai Lu, C. K. Luk, Bert      Vaswani, and Yi Tay. The efficiency misnomer. arXiv
+  Maher, Yunjie Pan, Christian Puhrsch, Matthias Reso,      preprint arXiv:2110.12894, 2021.  URL https://
+  Mark Saroufim, Marcos Yukio Siraichi, Helen Suk, Shunt-     arxiv.org/abs/2110.12894.
+  ing Zhang, Michael Suo, Phil Tillet, Xu Zhao, Eikan
+                                                              Elias Frantar, Roberto L. Castro, Jiale Chen, Torsten Hoe-  Wang, Keren Zhou, Richard Zou, Xiaodong Wang, Ajit
+                                                                                     fler, and Dan Alistarh. MARLIN: Mixed-precision auto-  Mathews, William Wen, Gregory Chanan, Peng Wu, and
+                                                                 regressive parallel inference on large language mod-  Soumith Chintala. PyTorch 2: Faster machine learning
+                                                                            els.  arXiv preprint arXiv:2408.11743, 2024.  URL  through dynamic Python bytecode transformation and
+                                             https://github.com/IST-DASLab/marlin.  graph compilation. In Proceedings of the 29th ACM In-
+   ternational Conference on Architectural Support for Pro-                                                        Shiwei Gao, Youmin Chen, and Jiwu Shu. Fast state restora-
+  gramming Languages and Operating Systems, Volume 2                                                                     tion in LLM serving with HCache. In Proceedings of the
+  (ASPLOS), 2024. doi: 10.1145/3620665.3640366.                                                            Twentieth European Conference on Computer Systems
+                                                               (EuroSys), 2025. doi: 10.1145/3689031.3696072.
+Hongzhe Bi, Hengkai Tan, Shenghao Xie, Zeyuan Wang,
+  Shuhe Huang, Haitian Liu, Ruowen Zhao, Yao Feng,    In Gim, Guojun Chen, Seung seob Lee, Nikhil Sarda,
+  Chendong Xiang, Yinze Rong, Hongyan Zhao, Hanyu     Anurag Khandelwal, and Lin Zhong.  Prompt cache:
+   Liu, Zhizhong Su, Lei Ma, Hang Su, and Jun Zhu. Motus:     Modular attention reuse for low-latency inference.  In
+ A unified latent action world model. In Proceedings of the      Proceedings of Machine Learning and Systems (MLSys),
+  IEEE/CVF Conference on Computer Vision and Pattern      2024. arXiv:2311.04934.
+  Recognition (CVPR), 2026. arXiv:2512.13030.
+                                                   Hugging Face. LeRobot: State-of-the-art machine learning
+                                                                     for real-world robotics in PyTorch. https://github.Kevin Black, Noah Brown, Danny Driess, Adnan Es-
+                                             com/huggingface/lerobot, 2024.   mail, Michael Equi, Chelsea Finn, Niccolo Fusai, Lachy
+  Groom, Karol Hausman, Brian Ichter, Szymon Jakubczak,                                                  Hugging Face. Kernel hub. https://huggingface.
+  Tim Jones, Liyiming Ke, Sergey Levine, Adrian Li-Bell,                                              co/kernels, 2026.
+  Mohith Mothukuri, Suraj Nair, Karl Pertsch, Lucy Xi-
+  aoyang Shi, James Tanner, Quan Vuong, Anna Walling,    Jordan Juravsky, Bradley Brown, Ryan Ehrlich, Daniel Y.
+  Haohuan Wang, and Ury Zhilinsky.   π0: A vision-      Fu, Christopher R´e, and Azalia Mirhoseini. Hydragen:
+  language-action flow model for general robot control.      High-throughput LLM inference with shared prefixes.
+  arXiv preprint arXiv:2410.24164, 2024.                     arXiv preprint arXiv:2402.05099, 2024.
+
+Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, Ying Sheng,   NVIDIA.   Isaac GR00T.  https://github.com/
+  Lianmin Zheng, Cody Hao Yu, Joseph E. Gonzalez,     NVIDIA/Isaac-GR00T, 2025.
+  Hao Zhang, and Ion Stoica.  Efficient memory man-
+  agement for large language model serving with Page-   NVIDIA.  Beyond VLAs: How world action models
+  dAttention.   In Proceedings of the 29th Symposium      reshape robot manipulation. NVIDIA Technical Blog,
+  on Operating Systems Principles (SOSP), 2023.  doi:    https://developer.nvidia.com/blog/
+  10.1145/3600006.3613165.                        beyond-vlas-how-world-action-models-
+                                            reshape-robot-manipulation/, 2026a.
+LeRobot contributors. perf(pi052): sync-free denoise loop
+  + opt-in FlashRT FP8 MLP. https://github.com/   NVIDIA.   CUDA  programming  guide:   Program-
+  huggingface/lerobot/pull/3870, 2026. Hug-      matic   dependent   launch   and   synchronization.
+  ging Face LeRobot pull request #3870, merged 2026-06-    https://docs.nvidia.com/cuda/cuda-
+  24.                                        programming-guide/04-special-topics/
+                                            programmatic-dependent-launch.html,Lin Li, Qihang Zhang, Yiming Luo, Shuai Yang, Ruilin
+                                                         2026b.  Wang, Fei Han, Mingrui Yu, Zelin Gao, Nan Xue, Xing
+  Zhu, Yujun Shen, and Yinghao Xu. Causal world model-
+                                              NVIDIA. CUTLASS: CUDA templates for linear alge-
+  ing for robot control. arXiv preprint arXiv:2601.21998,
+                                                             bra subroutines. https://github.com/NVIDIA/
+  2026a.
+                                               cutlass, 2026c.
+Zekai Li, Yihao Liang, Hongfei Zhang, Jian Chen, Yesh-
+  eng Liang, and  Zhijian  Liu.    FlashDrive:  Flash   NVIDIA.     Isaac GR00T  N1.7  deployment:   Py-
+  vision-language-action inference for autonomous driv-      Torch   and   TensorRT   inference.      https:
+   ing. arXiv:2608.12932, 2026b.                     //github.com/NVIDIA/Isaac-GR00T/blob/
+                                             main/scripts/deployment/README.md,
+Ji Lin, Jiaming Tang, Haotian Tang, Shang Yang, Wei-Ming      2026d. Accessed 2026-10-01.
+  Chen, Wei-Chen Wang, Guangxuan Xiao, Xingyu Dang,
+  Chuang Gan, and Song Han. AWQ: Activation-aware   NVIDIA.   Isaac gr00t 1.7 on jetson  thor.  https:
+  weight quantization for on-device LLM compression and     //www.jetson-ai-lab.com/tutorials/
+   acceleration. In Proceedings of Machine Learning and     groot_n17_on_thor/, 2026e. Accessed 2026-10-
+  Systems (MLSys), 2024.                                     06; published JetPack 7.2 MAXN measurements.
+
+Yaron Lipman, Ricky T. Q. Chen, Heli Ben-Hamu, Maxim-                                              NVIDIA.  OpenPi π0.5 on Jetson Thor (Jetson AI Lab
+   ilian Nickel, and Matt Le. Flow matching for generative                                                                          tutorial).  https://www.jetson-ai-lab.com/
+  modeling. arXiv preprint arXiv:2210.02747, 2022.                                             tutorials/openpi_on_thor/, 2026f.
+Feng Liu, Shiwei Zhang, Xiaofeng Wang, Yujie Wei, Hao-
+                                              NVIDIA. TensorRT. https://developer.nvidia.  nan Qiu, Yuzhong Zhao, Yingya Zhang, Qixiang Ye,
+                                              com/tensorrt, 2026g.  and Fang Wan.  Timestep embedding tells:  It’s time
+   to cache for video diffusion model.  arXiv preprint
+                                               NVIDIA. TensorRT-LLM: Overview. https://nvidia.  arXiv:2411.19108, 2024.
+                                            github.io/TensorRT-LLM/overview.html,
+Xiaoyu Ma, Zhengqing Yuan, Zheyuan Zhang, Kaiwen      2026h. Documentation, accessed October 14, 2026.
+  Shi, Lichao Sun, and Yanfang Ye. BLURR: A boosted
+  low-resource inference for vision-language-action mod-   NVIDIA, Johan Bjorck, Fernando Casta˜neda, Nikita Cherni-
+   els. arXiv:2512.11769, 2025a.                                 adev, Xingye Da, Runyu Ding, Linxi Fan, Yu Fang, Dieter
+                                                          Fox, Fengyuan Hu, Spencer Huang, Joel Jang, Zhenyu
+Yunchao Ma, Yizhuang Zhou, Yunhuan Yang, Tiancai Wang,                                                                    Jiang, Jan Kautz, Kaushil Kundalia, Lawrence Lao, Zhiqi
+  and Haoqiang Fan. Running VLAs at real-time speed.                                                                    Li, Zongyu Lin, Kevin Lin, Guilin Liu, Edith Llontop,
+  arXiv:2510.26742, 2025b.                                                          Loic Magne, Ajay Mandlekar, Avnish Narayan, Soroush
+                                                               Nasiriany, Scott Reed, You Liang Tan, Guanzhi Wang,MindOn.  Mind-1.  https://www.mindon.tech/
+                                              Zu Wang, Jing Wang, Qi Wang, Jiannan Xiang, Yuqi  blog/mind-1/index.html, 2026. Blog post, 30
+                                                             Xie, Yinzhen Xu, Zhenjia Xu, Seonghyeon Ye, Zhid-  September 2026.
+                                                             ing Yu, Ao Zhang, Hao Zhang, Yizhou Zhao, Ruijie
+NVIDIA.  CUDA C++ programming guide: CUDA      Zheng, and Yuke Zhu. GR00T N1: An open foundation
+  graphs.    https://docs.nvidia.com/cuda/     model for generalist humanoid robots. arXiv preprint
+  cuda-c-programming-guide/, 2024.                 arXiv:2503.14734, 2025.
+
+NVIDIA, Aditi, Niket Agarwal, Arslan Ali, Jon Allen, Mar-      Marilyn Reeb, Xuanchi Ren, Kristen Rumley, Wojciech
+   tin Antolini, Adeline Aubame, Alisson Azzolini, Junjie      Rymer, Jun Saito, Yeongho Seol, John Shao, Piyush Shek-
+  Bai, Maciej Bala, Yogesh Balaji, Josh Bapst, Aarti Bas-       dar, Tianwei Shen, Humphrey Shi, Min Shi, Stella Shi,
+   ant, Mukesh Beladiya, Mohammad Qazim Bhat, Zaid Per-     Kevin Shih, Mohammad Shoeybi, Mateusz Sieniawski,
+  vaiz Bhat, Dan Blick, Vanni Brighella, Han Cai, Tiffany      Shuran Song, Alexander Sotelo, Amir Sotoodeh, Sunil
+  Cai, Eric Cameracci, Jiaxin Cao, Yulong Cao, Mark       Srinivasa, Vignesh Srinivasakumar, Bartosz Stefaniak,
+  Carlson, Carlos Casanova, Ting-Yun Chang, Yan Chang,      Rahul Heinrich Steiger, Shangkun Sun, Jiaxiang Tang,
+  Yu-Wei Chao, Prithvijit Chattopadhyay, Roshan Chaud-      Shitao Tang, Yangyang Tang, Yue Tang, Tolou Tavakkoli,
+   hari, Chieh-Yun Chen, Junyu Chen, Ke Chen, Qizhi      Kayley Ting, Krzysztof Tomala, Wei-Cheng Tseng, Jibin
+  Chen, Wenkai Chen, Xiaotong Chen, Yu Chen, An-Chieh      Varghese, Sergei Vasilev, Thomas Volk, Raju Wagwani,
+  Cheng, Click Cheng, Xiu Chia, Jeana Choi, Chaeyeon      Roger Waleffe, Andrew Z. Wang, Boxiang Wang, Haoxi-
+  Chung, Wenyan Cong, Yin Cui, Magdalena Dadela, Nalin      ang Wang, Qiao Wang, Shihao Wang, Shijie Wang, Ting-
+  Dadhich, Wenliang Dai, Joyjit Daw, Alperen Degirmenci,     Chun Wang, Yan Wang, Yu Wang, Rohit Watve, David
+  Rodrigo Vieira Del Monte, Robert Denomme, Sameer      Wehr, Fangyin Wei, Xinshuo Weng, Jay Zhangjie Wu,
+  Dharur, Marco Di Lucca, Ke Ding, Wenhao Ding, Yi-     Kedi Wu, Hongchi Xia, Summer Xiao, Tianjun Xiao,
+  fan Ding, Yuzhu Dong, Nicole Drumheller, Yilun Du,      Kevin Xie, Daguang Xu, Jiashu Xu, Mengyao Xu, Ruqing
+  Aigul Dzhumamuratova, Aleksandr Efitorov, Hamid Egh-     Xu, Xingqian Xu, Yao Xu, Dinghao Yang, Dong Yang,
+  balzadeh, Naomi Eigbe, Imad El Hanafi, Hassan Eslami,     Hans Yang, Xiaodong Yang, Xuning Yang, Yichu Yang,
+  Benedikt Falk, Jiaojiao Fan, Jim Fan, Amol Fasale, Sergiy     Yurong You, Zhiding Yu, Hao Yuan, Simon Yuen, Xiao-
+   Fefilatyev, Liang Feng, Francesco Ferroni, Sanja Fidler,      hui Zeng, Pengcuo Zeren, Cindy Zha, Haotian Zhang,
+  Xiao Fu, Vikram Fugro, Prashant Gaikwad, TJ Galda,      Jenny Zhang, Jing Zhang, Liangkai Zhang, Paris Zhang,
+  Katelyn Gao, Yihuai Gao, Wenhang Ge, Sreyan Ghosh,     Shun Zhang, Xuanmeng Zhang, Zhizheng Zhang, Ann
+  Arushi Goel, Vivek Goel, Akash Gokul, Rama Govin-      Zhao, Yilin Zhao, Yuliya Zhautouskaya, Charles Zhou,
+   daraju, Jinwei Gu, Miguel Guerrero, Elfie Guo, Aryaman      Fengzhe Zhou, Shilin Zhu, Yuke Zhu, Dima Zhylko, and
+  Gupta, Siddharth Gururani, Hugo Hadfield, Song Han,      Artur Zolkowski. Cosmos 3: Omnimodal world models
+  Ankur Handa, Zekun Hao, Mohammad Harrim, Ali Has-       for physical AI. arXiv preprint arXiv:2606.02800, 2026.
+   sani, Nathan Hayes-Roth, Yufan He, Chris Helvig, Cyrus
+                                                    Rui Pan, Zhuang Wang, Zhen Jia, Can Karakus, Luca Zan-  Hogg, Madison Huang, Michael Huang, Sophia Huang,
+                                                                    cato, Tri Dao, Yida Wang, and Ravi Netravali. Marconi:  Yufan Huang, Jacob Huffman, DeLesley Hutchins, Suneel
+                                                                 Prefix caching for the era of hybrid LLMs. In Proceed-  Indupuru, Boris Ivanovic, Arihant Jain, Joel Jang, Ryan
+                                                              ings of Machine Learning and Systems (MLSys), 2025.   Ji, Yanan Jian, Dongfu Jiang, Jingyi Jin, Atharva Joshi,
+                                                           arXiv:2411.19379.  Nikhilesh Joshi, Pranjali Joshi, Andy Ju, Jaehun Jung,
+  Weiwei Kang, Scott Kassekert, Jan Kautz, Ashna Khetan,    Physical Intelligence. openpi. https://github.com/
+   Julia Kiczka, Slawek Kierat, Gwanghyun Kim, Kuno     Physical-Intelligence/openpi, 2025.
+  Kim, Sunny Kim, Kezhi Kong, Xin Kong, Zhifeng Kong,
+  Tomasz Kornuta, Egor Krivov, Hui Kuang, Saurav Ku-    Physical Intelligence, Kevin Black, Noah Brown, James
+  mar, Chia-Wen Kuo, George Kurian, Wojciech Kutak,      Darpinian, Karan Dhabalia, Danny Driess, Adnan Esmail,
+  JF Lafleche, Himangshu Lahkar, Omar Laymoun, Jayjun      Michael Equi, Chelsea Finn, Niccolo Fusai, Manuel Y.
+  Lee, Sanggil Lee, Gabriele Leone, Boyi Li, Freya Li, Ji-       Galliker, Dibya Ghosh, Lachy Groom, Karol Hausman,
+  ajun Li, Jinfeng Li, Ling Li, Pengcheng Li, Shangru Li,      Brian Ichter, Szymon Jakubczak, Tim Jones, Liyim-
+  Tingle Li, Xiaolong Li, Xuan Li, Zhaoshuo Li, Zhiqi Li,      ing Ke, Devin LeBlanc, Sergey Levine, Adrian Li-Bell,
+  Hao Liang, Maosheng Liao, Chen-Hsuan Lin, Tsung-Yi      Mohith Mothukuri, Suraj Nair, Karl Pertsch, Allen Z.
+  Lin, Ming-Yu Liu, Sifei Liu, Zihan Liu, Hai Loc Lu, Xi-      Ren, Lucy Xiaoyang Shi, Laura Smith, Jost Tobias
+  angyu Lu, Alice Luo, Ruipu Luo, Wenjie Luo, Jiangran      Springenberg, Kyle Stachowicz, James Tanner, Quan
+  Lyu, Martin Ding Ma, Nic Ma, Qianli Ma, Dawid Ma-     Vuong, Homer Walke, Anna Walling, Haohuan Wang,
+  jchrowski, Louis Marcoux, Miguel Martin, Qing Miao,        Lili Yu, and Ury Zhilinsky. π0.5: a vision-language-action
+  Ashkan Mirzaei, Shreyas Misra, Kaichun Mo, Durra      model with open-world generalization. arXiv preprint
+  Mohsin, Hyejin Moon, Pawel Morkisz, Saeid Motiian,      arXiv:2504.16054, 2025.
+   Kirill Motkov, Seungjun Nah, Yashraj Narang, Deepak                                                           Physical Intelligence, Bo Ai, Ali Amin, Raichelle An-
+  Narayanan, Thabang Ngazimbi, Julian Ouyang, Shubham                                                                      iceto, Ashwin Balakrishna, Greg Balke, Kevin Black,
+  Pachori, David Page, Yatian Pang, Sehwi Park, Mahesh                                                     George Bokinsky, Shihao Cao, Thomas Charbonnier,
+  Patekar, Mostofa Patwary, Marco Pavone, Trung Pham,                                                        Vedant Choudhary, Foster Collins, Ken Conley, Grace
+  Wei Ping, Soha Pouya, Shrimai Prabhumoye, Varun                                                         Connors, James Darpinian, Karan Dhabalia, Maitrayee
+  Praveen, Delin Qu, Hesam Rabeti, Morteza Ramezanali,                                                      Dhaka, Jared DiCarlo, Danny Driess, Michael Equi,
+
+  Adnan Esmail, Yunhao Fang, Chelsea Finn, Cather-      Jiasheng Gu, Yinzhen Xu, Guanzhi Wang, Fengyuan Hu,
+  ine Glossop, Thomas Godden, Ivan Goryachev, Lach-      Avnish Narayan, Johan Bjorck, Jing Wang, Gwanghyun
+  lan Groom, Haroun Habeeb, Hunter Hancock, Karol     Kim, Dantong Niu, Ruijie Zheng, Yuqi Xie, Jimmy Wu,
+  Hausman, Gashon Hussein, Victor Hwang, Brian Ichter,     Qi Wang, Ryan Julian, Danfei Xu, Yilun Du, Yevgen
+  Connor Jacobsen, Szymon Jakubczak, Rowan Jen, Tim      Chebotar, Scott Reed, Jan Kautz, Yuke Zhu, Linxi Fan,
+  Jones, Gregg Kammerer, Ben Katz, Liyiming Ke, Mair-      and Joel Jang. World action models are zero-shot policies.
+  bek Khadikov, Chandra Kuchi, Marinda Lamb, Devin      arXiv preprint arXiv:2602.15922, 2026.
+  LeBlanc, Brendon LeCount, Sergey Levine, Xinyu Li,
+                                                     Zihao Ye, Lequn Chen, Ruihang Lai, Wuwei Lin, Yi-  Adrian Li-Bell, Vladislav Lialin, Zhonglin Liang, Wal-
+                                                     neng Zhang,  Stephanie Wang,  Tianqi Chen,  Baris   lace Lim, Yao Lu, Enyu Luo, Vishnu Mano, Nandan Mar-
+                                                              Kasikci, Vinod Grover, Arvind Krishnamurthy, and  waha, Aikys Mongush, Liam Murphy, Suraj Nair, Tyler
+                                                          Luis Ceze.   FlashInfer:  Efficient and customizable  Patterson, Karl Pertsch, Allen Z. Ren, Gavin Schelske,
+                                                                  attention engine for LLM inference serving.  In Pro-  Charvi Sharma, Baifeng Shi, Lucy Xiaoyang Shi, Laura
+                                                           ceedings of Machine Learning and Systems, volume 7,  Smith, Jost Tobias Springenberg, Kyle Stachowicz, Will
+                                                         2025.   URL https://proceedings.mlsys.  Stoeckle, Jiaming Tang, Jimmy Tanner, Shalom Tekeste,
+                                            org/paper_files/paper/2025/hash/  Marcel Torne, Kyle Vedder, Quan Vuong, Anna Walling,
+                                            dbf02b21d77409a2db30e56866a8ab3a-  Haohuan Wang, Jason Wang, XuDong Wang, Chris
+                                             Abstract-Conference.html.  Whalen, Samuel Whitmore, Blake Williams, Charles
+  Xu, Sukwon Yoo, Lili Yu, Wuming Zhang, Zhuoyang                                                   Lianmin Zheng, Liangsheng Yin, Zhiqiang Xie, Chuyue
+  Zhang, and Ury Zhilinsky.  π0.7: a steerable general-                                                         Sun, Jeff Huang, Cody Hao Yu, Shiyi Cao, Christos
+   ist robotic foundation model with emergent capabilities.                                                            Kozyrakis, Ion Stoica, Joseph E. Gonzalez, Clark Bar-
+  arXiv preprint arXiv:2604.15483, 2026.                                                                                 rett, and Ying Sheng. SGLang: Efficient execution of
+                                                                structured language model programs.  In Advances inPKU SEC  Lab.    EagleVLA-Edge:  A  llama.cpp-
+                                                          Neural Information Processing Systems (NeurIPS), 2024.  based inference engine for real-time onboard VLA
+                                                           arXiv:2312.07104.   control. https://github.com/PKU-SEC-Lab/
+  EagleVLA-Edge, 2026.
+
+Aaditya Prasad, Kevin Lin, Jimmy Wu, Linqi Zhou, and   9  AI USAGE DISCLOSURE
+  Jeannette Bohg. Consistency policy: Accelerated visuo-
+                                                AI Usage Disclosure. AI assistants (ChatGPT, specifically)  motor policies via consistency distillation. In Robotics:
+                                                   were only used to help refine the manuscript’s grammar  Science and Systems (RSS), 2024. arXiv:2405.07503.
+                                                    and assist authors with writing suggestions. Separately, in
+Siyu Xu, Yunke Wang, Chenghao Xia, Dihao Zhu, Tao    developing the open-source FlashRT code (verifiable in the
+  Huang, and Chang Xu. VLA-Cache: Efficient vision-    project’s public commit history). All content was reviewed
+  language-action manipulation via adaptive token caching.   and is the responsibility of the authors. Literature search, ex-
+  In Advances in Neural Information Processing Systems    periment design, data collection, and results were produced
+  (NeurIPS), 2025. arXiv:2502.02175.                   by the authors, no content or citations were AI-generated.
+
+Yantai Yang, Yuhao Wang, Zichen Wen, Luo Zhongwei,
+  Chang Zou, Zhipeng Zhang, Chuan Wen, and Linfeng
+  Zhang.  EfficientVLA: Training-free acceleration and
+  compression for vision-language-action models.   In
+  Advances in Neural Information Processing Systems
+  (NeurIPS), 2025. arXiv:2506.10100.
+
+Zebin Yang, Qi Wang, Yunhe Wang, Xiurui Guo, Bo Yu,
+  Shaoshan Liu, Jiafeng Xu, Hao Dong, and Meng Li. Ea-
+  gleVLA: Towards onboard real-time robot control via
+   foresight-aligned asynchronous inference. In Conference
+  on Robot Learning (CoRL), 2026.
+
+Seonghyeon Ye, Yunhao Ge, Kaiyuan Zheng, Shenyuan
+  Gao, Sihyun Yu, George Kurian, Suneel Indupuru,
+  You Liang Tan, Chuning Zhu, Jiannan Xiang, Ayaan Ma-
+   lik, Kyungmin Lee, William Liang, Nadun Ranawaka,
+
+A  WORKED EXAMPLES                     Worked plan. In the split π0.5 plan below, the engine owns
+                                                               the fixed allocations and replay handles; the application sup-
+The worked examples below show the contract and veri-                                                                  plies input updates, and the session manager orders stages
+fied measurement details, then the deployment facts behind                                                     and capsule copies.
+fusion, launch overlap, and state reuse.
+
+A.1  Worked Execution Contract                           Table 9. Buffer roles and update events in the split π0.5 plan.
+
+                                                                                            Buffer             Role / writer        Refresh event
+The contract is exported through a versioned C interface.
+It lists captured graphs and their supported shapes, named            ImagesNoise           SwapSwap // hosthost         FreshNew actionobservationgeneration
+buffers, restorable byte regions, and an identity fingerprint            Prompt embedding  Static / preparation  Prompt change
+used to match saved state to its execution plan. The model             StepContextconditioningK/V        StateStatic/ /contextpreparation  ImageScheduleor promptchange change
+interface adds inputs with shapes and update methods, plus             Actions          Swap / action       Action replay
+stages with explicit prerequisites.
+
+Execution rules. A retained value can be reused only while    Preparation writes instruction embeddings and fixed-step
+its source inputs are unchanged. Stages consume prereq-    conditioning. Context reads images and the prepared prompt
+uisite outputs valid for the current inputs. Restored state    and writes K/V. Action depends on context, reads that K/V
+belongs to a compatible plan and resumes at the declared    and the noise window, and produces the action chunk. A
+boundary; a new observation still requires a new context    fresh observation therefore invalidates context, even when
+stage. These rules specify correct use of the interface. List-    the instruction is unchanged. Each replay plan is selected by
+ing 1 shows two of its records; names and field types follow      its supported shape; changing a shape requires preparation
+the implementation.                                    and capture before replay.
+
+                                                    At the post-context boundary, the measured capsule contains
+ typedef struct frt_runtime_region_desc {
+  const char* name;                                          context K/V, instruction embeddings, and the decoder posi-
+  frt_buffer buffer;                                            tion table, totaling 14.40 MB. The exported region list gives
+  uint64_t offset, bytes;
+  uint32_t flags, reserved;                             names, offsets, and lengths; schema and plan fingerprint
+ } frt_runtime_region_desc;                                checks restrict restore to a compatible session. Weights and
+ typedef struct frt_runtime_stage_desc {                      fixed step tables remain resident and are not copied in this
+  uint32_t graph;                                          experiment. Restoring this state permits continuation from
+  uint32_t n_after;
+  const uint32_t* after;                                     the completed context; a new image refreshes the context
+ } frt_runtime_stage_desc;                                       stage. The application supplies the input-change events that
+                                                         determine when retained values are refreshed.
+ Listing 1. Contract records for saved regions and stage order. A
+      region names the buffer bytes to copy; a stage names its
+     graph and prerequisite stages.                         A.2  Measurement Details and Short-Run
+                                                                 Distributions
+
+Engine checks and input updates. Construction rejects    Timing boundaries are specific to each host. The deployed
+stage references to missing graphs or prerequisites that have    π0.5/Thor infer interval includes image upload, model ex-
+not been declared. An input that requires processing must    ecution, action transfer, and decoding, excluding prompt
+provide its update function. Replay requires a captured     setup. The 8.23 ms π0.5/RTX 5090 entry measures captured
+variant for the requested shape, and restore checks state-  GPU replay. Cosmos/Thor measures in-process CPU obser-
+layout and plan compatibility. For example, the GR00T    vation to CPU action. GR00T/RTX 5090 measures GPU
+N1.7 Thor frontend rejects a second prompt initialization    infer(aux), including fresh vision features and the com-
+and requires a new frontend instance for a new prompt.         plete DiT. LingBot-VA/Thor reports the mean over saturated
+                                                     chunks 43–47; its RTX 5090 measurement covers history
+Caller responsibilities. The normal model call performs
+                                                          update and prediction, excluding reset, network transfer, and
+its declared input processing and stage sequence. A host
+                                                                   text encoding. Cosmos/RTX 5090 includes preprocessing,
+driving individual stages must submit current inputs and
+                                       VAE and text processing, denoising, and action formatting
+refresh dependent state before action replay.  If it omits
+                                                                  in both paths. Published reference ratios retain their original
+an update or reuses context from an older observation, the
+                                                           source protocols; they are distinct from the paired PDL and
+result can be an action based on outdated inputs. Shape and
+                                                            reuse experiments.
+plan checks do not detect such unreported changes. The
+interface checks execution compatibility; the host retains   The controlled π0.5/Thor state experiment uses engine
+responsibility for input freshness and the robot’s control    source e4bd927, PyTorch 2.14.0+cu130, and CUDA 13.0
+loop.                                                            in a separate host environment from the deployment image.
+
+Reuse averages 12 alternating pairs over eight recorded ob-
+                                                                           Table 11. Recorded validation by policy.
+servations; both sides replay identical graphs and differ only
+                                                                                          Policy               Recorded validation
+in recomputing prompt embeddings and step conditioning.
+Resume, snapshot, and restore-only statistics use 64 paired         π0.5                  Recorded-inputrollouts against theactionmeasuredcomparisons;FP16 reference.LIBERO-10
+trials. Every restored continuation and reuse comparison        GR00T N1.7          Single-view Thor and  two-view RTX 5090
+is bit-exact. The PDL experiment uses the same engine         LingBot-VA        LIBERORTX 5090:observations;held-out LIBEROsingle-observationtraces for arm/full-cosine.
+source and kernel inventory, 30 warm-ups and 200 inter-                                   action agreement; paired 100-episode LIBERO-10
+leaved CUDA-event decoder samples per mode; synchro-       FLUX 3 Action        successReturned-actioncomparison.agreement against the official im-
+nized whole-call medians span eight recorded observations,                                 plementation under matched inputs and noise.
+with 40 bit-exact gates.                                                     Cosmos3-Edge-Policy DROIDquests onobservations:Thor and 60 on114RTXobservation/noise5090.           re-
+                                                                           Motus               Four RoboTwin2  input  bundles;  action and
+                                                                                                          decoded-video agreement against saved upstream
+                                                                                                                        outputs.
+Table 10. Short-run Thor latency distributions (ms). Rows retain
+their own timing intervals; decoder p95 is not whole-call p95.
+              Interval                    Samples    p50    p95            weight-only GEMMs for action steps; attention operations
+           Deployed π0.5 infer           1000   20.33   20.54            and history updates retain their higher-precision paths. It re-
+        PDL                     off,                    decoder                                       200  10.124                                                        10.137
+        PDL            FFN                 + O/QKV, decoder     200                                                  9.207                                                          9.220               tains 20 video and 50 action denoising steps. This configura-
+        PDL all, decoder               200   9.009   9.024              tion is timed at 455.70 ms and is used for both the filtered di-
+            Rebuild               +                       action                                        64  21.484                                                        21.533
+            Restore +                       action                                        64                                                  9.726                                                          9.778             agnostic and the unfiltered results below. For π0.5, LIBERO
+           Snapshot only                   64   0.477   0.531            success rates compare the measured official FP16 refer-
+            Restore only                    64   0.131   0.139            ence with the 4-bit FLASHRT rollouts. LingBot-VA uses
+                                                                                 its official BF16 reference and the FP8/INT4 configuration
+The deployment run uses 200 warm-ups; the controlled    described above. Its paired evaluation runs tasks 0–9 and
+state and PDL results report paired changes under the stated    episodes 0–9 with the same seeds and initial states: 98/100
+configuration. Their 21.61 ms reuse and 21.960 ms PDL-    successes for the reference and 97/100 for FLASHRT.
+off intervals were collected in the controlled host environ-                                                        Validation represented in the tables.  Table 7 reports
+ment; the 20.33 ms deployment interval comes from the                                                               returned-action comparisons for all six policies, and closed-
+deployment image. The distributions summarize the stated
+                                                        loop success rates for π0.5 and LingBot-VA. The accom-
+warmed-up runs. Sampling counts and compiler settings                                                       panying records cover the following inputs and evaluation
+are recorded per configuration: Cosmos/Thor uses default                                                                     settings.
+torch.compile settings and 60 timed calls per deploy-
+ment path, with p90 of 1227.45, 1267.09, and 363.86 ms                                                            A.2.1  LingBot-VA: unfiltered action agreement
+for eager, compile, and mixed 4-bit respectively. Table 4
+compares configurations collected across precision tiers and    Table 12 reports all recorded chunks, including numerically
+measurement sessions; controlled mechanism changes are     sensitive ones. Each chunk contains 16 actions with six
+measured by the paired PDL and reuse experiments. Cap-   arm channels and a binary gripper command. We report
+sule results measure state-copy and continuation operations   arm motion separately from the complete action because
+over shared working buffers.                               a change in gripper-switch timing can strongly affect the
+                                                                   full-action cosine.
+Fidelity samples. π0.5 uses eight observations on Thor and
+24 real LIBERO frames on RTX 5090; the latter has 16 sep-
+arate calibration frames. GR00T/Thor uses one single-view
+                                                                Table 12. Unfiltered LingBot-VA/RTX 5090 action agreement
+observation. The RTX 5090 GR00T result is one two-view                                                                    against official FP32.  Entries are global / worst-chunk cosine.
+LIBERO observation at four denoising steps, compared with    The mixed configuration matches the 455.70 ms deployment.
+the FP16 frontend; its 0.999985 cosine matches the work-                   Configuration   Six arm channels          Full action
+load of the 7.67 ms latency entry. Cosmos uses 114 requests                                                                           BF16          .999502 / .952046  .997388 / .643595
+(38 observations, three noise seeds) on Thor and 60 requests                FP8/INT4 mix  .998907 / .941478  .994571 / .405055
+(12 observations, five seeds) on RTX 5090. Motus uses
+four RoboTwin2 input bundles (Appendix A.2.2). LingBot-
+VA/RTX 5090 scores 717 chunks from 40 traces held out   As a diagnostic, 670 chunks have stable arm outputs across
+from calibration, against the official FP32 reference with    numerical configurations of the official reference (relative-
+TF32 disabled. Arm and full-action results are reported   L2 threshold 0.1). This selection uses no FLASHRT outputs.
+below. The evaluated mixed-precision configuration uses   On that subset, arm global/worst cosine is .999691/.985367
+FP8 for the video backbone’s cross-attention query/output,    for BF16 and .999188/.964353 for the mixed path. The
+self-attention QKV, and FFN output projections, and INT4    main table uses the unfiltered arm scores.
+
+A.2.2  Motus: four-input action and video agreement         version. The known layer and denoising-step order tells it
+                                                   which next-layer style and scale to read. Figure 3 counts
+The  Stage3 Motus deployment  is  checked on  four
+                                                  20 kernels and 193.2 µs per layer on the compiler path ver-
+RoboTwin2 input bundles using the same ten-step FP4 con-
+                                                          sus 12 kernels and 105.2 µs on the composed FLASHRT
+figuration as the 167.08 ms result, without TeaCache. Each
+                                                               path, measuring the combined pipeline changes at layer
+bundle supplies its first frame for calibration. Comparisons
+                                                                   granularity.
+use the saved upstream actions and decoded video; Table 13
+reports the per-input cosines, summarized over ten graph
+                                  QKV split, RoPE, and cache write.  After the π0.5 QKVreplays. The main fidelity table reports the range across the
+                                                                 projection, a conventional sequence can split the combinedfour action cosines, rather than treating replays of one input
+                                                              output, rotate query and key positions, and write the key/-as additional samples.
+                                                          value cache in separate passes. FLASHRT uses one kernel
+                                                                to do all three while those values are already being visited.
+Table 13. Motus agreement on four RoboTwin2 inputs, compared   The pipeline fixes the head geometry and the K/V cache
+with saved upstream outputs. The evaluated configuration retains    layout; a device-side valid-prefix position tells the kernel
+all ten denoising steps.                                                   where to append K/V even when prompts are padded to a
+               Input              Action cosine    Video cosine           common capture shape. The cache layout and position rule
+        sample 00         .999929        .999117                                               make the combined write valid throughout replay.        sample 01         .999935        .998644
+        sample 02         .999921        .999144
+        sample 03         .999913        .998844
+                                        NVFP4 output directly from a GEMM.  In the π0.5 en-
+                                                         coder feed-forward block, a GEMM produces two vectors,
+                                                           gate and up. The earlier path launched a separate kernel toA.3  Deep Kernel Fusion Examples
+                                                   compute GELU(gate) × up, quantize the result, and pack
+Calibrated producer–consumer quantization.  An FP8       it for the next GEMM. FLASHRT instead pairs gate and up
+GEMM needs an FP8 input and a scale. In a dynamic path,    weights when loading the checkpoint. That puts each pair of
+separate kernels may first find the activation maximum and     results next to each other inside the GEMM, allowing its epi-
+then convert the activation before the GEMM. For the π0.5    logue to compute the product and write packed four-bit val-
+encoder FFN, FLASHRT measures an acceptable scale on    ues and block scales directly in the next GEMM’s required
+representative task inputs before capture. The preceding     layout. An initial fused version wrote a full-width result and
+normalization kernel then emits FP8 directly at that scale,    doubled the next GEMM’s weight traffic, so its feed-forward
+and its single FFN consumer reads those same bytes. The    chain was slower than the separate-kernel path. A com-
+producer and consumer must be selected as a pair: an FP8     pact, half-width store kept the next GEMM’s original shape;
+output handed to a BF16 entry is an error, not a useful    decision latency then fell, and the worst measured output
+fallback. Attention-output conversion is one boundary that    cosine improved because the intermediate was quantized
+still uses a separate kernel.                               once rather than twice. The layout and producer–consumer
+                                                        format were designed and validated for this pipeline, not
+The ten-row action shape.  The π0.5 action expert always     inferred from an ordinary operator graph.
+presents ten rows, but the stock NVFP4 GEMM tile reserves
+space for 128 activation rows. Its out-of-bounds rows still    A.4  Launch-Overlap Examples
+cost memory-system work. For selected decoder projec-
+tions, FLASHRT swaps the GEMM operands: the large    Fetching weights before the activation is ready. A
+tile carries weights, the ten activation rows use the short  GEMM cannot read an activation produced by the previ-
+dimension, and a column-major store has exactly the bytes    ous kernel until that kernel finishes, but its fixed weights
+the next kernel expects as row-major output. No transpose    are already available. FLASHRT’s decoder GEMM starts
+kernel is needed. The fixed row count is guarded in the    streaming a few weight tiles before the wait, then loads
+implementation. The fixed deployment shape makes this    the activation only after the dependency is satisfied. This
+tile choice valid throughout replay.                          shortened the decoder GEMM chain with identical outputs,
+                                                           but the gain was not monotonic: fetching all seven weight
+Phase  fusion  across  layers.  After an FFN down-     tiles early congested the memory queue, while two or three
+projection, the policy must update a residual, normal-     tiles worked best. Moving the release signal from the load
+ize for the next layer, and convert its input for the next    warp to the multiply warp also gave up much of the benefit.
+GEMM. If those steps run as separate kernels, each bound-   The selected variant streams only the profitable prefix.
+ary adds a launch and moves an intermediate through mem-
+ory. FLASHRT’s practical phase kernel combines the gated    Choosing between persistent and separate GEMMs.
+residual, next-layer adaptive normalization, and FP8 con-   FLASHRT also built a resident grid that runs several de-
+
+coder GEMMs in one launch. Its load warp fetches the next     this is engineering work, not automatic discovery. Shared
+GEMM’s weights while the current one finishes. With inde-    kernels and contract interfaces reduce repeated implementa-
+pendent GEMMs, the chain ran faster than separate launches     tion, but each new model–hardware pipeline is still designed
+and came close to the measured memory-read ceiling. The    and validated per model.
+version that also performs the required normalization be-
+                                                      Evaluation scope. The current evaluation reports warmed-
+tween GEMMs, however, was slower than separate launches.
+                                                   up inference on two Blackwell GPUs, with four policies on
+The next GEMM must wait for the normalization result, and
+                                                   Thor and six on RTX 5090, and task success for π0.5 and
+a grid-wide rendezvous adds cost that weight prefetch can-
+                                                  LingBot-VA in LIBERO simulation. Results use fixed or
+not hide. The implementation passed bit-exact checks but is
+                                                         recorded inputs offline; physical-robot behavior and com-
+disabled in the shipped path. A faster isolated chain was not
+                                                                 plete sensor-to-actuator deadlines are not measured here.
+a faster pipeline here; the useful rule is to fuse the memory-
+bound work between GEMMs, not every GEMM into one    State and capsules. Capsules resume compatible sessions
+kernel.                                                    within a single process (§3.4); captured graphs contain de-
+                                                              vice addresses, so cross-process or cross-device resumption
+Knowing when overlap has reached its limit.  More early     is out of scope.
+work is not always better. In Thor tuning, extending early                                                          Directions for further evaluation. Broader hardware and
+launch to RoPE, softmax, and FP8-conversion kernels pro-                                                                task coverage, sustained control-loop characterization at the
+duced no further measurable change. Prefetching the next                                                                  real observation/action-chunk cadence, and multi-session
+layer’s weights into cache also slowed every tested variant                                                            resource accounting remain open.
+of the decoder chain, because the prefetch competed with de-
+mand traffic. Together with the rejected persistent sequence
+above, these cases bound the technique: it can hide launch
+setup or input-independent memory traffic, but not work
+whose result the successor actually needs. FLASHRT there-
+fore tests overlap in the full pipeline as well as in isolated
+chains.
+
+
+A.5  Execution-State Reuse Example
+
+Instruction state.  The π0.5 action expert has ten denois-
+ing steps and eighteen layers; its adaptive-normalization val-
+ues form a finite step-by-layer table for a given instruction.
+Rebuilding those values inside every decision repeats work
+whose input has not changed. FLASHRT’s set prompt
+builds the table and prompt embedding once, keeps them in
+named buffers, and lets later kernels select the needed row.
+A same-size prompt update overwrites the existing embed-
+ding rather than replacing its address; a device-side valid
+length masks padding without recapture. In an earlier com-
+piler implementation, in-graph Dense GEMMs rebuilt these
+styles at every inference, and hand-editing that graph to pre-
+compute them reduced its latency. FLASHRT uses the same
+temporal-hoisting idea in its prompt setup. The instruction
+lifetime and refresh rule specify when this prepared state
+can be reused and when it must be rebuilt.
+
+B  LIMITATIONS AND FUTURE WORK
+
+FLASHRT targets small-batch, fixed-shape physical-AI in-
+ference, and several limitations follow directly from this
+scope.
+
+Integration cost. New shapes require recapture, and a
+new native integration requires model–hardware pipeline
+co-design, tuning, calibration, and validation (Appendix A);

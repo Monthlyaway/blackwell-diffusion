@@ -1,0 +1,1115 @@
+             HiFloat4 Format for End-To-End Reinforcement
+           Learning Post-Training of Large Language Models
+
+
+
+
+                       Hei Yi Mak   Shadan Golestan∗  Hoang Le∗  Mehran Taghian∗  Yunke Peng
+
+
+                   Yaoyuan Wang    Yao Wang    Junsong Wang     Tianchi Hu    Fengchen He
+
+
+                       Guipeng Hu          Tanzila Rahman        Anandharaju Durai Raju2026
+                                                 Huawei
+                                    {hei.yi.mak1, pengyunke}@huawei.com
+Nov
+9
+                                               Abstract
+
+                  We present, to our knowledge, the first end-to-end FP4 RL post-training, in which
+                            both the rollout and training policies, including their forward and backward passes,
+                            operate at 4-bit precision. A systematic study reveals that the dominant source of
+                            degradation in FP4 RL is not training-side quantization error but rollout activation[cs.LG]                        quantization: outliers stretch the dynamic range so far that a large number of
+                              activation values underflow to zero under FP4. Counterintuitively, restoring the
+                                training policy to higher precision while keeping the rollout in FP4 makes accuracy
+                         worse than full FP4 baseline, exposing rollout–training mismatch as the principal
+                                failure mode and ruling out standard pretraining-style fixes. We address this with
+                           Rollout Residual Quantization (Rollout-ResQ): a single residual correction term
+                            constrained to a hardware-friendly sparsity pattern, added only to the FP4 rollout
+                       matmul — a lightweight correction that recovers most of the precision lost to
+                              outlier-driven underflow without inflating the rollout’s compute footprint. On
+                        Qwen2.5-3B, Rollout-ResQ paired with the HiFloat4 (HiF4) format — whose
+                               three-level hierarchical scaling preserves resolution under FP4’s tight 4-bit budget
+            — closes the accuracy gap to BF16 from 3.59% to 1.39%. bringing fully quantized
+                       FP4 RL within close reach of full precision. Applied to the open-standard MXFP4,
+                             the same recipe narrows the gap from 13.6% to 5.3%, revealing that FP4 format
+                           choice is a key factor that determines the ceiling on recoverable accuracy. The
+                            experimental results on Qwen2.5-Math-7B further confirm the recovery benefits ofarXiv:2607.26515v2                     Rollout-ResQ with HiF4. Together, these results establish HiF4 as the enabling
+                           format for end-to-end FP4 RL post-training, and Rollout-ResQ as the activation-
+                              side mechanism that makes the gap to BF16 closable.
+
+
+              1  Introduction
+
+                   Large Language Models (LLMs) have achieved remarkable performance across a wide range of appli-
+                     cations [5, 43, 25]. By leveraging extensive Chain-of-Thought reasoning, LLMs have demonstrated
+                    strong capabilities in challenging domains [55, 67] such as mathematical problem solving [13],
+                 code generation [66], and agentic workflows [56, 4].  In doing so, these models produce long
+                   reasoning trajectories that interleave exploration, verification, and self-correction. Eliciting such
+                   behavior at scale has driven the widespread adoption of Reinforcement Learning (RL) for LLM
+
+                             ∗indicates equal contribution. These authors are ordered alphabetically by last name.
+
+
+                        40th Conference on Neural Information Processing Systems (NeurIPS 2026).
+
+post-training [28, 64, 33, 59], most notably in the form of RL with Verifiable Rewards (RLVR)
+using policy-gradient algorithms such as Group Relative Policy Optimization (GRPO) [48] and its
+variants [63, 36, 32].
+
+Despite its success, RL post-training incurs substantial computational, memory, and monetary
+costs [20, 28, 50]. Each iteration consists of two phases: a rollout phase, in which a rollout policy
+samples responses for each prompt, and a training phase, in which a training policy evaluates those
+responses and is updated. The rollout phase is typically the dominant bottleneck, since responses must
+be sampled autoregressively over long horizons [28, 57, 17]— a cost that is amplified in reasoning
+tasks, where longer trajectories provide stronger learning signals [57]. A natural remedy is low-
+precision computation, in particular quantization [9], which reduces memory usage and accelerates the
+matrix multiplications that dominate both generation and the forward/backward passes. Quantizing
+the rollout policy addresses this bottleneck, but quantizing the training policy is equally important
+for end-to-end efficiency [57]: beyond accelerating the forward and backward passes, it narrows the
+numerical mismatch between the two policies, yielding more stable post-training.
+
+To improve the efficiency of RL post-training, prior work has explored low-precision computation with
+8-bit formats such as FP8 or INT8, applied either to the rollout policy alone [27] or to both the rollout
+and training policies [57]. A central concern in these methods is the numerical mismatch between a
+quantized rollout policy and a higher-precision training policy, which they address through importance-
+sampling correction [27] or a unified low-precision pipeline [57]. More recently, QeRL [22] has
+pushed the rollout policy to 4-bit (NVFP4) while keeping gradients in higher precision through
+LoRA adapters, demonstrating that 4-bit rollouts are feasible without destabilizing training. Together,
+these results show that reduced precision can substantially accelerate training and lower memory
+overhead. In this work, we go a step further and study end-to-end FP4 RL post-training, in which
+both the rollout and training policies— including their forward and backward passes—operate in
+4-bit. This regime is considerably more challenging than the settings above: unlike QeRL, we do not
+retain a higher-precision gradient path, and unlike 8-bit methods, we operate at a precision where
+the limited numerical range and resolution can destabilize optimization, yielding fragile and often
+non-convergent training dynamics.
+
+We build on HiFloat4 (HiF4) [37], which uses a three-level hierarchical scaling scheme to expand
+dynamic range while preserving precision within FP4’s tight 4-bit budget. We additionally evaluate
+against MXFP4 [46], the open-standard 4-bit format with a single shared scale per block, to test
+whether our findings depend on HiF4 specifically. Prior work [52] showed that HiF4 enables fully
+quantized FP4 pretraining with only minimal precision-recovery techniques on the training pass,
+matching full-precision baselines. The RL post-training setting, however, shifts where the difficulty
+lies, and whether the pretraining recipe transfers—and, if not, where the new difficulty resides— is
+the question we take up next.
+
+We address this question through a systematic study of where precision actually matters in FP4 RL
+post-training. We localize the dominant source of degradation to rollout-side activation quantization,
+rather than to the training-pass quantization.  Strikingly, restoring the training policy to higher
+precision while keeping the rollout in FP4 does not just fail to recover accuracy— it performs
+worse than fully FP4 training, suggesting that the rollout–training mismatch, not training-side noise,
+is the principal failure mode. To understand the rollout-side problem, we inspect the activation
+distributions and find that outliers stretch the dynamic range so far that the bulk of activation values
+underflow to zero under FP4. Preliminary experiments reveal that keeping the rollout activations in
+higher-precision representation recovers most of the accuracy lost relative to the baseline— but this
+fix forfeits the very benefit we set out to capture, since mixed-precision GEMMs (higher-precision
+activations × FP4 weights) give up the throughput of true FP4 matmul.
+
+A natural next step is to draw on the post-training quantization (PTQ) literature, which has developed
+a rich toolkit for handling activation outliers: smoothing [58], scaling [30], clamping [54], learnable
+calibration transforms [47], and rotation- or permutation-based methods [3, 34, 29]. These methods,
+however, all assume a static inference setting: activation statistics are estimated once on a calibration
+set, quantization parameters are fit offline, and the resulting transforms are reused unchanged at
+deployment. RL post-training violates each of these assumptions. As the policy is updated, the rollout
+distribution— and with it the activation statistics—shifts continuously, so any calibration done at
+step t is partially stale by step t + 1, and recalibrating frequently to track this drift would erode the
+very efficiency gains motivating FP4 in the first place. We therefore take a different route, adopting
+
+
+
+                                       2
+
+a per-tensor fallback mechanism inspired by [65], where outliers are separated from the activation
+tensor, resulting in two FP4 tensors to fully take advantage of low-precision GEMM. This recovers
+most of the gap to the BF16 baseline and, unlike the higher-precision activation alternatives, keeps
+the rollout in 4-bit end-to-end. The catch is that splitting the activation into two FP4 tensors doubles
+the number of FP4 GEMMs in the rollout, trading one form of inefficiency for another.
+
+To remove this overhead while preserving the accuracy gain, we propose Rollout Residual
+Quantization (Rollout-ResQ), which augments the standard FP4 rollout computation with a residual
+correction term constrained to a hardware-friendly sparsity pattern [42]. The two ingredients are
+inseparable: the residual, inspired by the decomposition of [65], captures the outlier-driven error that
+vanilla FP4 rollouts incur, while the imposed sparsity ensures the correction itself runs at a small
+fraction of a dense FP4 GEMM. The result is a single, lightweight correction added to the FP4 rollout
+path— preserving accuracy close to the higher-precision-activation alternatives while retaining true
+FP4 GEMM throughput end-to-end. Our contributions are as follows:
+
+        • First end-to-end FP4 RL post-training. To our knowledge, we present the first end-
+        to-end FP4 RL post-training in which both the rollout and training policies— including
+          their forward and backward passes—operate at 4-bit precision, without LoRA adapters or
+         higher-precision gradient paths.
+        • Diagnosis. We localize the dominant source of degradation to rollout-side activation
+         quantization, where outliers cause the bulk of activation values to underflow under FP4.
+        Restoring only the training policy to higher precision performs worse than uniform FP4
+          training, indicating that the rollout–training mismatch, not training-side noise, is the principal
+          failure mode.
+        • Rollout-ResQ. A single residual correction with a hardware-friendly sparsity pattern, added
+          to the FP4 rollout matmul. The correction recovers most of the accuracy lost to outlier-driven
+        underflow while keeping the rollout path in FP4 GEMMs.
+        • Results. On Qwen2.5-3B and Qwen2.5-Math-7B, Rollout-ResQ with HiF4 closes the
+       BF16 accuracy gap from 4.9% to 1.1%; with MXFP4, from 13.6% to 5.3%. The method is
+         format-agnostic, and HiF4 is the superior format for extreme-precision training.
+
+
+2  Related Work
+
+Quantization-aware training (QAT) for RL.  Prior QAT methods for low-precision RL post-
+training have mainly framed the problem as a train-rollout policy mismatch, since the rollout policy
+is quantized (e.g., FP8) while the training policy remains in higher precision (e.g., BF16), addressing
+this through truncated importance sampling [61, 31], adaptive quantization noise [22], adaptive
+clipping, and update-aware quantization [27]. JetRL [57] eliminates the mismatch by enforcing a
+unified low-precision pipeline across both policies. However, none of these methods account for the
+specific challenges of rollout activation quantization, which our results identify as the key bottleneck.
+
+Scaling-based Methods. A rich body of work addresses outliers in low-precision quantization
+through mixed-precision protection [11, 26, 24, 12], where a small subset of salient channels or
+weights is preserved in higher precision to reduce quantization error. AWQ [30] uses activation-aware
+scaling to protect salient weight channels, SmoothQuant [58] migrates quantization difficulty from
+activations to weights via an equivalent transformation, and OmniQuant [47] further introduces
+learnable weight clipping and equivalent transformations. All of these assume a frozen model with
+offline calibration data, making them ill-suited for RL post-training where activation statistics shift
+continuously as the policy evolves.
+
+Rotation-based Methods.  QuaRot [3], SpinQuant [34], DuQuant [29], and [53] redistribute
+extreme activation values across channels using rotation or random Hadamard transforms (RHT) to
+ease quantization. Like scaling-based methods, these transforms are typically fixed or optimized
+offline for a frozen model, making them less natural for RL post-training’s evolving policy and
+non-iid rollout distribution.
+
+Residual-based Methods.  ARCQuant [41] compensates quantization error through augmented
+residual channels, assuming a static setting where activation statistics can be estimated once. [54]
+
+
+                                       3
+
+mitigates activation collapse via an outlier clamping-and-compensation (OCC) strategy, which does
+not require offline calibration and is thus more applicable to RL post-training. [65] propose a dynamic
+block-level fallback that augments the quantized activation with a residual term for outlier-detected
+blocks. Our method likewise separates the outlier-induced residual from the main activation term,
+but operates on a tensor level and replaces the dense fallback with a sparse residual correction,
+preserving most of the accuracy gain while substantially reducing FP4 GEMM overhead. Unlike
+dynamic block fallback, which targets static inference, we adapt a fallback mechanism to fully FP4
+RL post-training where the correction must preserve rollout quality without sacrificing end-to-end
+low-precision efficiency.
+
+3  Preliminaries
+
+Block-Scaled Quantization  Modern hardware-friendly 4-bit formats such as MXFP4 [10] and
+HiF4 [37] utilize block-scaled quantization to maintain numerical precision. Instead of a single
+per-tensor scale, a tensor is partitioned into blocks of size B where the values in the same block share
+block or sub-block level scales to improve the representation capacity. MXFP4 [10] uses block-wise
+microscaling over blocks of 32 elements to balance dynamic range and hardware efficiency.  It
+employs an E8M0 format for the shared block-level scale and an FP4 E2M1 format for the individual
+elements. This design increases the representable dynamic range through a shared exponent per block,
+while keeping the per-element representation compact. HiF4 [37] uses a three-level hierarchical
+scaling scheme over blocks of 64 elements to balance dynamic range and numerical precision.
+Concretely, it employs an E6M2 format for the first-level scaler, E1 scalers for the second and third
+levels, and an S1P2 representation for the FP4 values, which is equivalent to E1M2. This hierarchical
+design increases the representable dynamic range while retaining precision through mantissa bits in
+both the top-level scaler and the FP4 values.
+For a given linear layer ℓ, let Xℓ∈Rm×d denote the input activation matrix, Wℓ∈Rn×d the weight
+matrix, and Yℓ= XℓW ℓthe⊤    high-precision output, where m, d, n represent the token count, input
+dimension, and output dimension, respectively. We denote a quantization configuration with x-bit
+weights and y-bit activations as WxAy. This work focuses on the W4A4 setting, where both weights
+and activations are quantized to FP4 format. Applying this to both the activations and the weights of
+a linear layer yields the low-precision approximation
+                          ˆYℓ= ˆXℓˆW ℓ=⊤   Q(Xℓ)Q(Wℓ)⊤,                               (1)
+where Q is the quantization operator that maps values from high precision to low precision format.
+
+Group Relative Policy Optimization  Group Relative Policy Optimization (GRPO) is a value
+function-free variant of PPO for LLM post-training, where the objective for a training policy πθ is
+derived directly from the relative rewards of multiple sampled responses generated by a rollout policy.
+For a given prompt q from the training dataset, the rollout policy µθold samples a group of G responses
+{o1, . . . , oG}, where oi ∼µθold(·  | q). Each response oi receives a scalar reward based on task
+correctness or a verifiable objective. To evaluate the current action, GRPO computes a group-relative
+advantage by normalizing rewards within the sampled group, eliminating the need to fit a value
+function. The GRPO objective is:
+                 "   G        |oi|                                  #                      1     1
+   J(θ) = Eq,oi∼µθold(·|q) X X min Ri,tAi,t, clip(Ri,t, 1 −ϵlow, 1 + ϵhigh)Ai,t    .   (2)              G      |oi|                            i=1     t=1
+where Ai,t is the token-level advantage derived from the rewards, Ri,t =   πθ(oi,t|q,oi,<t)  is the                                                                                                  πθold(oi,t|q,oi,<t)
+importance sampling ratio , πθ and πθold are the target and reference policies respectively, ϵlow and
+ϵhigh are the clipping parameters. Note that, the objective also contains a KL penalty term but is
+omitted here for simplicity.
+
+4  Method
+
+4.1  Problem Setting
+
+Following previous works [22, 27, 57], we consider the standard Markov decision process (MDP)
+setting for LLMs post-training, where generation is viewed as a sequential decision-making problem.
+
+
+                                       4
+
+                 down_projection                       gate_up_projection                                 down_projection                       gate_up_projection
+    100                                          BF16                                              BF16               100                                           block=64                                             block=64
+                                                       HiF4                                                    HiF4                                                              block=32                                             block=32
+     80                                        MXFP4                                          MXFP4              80                                                                                                                                                                                                                                                                                            outliers
+% 60                                                                                                                                      with 60
+ Zero 40                                                                                                               40
+     20                                                                                                                                                                                                         blocks 20
+                                   %
+      0                                                                                                                0
+         0    4    8   12   16   20   24   28   32        0    4    8   12   16   20   24   28   32                      0    4    8   12   16   20   24   28   32        0    4    8   12   16   20   24   28   32
+                    o_projection                           qkv_projection                                       o_projection                           qkv_projection
+    100                                          BF16                                              BF16               100                                           block=64                                             block=64
+                                                       HiF4                                                    HiF4                                                              block=32                                             block=32
+     80                                        MXFP4                                          MXFP4              80                                                                                                                                                                                                                                                                                            outliers
+% 60                                                                                                                                      with 60
+ Zero 40                                                                                                               40
+     20                                                                                                                                                                                                         blocks 20
+                                   %
+      0                                                                                                                0
+         0    4    8   12   16   20   24   28   32        0    4    8   12   16   20   24   28   32                      0    4    8   12   16   20   24   28   32        0    4    8   12   16   20   24   28   32
+                   Transformer block index                          Transformer block index                                        Transformer block index                          Transformer block index
+
+Figure 1: Percentage of zero values in activa-   Figure 2: Percentage of blocks with outliers in
+tion tensors of each layer before quantization    activation tensors of each layer with GSM8K and
+(BF16) and after quantization (HiF4, MXFP4)  Qwen2.5-3B for HiF4 and MXFP4 block size.
+with GSM8K and Qwen2.5-3B.
+
+At each timestep, the state consists of the prompt together with the previously generated tokens
+(prefix), the action is the next token, and the episode ends when an end-of-sequence (EOS) token is
+produced or a maximum response length is reached.
+
+Our focus is fully quantized RL post-training, where both rollout and training are performed using
+quantized policies. We study this setting in the GRPO-based post-training framework implemented
+in VeRL [49], using HiF4 [37] and MXFP4 [10] as the FP4 instantiations of Q.
+
+
+4.2  The Cause of Performance Degradation in FP4 RL
+
+Table 1 presents a comparison of training results
+for Qwen2.5-3B on GSM8K across different
+                                                                                Accuracy (%)
+precision configurations for training and rollout.
+In the full BF16 baseline (Row 1), the model          Train   Rollout  FP4 = HiF4  FP4 = MXFP4
+achieves 86.96% accuracy. When both training       BF16  BF16               86.96
+and rollout are in HiF4 (Row 5), the accuracy        FP4   BF16       86.88         86.20
+drops to 82.03%. This degradation is even more        FP4   W4A16     85.22         81.57
+pronounced for MXFP4, where accuracy falls        FP4   W16A4     84.30         77.71
+to 73.31%. These results raise a fundamental        FP4   FP4        82.03         73.31
+question for low-precision RL — is the loss in       BF16  FP4        78.01         50.57
+performance driven by training quantization or
+                                              Table 1: Accuracy on GSM8K test set for Qwen2.5-
+rollout quantization? To identify the source of
+                                   3B with GRPO under different training and rollout
+this degradation, we compare the performance
+                                                    precisions. FP4 formats include HiF4 and MXFP4,
+of applying quantization to specific components.
+                                            with W4A16 and W16A4 denoting weight-only
+Our result indicates that the gap between full
+                                         and activation-only quantization, respectively.
+BF16 RL and full FP4 RL is primarily driven
+by rollout quantization. Specifically, training in HiF4 or MXFP4 while maintaining a BF16 rollout
+(Row 2) yields accuracies of 86.88% and 86.20%, respectively — matching the full BF16 baseline.
+In other words, by simply keeping rollout in high precision, the accuracy is recovered to nearly
+fully high precision level. Conversely, applying FP4 quantization to the rollout phase while keeping
+the training in BF16 (Row 6) results in a catastrophic drop to 78.01% for HiF4 and 50.57% for
+MXFP4, performing significantly worse than even the fully quantized settings. We observe that the
+KL divergence between the inference and training policies throughout the RL training is substantially
+higher than all the other settings (see Appendix E), indicating that policy mismatch is the primary
+mode of failure if only training is in BF16. Furthermore, by isolating the components of the rollout
+phase, we identify activation quantization as the primary bottleneck. While weight-only quantization
+(W4A16) in the rollout (Row 3) maintains a competitive accuracy of 85.22% for HiF4 and 81.57%
+for MXFP4, activation-only quantization (W16A4, Row 4) leads to a sharper decline to 84.30% for
+HiF4 and 77.71% for MXFP4. These findings reveal that, in low-precision RL, the dominant source
+of model degradation is the quantization error of activations during rollout, rather than the precision
+loss due to quantization during training.
+
+To further understand the issue with rollout activation, we analyze the distribution of the rollout
+activation tensors. Figure 1 illustrates the percentage of zero values within activation tensors across
+
+
+                                       5
+
+     Rollout Phase                                                              Rollout-ResQ
+
+                    Forward Pass                                                                                           Matmul                    Rollout-ResQ                                                         𝑄𝑄                                                                                                          𝑋𝑋ℓ                                             𝑄𝑄(𝑋𝑋ℓ)        𝑌𝑌ℓ= 𝑄𝑄𝑋𝑋ℓ𝑄𝑄𝑊𝑊ℓ ⊤+ 𝑆𝑆𝑄𝑄Δ𝑋𝑋ℓ  𝑄𝑄𝑊𝑊ℓ ⊤                            −
+      Training Phase                                                                                                                              𝑄𝑄                                                            +       Forward                     Backward                                    Backward                                                                                                                   𝑊𝑊ℓ        Pass                         agrad                                      wgrad                                                                                                                               𝑄𝑄𝑊𝑊ℓ ⊤                                                                                        Δ𝑋𝑋ℓ
+
+                                                                                                                            Matmul                                      ⊤                                             𝑑𝑑𝑑𝑑                                                                          𝑑𝑑𝑑𝑑   𝑌𝑌ℓ= 𝑄𝑄𝑋𝑋ℓ𝑄𝑄𝑊𝑊ℓ ⊤  𝑄𝑄                                𝑄𝑄(𝑊𝑊ℓ)  𝑄𝑄                                                        𝑄𝑄(𝑋𝑋ℓ)                        𝑄𝑄                                             𝑆𝑆                                    𝑑𝑑𝑌𝑌ℓ                    𝑑𝑑𝑌𝑌ℓ                                                        Q(Δ𝑋𝑋ℓ)
+ (a) FP4 RL recipe with Rollout-ResQ   (b) The computation of Rollout-ResQ for rollout linear projections.
+
+                              Figure 3: Rollout-ResQ overview.
+
+
+layers. While the original BF16 tensors are dense, post-quantization tensors (HiF4, MXFP4) show a
+dramatic increase in sparsity. In specific layers, such as the down projection of transformer block 1
+and 2, sparsity exceeds 80%, indicating a "zero collapse" where the majority of non-zero values are
+mapped to zero. This phenomenon is driven by the presence of outliers, as emphasized in [54] and
+[65]. As shown in Figure 2, the percentage of blocks containing outliers strongly correlates with the
+severity of zero collapse in the activation tensor. During quantization, since the block scale factor
+is governed by the large values in a block, outliers can lead to enormous scale factors that collapse
+the non-outliers to zeros. Consequently, the tensor’s distribution collapses, resulting in significant
+information loss and precision degradation.
+
+4.3  Rollout Residual Quantization (Rollout-ResQ) for FP4 RL
+
+We present Rollout-ResQ, an effective strategy for recovering precision loss caused by activation
+outliers during rollout in fully FP4 RL. As shown in Figure 3a, Rollout-ResQ is used in the rollout
+phase of our fully FP4 RL training recipe, augmenting the standard FP4 matrix multiplication in the
+linear projection layers of all transformer blocks with a residual correction term. Figure 3b illustrates
+this design in detail. During rollout, for each linear layer ℓ, the Rollout-ResQ takes as inputs the
+activation tensor Xℓand weight tensor Wℓand computes an activation residual,
+
+                    ∆Xℓ= Xℓ−Q(Xℓ),                                     (3)
+
+where Q is a quantization method. The residual captures the activation quantization error which can
+then be quantized to recover the precision loss through two FP4 GEMMs,
+                      ˆYℓ= Q(Xℓ)Q(Wℓ)⊤+ Q(∆Xℓ)Q(Wℓ)⊤,                          (4)
+
+Note that, unlike [65] which computes residuals at block level, this formulation operates on a
+tensor level, which can be implemented more efficiently with modern deep learning framework.
+However, this approach still requires an extra dense matrix multiplication which can incur substantial
+computation cost. To maintain computation efficiency, Rollout-ResQ utilizes a sparsity function S,
+which is applied to the quantized activation residual Q(∆Xℓ). The resulting rollout projection is
+defined as:
+                     ˆYℓ= Q(Xℓ)Q(Wℓ)⊤+ S(Q(∆Xℓ))Q(Wℓ)⊤,                        (5)
+By integrating these components, Equation 5 preserves the efficiency of the standard FP4 projection
+while introducing a lightweight, sparse matrix multiplication, which is intended to reduce computation
+and can provide faster execution, especially when its granularity matches hardware-supported sparse
+kernels [15, 2, 44, 35]. We instantiate S using different sparsity functions: (1) structured channel-wise
+sparsity, denoted by Sα%, which retains only the top α% of channels with the largest L2-norm; (2)
+semi-structured sparsity, denoted by SM:N, which retains only the M largest magnitude elements
+within every contiguous block of N elements; and (3) block sparsity, denoted by SM×Nα%    , which
+retains the top α% of blocks of size M×N with largest L2-norm. These sparsity functions are
+motivated by prior work showing the practical benefits of channel-wise, semi-structured, and block
+sparsity for efficient matrix multiplication [6, 2, 44, 35, 42, 18, 14, 38]. In our experiments, we choose
+α = 50, a commonly used pruning level in prior work [6]. We choose S2:4 since it is supported by
+
+
+                                       6
+
+modern sparse kernels and offers a trade-off between acceleration and accuracy [21, 18], and has
+been shown to be able to achieve a speedup of 1.3-1.5x [39, 18]. Finally, for block sparsity we choose
+S32×6450%  where half of the 32 × 64 blocks are kept. In all three cases, we sparsify Q(∆Xℓ) on a 50%
+level. We denote the channel-wise, semi-structured, and block-sparse variants of Rollout-ResQ as
+Rollout-ResQ-S50%, Rollout-ResQ-S2:4, and Rollout-ResQ-S32×6450%    , respectively. Note that setting S
+to the identity function, recovers Equation 4; we refer to this method as Rollout-ResQ-Dense.
+
+The choice to sparsify the residual rather than         0              Q(X )                             Q( X )
+the primary activation is motivated by their ro-       10                                                                                      0.10
+bustness to sparsification. We measure MSE and        20                                                                                      0.05
+RMSE of Q(Xℓ) and Q(∆Xℓ) with their corre-      index 30                                                                                      0.00  value
+sponding S2:4 sparsified versions. As illustrated    row 40
+in Figure 4, our empirical measurements confirm        50                                                                                       0.05
+                                                                                                                                     MSE                                                                                                                                          1.15e-04                                                                                                                                                                              MSE                                                                                                                                                                                   5.66e-06
+                                                                                                                                     RMSE                                                                                                                                          1.07e-02                                                                                                                                                                              RMSE                                                                                                                                                                                   2.38e-03       0.10that Q(∆Xℓ) is more robust to S2:4, incurring        60                           2:4 sparsity                              2:4 sparsity
+smaller error, making it an ideal candidate for          0    20   40 col60index80   100  120   0    20   40 col60index80   100  120
+hardware-friendly acceleration.
+                                             Figure 4: Heatmap of quantized activation and
+                                                 residual during rollout. The MSE and RMSE be-
+5  Experiments                             fore and after performing 2:4 sparsity.
+
+5.1  Experimental Setup
+
+We conduct all experiments using the                                                                                     Accuracy
+training framework via VeRL [49],    Format   Recovery Method
+a hybrid-engine architecture that en-                                GSM8K-test      Math500
+ables different execution engines to   BF16     –                     86.96            61.2
+be combined for improved hardware                                                  –                     82.03 (−4.93)     44.6 (−16.6)
+efficiency.  In our experiments, we             SmoothQuant          78.54 (−8.42)     39.0 (−22.2)
+use vLLM for the rollout policy and          RHT                 82.87 (−4.09)     41.0 (−20.2)
+FSDP for the training policy, with         OCC                 84.23 (−2.73)     51.8 (−9.4)
+GRPO as the RL backbone. We study    HiF4     Rollout-ResQ-Dense    85.52 (−1.44)     53.0 (−8.2)
+two FP4 quantization format, HiF4             Rollout-ResQ-S50%     84.61 (−2.35)     52.6 (−8.6)
+                                                    Rollout-ResQ-S32×6450%     84.61 (−2.35)    55.8 (−5.4)and MXFP4, applying quantization
+                                                       Rollout-ResQ-S2:4     85.90 (−1.06)   52.6 (−8.6)in the linear layers of all transformer
+blocks. We train Qwen2.5-3B [45]             –                     73.31 (−13.65)    27.8 (−33.4)
+on GSM8K [8], and Qwen2.5-Math-            SmoothQuant          64.22 (−22.74)    23.6 (−37.6)
+7B [60] on DAPO-Math-17K [62]          RHT                 78.01 (−8.95)     39.6 (−21.6)
+                                     OCC                 78.70 (−8.26)     42.8 (−18.4)
+which is a more challenging task. See                                                      Rollout-ResQ-Dense    81.65 (−5.31)  48.2 (−13.0)
+Appendix A for additional details.     MXFP4                                                    Rollout-ResQ-S50%     80.82 (−6.14)     42.8 (−18.4)
+                                                    Rollout-ResQ-S32×6450%     80.36 (−6.60)     45.6 (−15.6)For evaluation, we use several widely
+used mathematical reasoning bench-              Rollout-ResQ-S2:4     81.65 (−5.31)   46.4 (−14.8)
+marks. For Qwen2.5-3B, we report
+                                   Table 2: Results for Qwen2.5-3B trained on GSM8K with
+results on held-out GSM8K-test sam-
+                           GRPO. Values in parentheses show gaps to BF16.
+ples and on Math-500 [19].   For
+Qwen2.5-Math-7B, we report results on AIME-2024 [23], AIME-2025 [40], AMC-2023 [43], and
+Math-500 [19]. We report Mean@1 for Qwen2.5-3B and Mean@32 for Qwen2.5-Math-7B, where
+Mean@1 denotes accuracy under greedy decoding and Mean@32 denotes average accuracy over 32
+sampled responses. We compare all the variants of Rollout-ResQ against several baselines: (1) BF16,
+which uses full-precision BF16 for both rollout and training; (2) HiF4 and MXFP4, which quantizes
+both rollout and training using the corresponding quantization method without any rollout recovery
+method; (3) HiF4 and MXFP4 with SmoothQuant [58], RHT [53] and OCC [54] applied to rollout
+activations. In SmoothQuant experiments, the smoothing scales are calibrated at the start of each RL
+iteration.
+
+
+5.2 GSM8K Training Results
+
+Table 2 reports Mean@1 accuracies of training 3B model on GSM8K. Naively applying HiF4 and
+MXFP4 to low-precision RL training degrades performance by 4.93% and 13.65% on GSM8K-test,
+and 16.6% and 33.4% on MATH500, respectively, relative to BF16. Among the baselines, OCC [54]
+
+
+                                       7
+
+       1.0                                                                  1.0                                                                    0.0       BF16
+                                                                                                                                                                     HiF4
+                                                                                                                                                                     HiF4 + SmoothQuant
+       0.8                                                                  0.8                                                                    0.2        HiF4HiF4 ++ RHTOCC
+
+       0.6                                                                            0.6     Reward                                                                                                                                                               HiF4 + Rollout-ResQ-S2 : 4                                                                                                                           Reward                                                                                                                                                                                                                                                 Reward  0.4
+
+       0.4                                                                  0.4                                                                    0.6      Average                                    BF16                                              Average                                  BF16                                                  Average
+                                               HiF4                                                        MXFP4
+       0.2                                     HiF4 + SmoothQuant             0.2                             MXFP4 + SmoothQuant               0.8
+                                               HiF4 + RHT                                                  MXFP4 + RHT
+                                               HiF4 + OCC                                                  MXFP4 + OCC
+       0.0                                     HiF4 + Rollout-ResQ-S2 : 4          0.0                             MXFP4 + Rollout-ResQ-S2 : 4           1.0
+          0        50       100      150      200                   0        50       100      150      200                    0     20    40    60    80    100   120   140
+                               Step                                                       Step                                                       Step
+
+     (a) Qwen2.5-3B under HiF4       (b) Qwen2.5-3B under MXFP4    (c) Qwen2.5-Math-7B under HiF4
+
+Figure 5: Training performance (average reward) for Qwen2.5-3B on GSM8K under HiF4 and
+MXFP4, and for Qwen2.5-Math-7B on DAPO-Math-17K under HiF4.
+
+
+
+performs better, but still leaves gaps of 2.73% and 8.26% on GSM8K-test, and 9.4% and 18.4%
+on Math500, under HiF4 and MXFP4, respectively. By contrast, Rollout-ResQ-S2:4 reduces these
+gaps to 1.06% and 5.31% on GSM8K-test for HiF4 and MXFP4, respectively. On Math500, under
+HiF4, Rollout-ResQ-S32×6450%   achieves the highest accuracy (55.8%), followed by other Rollout-ResQ
+variants. Under MXFP4, Rollout-ResQ-Dense leads (48.2%), followed by Rollout-ResQ-S2:4(46.4%)
+and Rollout-ResQ-S50%(45.6%). Across both formats, all Rollout-ResQ variants outperform all
+baselines and close the gap to BF16 significantly. Overall, these results show that Rollout-ResQ
+substantially outperforms the naive-FP4 baseline on both formats and closes the accuracy gap to BF16
+more effectively than other baseline methods. The consistent advantage of Rollout-ResQ over all
+baselines under both HiF4 and MXFP4 confirms that the sparse residual correction is format-agnostic.
+In all settings, HiF4 establishes a significantly higher baseline and recovery ceiling than MXFP4
+due to its hierarchical scaling, revealing that HiF4 is the more robust format for end-to-end FP4 RL
+post-training. And Rollout-ResQ acts as the crucial mechanism for closing the remaining gap to BF16
+across both formats – providing substantial gains even on the weaker format (MXFP4). Figure 5a
+and 5b present the training average reward for the 3B model on HiF4 and MXFP4, respectively.
+The figure reports the best-performing variant of Rollout-ResQ, i.e., Rollout-ResQ-S2:4, during the
+training. We make the following observations: (1) Under both HiF4 and MXFP4, SmoothQuant
+exhibits slow and suboptimal convergence, which we attribute to its reliance on accurate calibration
+scales — a requirement that is hard to satisfy under RL’s non-stationary rollout distribution. (2)
+RHT and OCC consistently outperform SmoothQuant, including the early stage of training. (3)
+Under both HiF4 and MXFP4, Rollout-ResQ-S2:4 consistently outperforms the baselines across
+training and achieves substantially faster convergence; (4) HiF4 appears to be more compatible with
+both Rollout-ResQ-S2:4 and the baselines, as MXFP4 leads to less stable training dynamics across
+methods.
+
+We also performed multi-seed experiments for BF16, HiF4, OCC, and Rollout-ResQ-S2:4 to confirm
+the stability of relative effectiveness of these methods.  Table 3 reports the means and sample
+standard deviations of GSM8K-test and Math500 accuracy for 3-seed runs of BF16, HiF4, OCC,
+and Rollout-ResQ-S2:4 for Qwen2.5-3B with GSM8K training. The results are consistent with our
+1-seed experiments, where the HiF4 baseline exhibits the most degradation (-3.59% on GSM8K-
+test, -13.87% on Math500), and Rollout-ResQ-S2:4 (-1.39% on GSM8K-test, -6.94% on Math500)
+improves over OCC (-2.13% on GSM8K-test, -8.80% on Math500), with a clear gain on Math500
+and a modest gain on GSM8K-test.
+
+                                     GSM8K-test           Math500
+                Qwen2.5-3B       Mean           Std.   Mean            Std.
+               BF16               86.56          0.42   60.47           1.63
+                HiF4               82.97 (-3.59)   0.88   46.60 (-13.87)   2.11
+            OCC               84.43 (-2.13)   0.41   51.67 (-8.80)    0.42
+                   Rollout-ResQ-S2:4   85.17 (-1.39)   0.64   53.53 (-6.94)    0.81
+
+Table 3: Results of Qwen2.5-3B trained on GSM8K with GRPO over 3 seeds for BF16, HiF4, OCC
+and Rollout-ResQ-S2:4 in the HiF4 context. The mean and sample standard deviation of GSM8K-test
+and Math500 are reported. Values in parentheses show gaps to BF16.
+
+
+                                       8
+
+5.3  DAPO-Math-17K Training Results
+
+We focus on HiF4 for the 7B model, as the 3B results in Section 5.2 indicate that HiF4 is a more
+ reliable format for FP4 RL. Table 4 reports Mean@32 accuracies of training Math-7B model on
+DAPO-Math-17K. The table shows that naive HiF4 incurs drops of 11.14%, 4.79%, 9.37% and
+15.19%, relative to full-precision BF16. Consistent with the previous section, SmoothQuant performs
+poorly in this setting. In contrast, Rollout-ResQ-S2:4 narrows the gaps to BF16 to 6.56%, 3.54%,
+8.75%, and 5.64%, respectively, with Rollout-ResQ-Dense performs slightly better on AIME25 and
+Math500. Overall, Rollout-ResQ-S2:4 offers the most consistent improvement across all benchmarks.
+These results highlight both the effectiveness of Rollout-ResQ-S2:4 and its generalization to diverse
+math benchmarks. Figure 5c shows the training average reward of the Math-7B model. We make
+the following observations: (1) Most baseline methods exhibit either unstable behavior or slow
+convergence.  In contrast, Rollout-ResQ-S2:4 remains relatively stable throughout training and
+achieves higher performance; (2) Although RHT is competitive with Rollout-ResQ-S2:4 early in
+ training, its reward begins to deteriorate later on, indicating less stable training dynamics; (3) OCC
+shows a similar training progress to naive HiF4, but this does not translate to downstream performance
+— exhibiting a significantly drop-off from HiF4 in all four benchmarks in Table 4. (4) Rollout-ResQ-
+S2:4 reaches a higher reward level earlier than baselines and maintains it more consistently, exhibiting
+ better convergence speed and stability.
+
+
+                                                           Accuracy (Mean@32)
+     Precision   Recovery Method
+                              AIME24        AIME25      AMC23         Math500
+
+    BF16     –                     27.29            12.08          64.53            74.59
+
+              –                     16.15 (−11.14)   7.29 (−4.79)    55.16 (−9.37)    59.40 (−15.19)
+              SmoothQuant          0.70 (−26.59)    0.10 (−11.98)   23.36 (−41.17)   53.51 (−21.08)
+           RHT                 13.43 (−13.86)   8.64 (−3.44)    53.75 (−10.78)   64.67 (−9.92)
+          OCC                  6.77 (−20.52)    4.90 (−7.18)    41.33 (−23.20)   43.59 (−31.00)
+    HiF4
+               Rollout-ResQ-Dense    14.48 (−12.81)   8.96 (−3.12)   55.62 (−8.91)    69.02 (−5.57)
+               Rollout-ResQ-S50%     13.44 (−14.46)   7.60 (−4.48)    43.51 (−21.01)   64.30 (−10.29)
+               Rollout-ResQ-S32×6450%     14.06 (−13.84)   8.33 (−3.75)    53.28 (−11.25)   47.89 (−26.70)
+                Rollout-ResQ-S2:4     20.73 (−6.56)   8.54 (−3.54)    55.78 (−8.75)   68.95 (−5.64)
+
+Table 4: Results for Qwen2.5-Math-7B trained on DAPO-Math-17K with GRPO. Parentheses show
+gaps to the BF16 baseline.
+
+5.4  Overhead Analysis
+
+We analyze the theoretical computational overhead introduced by Rollout-ResQ, specifically Rollout-
+ResQ-S2:4. For a linear layer with input activation X ∈Rm×d and weight matrix W ∈Rn×d, a dense
+FP16/BF16 GEMM for computing Y = XW ⊤has a FLOP cost of 2mdn. In Rollout-ResQ-S2:4,
+ the rollout projection is computed as the sum of a dense GEMM and a sparse residual GEMM. Under
+the S2:4 sparsity function, only half of the residual activation elements are retained, so the number of
+nonzero entries is 12md. Multiplying this sparse residual by W ⊤costs mdn FLOPs. Assuming FP4
+execution provides a 4× throughput advantage over FP16 on supported hardware [1, 7, 51, 16], the
+ effective costs of the dense and sparse GEMMs become 12mdn and 14mdn, respectively. Hence, the
+ total effective compute cost of Rollout-ResQ-Dense is 12mdn + 12mdn = mdn and Rollout-ResQ-
+S2:4 is 12mdn+ 14mdn = 4mdn.3       Relative to FP16, while Rollout-ResQ-Dense achieves a theoretical
+speedup of 2mdnmdn = 2×, Rollout-ResQ-S2:4 can achieve up to 3mdn/42mdn ≈2.67× speedup. Overall,
+Rollout-ResQ-S2:4 and its variants introduce minimal overhead, which is critical for preserving FP4
+ efficiency. We provide more analysis on the memory overhead of Rollout-ResQ-S2:4 in Appendix B.
+
+6  Limitations and Future Directions
+
+Due to the lack of native FP4 hardware support, all experiments rely on FP4 simulations2 where
+simulation overhead dominates training time, preventing direct measurement of real speedup and
+ efficiency gains. Additionally, the prolonged runtime has prevented us from extending experiments to
+
+   2The simulated quantization code is publicly available at https://github.com/global-computing-consortium/
+ HiFloat4.
+
+
+                                        9
+
+extremely large models or datasets, which remain important directions for future work. Furthermore,
+this work focuses exclusively on 50% sparsity across all sparsity patterns, with the S2:4 variant driven
+by modern hardware support for semi-structured sparsity; exploring varying sparsity levels to better
+characterize the accuracy-efficiency trade-off remains an open direction.
+
+7  Conclusion
+
+This work presents the first end-to-end FP4 RL post-training for LLMs, with both rollout and
+training policies operating at 4-bit precision. We show that the central obstacle is not the training
+pass but the rollout:  activation outliers lead to unwanted underflow in FP4 setting, degrading
+rollout quality and learning outcomes. To recover accuracy without significantly compromising
+compute efficiency, we proposed Rollout-ResQ — a sparse residual correction appended to the FP4
+rollout matrix multiplication that neutralizes outlier-driven error while preserving all GEMMs in
+low precision. Rollout-ResQ substantially closes the gap on Qwen2.5-3B and Qwen2.5-Math-7B
+across benchmarks, outperforming all outlier-mitigation baselines. We further show empirically that
+HiF4 is the recommended format for end-to-end FP4 RL, achieving a substantially tighter gap to full
+precision than MXFP4. These results demonstrate that robust fully FP4 RL post-training is possible
+when the dominant source of error — rollout activation quantization — is sufficiently addressed, and
+that format choice plays a key role in determining the recoverable accuracy.
+
+
+
+
+
+                                       10
+
+References
+
+ [1] AmirAli Abdolrashidi, Lisa Wang, Shivani Agrawal, Jonathan Malmaud, Oleg Rybakov, Chas
+     Leichner, and Lukasz Lew. Pareto-optimal quantized resnet is mostly 4-bit. In 2021 IEEE/CVF
+     Conference on Computer Vision and Pattern Recognition Workshops (CVPRW), pages 3085–
+     3093. IEEE, 2021.
+
+ [2] Sajid Anwar, Kyuyeon Hwang, and Wonyong Sung. Structured pruning of deep convolutional
+     neural networks. J. Emerg. Technol. Comput. Syst., 13(3), February 2017. ISSN 1550-4832.
+      doi: 10.1145/3005348. URL https://doi.org/10.1145/3005348.
+
+ [3] Saleh Ashkboos, Amirkeivan Mohtashami, Maximilian L Croci, Bo Li, Pashmina Cameron,
+     Martin Jaggi, Dan Alistarh, Torsten Hoefler, and James Hensman. Quarot: Outlier-free 4-bit
+     inference in rotated llms. Advances in Neural Information Processing Systems, 37:100213–
+     100240, 2024.
+
+ [4] Xiaohe Bo, Zeyu Zhang, Quanyu Dai, Xueyang Feng, Lei Wang, Rui Li, Xu Chen, and Ji-
+    Rong Wen.  Reflective multi-agent collaboration based on large language models.  In The
+     Thirty-eighth Annual Conference on Neural Information Processing Systems, 2024. URL
+    https://openreview.net/forum?id=wWiAR5mqXq.
+
+ [5] Tom B. Brown, Benjamin Mann, Nick Ryder, Melanie Subbiah, Jared Kaplan, Prafulla Dhariwal,
+      et al. Language models are few-shot learners. Advances in Neural Information Processing
+     Systems, 2020.
+
+ [6] Minsik Cho, Saurabh Adya, and Devang Naik. PDP: Parameter-free differentiable pruning is all
+    you need. In Thirty-seventh Conference on Neural Information Processing Systems, 2023. URL
+    https://openreview.net/forum?id=lLztVBaBVU.
+
+ [7] Jungwook Choi, Zhuo Wang, Swagath Venkataramani, Pierce I-Jen Chuang, Vijayalakshmi
+     Srinivasan, and Kailash Gopalakrishnan. Pact: Parameterized clipping activation for quantized
+     neural networks. arXiv preprint arXiv:1805.06085, 2018.
+
+ [8] Karl Cobbe, Vineet Kosaraju, Mohammad Bavarian, Mark Chen, Heewoo Jun, Lukasz Kaiser,
+     Matthias Plappert, Jerry Tworek, Jacob Hilton, Reiichiro Nakano, Christopher Hesse, and John
+     Schulman. Training verifiers to solve math word problems. arXiv preprint arXiv:2110.14168,
+     2021.
+
+ [9] Matthieu Courbariaux, Itay Hubara, Daniel Soudry, Ran El-Yaniv, and Yoshua Bengio. Binarized
+     neural networks: Training deep neural networks with weights and activations constrained to+ 1
+      or-1. arXiv preprint arXiv:1602.02830, 2016.
+
+[10] Bita Darvish Rouhani, Ritchie Zhao, Ankit More, Mathew Hall, Alireza Khodamoradi,
+    Summer Deng, Dhruv Choudhary, Marius Cornea, Eric Dellinger, Kristof Denolf, Stosic
+     Dusan, Venmugil Elango, Maximilian Golub, Alexander Heinecke, Phil James-Roxby,
+    Dharmesh Jani, Gaurav Kolhe, Martin Langhammer, Ada Li, Levi Melnick, Maral Mes-
+     makhosroshahi, Andres Rodriguez, Michael Schulte, Rasoul Shafipour, Lei Shao, Michael
+     Siu, Pradeep Dubey, Paulius Micikevicius, Maxim Naumov, Colin Verrilli, Ralph Wit-
+       tig, Doug Burger, and Eric Chung.    Microscaling data formats  for deep  learning.
+     October 2023.  URL https://www.microsoft.com/en-us/research/publication/
+    microscaling-data-formats-for-deep-learning/.
+
+[11] Tim Dettmers, Mike Lewis, Younes Belkada, and Luke Zettlemoyer. Llm.int8(): 8-bit matrix
+      multiplication for transformers at scale. Advances in neural information processing systems, 35:
+     30318–30332, 2022.
+
+[12] Tim Dettmers, Ruslan A. Svirschevski, Vage Egiazarian, Denis Kuznedelev, Elias Frantar, Saleh
+     Ashkboos, Alexander Borzunov, Torsten Hoefler, and Dan Alistarh. SpQR: A sparse-quantized
+     representation for near-lossless LLM weight compression. In The Twelfth International Con-
+     ference on Learning Representations, 2024. URL https://openreview.net/forum?id=
+    Q1u25ahSuy.
+
+
+                                       11
+
+[13] David Dinucu-Jianu, Jakub Macina, Nico Daheim, Ido Hakimi, Iryna Gurevych, and Mrinmaya
+     Sachan. From problem-solving to teaching problem-solving: Aligning llms with pedagogy
+     using reinforcement learning. In Proceedings of the 2025 Conference on Empirical Methods in
+     Natural Language Processing, pages 272–292, 2025.
+
+[14] Chao Fang, Aojun Zhou, and Zhongfeng Wang.  An Algorithm–Hardware Co-Optimized
+    Framework for Accelerating N:M Sparse Transformers . IEEE Transactions on Very Large
+     Scale Integration (VLSI) Systems, 30(11):1573–1586, November 2022. ISSN 1557-9999.
+     doi: 10.1109/TVLSI.2022.3197282. URL https://doi.ieeecomputersociety.org/10.
+    1109/TVLSI.2022.3197282.
+
+[15] Trevor Gale, Deepak Narayanan,  Cliff Young, and Matei Zaharia.   Megablocks:  Ef-
+      ficient sparse training with mixture-of-experts.   In D. Song, M. Carbin, and T. Chen,
+      editors, Proceedings of Machine Learning and Systems, volume 5, pages 288–304. Cu-
+      ran, 2023. URL https://proceedings.mlsys.org/paper_files/paper/2023/file/
+    5a54f79333768effe7e8927bcccffe40-Paper-mlsys2023.pdf.
+
+[16] Yubo Gao, Renbo Tu, Gennady Pekhimenko, and Nandita Vijaykumar. Dpquant: Efficient and
+     private model training via dynamic quantization scheduling. In International Conference on
+     Learning Representations, volume 2026, pages 157109–157131, 2026.
+
+[17] Avelina Asada Hadji-Kyriacou and Ognjen Arandjelovic. Would i lie to you? inference time
+     alignment of language models using direct preference heads. In The Thirty-eighth Annual
+     Conference on Neural Information Processing Systems, 2024. URL https://openreview.
+    net/forum?id=NKGuLthW80.
+
+[18] Daniel HAZIZA, Timothy Chou, Dhruv Choudhary, Jesse Cai, Luca Wehrstedt, Francisco
+     Massa, Jiecao Yu, Geonhwa Jeong, Supriya Rao, and Patrick Labatut. Accelerating transformer
+     inference and training with 2:4 activation sparsity. In Sparsity in LLMs (SLLM): Deep Dive into
+     Mixture of Experts, Quantization, Hardware, and Inference, 2025. URL https://openreview.
+    net/forum?id=O5feVk7p6Y.
+
+[19] Dan Hendrycks, Collin Burns, Saurav Kadavath, Akul Arora, Steven Basart, Eric Tang, Dawn
+     Song, and Jacob Steinhardt. Measuring mathematical problem solving with the MATH dataset.
+     In Thirty-fifth Conference on Neural Information Processing Systems Datasets and Benchmarks
+     Track (Round 2), 2021. URL https://openreview.net/forum?id=7Bywt2mQsCe.
+
+[20] Jian Hu, Xibin Wu, Wei Shen, Jason Klein Liu, Weixun Wang, Songlin Jiang, Haoran
+    Wang, Hao Chen, Bin Chen, Wenkai Fang, Xianyu, Yu Cao, Haotian Xu, and Yiming
+     Liu. OpenRLHF: A ray-based easy-to-use, scalable and high-performance RLHF frame-
+     work.  In Ivan Habernal, Peter Schulam, and Jörg Tiedemann, editors, Proceedings of the
+    2025 Conference on Empirical Methods in Natural Language Processing: System Demon-
+      strations, pages 656–666, Suzhou, China, November 2025. Association for Computational
+     Linguistics.  ISBN 979-8-89176-334-0.  doi: 10.18653/v1/2025.emnlp-demos.48. URL
+    https://aclanthology.org/2025.emnlp-demos.48/.
+
+[21] Yuezhou Hu, Kang Zhao, Weiyu Huang, Jianfei Chen, and Jun Zhu. Accelerating transformer
+      pre-training with 2:4 sparsity. In Proceedings of the 41st International Conference on Machine
+     Learning, ICML’24. JMLR.org, 2024.
+
+[22] Wei Huang, Yi Ge, Shuai Yang, Yicheng Xiao, Huizi Mao, Yujun Lin, Hanrong Ye, Sifei Liu,
+    Ka Chun Cheung, Hongxu Yin, Yao Lu, Xiaojuan Qi, Song Han, and Yukang Chen. QeRL:
+    Beyond efficiency - quantization-enhanced reinforcement learning for LLMs. In The Fourteenth
+     International Conference on Learning Representations, 2026. URL https://openreview.
+    net/forum?id=zw8zxMJJlm.
+
+[23] Maxwell Jia.  Aime_2024.  Hugging Face dataset, 2024.  https://huggingface.co/
+    datasets/Maxwell-Jia/AIME_2024.
+
+[24] Sehoon Kim, Coleman Richard Charles Hooper, Amir Gholami, Zhen Dong, Xiuyu Li, Sheng
+     Shen, Michael W. Mahoney, and Kurt Keutzer. SqueezeLLM: Dense-and-sparse quantization. In
+      Forty-first International Conference on Machine Learning, 2024. URL https://openreview.
+    net/forum?id=0jpbpFia8m.
+
+
+                                       12
+
+[25] Md Tahmid Rahman Laskar, Sawsan Alqahtani, M Saiful Bari, Mizanur Rahman, Mohammad
+     Abdullah Matin Khan, Haidar Khan, Israt Jahan, Amran Bhuiyan, Chee Wei Tan, Md Rizwan
+     Parvez, et al. A systematic survey and critical review on evaluating large language models:
+     Challenges, limitations, and recommendations. In Proceedings of the 2024 Conference on
+     Empirical Methods in Natural Language Processing, pages 13785–13816, 2024.
+
+[26] Changhun Lee, Jungyu Jin, Taesu Kim, Hyungjun Kim, and Eunhyeok Park. Owq: Outlier-
+     aware weight quantization for efficient fine-tuning and inference of large language models. In
+     Proceedings of the AAAI Conference on Artificial Intelligence, volume 38, pages 13355–13364,
+     2024.
+
+[27] Yuhang Li, Reena Elangovan, Xin Dong, Priyadarshini Panda, and Brucek Khailany. QuRL:
+     Low-precision reinforcement learning for efficient reasoning. In The Fourteenth International
+     Conference on Learning Representations, 2026. URL https://openreview.net/forum?
+    id=eG0bpCwdKn.
+
+[28] Mengqi Liao, Xiangyu Xi, Chen Ruinian, Jia Leng, Yangen Hu, Ke Zeng, Shuai Liu, and
+    Huaiyu Wan. Enhancing efficiency and exploration in reinforcement learning for llms. In
+     Proceedings of the 2025 Conference on Empirical Methods in Natural Language Processing,
+     pages 1451–1463, 2025.
+
+[29] Haokun Lin, Haobo Xu, Yichen Wu, Jingzhi Cui, Yingtao Zhang, Linzhan Mou, Linqi Song,
+    Zhenan Sun, and Ying Wei. Duquant: Distributing outliers via dual transformation makes
+     stronger quantized LLMs. In The Thirty-eighth Annual Conference on Neural Information
+     Processing Systems, 2024. URL https://openreview.net/forum?id=mp8u2Pcmqz.
+
+[30]  Ji Lin, Jiaming Tang, Haotian Tang, Shang Yang, Wei-Ming Chen, Wei-Chen Wang, Guangxuan
+     Xiao, Xingyu Dang, Chuang Gan, and Song Han. Awq: Activation-aware weight quantization
+      for on-device llm compression and acceleration. Proceedings of machine learning and systems,
+     6:87–100, 2024.
+
+[31] Liyuan Liu, Feng Yao, Dinghuai Zhang, Chengyu Dong, Jingbo Shang, and Jianfeng Gao.
+      Flashrl: 8bit rollouts, full power rl, August 2025. URL https://fengyao.notion.site/
+    flash-rl. Preprint.
+
+[32] Shih-Yang Liu, Xin Dong, Ximing Lu, Shizhe Diao, Peter Belcak, Mingjie Liu, Min-Hung
+     Chen, Hongxu Yin, Yu-Chiang Frank Wang, Kwang-Ting Cheng, et al. Gdpo: Group reward-
+     decoupled normalization policy optimization for multi-reward rl optimization. arXiv preprint
+     arXiv:2601.05242, 2026.
+
+[33] Wei Liu, Siya Qi, Xinyu Wang, Chen Qian, Yali Du, and Yulan He. Nover: Incentive training for
+     language models via verifier-free reinforcement learning. In Proceedings of the 2025 Conference
+    on Empirical Methods in Natural Language Processing, pages 7450–7469, 2025.
+
+[34] Zechun Liu, Changsheng Zhao, Igor Fedorov, Bilge Soran, Dhruv Choudhary, Raghuraman
+     Krishnamoorthi, Vikas Chandra, Yuandong Tian, and Tijmen Blankevoort. Spinquant: LLM
+     quantization with learned rotations. In The Thirteenth International Conference on Learning
+     Representations, 2025. URL https://openreview.net/forum?id=ogO6DGE6FZ.
+
+[35] Zhi Gang Liu, Paul N. Whatmough, Yuhao Zhu, and Matthew Mattina. S2TA: exploiting
+     structured sparsity for energy-efficient mobile CNN acceleration.  In IEEE International
+    Symposium on High-Performance Computer Architecture, HPCA 2022, Seoul, South Korea,
+     April 2-6, 2022, pages 573–586. IEEE, 2022. doi: 10.1109/HPCA53966.2022.00049. URL
+    https://doi.org/10.1109/HPCA53966.2022.00049.
+
+[36] Zichen Liu, Changyu Chen, Wenjun Li, Penghui Qi, Tianyu Pang, Chao Du, Wee Sun Lee, and
+    Min Lin. Understanding r1-zero-like training: A critical perspective. In Second Conference on
+    Language Modeling, 2025. URL https://openreview.net/forum?id=5PAF7PAY2Y.
+
+[37] Yuanyong Luo, Jing Huang, Yu Cheng, Ziwei Yu, Kaihua Zhang, Kehong Hong, Xinda Ma, Xin
+    Wang, Anping Tong, Guipeng Hu, et al. Hifloat4 format for language model inference. arXiv
+     preprint arXiv:2602.11287, 2026.
+
+
+                                       13
+
+[38] Haoyu Ma, Chengming Zhang, lizhi xiang, Xiaolong Ma, Geng Yuan, Wenkai Zhang,
+     Shiwei Liu, Tianlong Chen, Dingwen Tao, Yanzhi Wang, Zhangyang Wang, and Xiao-
+     hui Xie.  Hrbp:  Hardware-friendly regrouping towards block-based pruning for sparse
+    cnn training.  In Yuejie Chi, Gintare Karolina Dziugaite, Qing Qu, Atlas Wang Wang,
+    and Zhihui Zhu, editors, Conference on Parsimony and Learning, volume 234 of Pro-
+     ceedings of Machine Learning Research, pages 282–301. PMLR, 03–06 Jan 2024. URL
+    https://proceedings.mlr.press/v234/ma24a.html.
+
+[39] Meghana Madhyastha, Daniel Haziza, Jesse Cai, Newsha Ardalani, Zhiqi Bu, and Carole-Jean
+    Wu. To 2: 4 sparsity and beyond: Neuron-level activation function to accelerate llm pre-training.
+     arXiv preprint arXiv:2602.06183, 2026.
+
+[40] MathArena.         Aime    2025.          Hugging    Face    dataset,     2025.
+     https://huggingface.co/datasets/MathArena/aime_2025.
+
+[41] Haoqian Meng, Yilun Luo, Yafei Zhao, Wenyuan Liu, Peng Zhang, and Xindian Ma. Arc-
+     quant: Boosting nvfp4 quantization with augmented residual channels for llms. arXiv preprint
+     arXiv:2601.07475, 2026.
+
+[42] Asit Mishra, Jorge Albericio Latorre, Jeff Pool, Darko Stosic, Dusan Stosic, Ganesh Venkatesh,
+    Chong Yu, and Paulius Micikevicius. Accelerating sparse deep neural networks, 2021. URL
+    https://arxiv.org/abs/2104.08378.
+
+[43] Long Ouyang, Jeff Wu, Xu Jiang, Diogo Almeida, Carroll L. Wainwright, Pamela Mishkin,
+    Chong Zhang, Sandhini Agarwal, Katarina Slama, Alex Ray, John Schulman, Jacob Hilton,
+     Fraser Kelton, Luke Miller, Maddie Simens, Amanda Askell, Peter Welinder, Paul Christiano,
+     Jan Leike, and Ryan Lowe. Training language models to follow instructions with human feed-
+     back. In Proceedings of the 36th International Conference on Neural Information Processing
+     Systems, NIPS ’22, Red Hook, NY, USA, 2022. Curran Associates Inc. ISBN 9781713871088.
+
+[44] Jeff Pool and Chong Yu.   Channel permutations for n:m sparsity.   In M. Ranzato,
+    A. Beygelzimer, Y. Dauphin, P.S. Liang, and J. Wortman Vaughan, editors, Advances in
+     Neural Information Processing Systems, volume 34, pages 13316–13327. Curran Associates,
+      Inc., 2021. URL https://proceedings.neurips.cc/paper_files/paper/2021/file/
+    6e8404c3b93a9527c8db241a1846599a-Paper.pdf.
+
+[45] Qwen,  :, An Yang, Baosong Yang, Beichen Zhang, Binyuan Hui, Bo Zheng, Bowen Yu,
+    Chengyuan Li, Dayiheng Liu, Fei Huang, Haoran Wei, Huan Lin, Jian Yang, Jianhong Tu,
+     Jianwei Zhang, Jianxin Yang, Jiaxi Yang, Jingren Zhou, Junyang Lin, Kai Dang, Keming Lu,
+    Keqin Bao, Kexin Yang, Le Yu, Mei Li, Mingfeng Xue, Pei Zhang, Qin Zhu, Rui Men, Runji
+     Lin, Tianhao Li, Tianyi Tang, Tingyu Xia, Xingzhang Ren, Xuancheng Ren, Yang Fan, Yang
+     Su, Yichang Zhang, Yu Wan, Yuqiong Liu, Zeyu Cui, Zhenru Zhang, and Zihan Qiu. Qwen2.5
+     technical report, 2025. URL https://arxiv.org/abs/2412.15115.
+
+[46] Bita Darvish Rouhani, Nitin Garegrat, Tom Savell, Ankit More, Kyung-Nam Han, Mathew Zhao,
+     Ritchie Hall, Jasmine Klar, Eric Chung, Yuan Yu, Michael Schulte, Ralph Wittig, Ian Bratt,
+     Nigel Stephens, Jelena Milanovic, John Brothers, Pradeep Dubey, Marius Cornea, Alexander
+     Heinecke, Andres Rodriguez, Martin Langhammer, Summer Deng, Maxim Naumov, Paulius
+     Micikevicius, Michael Siu, and Colin Verrilli. Ocp microscaling (mx) specification. Technical
+      report, Open Compute Project, 2023.
+
+[47] Wenqi Shao, Mengzhao Chen, Zhaoyang Zhang, Peng Xu, Lirui Zhao, Zhiqian Li, Kaipeng
+     Zhang, Peng Gao, Yu Qiao, and Ping Luo. Omniquant: Omnidirectionally calibrated quan-
+      tization for large language models.  In The Twelfth International Conference on Learning
+     Representations, 2024. URL https://openreview.net/forum?id=8Wuvhh0LYW.
+
+[48] Zhihong Shao, Peiyi Wang, Qihao Zhu, Runxin Xu, Junxiao Song, Xiao Bi, Haowei Zhang,
+    Mingchuan Zhang, YK Li, Yang Wu, et al. Deepseekmath: Pushing the limits of mathematical
+     reasoning in open language models. arXiv preprint arXiv:2402.03300, 2024.
+
+[49] Guangming Sheng, Chi Zhang, Zilingfeng Ye, Xibin Wu, Wang Zhang, Ru Zhang, Yanghua
+     Peng, Haibin Lin, and Chuan Wu. Hybridflow: A flexible and efficient rlhf framework. arXiv
+     preprint arXiv: 2409.19256, 2024.
+
+
+                                       14
+
+[50] Mingyang Song, Mao Zheng, Zheng Li, Wenjie Yang, Xuan Luo, Yue Pan, and Feng Zhang.
+      Fastcurl: Curriculum reinforcement learning with stage-wise context scaling for efficient training
+      r1-like reasoning models. arXiv preprint arXiv:2503.17287, 2025.
+
+[51] Xiao Sun, Naigang Wang, Chia-Yu Chen, Jiamin Ni, Ankur Agrawal, Xiaodong Cui, Swagath
+     Venkataramani, Kaoutar El Maghraoui, Vijayalakshmi Viji Srinivasan, and Kailash Gopalakrish-
+     nan. Ultra-low precision 4-bit training of deep neural networks. Advances in Neural Information
+     Processing Systems, 33:1796–1807, 2020.
+
+[52] Mehran Taghian, Yunke Peng, Xing Huang, Yao Wang, Yaoyuan Wang, Wei Guo, Yuanyong
+     Luo, Tianchi Hu, Junsong Wang, Xin Wang, Hu Liu, Yu Cheng, Ziwei Yu, Hongliang Li, Mehdi
+     Rahimifar, Lei Yan, Xuefei Wang, Zhuang Ma, Lei Liu, Hui Yu, Anandharaju Durai Raju,
+    Hoang Le, Hei Yi Mak, Tanzila Rahman, and Shadan Golestan. Hifloat4 format for language
+    model pre-training on ascend npus, 2026. URL https://arxiv.org/abs/2604.08826.
+
+[53] Albert Tseng, Tao Yu, and Youngsuk Park. Training llms with mxfp4, 2025. URL https:
+    //arxiv.org/abs/2502.20586.
+
+[54] Ruizhe Wang, Yeyun Gong, Xiao Liu, Guoshuai Zhao, Ziyue Yang, Baining Guo, Zheng-
+     Jun Zha, and Peng CHENG.  Optimizing large language model training using FP4 quan-
+      tization.  In Forty-second International Conference on Machine Learning, 2025. URL
+    https://openreview.net/forum?id=uK7JArZEJM.
+
+[55] Jason Wei, Xuezhi Wang, Dale Schuurmans, Maarten Bosma, brian ichter, Fei Xia, Ed Chi,
+    Quoc V Le, and Denny Zhou. Chain-of-thought prompting elicits reasoning in large language
+     models. In S. Koyejo, S. Mohamed, A. Agarwal, D. Belgrave, K. Cho, and A. Oh, editors,
+    Advances in Neural Information Processing Systems, volume 35, pages 24824–24837. Curran
+     Associates, Inc., 2022. URL https://proceedings.neurips.cc/paper_files/paper/
+    2022/file/9d5609613524ecf4f15af0f7b31abca4-Paper-Conference.pdf.
+
+[56] Zhepei Wei, Wenlin Yao, Yao Liu, Weizhi Zhang, Qin Lu, Liang Qiu, Changlong Yu, Puyang
+    Xu, Chao Zhang, Bing Yin, et al. Webagent-r1: Training web agents via end-to-end multi-turn
+     reinforcement learning.  In Proceedings of the 2025 Conference on Empirical Methods in
+     Natural Language Processing, pages 7920–7939, 2025.
+
+[57] Haocheng Xi, Charlie Ruan, Peiyuan Liao, Yujun Lin, Han Cai, Yilong Zhao, Shuo Yang, Kurt
+     Keutzer, Song Han, and Ligeng Zhu. Jet-rl: Enabling on-policy fp8 reinforcement learning with
+     unified training and rollout precision flow. arXiv preprint arXiv:2601.14243, 2026.
+
+[58] Guangxuan Xiao,  Ji Lin, Mickael Seznec, Hao Wu, Julien Demouth, and Song Han.
+     Smoothquant: Accurate and efficient post-training quantization for large language models.
+     In International conference on machine learning, pages 38087–38099. PMLR, 2023.
+
+[59] Tian Xie, Zitian Gao, Qingnan Ren, Haoming Luo, Yuqian Hong, Bryan Dai, Joey Zhou,
+    Kai Qiu, Zhirong Wu, and Chong Luo. Logic-rl: Unleashing llm reasoning with rule-based
+     reinforcement learning. arXiv preprint arXiv:2502.14768, 2025.
+
+[60] An Yang, Beichen Zhang, Binyuan Hui, Bofei Gao, Bowen Yu, Chengpeng Li, Dayiheng Liu,
+     Jianhong Tu, Jingren Zhou, Junyang Lin, Keming Lu, Mingfeng Xue, Runji Lin, Tianyu Liu,
+    Xingzhang Ren, and Zhenru Zhang. Qwen2.5-math technical report: Toward mathematical
+     expert model via self-improvement, 2024. URL https://arxiv.org/abs/2409.12122.
+
+[61] Feng Yao, Liyuan Liu, Dinghuai Zhang, Chengyu Dong, Jingbo Shang, and Jianfeng Gao. On
+     the rollout-training mismatch in modern RL systems. In OPT 2025: Optimization for Machine
+     Learning, 2025. URL https://openreview.net/forum?id=xsonlP8DRV.
+
+[62] Qiying Yu, Zheng Zhang, Ruofei Zhu, Yufeng Yuan, Xiaochen Zuo, YuYue, Weinan Dai,
+     Tiantian Fan, Gaohong Liu, Juncai Liu, LingJun Liu, Xin Liu, Haibin Lin, Zhiqi Lin, Bole
+    Ma, Guangming Sheng, Yuxuan Tong, Chi Zhang, Mofan Zhang, Ru Zhang, Wang Zhang,
+    Hang Zhu, Jinhua Zhu, Jiaze Chen, Jiangjie Chen, Chengyi Wang, Hongli Yu, Yuxuan Song,
+    Xiangpeng Wei, Hao Zhou, Jingjing Liu, Wei-Ying Ma, Ya-Qin Zhang, Lin Yan, Yonghui Wu,
+     and Mingxuan Wang. DAPO: An open-source LLM reinforcement learning system at scale. In
+    The Thirty-ninth Annual Conference on Neural Information Processing Systems, 2026. URL
+    https://openreview.net/forum?id=2a36EMSSTp.
+
+
+                                       15
+
+[63] Jixiao Zhang and Chunsheng Zuo.  Grpo-lead: A difficulty-aware reinforcement learning
+     approach for concise mathematical reasoning in language models. In Proceedings of the 2025
+     Conference on Empirical Methods in Natural Language Processing, pages 5642–5665, 2025.
+
+[64] Le Zhang, Bo Wang, Xipeng Qiu, Siva Reddy, and Aishwarya Agrawal. Rearank: Reasoning re-
+     ranking agent via reinforcement learning. In Proceedings of the 2025 Conference on Empirical
+    Methods in Natural Language Processing, pages 2458–2471, 2025.
+
+[65] Pengle Zhang, Jia Wei, Jintao Zhang, Jun Zhu, and Jianfei Chen. Accurate int8 training through
+     dynamic block-level fallback. arXiv preprint arXiv:2503.08040, 2025.
+
+[66] Juntao Zhao, Wenhao Lu, Sheng Wang, Lingpeng Kong, and Chuan Wu. Qspec: Speculative
+     decoding with complementary quantization schemes. In Proceedings of the 2025 Conference
+    on Empirical Methods in Natural Language Processing, pages 4779–4795, 2025.
+
+[67] Pei Zhou, Jay Pujara, Xiang Ren, Xinyun Chen, Heng-Tze Cheng, Quoc V Le, Ed H. Chi, Denny
+     Zhou, Swaroop Mishra, and Steven Zheng. SELF-DISCOVER: Large language models self-
+    compose reasoning structures. In The Thirty-eighth Annual Conference on Neural Information
+     Processing Systems, 2024. URL https://openreview.net/forum?id=BROvXhmzYK.
+
+
+A  Training Details
+
+GRPO Training Configurations  Table 6 summarizes the hyperparameters of GRPO training for
+Qwen2.5-3B and Qwen2.5-Math-7B experiments.
+
+                        Table 5: Hyperparameters for GRPO Training
+
+                   Hyperparameter      Qwen2.5-3B   Qwen2.5-Math-7B
+                       Policy learning rate      1 × 10−6        1 × 10−6
+                       Training batch size          32             128
+                   Group Size (G)            16              16
+                Max Prompt Length        512            2048
+                Max Response Length      1024            4096
+                     Optimizer           AdamW       AdamW
+                      Clip range ϵlow, ϵhigh         0.2, 0.2            0.2, 0.28
+
+In all experiments, we apply a token-level truncated importance sampling threshold [61] of 5.0.
+
+Compute Resources  All experiments were conducted on an internal cluster. The Qwen2.5-3B
+experiments consumed around 100 GB of peak memory and took approximately 10 hours to run. The
+Qwen2.5-Math-7B experiments consumed around 370 GB of peak memory and took approximately
+20 hours to run. For OCC experiments, the runtime was notably longer due to its global top-percentile
+computation over the entire tensor.
+
+B  Memory Overhead of Rollout-ResQ-S2:4
+
+Per linear layer, let X ∈RM×K, W ∈RK×N with M = 1 per sequence. Rollout-ResQ-S2:4
+computes the quantized activation Q(X), the sparse quantized residual S(Q(∆X)), the quantized
+weight Q(W) with the sparse branch (density d = 0.5) stored as a bitmask plus values.
+We write Bcm for the per-layer memory traffic (in bytes) of component c ∈{W, X} (weight,
+activation) under method m ∈{BF16, ours} (ours refers to Rollout-ResQ-S2:4), and Bm =
+BWm + BXm for the total.
+Weight. BWBF 16 = 2KN, BWours = 12KN, giving a 4× reduction ( 2KN/2KN1      = 14).
+                                   4   MK   4                  5    1      7
+                                                                                 8 + 4) = 8MK,Activation. BXBF 16 = 2MK, BXours = 8MK +  8 + 8dMK = MK(
+                                      |Q(X){z }  |mask{z }  S(Q(∆X))|  {z  }
+                                7 MK     7                                8
+giving a 2.29× reduction ( 2MK = 16).
+
+
+                                       16
+
+Total ratio and decode regime. Summing weight and activation traffic, the total memory relative to
+BF16 is
+
+                        Bours     78MK + 12KN  8M7  + 12N                   =         =                  .
+                  BBF 16  2MK + 2KN   2M + 2N
+
+In the decode phase when M = 1, this gives
+
+                    Bours      78 + N2         7       1     1                =      =       +    ·               .
+               BBF 16   2(N + 1)   16(N + 1)   4  1 + 1/N
+As N grows, the first term vanishes and the second approaches 14, so BBFBours16 →14: a 4× reduction,
+matching the FP4 baseline.
+
+Forming ∆X = X −Q(X) needs the high-precision X only transiently: it is already present as the
+incoming activation. A single pass consumes it and emits Q(X) and S(Q(∆X)), after which X is
+freed. No separate high-precision copy is stored, so the persistent activation footprint remains the
+78MK above.
+
+C  Ablation Studies on Sparsity Patterns and Sparsity Levels
+
+We conducted an ablation study of different sparsity levels (25%, 50%, 75%) for the three sparsity
+patterns Rollout-ResQ-S32×6450%   , Rollout-ResQ-S50%, Rollout-ResQ-S2:4.
+
+                    Table 6: GSM8K-test scores on different sparsity levels.
+           Density level   Rollout-ResQ-S32×6450%     Rollout-ResQ-S50%   Rollout-ResQ-S2:4
+        25%                  84.53                 84.31               84.31
+        50%                  84.61                 84.61               85.90
+        75%                  84.99                 84.84               85.90
+
+Table 6 shows that Rollout-ResQ is relatively robust to the choice of sparsity level, where the values
+are GSM8K-test scores after training. While increasing density from 25% to 75% leads to modest
+accuracy improvements, the gains beyond 50% are small. The 50% setting provides a favorable
+trade-off, achieving a significant inference speedup while matching the highest accuracy observed at
+75% (for the S2:4 configuration). Therefore, we use 50% as the default setting in our experiments.
+Lower density levels can lead to reduced accuracy or unpredictable results. Based on our empirical
+observations, 50% density was the most stable setting, providing significant reductions in memory
+usage and improved inference speed while preserving accuracy comparable to that of higher-density
+or dense matrices.
+
+D  Comparison with High Precision Gradient via LoRA (QeRL)
+
+Tables 7 and 8 show that, on the 3B model, QeRL improves over the HiF4 baseline on both benchmarks
+and achieves the best MATH500 score overall. This pattern does not hold at 7B, however: QeRL not
+only trails Rollout-ResQ-S2:4 across all four benchmarks but also falls below the HiF4 baseline on
+three of them—AIME24, AIME25, and AMC23—improving on HiF4 only on MATH500.
+
+                           Table 7: Accuracy (%) on Qwen2.5-3B.
+
+                          Method       GSM8K-test  MATH500
+
+                             HiF4            82.03        44.60
+                        QeRL            83.92        52.80
+                           Rollout-ResQ-S2:4      85.90        52.60
+
+
+E KL Divergence between Inference and Training Policies
+
+Figure 6 shows the policy KL divergence curves of the six experiments discussed in Section 4.2.
+We use the following metric to approximate the KL divergence between the training and inference
+
+
+                                       17
+
+                           Table 8: Accuracy (%) on Qwen2.5-7B.
+
+                   Method      AIME24  AIME25  AMC23  MATH500
+
+                     HiF4           16.15       7.29      55.16      59.40
+                  QeRL          12.29       4.69      47.19      67.65
+                  Rollout-ResQ-S2:4     20.73       8.54      55.78      68.95
+
+
+
+policies,
+
+                                 1
+             DKL(πinference ∥πtrain) ≈  X mt  log πinference(at) −log πtrain(at)           (6)
+              Pt mt   t
+
+where πinference is the inference policy, πtrain is the training policy, and mt is the response mask of
+token at. Throughout the learning, training in BF16 exhibits significantly higher KL divergence
+between the polices than the other five settings, revealing that the performance collapse is associated
+with policy mismatch. Moreover, for HiF4, the mismatch keeps amplifying as the training continues
+for BF16-train, reaching a peak KL divergence of 4.157 towards the end. In comparison, the HiF4
+baseline just peaks at 0.0812 and BF16 baseline peaks at 0.000721. All other runs in Table 1 never
+exceeds 0.13. Similarly, for MXFP4, BF16-train + FP4-rollout reaches 15.76 but all other runs never
+exceed 0.5.
+
+
+
+
+
+                        (a) HiF4                                                 (b) MXFP4
+
+Figure 6: Policy KL divergence across differen precision configurations for training and rollout for
+HiF4 and MXFP4.
+
+
+
+
+
+                                       18

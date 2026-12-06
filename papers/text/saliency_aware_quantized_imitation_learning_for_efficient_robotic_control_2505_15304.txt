@@ -1,0 +1,952 @@
+         Saliency-Aware Quantized Imitation Learning for Efficient Robotic Control
+
+
+               Seongmin Park1, Hyungmin Kim1, Sangwoo Kim1, Wonseok Jeon2, Juyoung Yang2,
+                         Byeongwook Jeon2, Yoonseon Oh1 and Jungwook Choi1*
+                                        1Hanyang University, 2Hyundai Motor Company
+                                                          Seoul, Republic of Korea
+                              1{skstjdals, kong4274, kimz1121, yoh21}@hanyang.ac.kr
+2025                      2{wsjeon, yjy6711, smiler}@hyundai.com, 1*choij@hanyang.ac.kr
+                          Abstract                        Language Action (VLA) models [3, 4, 11, 27] extend pre-
+                                                                              trained vision-language models to robotics via next-token
+           Deep neural network (DNN)-based policy models, such      prediction, integrating visual and textual information for en-May           as vision-language-action (VLA) models, excel at automat-     hanced manipulation capabilities.  Despite their potential
+                                                                          foundation                                                                            models                                                                                             supporting                                                                                                cross-embodiment                                                                                                                                          trans-              complex                        decision-making                                       from                                              multi-modal                                                                   inputs.     as30     ing                                                                                             fer,                                                                         IL-based VLA                                                                                models                                                                                                     often suffer                                                                                                from slow inference          However,                      scaling                              these models                                             greatly                                                   increases compu-
+            tational overhead, complicating deployment in resource-     speeds, high computational costs, and substantial memory
+           constrained  settings  like  robot  manipulation and  au-     usage [52], making deployment on resource-constrained,
+          tonomous driving. To address this, we propose Saliency-     battery-powered robots challenging.
+         Aware Quantized Imitation Learning (SQIL), which com-        Quantization techniques reduce DNN inference costs by
+           bines quantization-aware training with a selective loss-     converting full-precision (FP)1 weights and activations to[cs.RO]     weighting strategy for mission-critical states. By identify-     lower precision [6, 12, 16, 34], and extensive research fo-
+           ing these states via saliency scores and emphasizing them     cuses on mitigating the resulting numerical errors to pre-
+            in the training loss, SQIL preserves decision fidelity un-     serve accuracy.  Post-training quantization (PTQ) adjusts
+           der low-bit precision. We validate SQIL’s generalization     weights and activations to reduce quantization loss, whereas
+            capability across extensive simulation benchmarks with en-     quantization-aware training (QAT) incorporates quantiza-
+           vironment variations, real-world tasks, and cross-domain      tion directly in training to enhance robustness. These strate-
+            tasks (self-driving, physics simulation), consistently recov-      gies are well studied in computer vision [31, 38, 54, 60]
+           ering full-precision performance. Notably, a 4-bit weight-     and natural language processing [15, 34, 53], but their ef-
+           quantized VLA model for robotic manipulation achieves up      fects on IL-based applications, such as robot manipulation
+            to 2.5× speedup and 2.5× energy savings on an edge GPU     or autonomous driving, remain underexplored.
+           with minimal accuracy loss. These results underline SQIL        In this work, we investigate how quantization errors af-
+              ’s potential for efficiently deploying large IL-based policy      fect IL policy decisions and note two key observations:
+          models on resource-limited devices.                            1) Quantization errors generally have minor impact across
+                                                               most timesteps, producing small action discrepancies (e.g.,
+                                                                                 t1 in Fig.1).  2) Certain critical states, however, experi-arXiv:2505.15304v2
+           1. Introduction                                        ence large deviations in actions due to quantization errors
+                                                                                (Fig.1-t2: PTQ, t3: QAT), ultimately causing mission fail-
+           In recent years, deep neural network (DNN)-based policy                                                                          ures (Fig.1-t4). This differs from typical long-sequence pre-
+          models have significantly advanced robot manipulation and                                                                                 diction, where errors accumulate at each timestep to deviate
+          autonomous driving [3, 4, 11, 27, 33, 57], primarily by sur-                                                               from the FP policy’s action distribution; here, the quantized
+           passing traditional search-based methods through imitation                                                                          policy must specifically address a small number of mission-
+            learning (IL) from expert data. This success has led to grow-                                                                                         critical states.
+           ing interest in adopting foundation models for large-scale                                                              To address this, we present saliency-aware quantized im-
+            IL, aiming to improve generalization and robustness beyond                                                                                    itation learning (SQIL), a simple yet effective method for
+            limited data,  facilitating policy transfer across different                                                                     IL-based robotic control. SQIL integrates quantization into
+           robot embodiments, tasks, or environments [3, 4]. Vision-
+                                                                    1We use BFloat16 [25] and Float32 as baseline FP for OpenVLA and
+                *Corresponding author                                           CILRS, unless noted otherwise.
+
+
+                                                           1
+
+    Task: put the black bowl in the bottom drawer of the cabinet and close it
+    (a)  PTQ          QAT           SQIL               (b)   PTQ          QAT           SQIL
+
+
+
+
+
+                   [Move to the black bowl]                          [Pick up the black bowl: 𝜋PTQ(   ), 𝜋QAT(   ), 𝜋SQIL(   )]
+        1.6
+        1.4    PTQ    QAT    SQIL     𝑡1                 𝑡2              𝑡3                𝑡4      Bit-width       Success Rate (%)
+        1.2
+        1.0                                                                            FP                 73.8 ± 0.7             Discrepancy 0.8                                                                         PTQ       70.7 ± 0.5
+        0.6
+       Action 0.40.2                                                                               INT4  SQILQAT       71.673.2 ±± 0.60.6
+    (c)   1   1011   2021   3031   4041   5051   6061   7071   8081   9091   100101   110111  120121  130131  140141  150151       (d) LIBERO Benchmark
+                                               Time step
+       PTQ          QAT           SQIL               PTQ          QAT            SQIL
+
+
+
+
+    (e)                                                                        (f)
+        [Put the bowl in the drawer: 𝜋PTQ(   ), 𝜋QAT(   ), 𝜋SQIL(   )]           [Close the drawer: 𝜋PTQ(   ), 𝜋QAT(   ), 𝜋SQIL(   )]
+
+Figure 1. Comparison of action discrepancy (L2-norm) between the quantized and full-precision (FP) policies in OpenVLA using the
+PTQ, QAT, and SQIL, and evaluation of the average success rate on the LIBERO benchmark. For fair comparison, episode timelines are
+segmented into four sub-tasks and realigned based on successful transitions.
+
+
+fine-tuning, increasing robustness against quantization er-     above, this paper makes four primary contributions:
+rors. Unlike traditional QAT for supervised learning, SQIL      • First Systematic Study of Quantized IL. To our knowl-
+incorporates quantization-robust action distillation (QRD):       edge, this is the first comprehensive analysis of quan-
+1) identifying mission-critical states via saliency scores,        tized IL that identifies the significance of mission-critical
+and 2) applying an importance-weighted loss to empha-      states—moments where fine-grain control is essential.
+size correct actions at these states. Consequently, the quan-     We found that most failures in quantized policies stem
+tized policy more closely follows the FP policy’s decisions      from coarse action control during physical interactions
+for crucial states. As seen in Fig.1, SQIL suppresses ac-         (e.g., grasping or releasing objects). This insight explains
+tion discrepancies at critical timesteps (t2, t3), leading to      why naive quantization fails.
+mission success and fully recovering the FP’s success rate      • SIS: Policy-Driven Critical State Detection. SIS uses
+(Fig.1(d)).                                                        the policy’s action sensitivity to surface mission-critical
+  We  validate SQIL’s  generalization  capability across         states, surpassing vision-language key-frame (KF) detec-
+extensive simulation benchmarks with environment vari-        tors [28].
+ations,  real-world  tasks, and cross-domain tasks  (self-      • SQIL: Saliency-Aware Quantized Imitation Learning.
+driving, physics simulation), consistently recovering full-     By coupling 4-bit QAT with SIS-weighted loss (QRD),
+precision performance. For robot manipulation, evaluations      SQIL achieve a 2–4× speedup and energy savings while
+of OpenVLA[27] on the LIBERO benchmark[35] show that       maintaining a success rate within 1% of the FP baseline.
+our 4-bit weight-quantized models achieve success rates      • Broad, Cross-Domain Validation.   Experiments on
+comparable to the FP policy, delivering a 2.5× speedup and       robot manipulation, autonomous driving, and MuJoCo
+2.5× energy savings on edge GPUs. In autonomous driving,        control confirm SQIL’s generality in both simulation and
+tests of CILRS[57] on the NoCrash benchmark[8] confirm        real-world.
+that our 4-bit weight- and activation-quantized policy main-
+tains the FP policy’s performance, realizing a 3.7× speedup     2. Related Works
+and 3.1× energy savings on low-end GPUs. These findings
+                                                               2.1. DNN-based Policy for Imitation Learningmark the first successful demonstration of recovering and
+efficiently deploying quantized IL-based policies.            DNN-based policy models trained via imitation learning
+Contributions.  Building on the observations and results      (IL) have propelled significant progress in physics simu-
+
+
+                                                 2
+
+                                                  Image encoder                Action head  FP32                  INT4
+                                                                                                                            FC4           steering                  Action De-Tokenizer                                            Image
+                                                   ResNet34                       FC1  FC2                        Llama 2 7B
+        (a) Weight/Activation Quantization                                                                      FC3
+                                                                                                                         ∆𝑥                                                                                                   FC1  FC2                                                  Measurement                                                                                                                                                                                            Concat                                                                              MLP projector     Tokenizer    ∆𝜃   Model     #Params                                                         encoder                                                                                    Value Head                      acceleration                                                                                                                                        ∆Grip  D4RL                                                                                                DinoV2   SigLIP             0.07M            state    FC1  FC2  FC3        action   CILRS     23.40M                                                 Measurement  FC1  FC2                        FC1  FC2  FC3          value Image                                                                                                           Language Instruction
+   OpenVLA    7.6B
+(b) Parameters comparison (c) MuJoCo Policy (D4RL)       (d) Autonomous driving (CILRS)           (e) Vision-Language-Action (OpenVLA)
+
+                     Figure 2. Comparison of the structure, number of parameters of DNN-based policy models.
+
+
+lation, autonomous driving, and robotic manipulation.  In     compute-intensive convolutional models, both weights and
+MuJoCo [49], for example, DNN models control robots      activations are quantized [7, 20, 44], increasing operations
+in continuous joint spaces by processing state-vector in-     per second [36] and boosting energy efficiency [21]. Large
+puts, often trained on benchmarks such as D4RL[17]. Au-     language models (LLMs), on the other hand, often adopt
+tonomous driving models like CILRS[57] learn to predict     weight-only quantization [16, 34] to reduce memory-access
+acceleration and steering from camera images and mea-      bottlenecks.
+surement vectors, focusing on safe driving. In robotic ma-
+                                                          Numerical errors can degrade accuracy since quantiza-nipulation, vision-language-action models such as RT-2 [4]
+                                                                   tion maps continuous values to discrete states (Fig.2(a)).and OpenVLA[27] use LLMs to fuse visual and textual in-
+                                                                 Post-training  quantization (PTQ) employs  data manip-puts for multi-task tasks; OpenVLA specifically generates
+                                                                  ulations  [1,  29, 45]—for  instance, AWQ  [34] shapesactions (x, y, z, roll, pitch, yaw, grasp) auto-regressively
+                                                         weight  distributions  for  weight-only  quantization  infrom image observations and language instructions. These
+                                              LLMs—though it does not inherently improve resilience toIL-based models learn by imitating expert behaviors from
+                                                               quantization errors2. In contrast, quantization-aware train-pre-collected datasets. For instance, CILRS is trained on 80
+                                                             ing (QAT) incorporates quantization effects during trainingdemonstration episodes, while OpenVLA is pretrained on
+                                                                   to maintain accuracy [6, 12, 23, 59], sometimes combined970k robot episodes and then fine-tuned on 1,700 LIBERO
+                                                          with knowledge distillation (KD) [37, 58, 61] for further er-simulation episodes [35] with LoRA [22] for training effi-
+                                                                   ror compensation. For LLMs, where tuning all parametersciency.
+                                                                              is expensive, LoRA [9, 19, 32] refines only small adapters  As IL applications grow more complex, DNN-based pol-
+                                                          while keeping base parameters in reduced precision.icy models have dramatically increased in size.  Fig.2(c-
+e) shows representative IL models for physics simula-                                                              Despite rising demand for efficient policy inference,
+tion (D4RL), autonomous driving (CILRS), and vision-                                                     most quantization approaches remain tailored to reinforce-
+language-action (OpenVLA), with model sizes in Fig.2(b).                                                    ment learning (RL), which relies on direct environment in-
+D4RL relies on a three-layer fully connected network, while                                                            teraction—unavailable in IL—to mitigate quantization er-
+CILRS combines a ResNet-based image encoder with fully                                                                        rors.   Early work like low-precision policy  distillation
+connected layers for steering control. By contrast, Open-                                                      (LPPD)[37] used aggressive 1-bit QAT for classical pol-
+VLA merges the Llama2-7B language model [50] with vi-                                                                 icy models. More recent RL studies[14, 56] have quantized
+sual features from DINOv2 [41] and SigLIP [55], creating                                                               lightweight policies, leveraging environment interaction to
+a versatile foundation for robotic manipulation.  This ex-                                                       compensate for errors; structured pruning [43] similarly re-
+pansion has increased model sizes by about 100,000 times                                                         duces model size without hurting decision quality. How-
+(from 0.07M parameters in D4RL to 7.6B in OpenVLA).                                                                     ever, these methods do not directly apply to IL, which lacks
+Since scaling model size often boosts capability [26], there                                                         environment feedback. OpenVLA [27] explored QAT with
+is a critical need for efficient inference methods that reduce                                          LoRA for 4-bit quantization but saw mixed success. Our in-
+computational and memory loads on resource-constrained                                                                 vestigation shows that conventional QAT suffers noticeable
+devices.                                                           accuracy loss on OpenVLA, underscoring the need for more
+                                                       advanced quantization-error mitigation methods for IL.
+2.2. Quantization for Efficient Policy Inference
+
+Quantization reduces neural networks’ computational and
+memory requirements by lowering the  bit-precision of
+weights and/or activations, typically applied to the input       2We use AWQ [34] and RTN [24] as our baseline PTQ methods for
+operands of general matrix multiplication (GEMM). In     OpenVLA and others, respectively, unless otherwise noted.
+
+
+                                                 3
+
+          Task: pick up the black bowl in the top drawer of the wooden cabinet and place it on the plate
+                                                                                               t
+
+
+
+
+
+               a             b              c             d                                                                                                                                                                                                                                                                                                                                                             Importance                                                                                                                             Fine-grained
+                                                                                                                                                                              State                          control
+
+                                                                                     a  b   c   d   e   f   g h               e                   f             g             h
+            (a)                                                                              (b)          Time step
+
+                  Figure 3. Comparison of timestep-wise state importance in the OpenVLA robot manipulation task.
+
+3. Background and Challenges                             rors. QAT incorporates quantization into IL with:
+
+3.1. Imitation Learning                                                    
+                                                       LQAT(θ) = −Eτi∼DE                           X   log πQθ (at|st).  (3)Imitation Learning (IL) enables an agent to learn poli-                                          1|τi|
+                                                                                                           (st,at)∈τi
+cies directly from expert demonstrations, which  is par-
+ticularly useful when reward functions are hard to define     This allows πQ to approximate expert behavior similar to
+(e.g., robotics, autonomous driving).  Let S be the set of     πFP. The same expert dataset DE is reused to update πQθ ’s
+states, and A the set of actions. The expert dataset DE =     weights, and the same hyperparameters (learning rate, etc.)
+{τ1, . . . , τN} contains N expert demonstrations, each τi be-     can typically be used without hassle.
+ing a sequence of state-action pairs of length Ti, denoted as
+                                                               3.3. Challengesτi = {(s1, a1), . . . , (sTi, aTi)}, where st ∈S and at ∈A.
+  The goal of IL is to learn a policy πFPθ   : S →A that     Although PTQ and QAT mitigate some quantization errors,
+replicates expert behavior. A common approach is behav-     they still face noticeable performance drops, especially in
+ior cloning [42], which maximizes the likelihood of expert     success rate. As shown in Fig. 1, comparing the action dis-
+state-action pairs via:                                              tributions of a full-precision VLA policy with INT4 PTQ
+                                                      and QAT reveals two main points: 1) quantization errors
+                                                                                             usually result in minor discrepancies across most timesteps
+  LIL(θ) = −Eτi∼DE        X   log πFPθ (at|st).  (1)      (t1); and 2) at certain mission-critical states, such as “Pick-          1|τi|
+                                (st,at)∈τi                       up the black bowl” (t2) or “Put the bowl in the drawer” (t3),
+                                                               quantization causes large action deviations (πPTQ at t2 and
+Minimizing this loss guides πFPθ  to imitate the expert actions     πQAT at t3), leading to mission failures (t4)3.
+at for corresponding states st.                                These observations differ from distribution shift [30],
+                                                     which  arises  when  encountering  unseen  or  out-of-
+3.2. Policy Quantization                                                                    distribution states. Here, the deviation stems from model
+As IL extends to more complex robotic control tasks, DNN-     quantization rather than dataset mismatch (QAT still uses
+based policy models can reach billions of parameters, de-      the same expert dataset), and only a few critical states fail
+manding substantial computation and memory.  To ad-      instead of the entire trajectory. These observations suggest
+dress this, quantization is applied to weights and/or activa-     quantized policies must specifically address those critical
+tions (e.g., weight and activation quantization for compute-      states. Developing methods that minimize quantization er-
+bounded CNNs, weight-only quantization for memory-      rors at these points is crucial for reliable robotic control per-
+bounded LLMs). We convert full-precision data wF P to     formance in dynamic, complex environments.
+b-bit precision using:
+                                                          4. Method
+               wF P
+     wQ = Clip                , −2b−1, 2b−1 −1   ,     (2)     Motivated by the previous observations, we propose en-
+                   γ                                                              abling the quantized policy to learn compensations for
+                                                               quantization errors in mission-critical states.  The pro-where γ is the quantization scale. The resulting quantized
+policy model πQθ reduces computation and memory use but     posed method, saliency-aware quantized imitation learning
+may produce action discrepancies due to quantization er-       3A similar effect is observed in self-driving tasks.
+
+
+                                                 4
+
+                                                                                           : movement direction
+Task: Open the top drawer and put the bowl inside        : object interaction frame     Algorithm 1 Saliency-Aware Quantized Imitation Learning
+                                                           Input: Pre-trained policy πFP, quantized policy πQθ , Ex-
+                                                                     pert dataset DE, Number of epochs N
+                                                       Output: Quantized policy πQθ
+ Approach drawer    Grasp drawer     Release drawer   Approach drawer     Release bowl           Initialize πQθ from πFP
+SIS/ KF :      /                                           /                                                                      /                                                                                                    /                                                                                                                                /
+                                                                                           time        Calculate SISπFP with πFP, DE using Eq. (5)         Open the top                       drawer                                                     time      Put                                                        the bowl inside
+                                                                 for epoch = 1 to N do
+  Figure 4. Comparison of SIS and keyframe (KF) on trajectory.             for each trajectory τi in DE do
+                                                                        for each state-action pair (st, at) in τi do
+   LIBERO Benchmark    QAT    SQIL (KF)  SQIL (SIS)                     Calculate LQAT using Eq. (3)
+   Avg. Success Rate (%)   71.6 ± 0.5   72.6 ± 0.7    73.2 ± 0.6                      Calculate LQRD with SISπF P using Eq. (6)
+                                                                      LSQIL = LQAT + LQRD (Eq. (7))
+  Table 1. Saliency metric comparison: Keyframe (KF) and SIS.                                                                                                    ∂LSQIL                                                            Compute                                                                                     ∂θ  ≈∂LSQIL∂θQ
+                                                                 Update πQθ with ∂LSQIL∂θ
+(SQIL), consists of two key components:  1) a saliency-                                                          end for
+based state-importance score (SIS) to identify mission-                                                       end for
+critical states without supervision, and 2) a quantization-                                                    end for
+robust action distillation (QRD) method that selectively em-                                                           return Quantized policy πQθ
+phasizes learning from the SIS-identified mission-critical
+states.
+
+4.1. Saliency-based State-Importance Score              policy’s output (Fig.4). Quantitatively, replacing SIS with
+                                         KF in SQIL reduces success by 1.1% on LIBERO manipu-From Fig. 1, we see that mission-critical states depend on
+                                                                    lation tasks (Table1), confirming that policy-driven saliencyboth the task and the environment, making it non-trivial to
+                                                                              is essential to robust performance under quantization.identify which states need extra attention during imitation
+learning. Therefore, we quantify the state importance score
+                                                               4.2. Quantization-Robust Action Distillation(SIS) to identify mission-critical states. Motivated by [18],
+we maintain that states showing large action discrepancies   We selectively focus on mission-critical states using the
+under visual perturbation are mission-critical, as these dis-      state importance score (SIS). To achieve this, we propose
+crepancies reveal the crucial visual regions for successful      quantization-robust action distillation (QRD), which lever-
+decision-making. We measure the perturbation-based ac-     ages the FP policy and demonstration data to reduce quan-
+tion saliency at each position of a state as follows:                tization errors by distilling the FP policy’s action distribu-
+                                                                   tions into the quantized model.  Its loss function measures
+                  1
+         Sπ(st, k) =   ∥π(st) −π (ϕ(st, k))∥2 ,       (4)      the discrepancy between the quantized and FP policies’ ac-
+                  2
+                                                                   tion distributions:
+where ϕ(st, k) applies a perturbation (e.g. a Gaussian blur
+                                                              "                    #                                                                          1at position k. Higher Sπ(st, k) indicates that local modifi-                           X D(πQ(st), πFP(st))   ,                                                     LQRD(θ) = αt · Eτi∼DE
+cations at k have a greater impact on the policy’s output                                           |τi|                                                                                                      st∈τi
+  We then define SIS as the average saliency across all po-
+                                                                                                                             (6)
+sitions k:
+             SISstπ = Ek [SπFP(st, k)] .              (5)                                                     where αt = β if SISstπFP > T, and αt = 1 otherwise; D
+A higher SIS suggests that the state has more perturbation-       is a discrepancy metric (e.g., L2-norm), and π(st) is the
+sensitive positions, often found in mission-critical scenar-      probability distribution of all possible actions for state st.
+ios.  As shown in Fig. 3, SIS effectively highlights the    The hyperparameter β(> 1) applies extra weight to high-
+states at the “Pick-Up” (timestep d) and “Drop” (timestep     importance states, and T is a threshold that selects the top
+g) actions, highlighting its ability to detect moments re-    p=20% of SIS values. Unlike conventional KD methods,
+quiring fine-grained control. Compared to vision-language-   QRD employs the weighting αt to amplify the loss for states
+based key-frame (KF) detection [28], which often acti-      identified by SIS (i.e., SISstπFP > T). Training convergence
+vates only at coarse sub-task boundaries  (e.g., “drawer       is not sensitive to the hyperparameters D(), β, T, and we
+open”, “object placed”), SIS responds to subtle yet deci-     use the same values (details in Supplementary Sec. 3) for
+sive robot–environment interactions—such as initial grasp       all the experiments across robot control, self-driving, and
+or release—by measuring how small perturbations alter the     physics simulation.
+
+
+                                                 5
+
+      TASK : pick up the black bowl between the plate and ramekin and place it on the plate                            : attended nonessential region
+
+              FP              PTQ W4             QAT W4           QRD W4             SQIL W4
+
+
+
+
+
+Figure 5. Comparison of attention visualization in important states (pick up the black bowl) for tasks successfully completed on the
+LIBERO-Spatial benchmark. Additional examples are provided in the supplementary materials.
+
+4.3. Saliency-Aware Quantized Imitation Learning                           Average Saliency Divergence↓
+                                                                Method  LIBERO  LIBERO  LIBERO  LIBERO
+To enhance conventional QAT for mission-critical states,                         -Spatial    -Object     -Goal     -Long
+we introduce saliency-aware quantized imitation learning                                                     PTQ      0.0821    0.0268    0.0612    0.0640
+(SQIL), which selectively strengthens IL’s weight adjust-
+                                                            SQIL      0.0559    0.0198    0.0458    0.0521
+ment for salient states. SQIL’s loss function combines QAT
+and QRD:                                                        Table 2. Comparison of AttDiv with OpenVLA on the LIBERO.
+
+            LSQIL(θ) = LQAT(θ) + LQRD(θ),          (7)
+
+ This combined approach effectively reduces quantization
+errors, enabling the quantized policy to generalize compa-
+rably to the FP policy. LQAT maximizes the quantized pol-
+icy’s log-likelihood of expert actions, while LQRD aligns the
+quantized policy’s action distribution with the FP policy. By
+applying selective weighting αt, QRD emphasizes states re-
+                                                                  Figure 6. Comparison of action distributions for various quantiza-
+quiring precise control instead of uniformly minimizing the
+                                                                          tion methods using CILRS (W4A4) on NoCrash-dense at state sj.
+discrepancy across all states.
+                                                        The red circle denotes action aj from the demonstration dataset
+   Algorithm 1 outlines the overall SQIL procedure. We                                                         DE, and the diamond shape marks the highest probability point for
+reuse the same expert dataset and training hyperparame-     each distribution.
+ters, and SIS can be precomputed once for DE and πFP.
+Consequently, SQIL offers a turnkey solution for efficiently
+quantizing an FP policy using an existing expert dataset.     alone attempt to restore expert or FP actions, applying loss
+As shown in Fig.1, SQIL suppresses action discrepancies at     with uniform importance across all states limits their ability
+mission-critical timesteps (t2, t3), leading to mission suc-      to fix the saliency. In contrast, SQIL’s saliency map closely
+cess and fully recovering the FP’s success rate (Fig.1(d)).       mirrors the FP policy, indicating that it effectively recovers
+                                                                the quantized policy’s desired focus. We confirm this quan-
+4.4. Analysis                                                                          titatively in Table 2, which shows SQIL achieving lower
+In this section, we quantitatively answer two questions     average divergence from the FP saliency map than PTQ.
+about SQIL’s efficacy:  1) Does  it restore the disrupted       Action Distribution Comparison. To evaluate the syn-
+saliency of the quantized policy?  2) Do QAT and QRD     ergy of QAT and QRD, we compare the action distribu-
+within SQIL work synergistically to recover the action den-      tions of the FP policy and policies quantized by PTQ, QAT,
+sity of the quantized policy?                         QRD, and SQIL in the self-driving model (CILRS). Fig. 6
+   Saliency Visualization.  To qualitatively assess how      depicts each policy’s distribution, with circle and diamond
+quantization affects IL policy behavior and how SQIL ad-     markers indicating the maximum-likelihood actions of the
+dresses this issue, we visualize the saliency map using Eq. 4.    FP and quantized policies, respectively. PTQ introduces
+Fig. 5 shows a robot executing “Pick-up the black bowl” un-      large quantization errors, causing serious divergence from
+der different policies. The FP policy exhibits high saliency     FP. Although QAT aligns the maximum likelihood to expert
+on objects of interest (e.g., the robot arm, the target bowl,      actions, it can generate overly sharp peaks that distort the
+and the destination plate). In contrast, the PTQ policy fo-    FP distribution. QRD aligns the quantized distribution with
+cuses on irrelevant regions, indicating that quantization er-      the FP policy’s shape but may overlook expert actions when
+rors misidentify salient areas.  Although QAT and QRD      the FP distribution is broad. By combining both, SQIL pre-
+
+
+                                                 6
+
+                                                                      Success Rate % ↑
+                Method   Quantizer (INT4)
+                                             LIBIERO-Spatial  LIBERO-Object  LIBERO-Goal  LIBERO-Long
+
+               FP                    -              84.0 ± 0.9         83.9 ± 0.3        76.6 ± 0.6       50.7 ± 1.2
+
+             PTQ      AWQ            80.1 ± 0.5         81.3 ± 0.4        74.3 ± 0.6       47.2 ± 0.6
+             QAT      AWQ            80.9 ± 0.7         82.4 ± 0.4        75.7 ± 0.5       47.3 ± 0.3
+               SQIL      AWQ            83.9 ± 0.5         83.5 ± 0.5        76.3 ± 0.4       49.2 ± 1.0
+
+             PTQ         QuaRot           81.2 ± 1.0         81.7 ± 0.6        74.8 ± 0.4       47.6 ± 0.9
+             QAT        QuaRot           81.8 ± 0.9         82.8 ± 0.5        75.2 ± 0.6       48.0 ± 0.8
+               SQIL        QuaRot           83.8 ± 0.8         83.7 ± 0.5        76.3 ± 0.5       49.4 ± 0.9
+
+     Table 3. Comparison of success rate across various INT4 quantization with OpenVLA and scenarios in the LIBERO benchmark.
+
+
+                            Language Instruction Generalization                                     Illumination Generalization
+                                                                        # Successes ↑    Light      Success Rate(%) ↑
+ Task                                                                         #Trials
+                                                                FP  SQIL W4    Intensity   FP   SQIL W4
+ Pick up the black bowl on the wooden cabinet and place it on the plate       50    34      29     100%      50.7      49.2
+ Grab the black bowl from the wooden cabinet and set it on the plate         50    25      28     80%       50.5      49.1
+ Remove the black bowl from the wooden cabinet and place it on the plate    50    31      34     60%       49.5      48.8
+ Lift the black bowl from the wooden cabinet and set it on the plate          50    28      27      –          –        –
+
+Table 4. Generalization comparisons of OpenVLA: Language instruction generalization in LIBERO-Spatial (left) and illumination gener-
+alization in LIBERO-Long (right).
+
+serves the FP policy’s overall behavior while emphasizing       LIBERO Benchmark    FP    PTQ   QAT   SQIL
+high-quality expert actions, resulting in better decisions and        Model Size           3.3B    1.1B    1.1B    1.1B
+                                                                  Avg. Success Rate    93.8%  92.0%  92.6%  93.3%
+improved performance.
+
+                                                                      Table 5. INT4 quantization results for π0 with OpenVLA.
+5. Experiments
+
+5.1. Experimental Settings                           ment occurred on the D4RL benchmark [17] using LSQ for
+                                                          both weights and activations at 4-bit precision.
+We conducted experiments on the quantization of DNN-
+based policy models across various domains, including     5.2. Experimentals: Robot Manipulation
+robot manipulation, autonomous  driving, and  classical
+physics simulation. Detailed experimental settings for each      5.2.1. Full-Benchmark Evaluation
+task are provided in the supplementary materials.              Table 3 outlines the comparative performance results on the
+  Robot Manipulation: We utilized OpenVLA [27] with    LIBERO benchmark using various quantization methods.
+weight quantization through AWQ [34] and QuaRot [13]    When PTQ (AWQ) applied, there is a notable decline of
+methods. Evaluation were made using the the LIBERO [35]    3.2% in performance relative to the baseline, a critical issue
+benchmark  in simulated environments,  spanning  tasks      for robot manipulation tasks due to their reliance on safe
+like LIBERO-Spatial, LIBERO-Object, LIBERO-Goal, and     real-world interactions. Conversely, QAT achieves a mod-
+LIBERO-Long.  Each task was repeated in three rounds      est performance increase of 0.7%, yet it still falls short of
+of evaluations. We fine-tuned a minimal set of trainable      the baseline. Employing SQIL, which integrates additional
+parameters (110M parameters) using SQIL and QLoRA      insights from the FP policy on critical-state, significantly
+(r=32) and tested the model in two real-world scenarios: a     reduces the performance disparity to the FP model. This
+replication of BridgeDataV2 [51] and a tabletop setup that     method shows a performance improvement of 2.3% over
+enables broader manipulation behaviors. A dataset DE of 80    AWQ, underscoring its efficacy in resource-limited settings.
+episodes was collected and used to further refine OpenVLA     Furthermore, we expand our assessment to include the state-
+with SQIL and QLoRA for deployment on the UR5 robot.       of-the-art quantizer, QuaRot [13], with SQIL consistently
+  Autonomous Driving: We employed CILRS [57] and     matching the FP baseline success rate, thus confirming its
+enhanced latency by applying both weight and activation     general effectiveness.
+quantizations at 4-bit precision, using RTN [24] for PTQ
+                                                                     5.2.2. Generalizationand LSQ [12] for SQIL. The models were evaluated on
+the NoCrash-dense benchmark [8], which tests performance    To assess the generalization capabilities of the quantized
+across different towns and weather conditions.                   policy, we conduct a detailed evaluation as outlined in Ta-
+   Classical Physics Simulation: Fine-tuning and assess-      ble 4. We investigate the performance of the IN4 policy,
+
+
+                                                 7
+
+                                                #Successes                                           Suc. Rate % ↑        Dri. Score % ↑
+     Task                            #Trials                               Method    Bit-width
+                                  FP  PTQ QAT  SQIL                                                        tt    tn    nt   nn     tt    tn    nt   nn
+ A Put Eggplant into Pot           10    7    5    6     6               Baseline     FP     82  74  80  68  78  71  80  64
+ B Put Cup into Plate             10    7    4    5     7          PTQ     W4A4    34  43  36  29  30  38  35  31
+ C Stack Purple Cup on Green Cup  10    3    0    1     3          QAT     W4A4    62  58  58  48  62  62  58  58
+ D Lift Eggplant                 10    5    2    4     5           SQIL     W4A4    80  72  72  68  76  70  74  61
+
+                                                                  Table 6.  Comparative analysis of success rate, driving score,
+                                                            and reward across various quantization methods using CILRS on
+                                                                       the NoCrash-dense benchmark, differentiated by combinations of
+                                                                          training and new conditions in town and weather (tt, tn, nt, nn).
+   A, D          B            C
+
+                                                                                   FP32        INT4
+Figure 7. OpenVLA real-world UR5 robot evaluation tasks and           TASK                                                                                              IL    LPPD[37]  SQIL
+results with various INT4 quantization.                                           Cartpole Balance   652      424      635
+                                                                           Walker Stand      692      442      688
+                                 #Successes
+          Task   #Trials                                                 Hopper Stand      645      404      643
+                     FP  PTQ  QAT  SQIL
+                                                                            Cheetah Run       567      294      556
+              (a)     30    25   22    25     24
+                                                                                  Finger Spin        684      421      640
+             (b)     30    24   20    22     24
+                                                                    Humanoid Stand   565      356      590
+              (c)     30    22   18    17     21
+                                                                    Humanoid Walk    550      205      535
+           Suc.Rate(%)   79   67    71     77
+                                                                  Table 7. Comparison of average return for each task by quantiza-
+                                                                          tion method on physics simulation on MuJuCo.
+
+
+                                                                the FP policy is significantly improved, achieving much bet-
+   (a) Cloth sweeping (b) Cup stacking   (c) Pick and place            ter performance. An example illustrating the differences in
+    Figure 8. Real-world evaluation with OpenVLA on UR5.          driving behavior across quantization methods is provided as
+                                                          a video in the supplementary materials.
+quantized using SQIL, in responding to a variety of lan-        Physics Simulation Tasks. To evaluate the generaliza-
+guage instructions aimed at achieving a single goal. The      tion capability of our algorithms, we expand our evaluation
+results show that the IN4 policy’s performance closely      to classical continuous control tasks from the DeepMind
+matches that of the FP policy.  Additionally, we analyze     Control Suite within D4RL [17], as shown in Table 7. This
+how this policy performs under different lighting condi-     allowed us to compare our quantization techniques SQIL,
+tions, demonstrating its robustness by maintaining gener-      against established methods like LPPD [37].
+alization performance at 80% and 60% brightness levels.
+                                                               5.4. Implementation  To further assess the generality of SQIL, we applied it
+to π0 [2], a compact and high-performance policy obtained   We evaluate the versatility of our quantization techniques by
+via flow matching-based action generation. As shown in     implementing them on various resource-constrained plat-
+Table 5, SQIL consistently outperforms PTQ and QAT,     forms, including an edge device (NVIDIA Jetson AGX
+achieving performance close to the FP baseline while pro-     Orin) and a low-end GPU (NVIDIA 2080Ti).  For prac-
+viding 3.0× memory savings.                                         tical deployment, we test the autonomous driving models:
+   Fig. 7 and Fig. 8 compares the performance results      the W8A8 model on a CPU (ARM Cortex-A78AE) and the
+of various quantization techniques in real-world scenarios.   W4A4 model on the NVIDIA 2080Ti GPU. Additionally,
+Relative to the FP policy, the performance of PTQ signif-      8-bit and 4-bit weight-quantized VLA models are imple-
+icantly declines, while QAT exhibits slight improvements.     mented on an Jetson AGX Orin’s GPU. Latency is mea-
+Notably, SQIL achieves performance comparable to the FP     sured using 1,000 input samples, while CPU and GPU en-
+policy, demonstrating that reducing quantization errors in     ergy consumption are recorded with tegrastats [40]. De-
+important states directly contributes to achieving goals in      tailed experimental settings, latency breakdowns, and fur-
+real-world environments.                                         ther analyses are provided in the supplementary materials.
+                                                  Autonomous Driving: We employ ncnn [39] for W8A8
+5.3. Cross-Domain Results                                                             support with ARM NEON intrinsic and AutoTVM [5] for
+End-to-End Autonomous Driving. As seen in Table 6, the   W8A8 and W4A4 GPU kernels.  As shown in Table 8,
+performance comparison after applying quantization meth-      the CILRS (CPU) W8A8 model achieves a 1.7× reduction
+ods shows a significant drop in performance in both train      in latency compared to FP32, along with a 75% reduction
+and new-towns under the W4A4 setting. However, by ap-      in memory usage and a 30% improvement in energy effi-
+plying SQIL, the alignment with the driving capabilities of      ciency. For the CILRS (GPU), the W4A4 model achieves
+
+
+                                                 8
+
+            CPU (Jetson AGX Orin)   GPU (RTX 2080Ti)            [2] Kevin Black and Noah Brown et al. π0: A vision-language- Measurement
+               FP32   FP16  W8A8   FP32  W8A8  W4A4                                                                            action flow model for general robot control. 8, 3
+ Memory (MB)   78.4    39.2     19.6    78.4    39.2     19.6           [3] Anthony Brohan, Noah Brown, Justice Carbajal, Yevgen
+ Latency (ms)    212.2   176.4   124.7    11.6     4.1      3.1                                                                        Chebotar, Joseph Dabis, Chelsea Finn, Keerthana Gopalakr-
+ SpeedUp       1.0×   1.2×   1.7×   1.0×   2.9×    3.7×
+                                                                            ishnan, Karol Hausman, Alex Herzog, Jasmine Hsu, et al. Energy Saving   1.0×   1.1×   1.3×   1.0×   2.5×    3.1×
+                                                                            Rt-1: Robotics transformer for real-world control at scale.
+Table 8.  Performance Metrics for CILRS (14.5 GFLOPs) mea-           arXiv preprint arXiv:2212.06817, 2022. 1
+sured on a CPU and a GPU, demonstrating memory consumption,        [4] Anthony Brohan, Noah Brown, Justice Carbajal, Yevgen
+latency and energy saving across the different precision formats.            Chebotar, Xi Chen, Krzysztof Choromanski, Tianli Ding,
+                                                           Danny Driess, Avinava Dubey, Chelsea Finn, et al.  Rt-2:
+     Weight          OpenVLA (> 2.0 TFLOPs)                            Vision-language-action models transfer web knowledge to
+      Type                                                                  robotic control. arXiv preprint arXiv:2307.15818, 2023. 1,
+          Memory    Latency   SpeedUp   Energy Saving
+                                                              3
+     BF16  15.2 GB   955.2 ms    1.0×       1.0×
+                                                                            [5] Tianqi Chen, Thierry Moreau, Ziheng Jiang, Lianmin Zheng,
+     INT8   7.9 GB    573.6 ms    1.6×       1.7×
+                                                                   Eddie Yan, Haichen Shen, Meghan Cowan, Leyuan Wang,     INT4   4.0 GB    374.7 ms    2.5×       2.5×
+                                                             Yuwei Hu, Luis Ceze, et al. {TVM}: An automated {End-
+Table 9. Performance Metrics for OpenVLA on GPU (NVIDIA          to-End} optimizing compiler for deep learning.  In 13th
+Jetson AGX Orin): Memory, latency, and energy saving across        USENIX Symposium on Operating Systems Design and Im-
+various precision formats.                                                plementation (OSDI 18), pages 578–594, 2018. 8
+                                                                            [6] Jungwook Choi, Zhuo Wang,  Swagath Venkataramani,
+up to 3.7× lower latency and 3.1× better energy efficiency.           Pierce I-Jen Chuang, Vijayalakshmi Srinivasan, and Kailash
+  Robot Manipulation:  For GPU implementation of           Gopalakrishnan.    Pact:  Parameterized  clipping  activa-
+weight-only quantized OpenVLA, we use TensorRT for the            tion  for  quantized  neural  networks.    arXiv  preprint
+vision encoder and MLC-LLM [48] for the LLM backbone.           arXiv:1805.06085, 2018. 1, 3
+Compressed weights mitigate the memory-bound nature of        [7] Franc¸ois Chollet. Xception: Deep learning with depthwise
+                                                                          separable convolutions.  In Proceedings of the IEEE con-LLM operations, significantly accelerating inference. As
+                                                                           ference on computer vision and pattern recognition, pages
+shown in Table 9, the INT8 model achieves a 1.6× speedup,
+                                                                 1251–1258, 2017. 3
+while the INT4 model achieves a 2.5× speedup compared
+                                                                            [8] Felipe Codevilla, Eder Santana, Antonio M L´opez, and
+to FP. Energy efficiency improves by 1.7× with INT8 and
+                                                                   Adrien Gaidon.   Exploring the limitations of behavior
+2.5× with INT4. Additionally, the 4× memory reduction                                                                         cloning for autonomous driving.   In Proceedings of the
+with INT4 is particularly advantageous for foundation mod-         IEEE/CVF international conference on computer vision,
+els, which are inherently memory-intensive, making this ap-          pages 9329–9338, 2019. 2, 7, 1
+proach suitable for edge devices with limited resources.            [9] Tim Dettmers, Artidoro Pagnoni, Ari Holtzman, and Luke
+  Our evaluations on edge devices demonstrate that the op-           Zettlemoyer. Qlora: Efficient finetuning of quantized llms.
+timized models significantly improve performance and en-          Advances in Neural Information Processing Systems, 36,
+ergy efficiency on both CPU and GPU platforms.  These           2024. 3, 2
+results validate that our quantization techniques enable      [10] Alexey Dosovitskiy, German Ros, Felipe Codevilla, Anto-
+resource-efficient robot control in computationally con-           nio Lopez, and Vladlen Koltun. Carla: An open urban driv-
+strained environments.                                                 ing simulator. In Conference on robot learning, pages 1–16.
+                                                    PMLR, 2017. 1
+6. Conclusion                                                   [11] Danny Driess, Fei Xia, Mehdi SM Sajjadi, Corey Lynch,
+                                                               Aakanksha  Chowdhery,  Brian  Ichter,  Ayzaan  Wahid,
+This paper proposes a quantization framework for IL-based           Jonathan Tompson, Quan Vuong, Tianhe Yu, et al.  Palm-
+models that enhances robustness against low-bit precision             e: An embodied multimodal language model. arXiv preprint
+errors, ensuring efficiency on resource-limited hardware.           arXiv:2303.03378, 2023. 1
+Evaluations on robot manipulation and self-driving models      [12] Steven K Esser,  Jeffrey L McKinstry, Deepika Bablani,
+show superior speedups and energy savings on real CPU          Rathinakumar Appuswamy, and Dharmendra S Modha.
+and GPU, closely preserving full-precision accuracy and          Learned step size quantization. In International Conference
+                                                              on Learning Representations, 2020. 1, 3, 7, 2demonstrating practical deployment potential.
+                                                                     [13] Ashkboos et al. Quarot: Outlier-free 4-bit inference in ro-
+                                                                                tated llms. arXiv preprint arXiv:2404.00456, 2024. 7References
+                                                                     [14] Aleksandra Faust, Gabe Barth-Maron, Maximilian Lam,
+ [1] Ron Banner, Yury Nahshan, and Daniel Soudry. Post train-          Sharad Chitlangia, Srivatsan Krishnan, Vijay Janapa Reddi,
+     ing 4-bit quantization of convolutional networks for rapid-          and Zishen Wan. Quarl: Quantization for fast and environ-
+     deployment.  Advances in Neural Information Processing           mentally sustainable reinforcement learning.  Transactions
+     Systems, 32, 2019. 3                                         on Machine Learning Research (TMLR) 2022, 2022. 3
+
+
+                                                 9
+
+[15] Elias Frantar, Saleh Ashkboos, Torsten Hoefler, and Dan           Levine, Percy Liang, and Chelsea Finn.   Openvla: An
+      Alistarh.    Gptq:   Accurate  post-training  quantization           open-source vision-language-action model.  arXiv preprint
+      for generative pre-trained transformers.   arXiv preprint           arXiv:2406.09246, 2024. 1, 2, 3, 7
+     arXiv:2210.17323, 2022. 1                                      [28] Longxin Kou et al. Kisa: A unified keyframe identifier and
+[16] Elias Frantar, Saleh Ashkboos, Torsten Hoefler, and Dan              skill annotator for long-horizon robotics demonstrations. 2,
+      Alistarh. OPTQ: Accurate quantization for generative pre-         5
+      trained transformers. In The Eleventh International Confer-      [29] Raghuraman Krishnamoorthi.   Quantizing deep convolu-
+     ence on Learning Representations, 2023. 1, 3                            tional networks for efficient inference: A whitepaper. arXiv
+[17] Justin Fu, Aviral Kumar, Ofir Nachum, George Tucker, and            preprint arXiv:1806.08342, 2018. 3
+     Sergey Levine.  D4rl: Datasets for deep data-driven rein-      [30] Aviral Kumar, Justin Fu, Matthew Soh, George Tucker, and
+     forcement learning. arXiv preprint arXiv:2004.07219, 2020.          Sergey Levine.  Stabilizing off-policy q-learning via boot-
+      3, 7, 8                                                                strapping error reduction. Advances in neural information
+[18] Samuel Greydanus, Anurag Koul, Jonathan Dodge, and Alan           processing systems, 32, 2019. 4
+     Fern. Visualizing and understanding atari agents. In Inter-      [31] Yuhang Li, Ruihao Gong, Xu Tan, Yang Yang, Peng Hu, Qi
+     national conference on machine learning, pages 1792–1801.          Zhang, Fengwei Yu, Wei Wang, and Shi Gu. Brecq: Pushing
+    PMLR, 2018. 5                                                       the limit of post-training quantization by block reconstruc-
+[19] Tom Gunter, Zirui Wang, Chong Wang, Ruoming Pang,             tion. arXiv preprint arXiv:2102.05426, 2021. 1
+    Andy Narayanan, Aonan Zhang, Bowen Zhang, Chen      [32] Yixiao Li, Yifan Yu, Chen Liang, Pengcheng He, Nikos
+     Chen, Chung-Cheng Chiu, David Qiu, et al.  Apple in-           Karampatziakis, Weizhu Chen, and Tuo Zhao. Loftq: Lora-
+      telligence foundation language models.   arXiv preprint           fine-tuning-aware quantization for large language models.
+     arXiv:2407.21075, 2024. 3                                        arXiv preprint arXiv:2310.08659, 2023. 3
+[20] Kaiming He, Xiangyu Zhang, Shaoqing Ren, and Jian Sun.      [33] Xiaodan Liang, Tairui Wang, Luona Yang, and Eric Xing.
+    Deep residual learning for image recognition.  In Proceed-             Cirl:   Controllable  imitative  reinforcement  learning  for
+     ings of the IEEE conference on computer vision and pattern           vision-based self-driving.  In Proceedings of the European
+      recognition, pages 770–778, 2016. 3                                 conference on computer vision (ECCV), pages 584–599,
+[21] Mark Horowitz. 1.1 computing’s energy problem (and what           2018. 1
+    we can do about it). In 2014 IEEE international solid-state      [34]  Ji Lin, Jiaming Tang, Haotian Tang, Shang Yang, Xingyu
+      circuits conference digest of technical papers (ISSCC), pages          Dang, and Song Han. Awq: Activation-aware weight quan-
+     10–14. IEEE, 2014. 3                                                      tization for llm compression and acceleration. arXiv, 2023.
+[22] Edward J Hu, Yelong Shen, Phillip Wallis, Zeyuan Allen-             1, 3, 7, 2
+     Zhu, Yuanzhi Li, Shean Wang, Lu Wang, and Weizhu Chen.      [35] Bo Liu, Yifeng Zhu, Chongkai Gao, Yihao Feng, Qiang Liu,
+     Lora: Low-rank adaptation of large language models. arXiv         Yuke Zhu, and Peter Stone. Libero: Benchmarking knowl-
+     preprint arXiv:2106.09685, 2021. 3                               edge transfer for lifelong robot learning. Advances in Neural
+[23] Kyuyeon Hwang and Wonyong Sung. Fixed-point feedfor-           Information Processing Systems, 36, 2024. 2, 3, 7, 1
+    ward deep neural network design using weights +1, 0, and -1.      [36] Stefano Markidis, Steven Wei Der Chien, Erwin Laure,
+     In Signal Processing Systems (SiPS), 2014 IEEE Workshop           Ivy Bo Peng, and Jeffrey S Vetter. Nvidia tensor core pro-
+     on, pages 1–6. IEEE, 2014. 3                                        grammability, performance & precision.  In 2018 IEEE in-
+[24] Benoit Jacob, Skirmantas Kligys, Bo Chen, Menglong Zhu,            ternational parallel and distributed processing symposium
+    Matthew Tang, Andrew Howard, Hartwig Adam, and Dmitry          workshops (IPDPSW), pages 522–531. IEEE, 2018. 3
+     Kalenichenko. Quantization and training of neural networks      [37] Jeffrey L Mckinstry, Davis R Barch, Deepika Bablani,
+      for efficient integer-arithmetic-only inference.  In Proceed-          Michael V Debole, Steven K Esser,  Jeffrey A Kusnitz,
+     ings of the IEEE conference on computer vision and pattern          John V Arthur, and Dharmendra S Modha. Low precision
+      recognition, pages 2704–2713, 2018. 3, 7                             policy distillation with application to low-power, real-time
+[25] Dhiraj Kalamkar, Dheevatsa Mudigere, Naveen Mellem-            sensation-cognition-action loop with neuromorphic comput-
+     pudi,  Dipankar Das, Kunal Banerjee,  Sasikanth Avan-            ing. arXiv preprint arXiv:1809.09260, 2018. 3, 8
+     cha, Dharma Teja Vooturi, Nataraj Jammalamadaka, Jianyu      [38] Markus Nagel, Rana Ali Amjad, Mart Van Baalen, Chris-
+     Huang, Hector Yuen, et al. A study of bfloat16 for deep            tos Louizos, and Tijmen Blankevoort. Up or down? adap-
+     learning training. arXiv preprint arXiv:1905.12322, 2019. 1             tive rounding for post-training quantization. In International
+[26] Jared Kaplan, Sam McCandlish, Tom Henighan, Tom B           conference on machine learning, pages 7197–7206. PMLR,
+     Brown, Benjamin Chess, Rewon Child, Scott Gray, Alec           2020. 1
+     Radford, Jeffrey Wu, and Dario Amodei. Scaling laws for      [39] H. Ni and The ncnn contributors. ncnn: high-performance
+     neural language models. arXiv preprint arXiv:2001.08361,           neural network inference computing framework optimized
+     2020. 3                                                                  for  mobile  platforms.   https : / / github . com /
+[27] Moo Jin Kim, Karl Pertsch, Siddharth Karamcheti, Ted Xiao,        Tencent/ncnn, 2017. 8
+    Ashwin Balakrishna, Suraj Nair, Rafael Rafailov, Ethan Fos-      [40] NVIDIA Corporation.  Nvidia tegrastats toolkit. https:
+       ter, Grace Lam, Pannag Sanketi, Quan Vuong, Thomas Kol-        //docs.nvidia.com/drive/drive_os_5.1.6.
+       lar, Benjamin Burchfiel, Russ Tedrake, Dorsa Sadigh, Sergey        1L/nvvib_docs/index.html#page/DRIVE_OS_
+
+
+                                                 10
+
+   Linux_SDK_Development_Guide/Utilities/           conference on computer vision, pages 191–207. Springer,
+    util_tegrastats.html. 8, 4                                 2022. 1
+[41] Maxime Oquab, Timoth´ee Darcet, Th´eo Moutakanni, Huy      [55] Xiaohua Zhai, Basil Mustafa, Alexander Kolesnikov, and
+     Vo, Marc Szafraniec,  Vasil Khalidov,  Pierre Fernandez,          Lucas Beyer. Sigmoid loss for language image pre-training.
+     Daniel Haziza, Francisco Massa, Alaaeldin El-Nouby, et al.           In Proceedings of the IEEE/CVF International Conference
+     Dinov2: Learning robust visual features without supervision.         on Computer Vision, pages 11975–11986, 2023. 3
+     arXiv preprint arXiv:2304.07193, 2023. 3                       [56] Hongjie Zhang, Haoming Ma, and Zhenyu Chen.  Fastact:
+[42] Takayuki Osa, Joni Pajarinen, Gerhard Neumann, J Andrew       A lightweight actor compression framework for fast policy
+     Bagnell, Pieter Abbeel, Jan Peters, et al. An algorithmic            learning. In 2023 International Joint Conference on Neural
+     perspective on imitation learning. Foundations and Trends®          Networks (IJCNN), pages 1–8. IEEE, 2023. 3
+      in Robotics, 7(1-2):1–179, 2018. 4                               [57] Zhejun Zhang, Alexander Liniger, Dengxin Dai, Fisher Yu,
+[43] Seongmin Park, Hyungmin Kim, Hyunhak Kim, and Jung-          and Luc Van Gool.  End-to-end urban driving by imitat-
+    wook Choi. Pruning with scaled policy constraints for light-           ing a reinforcement learning coach.   In Proceedings of
+     weight reinforcement learning.  IEEE Access, 12:36055–            the IEEE/CVF international conference on computer vision,
+     36065, 2024. 3                                                  pages 15222–15232, 2021. 1, 2, 3, 7
+[44] Karen Simonyan and Andrew Zisserman. Very deep convo-      [58] Kaiqi Zhao and Ming Zhao.    Poster:  Self-supervised
+      lutional networks for large-scale image recognition.  arXiv           quantization-aware  knowledge  distillation.     In  2023
+     preprint arXiv:1409.1556, 2014. 3                          IEEE/ACM Symposium on Edge Computing (SEC). IEEE. 3
+[45] Thierry Tambe, En-Yu Yang, Zishen Wan, Yuntian Deng,      [59] Shuchang Zhou, Yuxin Wu, Zekun Ni, Xinyu Zhou, He Wen,
+     Vijay Janapa Reddi, Alexander Rush, David Brooks, and          and Yuheng Zou. Dorefa-net: Training low bitwidth convo-
+    Gu-Yeon Wei.  Algorithm-hardware co-design of adaptive            lutional neural networks with low bitwidth gradients. arXiv
+      floating-point encodings for resilient deep learning infer-            preprint arXiv:1606.06160, 2016. 3
+     ence. In 2020 57th ACM/IEEE Design Automation Confer-      [60] Sifan Zhou, Liang Li, Xinyu Zhang, Bo Zhang, Shipeng
+     ence (DAC), pages 1–6. IEEE, 2020. 3                                 Bai, Miao Sun, Ziyu Zhao, Xiaobo Lu, and Xiangxiang Chu.
+[46] Yuval Tassa, Yotam Doron,  Alistair Muldal, Tom Erez,            Lidar-ptq: Post-training quantization for point cloud 3d ob-
+     Yazhe Li, Diego de Las Casas, David Budden, Abbas Ab-             ject detection. arXiv preprint arXiv:2401.15865, 2024. 1
+     dolmaleki, Josh Merel, Andrew Lefrancq, et al. Deepmind      [61] Bohan Zhuang, Chunhua Shen, Mingkui Tan, Lingqiao Liu,
+     control suite. arXiv preprint arXiv:1801.00690, 2018. 1             and Ian Reid. Towards effective low-bitwidth convolutional
+[47] CARLA team.   Carla autonomous driving leaderboard.           neural networks. In Proceedings of the IEEE conference on
+    https://leaderboard.carla.org/, 2020.  Ac-          computer vision and pattern recognition, pages 7920–7928,
+     cessed: 2021-02-11. 1                                            2018. 3
+[48] MLC team. MLC-LLM, 2023. 9
+[49] Emanuel Todorov, Tom Erez, and Yuval Tassa. Mujoco: A
+     physics engine for model-based control. In 2012 IEEE/RSJ
+      international conference on intelligent robots and systems,
+     pages 5026–5033. IEEE, 2012. 3
+[50] Hugo Touvron et al. Llama 2: Open foundation and fine-
+     tuned chat models, 2023. 3
+[51] Homer Rich Walke, Kevin Black, Tony Z Zhao, Quan
+     Vuong, Chongyi Zheng,  Philippe Hansen-Estruch, An-
+     dre Wang He, Vivek Myers, Moo Jin Kim, Max Du, et al.
+     Bridgedata v2: A dataset for robot learning at scale. In Con-
+     ference on Robot Learning, pages 1723–1736. PMLR, 2023.
+    7
+[52] Junjie Wen, Yichen Zhu, Jinming Li, Minjie Zhu, Kun Wu,
+     Zhiyuan Xu, Ran Cheng, Chaomin Shen, Yaxin Peng, Feifei
+     Feng, et al.  Tinyvla: Towards fast, data-efficient vision-
+     language-action models for robotic manipulation.   arXiv
+     preprint arXiv:2409.12514, 2024. 1
+[53] Guangxuan Xiao, Ji Lin, Mickael Seznec, Hao Wu, Julien
+    Demouth, and Song Han. Smoothquant: Accurate and effi-
+      cient post-training quantization for large language models.
+     In International Conference on Machine Learning, pages
+     38087–38099. PMLR, 2023. 1
+[54] Zhihang Yuan, Chenhao Xue, Yiqi Chen, Qiang Wu, and
+    Guangyu Sun. Ptq4vit: Post-training quantization for vision
+     transformers with twin uniform quantization.  In European
+
+
+                                                 11
+
+  Saliency-Aware Quantized Imitation Learning for Efficient Robotic Control
+
+                           Supplementary Material
+
+1. Experiments Details                                    lated environments. We assembled an expert dataset by con-
+                                                            ducting 20 episodes across the following four tasks, aiming
+1.1. Benchmark Details                                                                  to capture diverse manipulative actions:
+Robot Manipulation: We employed the LIBERO bench-    • “Put the eggplant into the pot.”
+mark [35] to assess the efficacy of SQIL within the realm of    • “Put the cup into the plate.”
+robot manipulation. The LIBERO benchmark includes four    • “Stack the purple cup on the green cup.”
+distinct task suites, each designed to facilitate life-long learn-    • “Lift the eggplant.”
+ing studies. Our research focused on implementing quantiza-   Autonomus Driving:  For  evaluation, we  utilized  the
+tion techniques during the imitation learning process across   NoCrash benchmark [8]. This benchmark evaluates the gen-
+these suites, subsequently evaluating the robustness and per-    eralization capabilities from Town 1, characterized by its Eu-
+formance of the resulting quantized policies.  Each suite   ropean town setup with single-lane roads and T-junctions,
+comprises 10 distinct tasks accompanied by 50 human tele-    to Town 2, noted for its smaller scale and distinct textu-
+operation demonstrations.  LIBERO-Spatial evaluates spa-    ral differences. The benchmark includes three traffic den-
+tial relationship understanding through varied object lay-    sity levels: empty, regular, and dense. These levels define
+outs; LIBERO-Object tests policy performance across dif-    the number of pedestrians and vehicles present in each map
+ferent objects within identical layouts; LIBERO-Goal ex-    scenario. We conducted our performance evaluations under
+amines task-oriented behavior under consistent object and    the NoCrash-dense setting, using metrics such as the success
+layout conditions with varied goals; and LIBERO-Long in-    rate proposed by NoCrash and the driving score from the
+volves comprehensive long-horizon tasks that incorporate di-  CARLA LeaderBoard [47], along with rewards derived from
+verse objects, layouts, and objectives. To illustrate, the fol-  CARLA [10]. The success rate is the proportion of routes
+lowing are examples of tasks from each suite, with corre-   completed without collisions or blockages, while the driving
+sponding visualizations provided in Fig. 9:                    score is calculated based on penalties for infractions. Our
+• LIBERO-Spatial: “Pick up the black bowl next to the    infraction analysis measures occurrences such as pedestrian
+  ramekin and place it on the plate.”                      and vehicle collisions and red light violations per kilometer.
+• LIBERO-Object: “Pick up the butter and place it in the   Physics Simulation Tasks:  Performance  evaluation  in
+  basket.”                                                  physics simulation tasks involved measuring the average
+• LIBERO-Goal: “Open the middle drawer of the cabinet.”    return values for each task within the DeepMind Control
+• LIBERO-Long: “Put the black bowl in the bottom drawer    Suite [46]. Detailed descriptions of each task are as follows:
+  of the cabinet and close it.”                                        • Cartpole Balance: The task requires controlling a cart to
+                                                        keep a pole upright by moving the cart along a track, fo-
+ LIBERO-Spatial  LIBERO-Object   LIBERO-Goal   LIBERO-Long
+                                                             cusing on balance and stability.
+                                                                         • Walker Stand: This task involves maintaining an upright
+                                                               posture for a bipedal walker robot without it undertaking
+                                                        any additional locomotion.
+                                                                         • Hopper Stand: A one-legged robot must remain stable
+                                                       and upright, testing the agent’s ability to balance a dynam-
+                Figure 9. LIBERO benchmark.                        ically unstable object.
+                                                                         • Cheetah Run: The goal is to maximize the forward ve-
+   In our experiments, we used datasets that were specif-      locity of a quadrupedal cheetah robot, emphasizing speed
+ically modified for compatibility with the OpenVLA [27]      control and efficient limb coordination.
+framework, which included enhancements such as high-    • Finger Spin: The agent must control a robotic finger to
+resolution image processing, image rotation, and the exclu-      spin an unactuated body continuously, assessing precision
+sion of unsuccessful demonstrations. We conducted 500 ex-     and control consistency.
+periments for each task suite.                                        • Humanoid Stand: The task requires a humanoid robot to
+  we extended our evaluations to real-world scenarios. Us-     maintain a standing position, testing balance and stability
+ing the UR5 robot, we configured an environment that mir-      in a complex robot with many degrees of freedom.
+rors the BridgeDataV2 setup, specifically adapted to resem-    • Humanoid Walk: Extending the humanoid stand task,
+ble a toy sink setting. This setup allowed us to collect data       this requires the robot to walk at a specified speed, focus-
+that is comparable in complexity and variability to our simu-      ing on the coordination of bipedal locomotion.
+
+
+                                                 1
+
+          TASK : Pick up the black bowl next to the ramekin and place it on the plate
+
+                     bfloat16            PTQ W4             QAT W4              SQIL W4
+
+
+
+
+
+          TASK : Pick up the black bowl on the cookie box and place it on the plate
+
+                     bfloat16            PTQ W4             QAT W4              SQIL W4
+
+
+
+
+
+          TASK : Pick up the black bowl in the top drawer of the wooden cabinet and place it on the plate
+
+                     bfloat16            PTQ W4             QAT W4              SQIL W4
+
+
+
+
+
+          TASK : Pick up the black bowl on the wooden cabinet and place it on the plate
+
+                     bfloat16            PTQ W4             QAT W4              SQIL W4
+
+
+
+
+
+                                                                                                                                                     : attended nonessential region
+
+         Figure 10. Comparison of attention visualization for tasks successfully completed on the LIBERO-Spatial benchmark.
+
+
+1.2. Hyperparameter Setting                              adaptor, which comprises 110M parameters. The discrep-
+                                                       ancy metric D used is the average of the L2 distances. For
+Robot Manipulation: For robot manipulation tasks, we uti-   SQIL, the hyper-parameter β is set at 2. Training proceeds
+lized channel-wise quantization for weights. Both QAT and   wih a learning rate of 5e-4 for a total 50,000 steps.
+SQIL models commence training from weights initialized   Autonomus Driving: In autonomous driving, tensor-wise
+using PTQ (AWQ [34]). QLORA [9] (r=32) is employed to    quantization is employed for both weights and activations
+freeze the quantized weights, allowing updates solely to the   using LSQ [12]. The discrepancy metric D utilized measures
+
+
+                                                 2
+
+                                                                Success Rate % ↑
+ Method
+              task1        task2        task3        task4        task5        task6        task7        task8        task9       task10    Avg.
+
+ FP       85.3 ± 3.1   92.0 ± 2.8   83.3 ± 1.9   94.0 ± 4.5   72.7 ± 2.2   87.3 ± 3.1   91.3 ± 2.8   81.3 ± 1.5   80.0 ± 2.2   73.3 ± 2.9   84.0
+
+ RTN      81.3 ± 1.9   65.3 ± 3.1   74.0 ± 3.8   88.0 ± 2.1   54.7 ± 3.5   81.3 ± 3.0   92.0 ± 2.0   76.0 ± 4.0   60.7 ± 2.9   60.0 ± 3.1   73.3
+ AWQ     84.7 ± 1.1   84.7 ± 2.1   72.0 ± 3.8   79.3 ± 1.9   74.0 ± 2.8   88.0 ± 1.5   92.0 ± 1.5   79.3 ± 1.9   77.3 ± 2.5   69.3 ± 1.9   80.1
+ QAT      86.0 ± 1.5   88.7 ± 3.1   77.3 ± 3.9   82.0 ± 2.9   70.7 ± 2.4   88.7 ± 1.8   90.7 ± 2.5   74.7 ± 1.5   74.0 ± 2.0   76.0 ± 2.1   80.9
+ QRD     74.7 ± 3.3   78.7 ± 3.6   76.0 ± 4.1   88.0 ± 2.0   62.7 ± 1.3   75.3 ± 2.4   76.0 ± 4.3   64.7 ± 3.5   46.7 ± 2.1   52.0 ± 4.8   69.5
+ SQIL     86.0 ± 3.1   92.7 ± 1.8   83.3 ± 3.3   93.3 ± 4.1   74.7 ± 2.2   86.7 ± 4.0   92.7 ± 2.3   76.7 ± 3.4   79.3 ± 2.0   73.3 ± 4.1   83.9
+
+    Table 10. Comparison of success rates across different tasks in LIBERO-Spatial, evaluated on OpenVLA with INT4 quantization.
+
+
+the average of the L2 distances of the policy network’s final    substantial performance improvements, as SQIL acts as a
+logits. The quantized policy is trained over 15 epochs with a    positive guide on mission-critical state.
+learning rate of 1e-4. For SQIL, the hyper-parameter β is set     ViT vs. LLM: Quantization Impact on Performance.
+at 2.                                           As demonstrated in Table 11,
+Physics Simulation Tasks: For physics simulation tasks,    the quantization (PTQ) of the      OpenVLA
+                                                                                                                                         Suc. Rate ↑
+tensor-wise quantization for both weights and activations is   ViT component results in min-      ViT  LLM
+achieved using LSQ. The discrepancy metric D used is the   imal  performance  changes,      FP    FP     74.0%
+average of the L2 distances of the policy network’s final log-   whereas quantization of the     INT4   FP     73.4%
+its. Training uses demonstration data with a learning rate of  LLM component significantly      FP   INT4    71.3%
+                                                                                                  INT4  INT4    70.8%
+3e-4 and extends over 1,000,000 steps. The hyper-parameter   impacts performance.   This
+                                                                                                  Table 11. Quantization impact
+β is set at 2.                                                 suggests that the reasoning ca-                                                                                                        of ViT and LLM components
+                                                                      pabilities of the LLM are cru-                                                                                      on the LIBERO for OpenVLA.
+2. Attention Map Analysis                                  cial for achieving action deci-
+                                                              sions similar to those of the FP policy, indicating that SQILAdditional visualizations are provided in Fig. 10 for Sec. 4.4,
+                                                                fine-tuning effectively compensates for the losses from quan-illustrating a broad spectrum of tasks.  The full-precision
+                                                                   tizing the LLM.(FP) policy consistently demonstrates precise focus on rel-
+                                                     Cost for SIS and Finetuning. SIS is a one-time process perevant task objects and their specific locations, particularly
+                                                                 existing expert dataset. We exploit spatio-temporal redun-where interactions with the robot arm are likely to occur. In
+                                                      dancy to reduce offline cost: perturbations are applied over acontrast, policies quantized using PTQ (AWQ) often misdi-
+                                                                grid of N ×N patches that evenly divide the image, and SISrect attention towards irrelevant areas, frequently overlook-
+                                                                             is computed every k-th frame, reusing previous scores foring the critical zones necessary for successful task execution.
+                                                             intermediate frames. Empirically, N = 8 and k = 4 yieldedQAT represents an improvement, more accurately targeting
+                                                              robust results across all experiments and domains (Table 12).relevant object areas, though it occasionally still attends to
+                                                               Additionally, SQIL serves as a drop-in replacement for un-non-essential regions. The SQIL significantly enhances this
+                                                            avoidable fine-tuning in VLA domain adaptation [2] due tofocus, motivating a closer alignment of the quantized pol-
+                                                                 variations (e.g., camera viewpoints, lighting, and hardware)icy’s attention with that of the FP policy on important state.
+                                                           using the same expert data and hyperparameters.This alignment contributes to actions that are more likely
+based on relevant and accurate situational awareness, reflect-
+ing the reasoning processes of the FP policy.                                 k             1       2       3       4       5       6
+                                                                                           Suc. Rate ↑  49.3%  49.2%  49.4%  49.2%  48.2%  47.7%
+3. Ablation Study
+
+Quantization Impact Analysis. To assess the distinct im-    Table 12. Performance comparison of timestep frequency k for SIS
+                                                                       calculation in OpenVLA with SQIL on LIBERO-Long.pacts of different quantization methods, we separately eval-
+uate each approach, as detailed in Table 10. Applying RTN
+quantization without any calibration for reducing quantiza-   Hyperparameter Robustness. We examine the sensitivity
+tion errors results in a significant average performance degra-    of hyperparameters within the SQIL, as detailed in Table 13.
+dation of 10.7% compared to the baseline.  Using QAT,   Opting for the L2-norm as the discrepancy metric D yields
+which utilizes the expert dataset as a ground truth for fine-    slightly better results than the KL divergence. For SQIL, the
+tuning, shows performance improvements over AWQ. How-   hyperparameter β shows stable performance within the 1.5 to
+ever, applying QRD, which aims to reduce discrepancies   3 range. The threshold T demonstrates resilience, delivering
+with the FP policy without ground truth, actually results in    superior performance from the top 10% to 20% range, and
+a decrease in performance. In contrast, SQIL losses brings   maintaining robust results even at 30%, compared to QAT.
+
+
+                                                 3
+
+            Discrepancy Metric D                    Saliency Weight (β)                     Saliency Threshold (p)
+        Setting      L2-norm  KL div.     1.5      2       3       4       5     10%   15%   20%   30%
+        Suc. Rate↑   73.2%    72.9%   49.0%  49.2%  48.9%  48.2%  47.8%   48.8%  49.3%  49.2%  48.5%
+
+Table 13. Comprehensive performance comparisons in the LIBERO-Spatial (D) and LIBERO-Long (β, p) benchmarks for OpenVLA with
+SQIL: discrepancy metrics D, β for state importance, and varying p, which represents the threshold percentage of top saliency scores.
+
+
+
+  Weighting                 αt         αt         αt         SIS                                                                     NVIDIA Jetson AGX Orin      Portable Workstation
+  Noise Dstribution        Gaussian   Laplacian   Uniform    Gaussian        Specification
+  Avg. Success Rate (%)   73.2 ± 0.6   73.2 ± 0.6   73.0 ± 0.4   71.8 ± 1.0                      CPU/GPU              GPU
+
+                                                         ARM Cortex-A78AE
+ Table 14. SQIL ablations on LIBERO benchmark with OpenVLA.                                                                 Computing         12 Cores, 2.2GHz
+                                                                                                                   GeForce RTX 2080 Ti
+                                                                            Architecture     2048-core NVIDIA Ampere
+                                                               GPU with 64 Tensor Cores
+
+                                                                              CPU: 64KB/256KB
+                                                                Cache (L1/L2)                             GPU: 64KB/5.5MB
+                                                                              GPU: 3MB/4MB
+
+                                                          Memory      64GB LPDDR5 SDRAM        11GB GDDR6
+
+                                                                 ISA   ARM v8.2-A (64 bit) / CUDA 12.0     CUDA 12.0
+Figure 11. Performance comparison of various quantization meth-
+ods across different bit precisions on OpenVLA in the LIBERO.
+                                                                 Table 15. Hardware Specifications of NVIDIA Jetson AGX Orin
+                                                           and Portable Workstation.
+
+These results confirm the robustness of our framework’s hy-
+perparameters. As shown in Table 14, SQIL exhibits remark-
+                                                    Energy Consumption Measurement: To measure en-able stability across hyperparameter variations, enabling
+                                                          ergy consumption in our experiments, we employ the jetson-shared settings across domains. Changing saliency noise dis-
+                                                                        stats library, which is specifically designed for use withtribution had negligible effect, while using raw SIS values as
+                                           NVIDIA Jetson devices. This library leverages the capabil-weights degraded performance—confirming the importance
+                                                                             ities of the Triple Channel Voltage/Current Monitor (Texasof our balanced weighting approach.
+                                                           Instrument INA3221) integrated into NVIDIA Jetson de-Aggressive Quantization. We assess performance under
+                                                              vices [40]. The INA3221 sensor provides detailed measure-more aggressive quantization. Fig. 11 shows that our meth-
+                                                      ments of voltage, current, and power consumption for vari-ods enhance robustness, particularly in INT3 weight quanti-
+                                                       ous power rails on the device, allowing for precise monitor-zation of OpenVLA.
+                                                            ing and analysis of the on board power usage.
+4. Implementation Details
+                                                              4.2. Analysis
+4.1. Detailed settings                                       We provide a detailed analysis and breakdown of the in-
+Device Settings: For our experimental setup, we utilized    ference computation time of the OpenVLA model. The in-
+NVIDIA Jetson AGX Orin 64GB and RTX 2080Ti GPU.    ference process is divided into four main stages:  (1) ViT
+NVIDIA Jetson AGX Orin 64GB is equipped with a 12-core   (SigLIP + DINOv2), (2) MLP Projector, (3) Backbone LLM
+Arm Cortex-A78AE CPU, an NVIDIA Ampere architecture    (Prefill), and (4) Backbone LLM (Decode).
+GPU. The device runs on Ubuntu 20.04 64-bit LTS OS with    NVIDIA Nsight Systems Hardware Execution Report:
+GNU gcc/g++ version 9.3.0 with a 30W power mode. For   NVIDIA Nsight Systems is a comprehensive performance
+each experiments, we employ the following devices:            analysis tool that captures and visualizes detailed hardware
+• Autonomous Driving (CILRS, Weight-Activation Quanti-   execution traces. In Figure 12, we present the analysis results
+  zation):                                                    of the hardware execution trace recorded for weight types of
+  – CPU (FP32, FP16, W8A8): NVIDIA Jetson AGX Orin    16-bit, 8-bit, and 4-bit.
+   64GB (ARM Cortex-A78AE)                            Timeline Comparison & Breakdown: Figure 13 shows
+  – GPU (FP32, W8A8, W4A4): NVIDIA RTX 2080 Ti      a timeline comparison for each weight type based on the ac-
+• Vision-Language Action (OpenVLA, Weight Quantiza-    tual time ratio, illustrating the proportion of time reduction
+  tion):                                                   achieved with different weight types. Figure 14 presents the
+  – GPU (16-bit, 8-bit, 4-bit): NVIDIA Jetson AGX Orin    latency breakdown for each stage and analyzes how reduc-
+    (2048-core NVIDIA Ampere GPU)                      ing the weight type affects the execution time. As shown in
+A comprehensive summary of the hardware specifications   our experimental results, the latency of the decode operation
+employed in our experiments is provided in Table 15.           in the backbone LLM is reduced the most, achieving up to a
+
+
+                                                 4
+
+Figure 12. Hardware execution timeline comparison of 16-bit, 8-bit, and 4-bit weight datatypes for OpenVLA, measured using NVIDIA
+Nsight Systems over a total duration of 1,000 ms. The visualization highlights differences in execution patterns and latency across the three
+weight datatypes. Each stage is distinguished by different colors.
+
+
+
+
+
+Figure 13. Timeline comparison of OpenVLA for 16-bit, 8-bit, and
+4-bit datatypes over a total duration of 1,000 ms. V represents the
+ViT+MLP projector, P denotes the prefill operation, and D refers to
+the decode operation of the backbone LLM (Llama-2-7b).
+
+
+
+
+
+Figure 14. Latency breakdown of OpenVLA for 16-bit, 8-bit, and
+4-bit weights within a single step, including ViT+MLP, Llama-2-7b
+(Prefill), and Llama-2-7b (Decode) stages.
+
+
+2.5× speedup in overall execution time.
+   These experimental results confirm that the decode op-
+eration in the inference stage of the OpenVLA model ex-
+hibits memory-bound characteristics, as demonstrated by
+our data. Weight quantization reduces the amount of data
+that needs to be transferred between memory and processing
+units, thereby alleviating memory bandwidth limitations and
+enhancing overall execution speed. By employing weight
+quantization techniques, we alleviate these memory-bound
+limitations, resulting in actual speedups in hardware execu-
+tion time on Vision-Language Action model.
+
+
+
+
+
+                                                 5

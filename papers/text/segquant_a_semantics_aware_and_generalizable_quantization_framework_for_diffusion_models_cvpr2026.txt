@@ -1,0 +1,698 @@
+                  This CVPR paper is the Open Access version, provided by the Computer Vision Foundation.
+                             Except for this watermark, it is identical to the accepted version;
+                            the final published version of the proceedings is available on IEEE Xplore.
+
+
+
+
+
+ SegQuant: A Semantics-Aware and Generalizable Quantization Framework for
+                               Diffusion Models
+
+
+                 Jiaji Zhang1   Ruichao Sun1   Hailiang Zhao1*  Jiaju Wu2   Peng Chen1
+        Hao Li3   Yuying Liu3  Kingsum Chow1  Gang Xiong3   Shuiguang Deng1*
+        1Zhejiang University   2Nanyang Technological University   3Kuaishou Technology
+
+         {zhangjiaji, csunray, hliangzhao, pgchen, kingsum.chow, dengsg}@zju.edu.cn
+
+             wujiajucn@gmail.com   {lihao36, liuyuying, xionggang}@kuaishou.com
+
+
+
+                 Abstract                             pressive performance, deploying diffusion models at scale
+                                                         remains challenging, particularly in high-concurrency set-
+Diffusion models have demonstrated exceptional generative      tings where service providers must balance computational
+capabilities but are computationally intensive, posing sig-      efficiency with output quality.
+nificant challenges for deployment in resource-constrained       To  address  these  challenges,  quantization  [6]  has
+or latency-sensitive environments.  Quantization offers an     emerged as a practical solution for reducing the compu-
+effective means to reduce model size and computational      tational burden of diffusion inference. One promising ap-
+cost, with post-training quantization (PTQ) being partic-     proach to improving deployment efficiency is post-training
+ularly appealing due to its compatibility with pre-trained     quantization [12] (PTQ), which reduces model precision
+models without requiring retraining or training data. How-     without requiring retraining or extensive fine-tuning. Quan-
+ever, existing PTQ methods for diffusion models often rely      tization significantly improves inference speed and memory
+on manual, architecture-specific heuristics that limit their     usage. However, reducing numerical precision often leads
+generalizability and hinder integration with industrial de-      to performance degradation, especially in complex mod-
+ployment pipelines. To address these limitations, we pro-      els like diffusion models that rely on iterative refinement
+pose SegQuant, a deployment-aware quantization frame-     over multiple denoising steps. Therefore, developing effec-
+work that adaptively combines complementary techniques      tive quantization strategies that preserve generation fidelity
+to enhance cross-model versatility. SegQuant consists of a     while maximizing efficiency has become a critical research
+segment-aware, graph-based quantization strategy (SegLin-      direction.
+ear) that captures structural semantics and spatial hetero-       Recent efforts in PTQ for diffusion models [18, 37] have
+geneity, along with a dual-scale quantization scheme (Du-     achieved strong results, but often rely on strategies incom-
+alScale) that preserves polarity-asymmetric activations us-      patible with modern, graph-based AI compilers [26, 28].
+ing a hardware-native dual-path computation, minimizing     These deployment tools depend on static graph analysis for
+performance penalties associated with custom implemen-      optimization.  However, methods like PTQ4DiT [37] use
+tations, which is crucial for maintaining visual fidelity in      heuristics based on runtime-dynamic data (e.g., timestep-
+generated outputs. SegQuant is broadly applicable beyond     varying activations), while others like Q-Diffusion [18] re-
+Transformer-based diffusion models, achieving strong per-     quire manual, architecture-specific rules (e.g., for UNet
+formance while ensuring seamless compatibility with main-      skip-connections).  This creates a Compiler Gap:  tech-
+stream deployment tools.                                     niques that are effective in isolation but resist automated,
+                                                                  large-scale deployment.
+                                                                 In this work, we bridge this gap with SegQuant, a frame-
+1. Introduction                                    work designed to be both high-performing and compiler-
+                                                                     native.  Instead of relying on dynamic values, our core
+Diffusion models [10] have emerged as a dominant class
+                                                        method, SegLinear, derives its quantization strategy purely
+of generative models, demonstrating impressive perfor-
+                                                        from the static computation graph (e.g., torch.fx rep-
+mance across various applications including image synthe-
+                                                                    resentation). By analyzing inherent structural semantics, it
+sis, inpainting, video generation, etc.  Despite their im-
+                                                                 aligns advanced quantization with the operational paradigm
+   *Corresponding authors                                         of modern deployment toolchains, ensuring both accu-
+
+
+
+                                                    43717
+
+                                                       SegQuant Framework
+
+
+
+                                                                                                                  *
+                        Input Noise xt         Segment Linear (Ours)                   Semantics-Aware Consistency
+
+                                                                                                                  *
+
+
+
+                                                       Optimizer         Y = Xλ−1 (λW)   Quant-friendly Optimization
+
+
+
+
+
+                                                                                                                     2
+                                                           Calibrator         arg minWˆ WX −ˆWX 2 Minimization-Guided Search                              ˆϵθ(xt, t)  ˆvt(xt, t)                                                    |
+                           Quantized Model
+
+                                    Dual Scale Quantizer (Ours)                  Polarity-Preserving Activation
+
+                                                                                                        ∆Polarity
+
+
+
+                                                     Low-bit GEMM                         Hardware-Accelerated Execution
+
+
+                        Estimate xt−1
+
+Figure 1. SegQuant framework follows a top-down workflow that effectively integrates existing quantization techniques with our novel
+contributions.
+
+
+racy and automated integration. To better understand the     2. Related Work
+unique challenges of quantizing diffusion models, we begin
+                                                        Quantization  Quantization is a key technique for com-our investigation with DiT-based architectures [29], which
+                                                              pressing deep models and enabling efficient inference. Ex-are widely adopted and representative of modern diffu-
+                                                                      isting works mainly target linear layers and can be groupedsion backbones. By examining the spatial semantic hetero-
+                                                                   into weight-only and joint weight–activation quantization.
+geneity in special layers such as AdaNorm, we identify a
+                                                         Weight-only approaches minimize quantization error viaphenomenon of semantic segmentation emerging in certain
+                                                                   analytical or blockwise reconstruction [5, 19, 25], whilecomputational patterns. Additionally, we observe that the
+                                                                       joint methods introduce smoothing or decomposition strate-negative activation behavior introduced by activation func-
+                                                                gies to suppress activation outliers [17, 39].   Industrialtions like SiLU significantly impacts the final visual quality.
+                                                                     toolkits such as TensorRT [26] provide deployment-readyTo address these issues, we propose:
+                                                          implementations with kernel fusion and calibration but
+1. SegQuant, a deployment-oriented and modular frame-      struggle to handle the complex graph structure of diffusion
+  work (Figure 1). It functions as a top-down platform, in-     or transformer-based models.
+   tegrating diverse techniques via adaptive search and en-
+   abling practical, versatile deployment.                                                        Quantization for Diffusion Models  Diffusion models
+2. SegLinear, a fully automatic graph-based semantic seg-                                                               present unique challenges due to their multi-step denoising
+   mentation method. Unlike manual-rule methods [18], it                                                      and heterogeneous architectures.  Prior works are largely
+   algorithmically partitions weights based on static graph                                                                           split by their information source. 1) Architecture-specific
+   semantics, generalizing effectively across diverse archi-                                                         methods, like Q-Diffusion [18], use manual, hardcoded
+   tectures.                                                                     rules. Its shortcut-splitting correctly identifies the bimodal
+3. DualScale, a hardware-native polarity preservation tech-                                                                    distributions from UNet’s skip-connections but is a non-
+   nique.   It maintains the fidelity of asymmetric activa-                                                               generalizable fix, tightly coupled to that specific architec-
+   tions (e.g., from SiLU) without requiring performance-                                                                        ture. 2) Data-dependent methods, like PTQ4DiT [37], rely
+   penalizing custom hardware implements, ensuring com-                                                    on runtime-dynamic values, such as timestep-varying ac-
+   patibility with standard inference engines.                                                                     tivations or salient channels.  These numerical heuristics
+   Together, SegQuant achieves an improved trade-off be-      are effective but fundamentally incompatible with modern
+tween quantization accuracy and deployment  flexibility.      static graph compilers, creating a “Compiler Gap” that pre-
+Extensive experiments demonstrate that our framework not     vents automated deployment.
+only enhances the performance of quantized diffusion mod-       Our framework offers a distinct alternative that bridges
+els but also generalizes well to other architectures.                this gap.  SegQuant, through  its SegLinear component,
+
+
+
+                                                    43718
+
+also addresses structural heterogeneity, but does so via au-     3. Preliminaries
+tomatic graph-based segmentation.  Unlike Q-Diffusion,
+                                                        Quantization  Quantization reduces model size and com-this segmentation is algorithmically derived from the static
+                                                                 putational cost by replacing full-precision floats with low-graph, not manually defined, enabling generalization be-
+                                                                precision integers or floats. Two primary paradigms ex-yond UNet. Unlike PTQ4DiT, our analysis is based purely
+                                                                                     ist: quantization-aware training (QAT), which incorporateson the static computation graph structure, not dynamic
+                                                               quantization effects during training, and post-training quan-numerical distributions.  This makes our approach both
+                                                                     tization (PTQ), which applies quantization after trainingcompiler-native and architecturally general.   Therefore,
+                                                           without requiring fine-tuning. PTQ is particularly favoredtemporal reconstruction methods [11, 23] are orthogonal
+                                                                   in real-world deployments for its simplicity and practical-and can be integrated as a SegQuant Calibrator.
+                                                                                    ity.
+                                                           For any given full-precision number x, PTQ can ap-
+Video-oriented Quantization  Approaches like ViDiT-Q     ply either symmetric or asymmetric quantization, both de-
+and Q-VDiT [4, 46] leverage video-specific heuristics and     scribed by:
+token-level temporal adaptation. SegQuant contrasts by fo-
+cusing on image synthesis via automatic, general-purpose                        xcomputation-graph analysis,  requiring no such domain-                   ˆx = clip  round  −z    , qmin, qmax   ,                                                                                 s
+specific heuristics.
+                                                     where round(·) denotes rounding the input to the nearest in-
+                                                                     teger; s, z, and [qmin, qmax] represent the scale, zero-point,
+Vision  Transformer  Quantization  Another  line  of                                                      and quantization range, respectively. The original value x
+work [13, 33, 38, 42, 45] often introduces nonstandard                                                        can be approximately recovered by the inverse operation:
+data formats (e.g., logarithmic) or complex Hessian-based
+                                             x ≈s · (ˆx + z).search, targeting edge/FPGA deployment. These methods
+                                                                 In symmetric quantization, the zero-point z is zero, sim-
+limit standard GPU efficiency. In contrast, our DualScale
+                                                                  plifying the formula and hardware implementation. Asym-
+preserves polarity via simple calibration while maintaining
+                                                             metric quantization allows a nonzero z for greater flexibility
+native GPU GEMM operations (including CUDA epilogue
+                                                              but at the cost of increased complexity.
+fusion), prioritizing simplicity and scalable inference.
+
+
+                                                           Diffusion Models  Diffusion models [10] have emerged
+Optimizer and Calibrator Perspective  SegQuant uni-
+                                                              as a dominant class of generative models for high-fidelity
+fies diverse quantization techniques through two abstrac-
+                                                     image synthesis. They learn to reverse a gradual noising
+tions:  Optimizer and Calibrator.   Optimizers such as
+                                                             process by predicting and removing injected perturbations
+SmoothQuant, SVDQuant, and DMQ [15, 17, 39]  re-
+                                                     from data samples.  In standard formulations such as De-
+shape activation distributions via analytical scaling, while
+                                                              noising Diffusion Probabilistic Models (DDPMs), the net-
+rotation-based methods like SpinQuant [24] enhance nu-
+                                                   work is trained to estimate the noise (or equivalently, the re-
+merical alignment.   Calibrators such as GPTQ [5] and
+                                                               construction error) added to an input at each timestep. More
+native amax schemes formulate quantization as optimiza-
+                                                                recent variants extend this view: for example, Flow Match-
+tion or matching problems. We adopt SmoothQuant and
+                                                             ing [21] and Rectified Flow [22] reformulate the objective
+SVDQuant as representative Optimizers, and GPTQ or na-
+                                                              as vector-field prediction over continuous time, leading to
+tive amax as Calibrators, to highlight SegQuant’s extensibil-
+                                                   more stable and efficient training dynamics.
+ity and compatibility rather than to compete with any single
+                                                   Modern diffusion backbones have shifted from UNet-algorithm.
+                                                         based [32] designs toward Transformer architectures, no-
+                                                                 tably the DiT family [29]. DiT operates directly in the latent
+Our Work  In contrast to prior work, SegQuant avoids de-     space of a pretrained variational autoencoder (VAE) [14],
+pendence on rigid architectural assumptions (e.g., UNet) or      treating latent patches as input tokens.  It integrates tem-
+runtime-dynamic heuristics (e.g., timestep variance).  In-     poral embeddings to encode diffusion timesteps and em-
+stead,  it leverages intrinsic semantic structures identified     ploys Adaptive LayerNorm [30] for conditional normaliza-
+directly from the static computation graph.  This princi-      tion.  Cross-attention modules allow conditioning on text
+pled approach, combining automatic semantic segmentation     or other modalities, while a final linear projection predicts
+(SegLinear) and hardware-native activation handling (Du-      the per-token noise residual (i.e., the error term) used to re-
+alScale), enables high-fidelity quantization in a manner that      fine the sample iteratively. This architecture achieves strong
+is both generalizable across diverse architectures and inher-      scalability and flexibility, making it a representative back-
+ently compatible with modern deployment pipelines.          bone for large-scale diffusion-based generation systems.
+
+
+
+                                                    43719
+
+                   HiddenState          Timestep                       4.2. SegLinear
+
+                                                                     4.2.1. Semantic Heterogeneity in Linear Layers
+                                 TimeEmbedding
+                                        We posit a general principle: linear layers within complex
+                 DiT Block i                                           neural architectures often operate on heterogeneous inputs,
+              MHA                                  where different segments of the input vector encode seman-
+                                              scale&shift                   tically distinct information. Applying a uniform quantiza-
+               MLP                                           tion strategy across such concatenated segments is inher-
+                                                                 ently suboptimal, as these segments may possess unique
+                                                              data distributions and varying sensitivities to quantization
+                    DiT Block i + 1                                        noise.
+                                          . . .
+                                       latent related time related
+                                                                                                               All linears
+                                                                                      600      Latent linears
+Figure 2. Structural overview of the DiT diffusion model, high-                    Time linears
+lighting latent-related modules (left) and time-related modules
+
+                                                                                      400(right).                                                                                                                                                          ∥∆ϵt∥F
+
+
+                                                                                      200
+Graph  Modern deep learning frameworks such as Py-
+Torch [28] represent neural networks as directed acyclic
+                                                                                              50   45   40   35   30   25   20   15   10   5    0
+graphs (DAGs), where nodes correspond to operations and                                                                           t
+edges denote tensor dependencies. This graph abstraction
+                                                                  Figure 3.  Frobenius norm of error ∥∆ϵt∥F over timesteps forenables various graph-based optimizations such as opera-
+                                               INTW8A8 vs. FP16 across linear layers.
+tor fusion, memory reuse, and scheduling used by AI com-
+pilers [2, 43]. In this work, we exploit the structured na-
+                                                             This challenge is clearly manifested in DiT-based dif-ture of computation graphs to guide our quantization strat-
+                                                              fusion models, which serve as a strong motivating exam-egy. By identifying semantically meaningful operator re-
+                                                                       ple. As shown in Figure 2, the diffusion model consistsgions based on patterns in the graph, we enable more effec-
+                                                              of time-related and latent-related submodules with distincttive and context-aware quantization decisions.
+                                                                       roles. Our analysis reveals that these components exhibit
+                                                                    different degrees of sensitivity to quantization. Specifically,
+4. SegQuant Framework                         when we apply uniform INTW8A8 quantization across all
+                                                                     layers, we find that time-related layers suffer significantly
+4.1. SegQuant Overview                                  higher error (Figure 3).
+
+In this section, we present SegQuant, a unified top-down                                           Activations
+quantization framework designed through an in-depth anal-
+                                                                                               shiftMHA   scaleMHA    gateMHA    shiftMLP    scaleMLP    gateMLP
+ysis of both diffusion-specific and general-purpose quanti-
+zation techniques (Figure 1).                                                                      AdaNormLinear
+
+  SegQuant is a modular framework built on two plug-
+in components adapted from existing work:  the Opti-
+mizer [15, 17, 39] and the Calibrator [5]. We enhance
+this base with our proposed SegLinear and DualScale mod-
+ules. These interfaces allow users to customize the default
+(SmoothQuant + GPTQ) by substituting any PTQ method.
+Finally, the framework includes efficient CUDA kernels to
+accelerate deployment without compromising quantization
+integrity.
+
+  By combining graph-based analysis with automated con-
+figuration, SegQuant provides a flexible and extensible      Figure 4.   Visualization of weights in AdaNorm within the
+foundation for quantizing diverse model architectures. Al-    TimeEmbedding module. The distribution reveals distinct se-
+though our empirical evaluation focuses on DiT-based dif-      mantic patterns.
+fusion models, the framework is model-agnostic and can be
+readily applied to other model architectures.               We traced this high sensitivity to the internal structure
+
+
+
+                                                    43720
+
+of key components, such as the TimeEmbedding mod-        a linear layer comes from operations like reshape1
+ule. As shown in Figure 4, the weights of linear transforma-        or concat, we partition the input accordingly and
+tions within this module exhibit distinct semantic patterns.         adjust the weight matrix to match.  Suppose X =
+This heterogeneity implies that preceding operations, such       [X1, X2, · · · , XN], where each Xi ∈  Rm×di and
+as Chunk and Split, implicitly partition the input into    PNi=1 di = k. Then, the weight matrix is decomposed
+multiple semantic branches, each requiring tailored quanti-         as:
+zation treatment. Uniform quantization fails to account for
+                                                                                              T
+this internal structure, leading to a significant increase in    W = WT1, WT2, · · · , WT                                                              N    ,  Wi ∈Rdi×n.
+error.
+  To address this general problem, such as that found in the       Each segment is quantized and multiplied separately:
+DiT time embedding, we propose SegLinear (Segmented
+                                                           N
+quantization for linear layers). It is a structure-aware quan-                          ˆY = X ˆXi Wi.ˆ
+tization strategy designed to handle this semantic hetero-
+                                                                                      i=1
+geneity and is applicable across diverse architectures.
+                                                    The segment sizes di are automatically inferred from
+4.2.2. Semantics-Aware Quantization
+                                                                the computation graph via pattern matching over opera-
+SegLinear is a core component of the SegQuant framework,      tors such as chunk, reshape, and concat (Figure 5).
+designed to reduce quantization error in computation graphs     Unlike Q-Diffusion , which uses a manual rule to address
+where linear operations interact with semantic partitioning      the specific bimodal distributions arising from UNet’s skip-
+patterns. These include operations such as chunk/split     connection concatenations, SegLinear performs fully auto-
+(output fragmentation) and stack/concat (input aggre-     matic graph analysis applicable to arbitrary architectures,
+gation). Such operations indicate that a single linear layer     including AdaNorm and MHA. This automation not only
+operates over semantically distinct segments, which of-      generalizes the idea of structural segmentation but also en-
+ten possess disparate data distributions. Applying uniform     sures consistency across models without heuristic layer se-
+quantization across these segments creates quantization in-      lection.
+terference, where one segment’s numerical properties de-        Moreover, SegLinear complements per-channel quanti-
+grade the precision of another.                                  zation by optimizing shared hyperparameters (e.g., migra-
+  To prevent this interference, SegLinear performs fine-      tion strength α in SmoothQuant[39]) across semantically
+grained, segment-wise quantization based on these struc-     coherent channel groups. While per-channel quantization
+tural semantics.  Specifically, it partitions the weight ma-      treats each output channel independently, SegLinear cap-
+trix and corresponding activations according to the graph      tures higher-level inter-channel semantics derived from the
+structure, and crucially, applies quantization independently     computation graph, enabling more stable optimization and
+within each segment. This isolation preserves the fidelity of      better scalability to low-bit settings.
+all distinct data pathways. SegLinear supports two primary
+modes:                                                        4.3. DualScale
+1. Output-Segmented Quantization. In the following, we      4.3.1. Polarity Asymmetric
+   denote by ˆM the quantized version of any matrix M.
+                                                 Modern  Transformer-based  diffusion  models,  such  as
+  When the output of a linear layer is followed by op-
+                                                DiT [29], Stable Diffusion 3 [3], and FLUX.1 [1], com-
+   erations like chunk or split, we partition the out-                                                   monly employ polarity-asymmetric activations like SiLU
+   put space and apply quantization independently to each                                                      and GELU. Unlike ReLU, which suppresses negative val-
+   segment. Formally, given a linear transformation Y =
+                                                                  ues, these functions retain dense low-magnitude negatives
+  XW, where X ∈Rm×k and W ∈Rk×n, we decom-       critical for fine-grained semantics. Their output is highly   pose the weight matrix as:
+                                                         skewed, featuring broad positive values and narrow nega-
+                                                                       tive ranges (Figure 6), which poses challenges for low-bit
+   W = [W1, W2, · · · , WN],  Wi ∈Rk×di,           quantization where limited bins over-compress negatives.
+                                                                 Existing methods [33, 38, 42, 45] that address polarity   where di denotes the output dimension of the i-th par-
+    tition, such that PNi=1 di = n. Each sub-matrix Wi is     asymmetry are primarily tailored for ViT or SAM mod-
+   quantized separately as Wi,ˆ  and the final output is con-      els dominated by Softmax and GELU. They often rede-
+                                                                     fine bit layouts, scaling bases, or logarithmic quantizers,   structed by concatenating segment outputs:
+                                                     which require hardware-specific kernels and extensive grid
+
+                                                          1We regard reshape operations involving input dimensions as originat-             ˆY = [ ˆX W1,ˆ   ˆX W2,ˆ    · · · , ˆX WN].ˆ
+                                                                            ing from distinct sources, such as the linear layer merging multiple heads
+2. Input-Segmented Quantization.  When the input to       in MHA (multi-head attention).
+
+
+
+                                                     43721
+
+                   X    Block1      Block2
+                                                                SegLinear Workflow
+
+
+
+                                                                         QuantW1
+                                        QuantX1    QuantX2   *                   =      QuantY1 + QuantY2
+                                                                         QuantW2
+            torch.fx.graph
+                                  SegDetector     Concat2Linear/Reshape2Linear
+
+                                                    Linear2Chunk/Linear2Split
+
+
+                                            QuantX        *   QuantW1   QuantW2   QuantW3  =   QuantY1    QuantY2    QuantY3
+
+
+
+
+                                                                                               Chunk1    Chunk2    Chunk3  Y
+
+
+                    Figure 5. SegLinear reveals two semantic patterns in the weight matrix that guide quantization.
+
+
+search. Such customized representations disrupt fused ker-      Table 1.  Polarity statistics of SiLU and GELU activations from
+nel scheduling and are incompatible with high-throughput     SD3.5-ControlNet on COCO, averaged over 30 timesteps. “Neg/-
+                                                            Pos Ratio” shows the asymmetry in activation distributions.GPU infrastructures, particularly Tensor Cores that rely on
+fixed-width PTX (Parallel Thread Execution) and CUDA’s
+                                                          Layer (Module)   Activation  Channels  Neg/Pos Ratioepilogue fusion mechanism.
+   In contrast, DualScale is the first polarity-aware post-     AdaNorm (DiT)    SiLU      1536      0.955 / 0.021
+training quantization scheme designed for diffusion mod-     AdaNorm (Ctrl.)    SiLU      1536      0.645 / 0.338
+els. It preserves the native GPU computation path by main-     FFN (DiT)        GELU      6144      0.744 / 0.256
+                                                FFN (Ctrl.)       GELU      6144      0.589 / 0.400taining standard bit width and fully leveraging Tensor Core
+parallelism and CUDA epilogue fusion. This allows asym-
+metric quantization without altering data representation or
+breaking GEMM execution, ensuring high efficiency and
+scalability across modern GPU architectures.
+
+                ReLU                                             Activation
+                   SiLU
+              GELU                                                                          (a) Negative Quant  (b) Detail from (a)   (c) Original Image   (d) Detail from (c)
+
+       −5      −4      −3      −2      −1           x                Figure 7. Visual impact of negative-range quantization in SD3.5
+                                                                      (timestep 60, COCO). Only the negative part of activations is
+                                                           −0.1                 quantized to isolate its contribution to image details. (a) and (c)
+                                                           −0.2              show full images; (b) and (d) zoom in to highlight detail and range
+                                                           −0.3                    loss.
+
+Figure 6.  Activation curves of SiLU, GELU, and ReLU. The
+shaded        regions            show                how SiLU                            and GELU retain negative val-     pression                                                                       of the narrower                                                                                      negative                                                                                         range (e.g.,                                                                                                                               0]) can                                                                                                     [−0.3,ues, while       ReLU                suppresses                          them.                                                  become relatively                                                                                      stronger.                                                                                 For instance,                                                                                                             in some                                                                                                                      activation
+                                                                     layers, positive values may reach up to 3.5, whereas nega-
+  We also          analyzed activation                              outputs                                    channel-wise across                                                                      tives                                                                        rarely                                                                   exceed                                                                        −0.26.several        representative                       layers from                                SD3.5-ControlNet                                                       us-                                                     Even                                                                   with                                                                     asymmetric                                                                                             quantization, which shifts the
+ing the COCO dataset (averaged over 30 timesteps). As      zero-point, the uniform distribution of bins leads to poor
+shown in Table 1, a large proportion of channels consis-      resolution for negative values. Figure 7 shows that nega-
+tently exhibit negative values. For instance, over 60%-70%      tive activations reserve high-frequency details and textural
+of channels in certain AdaNorm and FFN layers remain pre-      consistency, which is crucial for high-fidelity generation.
+dominantly negative during inference. However, conven-
+                                                                     4.3.2. Polarity Preserving Quantization via DualScaletional PTQ methods typically apply a single global scale
+(either symmetric or asymmetric) across the entire activa-    To address the issue of polarity asymmetry, we propose the
+tion range. Due to the large spread of positive values, com-      so-called DualScale strategy. Unlike standard methods that
+
+
+
+                                                    43722
+
+use a single scaling factor across the full activation range,     or extra kernel launches.  It preserves small negative val-
+DualScale applies distinct scales to the negative and non-     ues often lost in standard quantization and integrates into
+negative regions, thereby preserving resolution in both re-     Transformer MLPs, AdaNorm, and diffusion embeddings
+gions, particularly in the narrow but semantically important     without retraining or custom operations.
+negative range.
+   Let x ∈R denote an activation value along the compu-     5. Experimentstation path from an activation function to its subsequent lin-
+ear operator (referred to as the act-to-linear segment). The     5.1. Main Results
+dual-scale quantization function Qdual(x) is defined as:
+                                                          Setup.  We  evaluate  three  representative  text-to-image
+                  x                          models: Stable Diffusion 3.5 Medium (2B) [3], FLUX.1-                   round  s−   ,  x < 0                    Qdual(x) =                                    dev (12B, DiT-based) [1], and SDXL (UNet-based) [31].
+                   round                                        We compare our SegQuant-A (AMax) and SegQuant-                              s+                                        x    ,  x ≥0,
+                                    G (GPTQ)  variants  against  five PTQ  baselines:  Q-
+where s−and s+ denote the step sizes for the negative and     Diffusion [18], PTQD [7], PTQ4DiT [37], a reinforced
+positive regions, respectively. These are computed as:                                                               baseline Smooth+ (combining SmoothQuant  [39] with
+                                        GPTQ  [5]), TAC-Diffusion  [41], and SVDQuant  [17].
+                           | min(x)| ,  s+ = max(x) ,                Following recent protocols [17], evaluation is performed       s−=   qmin            qmax
+                                                    on 5,000 randomly sampled images from COCO [20],
+where qmin and qmax denote the quantization range.         MJHQ-30K [16], and DCI [34]. Metrics include FID [9],
+  The dual-scale quantization is applied to the activation    LPIPS [44], PSNR, SSIM [36], and Image Reward [40] to
+matrix X ∈Rm×k in a linear layer, where W ∈Rk×n is     cover distributional, perceptual, and pixel-level fidelity. Allthe weight matrix. Since polarity asymmetry mainly comes     experiments are conducted on GPUs with Ada Lovelace ar-
+from activations, we apply dual-scale quantization to X      chitecture, equipped with 24GB and 48GB of VRAM. Cali-
+only, keeping W in standard low precision. To preserve      bration uses 256 images for SD3/SDXL, 64 for 8-bit FLUX,
+resolution and avoid destructive rounding across polarities,     and 32 for 4-bit, with all models using 50 sampling steps
+we decompose X into its non-negative and negative parts     under the default scheduler. We report both SegQuant-A
+using element-wise masks:                            (AMax) and SegQuant-G (GPTQ) variants; implementation
+                                                                      details appear in Appendix B.
+     X+ = max(X, 0), X−= min(X, 0).
+                                                                  Table 2. Main results across different backbones and models on
+  The key idea is to separately quantize and process the
+                                                                       the MJHQ-30K dataset.
+positive and negative channels, then linearly combine the
+results after matrix multiplication:                                                                                  Quality               Similarity
+                                                                               Backbone   W/A     Method
+                                                                                                              FID↓    IR↑   LPIPS↓  PSNR↑  SSIM↑
+                                                                                          FP16      Baseline     23.70   0.952   N/A    N/A    N/A Y = XW ≈DeQuant(Qdual(X+ + X−)Q(W))
+                                                                                 PTQD                                                                                                                                 36.84                                                                                                                                         0.309                                                                                                                                                  0.520                                                                                                                                                           10.20                                                                                                                                                                    0.417
+                                                                                           PTQ4DiT                                                                                                                                 25.66                                                                                                                                         0.752                                                                                                                                                  0.426    12.18                                                                                                                                                                    0.532        =  s+ · ˆX+ + s−· ˆX−   ·  sw · Wˆ                                                                                     TAC       26.17                                                                                                                                         0.702                                                                                                                                                  0.440                                                                                                                                                           11.99                                                                                                                                                                    0.520
+                                                                                                                              8/8(int)
+                                                                                                   Smooth+                                                                                                                                 24.10                                                                                                                                         0.851                                                                                                                                                  0.404    12.16                                                                                                                                                                    0.552
+                                                                                   SD3.5-DiT                                                                                                                                         0.924                                                                                                       SegQuant-A                                                                                                                                 24.33                                                                                                                                                  0.384                                                                                                                                                           12.78    0.563        = s+sw ·  ˆX+ Wˆ + s−sw · ˆX−ˆW   ,
+                                                                                                       SegQuant-G    23.94   0.859    0.383    12.83    0.564
+
+                                                                                           PTQ4DiT                                                                                                                                 60.47 −0.190                                                                                                                                                  0.577                                                                                                                                                           10.06                                                                                                                                                                    0.429where ˆA = round (A/sA) denotes the quantized version                                                                                                                                                           11.76                                                                                                                                                                    0.523                                                                                                                              4/8(int)   SVDQuant                                                                                                                                 27.95                                                                                                                                         0.725    0.456
+of matrix A scaled by sA.                                                                       SegQuant-G    27.30   0.762    0.453    11.69    0.521
+   This dual-scale quantization avoids inverse zero-point                     FP16      Baseline     17.10   0.910   N/A    N/A    N/A
+correction, enabling simple output reconstruction with fixed                          PTQ4DiT     19.15   0.736    0.191    19.66    0.691
+                                                                                                   Smooth+     18.97   0.746    0.161    20.63    0.719
+positive and negative scales (see Appendix). Crucially, the       SDXL-UNet   8/8(int)  SegQuant-A    18.90   0.775    0.141    21.33    0.742
+apparent overhead of two matrix multiplications is elimi-                             SegQuant-G    18.83   0.764    0.134    21.60    0.750
+nated in practice. The computation of ˆX+ ˆW and ˆX−ˆW                           8/8(fp)   SegQuant-AQ-Diffusion    17.0417.06   0.8970.901    0.0930.093    24.2824.31    0.8270.827
+is implemented as a single, highly efficient BatchedGEMM                             SegQuant-G    17.03   0.903    0.082    24.84    0.838
+operation using libraries like CUTLASS [27]. This allows                   BF16     Baseline     23.21   0.837   N/A    N/A    N/A
+both computations to execute in parallel within one ker-                                 Q-Diffusion    23.99   0.732    0.299    15.87    0.633
+                                                                                           PTQ4DiT     27.34   0.630    0.325    15.36    0.611
+nel launch, after which the scaled results are combined in        FLUX-DiT    8/8(int)    Smooth+     26.21   0.684    0.539    15.56    0.620
+a fused epilogue. This ensures our method fully leverages                             SegQuant-A    22.85   0.835    0.150    19.84    0.770
+                                                                                                       SegQuant-G    23.07   0.822    0.138    20.32    0.782
+hardware acceleration for standard integer matrix multipli-                          PTQ4DiT     41.02 −0.039    0.540    12.09    0.540
+cation without introducing latency from custom operators                            4/8(int)   SVDQuant    23.61   0.783    0.232    17.29    0.697
+                                                                                                       SegQuant-G    23.45   0.789    0.225    17.48    0.702
+
+
+                                                     43723
+
+    FP16         PTQD      PTQ4DiT    TAC-Diffusion    Smooth+    SegQuant-A   SegQuant-G        FP16         PTQD      PTQ4DiT    TAC-Diffusion    Smooth+    SegQuant-A   SegQuant-G
+
+
+
+
+
+  Prompt: thor with drone, with neon lights in the background, Intricate, Highly detailed, Sharp focus, Digital painting,     Prompt: Lewis Hamilton standing infront of his Formula 1 pit garage and Formula 1 car in the style of a GTA 5 grand
+  Artstation, Concept art, inspired by blade runner, ghost in the shell and cyberpunk 2077, art by rafal wechterowicz and                                                      theft auto 5 loading screen miami
+                                                    khyzyl saleem
+             Figure 8. Partial visualization of main results on the MJHQ dataset with SD3.5 and W8A8 DiT quantization.
+
+
+
+
+
+       Prompt: a futuristic train travelling through a cyberpunk city that has               Prompt: a park with a beautiful wooden bridge over a pond, flowering trees
+                         considerable earthquake damage                                around the banks, beautiful color correction, 16k, Alphonse Mucha style
+
+Figure 9. Partial visualization of ablation results on the MJHQ dataset with SD3.5 and W8A8 DiT quantization. From left to right: baseline,
+SEG., DUAL., SEG.+DUAL. and FP16.
+
+           Peak Memory Usage (GiB)                        Model Size (GiB)                                 Inference Time (ms)
+
+ 19
+                                                                4
+                                                                                3.88        18.63                                                                                                                             300     317.18                                                                                                                                   1.102× 18                                                                                                                          1.137×
+                                                                                                                                                                       287.85               1.113×   1.114×   1.160×   1.156×       3                                                                    1.940×   1.919×   3.013×   2.738×                                                                                                                                                           278.86                                                                                                                                            1.512×   1.490×
+ 17                                                                                                                          250
+                                                                2
+                                                                                   2          2.02                    16.73       16.72
+ 16                                          16.06       16.1216.12        1                                           1.29        1.42       200                                        209.78      212.87
+       FP16     INT8   SegQuant-8   INT4   SegQuant-4          FP16     INT8   SegQuant-8   INT4   SegQuant-4          FP16     INT8   SegQuant-8   INT4   SegQuant-4
+
+Figure 10.  Performance of quantization strategies on SD3.5 (RTX 4090).  INT8 (W8A8) uses SmoothQuant; INT4 (W4A4) uses
+SVDQuant. Model size includes only the backbone; inference time is per-step (end-to-end).
+
+  We evaluate SegQuant on the MJHQ dataset across var-      Table 3.  Frobenius norm of quantization error for single lin-
+ious models and precision levels. As shown in Table 2,      ear layers in SD3.5, comparing SmoothQuant (W8A8, tuned α),
+                                                    SVDQuant (W4A8, per-channel), and GPTQ (fixed α=0.5).it consistently achieves better image quality and higher fi-
+delity to the original model. Additional visualizations are
+                                                                                                          F-norm
+presented in Fig. 8, with more results in Appendix B. We       Layer Name                 Method
+                                                                                                               w/o SEG.  w/ SEG.
+also analyze efficiency in Fig. 10, showing comparable
+memory usage to naive quantization and a modest runtime      DiT.0.norm1          SMOOTHQUANT    0.7041    0.5381
+                                                         DiT.11.attn.out                           2273.3    1879.3
+increase from segmentation and dual-scale steps, which      DiT.0.norm1                                 0.0861    0.0714
+bring notable quality gains.                                  DiT.11.attn.out       SVDQUANT      2031.6    1810.7
+5.2. Ablation Study                                      DiT.0.norm1DiT.0.norm1 context                       1.51660.8350    0.74410.4441
+                                                                        GPTQ
+We ablate SegQuant’s two components:  semantic-aware      DiT.11.norm1                               1.1719    0.9419
+                                                         DiT.11.norm1 context                     3.0176    1.7637
+segmentation  (SegLinear)  and  adaptive  scaling  (Du-
+alScale).  Table 3 shows SegLinear consistently reduces
+                                                                  Table 4. Ablation study on MJHQ-30K with SD3.5 and W8A8
+layer-wise Frobenius error across optimizers (e.g., GPTQ                                                      DiT quantization (32 images calibrating). Using SmoothQuant as
+error on DiT.11.norm1 context drops from 3.02 to      our optimizer (fixed α=0.5) and AMax.
+1.76 in SD3.5). Furthermore, Table 4 indicates both compo-
+nents independently improve MJHQ-30K generation qual-                         Quality              Similarity
+                                                      Methodity.   Their combination performs best, improving FID
+             and Image Reward               proving                    FID↓   IR↑   LPIPS↓  PSNR↑  SSIM↑(23.35→22.54)                 (0.877→0.952),                Baseline        23.35   0.877    0.419    11.93    0.536they complementarily enhance quantization robustness.
+                                                          +SEG.          23.36   0.899    0.395    12.03    0.554
+6. Conclusion                                        +DUAL.         22.61   0.909    0.401    12.14    0.551
+                                                       +SEG.+DUAL.   22.54   0.952    0.377    12.50    0.567
+We propose SegQuant,  a semantics-aware quantization
+framework leveraging feature segmentation and polarity-
+                                         Acknowledgmentssensitive scaling.   Evaluations show  it significantly en-
+hances image quality in DiT-based diffusion models and     This work was supported in part by the National Sci-
+generalizes well to other architectures.                       ence Foundation of China (62502441, 62125206) and the
+
+
+
+                                                    43724
+
+Major Program of the National Natural Science Foun-           quantization for diffusion models.  In Proceedings of the
+dation of Zhejiang (LD25F020002).   Hailiang Zhao’s         IEEE/CVF Conference on Computer Vision and Pattern
+work  was  supported  in  part  by  the  Zhejiang  Uni-           Recognition (CVPR), pages 7362–7371, 2024. 3
+versity Education Foundation Qizhen Scholar Founda-      [12] Benoit Jacob, Skirmantas Kligys, Bo Chen, Menglong Zhu,
+tion.                                                          Matthew Tang, Andrew Howard, Hartwig Adam, and Dmitry
+                                                                      Kalenichenko. Quantization and training of neural networks
+References                                                                for efficient integer-arithmetic-only inference.  In Proceed-
+                                                                           ings of the IEEE Conference on Computer Vision and Pattern
+ [1] Black Forest Labs. Flux.1, 2024. Accessed: 2025-05-05. 5,                                                                       Recognition (CVPR), 2018. 1
+    7
+                                                                     [13] Yanfeng Jiang, Ning Sun, Xueshuo Xie, Fei Yang, and Tao
+ [2] Tianqi Chen, Thierry Moreau, Ziheng Jiang, Lianmin Zheng,                                                                                  Li.  Adfq-vit: Activation-distribution-friendly post-training
+     Eddie Yan, Meghan Cowan, Haichen Shen, Leyuan Wang,                                                                           quantization for vision transformers, 2024. 3
+    Yuwei Hu, Luis Ceze, Carlos Guestrin, and Arvind Krishna-
+                                                                     [14] Diederik P Kingma and Max Welling. Auto-encoding varia-
+     murthy. Tvm: an automated end-to-end optimizing compiler
+                                                                                  tional bayes, 2022. 3
+      for deep learning. In Proceedings of the 13th USENIX Con-
+                                                                     [15] Dongyeun Lee, Jiwan Hur, Hyounguk Shon, Jae Young Lee,     ference on Operating Systems Design and Implementation,
+                                                                 and Junmo Kim. Dmq: Dissecting outliers of diffusion mod-     page 579–594, USA, 2018. USENIX Association. 4
+                                                                                    els for post-training quantization, 2025. 3, 4
+ [3] Patrick Esser, Sumith Kulal, Andreas Blattmann, Rahim
+                                                                     [16] Daiqing Li, Aleks Kamko, Ehsan Akhgari, Ali Sabet, Lin-      Entezari, Jonas M¨uller, Harry Saini, Yam Levi, Dominik
+                                                              miao Xu, and Suhail Doshi. Playground v2.5: Three insights     Lorenz, Axel Sauer, Frederic Boesel, Dustin Podell, Tim
+                                                                     towards enhancing aesthetic quality in text-to-image genera-     Dockhorn, Zion English, and Robin Rombach. Scaling rec-
+                                                                                      tion, 2024. 7      tified flow transformers for high-resolution image synthesis.
+     In Proceedings of the 41st International Conference on Ma-      [17] Muyang Li*, Yujun Lin*, Zhekai Zhang*, Tianle Cai, Xiuyu
+     chine Learning. JMLR.org, 2024. 5, 7                                    Li, Junxian Guo, Enze Xie, Chenlin Meng, Jun-Yan Zhu,
+                                                                 and Song Han. Svdquant: Absorbing outliers by low-rank [4] Weilun Feng, Chuanguang Yang, Haotong Qin, Xiangqi Li,
+                                                                components for 4-bit diffusion models. In The Thirteenth In-    Yu Wang, Zhulin An, Libo Huang, Boyu Diao, Zixiang
+                                                                             ternational Conference on Learning Representations, 2025.     Zhao, Yongjun Xu, and Michele Magno.  Q-vdit: Towards
+                                                                                   2, 3, 4, 7     accurate quantization and distillation of video-generation
+      diffusion transformers, 2025. 3                                  [18] Xiuyu Li, Yijiang Liu, Long Lian, Huanrui Yang, Zhen
+ [5] Elias Frantar, Saleh Ashkboos, Torsten Hoefler, and Dan          Dong, Daniel Kang, Shanghang Zhang, and Kurt Keutzer. Q-
+      Alistarh. OPTQ: Accurate quantization for generative pre-            diffusion: Quantizing diffusion models. In 2023 IEEE/CVF
+      trained transformers. In The Eleventh International Confer-            International Conference on Computer Vision (ICCV), pages
+     ence on Learning Representations, 2023. 2, 3, 4, 7                  17489–17499, 2023. 1, 2, 7
+ [6] Amir Gholami, Sehoon Kim, Zhen Dong, Zhewei Yao,      [19] Yuhang Li, Ruihao Gong, Xu Tan, Yang Yang, Peng Hu, Qi
+     Michael W. Mahoney, and Kurt Keutzer. A Survey of Quanti-          Zhang, Fengwei Yu, Wei Wang, and Shi Gu. {BRECQ}:
+     zation Methods for Efficient Neural Network Inference, chap-          Pushing the limit of post-training quantization by block re-
+      ter 13. Chapman and Hall/CRC, 2022. 1                               construction. In International Conference on Learning Rep-
+                                                                               resentations, 2021. 2 [7] Yefei He, Luping Liu, Jing Liu, Weijia Wu, Hong Zhou, and
+    Bohan Zhuang. Ptqd: accurate post-training quantization for      [20] Tsung-Yi Lin, Michael Maire, Serge Belongie, James Hays,
+      diffusion models. In Proceedings of the 37th International            Pietro Perona, Deva Ramanan, Piotr Doll´ar, and C. Lawrence
+     Conference on Neural Information Processing Systems, Red            Zitnick.  Microsoft coco: Common objects in context.  In
+    Hook, NY, USA, 2023. Curran Associates Inc. 7                   Computer Vision – ECCV 2014, pages 740–755, Cham,
+ [8] Jack Hessel, Ari Holtzman, Maxwell Forbes, Ronan Le Bras,           2014. Springer International Publishing. 7
+     and Yejin Choi. CLIPScore: a reference-free evaluation met-      [21] Yaron Lipman, Ricky T. Q. Chen, Heli Ben-Hamu, Maxim-
+      ric for image captioning. In EMNLP, 2021. 5                              ilian Nickel, and Matthew Le. Flow matching for genera-
+ [9] Martin Heusel,  Hubert Ramsauer, Thomas  Unterthiner,             tive modeling. In The Eleventh International Conference on
+     Bernhard Nessler, and Sepp Hochreiter. Gans trained by a          Learning Representations, 2023. 3
+    two time-scale update rule converge to a local nash equilib-      [22] Xingchao Liu, Chengyue Gong, and Qiang Liu.  Flow
+     rium. In Proceedings of the 31st International Conference on             straight and fast: Learning to generate and transfer data with
+     Neural Information Processing Systems, page 6629–6640,             rectified flow, 2022. 3
+    Red Hook, NY, USA, 2017. Curran Associates Inc. 7             [23] Xuewen Liu, Zhikai Li, Junrui Xiao, and Qingyi Gu. En-
+[10] Jonathan Ho, Ajay Jain, and Pieter Abbeel. Denoising diffu-          hanced distribution alignment for post-training quantization
+     sion probabilistic models. In Proceedings of the 34th Inter-           of diffusion models. arXiv e-prints, pages arXiv–2401, 2024.
+     national Conference on Neural Information Processing Sys-         3
+     tems, Red Hook, NY, USA, 2020. Curran Associates Inc. 1,      [24] Zechun Liu, Changsheng Zhao, Igor Fedorov, Bilge So-
+    3                                                                          ran, Dhruv Choudhary, Raghuraman Krishnamoorthi, Vikas
+[11] Yushi Huang, Ruihao Gong, Jing Liu, Tianlong Chen, and          Chandra, Yuandong Tian, and Tijmen Blankevoort.  Spin-
+     Xianglong Liu.  Tfmq-dm: Temporal feature maintenance           quant: Llm quantization with learned rotations, 2025. 3
+
+
+
+                                                    43725
+
+[25] Markus Nagel, Rana Ali Amjad, Mart Van Baalen, Chris-      [37] Junyi Wu, Haoxuan Wang, Yuzhang Shang, Mubarak Shah,
+      tos Louizos, and Tijmen Blankevoort. Up or down? adap-          and Yan Yan. Ptq4dit: Post-training quantization for diffu-
+      tive rounding for post-training quantization. In Proceedings           sion transformers. In NeurIPS, 2024. 1, 2, 7
+      of the 37th International Conference on Machine Learning.      [38] Zhuguanyu Wu, Jiaxin Chen, Hanwen Zhong, Di Huang, and
+     JMLR.org, 2020. 2                                         Yunhong Wang. Adalog: Post-training quantization for vi-
+[26] NVIDIA  Corporation.    Model  optimizer.   https :           sion transformers with adaptive logarithm quantizer, 2024.
+    / / nvidia . github . io / TensorRT - Model -             3, 5
+    Optimizer, 2023. Accessed: 2025-05-03. 1, 2                 [39] Guangxuan Xiao, Ji Lin, Mickael Seznec, Hao Wu, Julien
+[27] NVIDIA Corporation. Cutlass: Cuda templates and python          Demouth, and Song Han. SmoothQuant: Accurate and ef-
+      dsls for high-performance linear algebra.  https://             ficient post-training quantization for large language models.
+    github.com/NVIDIA/cutlass, 2025. 7                         In Proceedings of the 40th International Conference on Ma-
+[28] Adam Paszke, Sam Gross, Francisco Massa, Adam Lerer,           chine Learning, 2023. 2, 3, 4, 5, 7
+     James Bradbury, Gregory Chanan, Trevor Killeen, Zeming      [40] Jiazheng Xu, Xiao Liu, Yuchen Wu, Yuxuan Tong, Qinkai
+     Lin, Natalia Gimelshein, Luca Antiga, Alban Desmaison,            Li, Ming Ding, Jie Tang, and Yuxiao Dong. Imagereward:
+     Andreas K¨opf, Edward Yang, Zach DeVito, Martin Raison,            learning and evaluating human preferences for text-to-image
+     Alykhan Tejani, Sasank Chilamkurthy, Benoit Steiner, Lu            generation.  In Proceedings of the 37th International Con-
+     Fang, Junjie Bai, and Soumith Chintala.  Pytorch: an im-           ference on Neural Information Processing Systems, pages
+      perative style, high-performance deep learning library.  In          15903–15935, 2023. 7
+     Proceedings of the 33rd International Conference on Neu-      [41] Yuzhe Yao, Feng Tian, Jun Chen, Haonan Lin, Guang Dai,
+      ral Information Processing Systems, pages 8026–8037, Red         Yong Liu, and Jingdong Wang. Timestep-aware correction
+    Hook, NY, USA, 2019. Curran Associates Inc. 1, 4                      for quantized diffusion models. In Computer Vision – ECCV
+[29] William Peebles and Saining Xie. Scalable diffusion models          2024: 18th European Conference, Milan, Italy, September
+     with transformers. In 2023 IEEE/CVF International Confer-          29–October 4, 2024, Proceedings, Part LXVI, page 215–232,
+     ence on Computer Vision (ICCV), pages 4172–4182, 2023.            Berlin, Heidelberg, 2024. Springer-Verlag. 7
+      2, 3, 5                                                                     [42] Zhihang Yuan, Chenhao Xue, Yiqi Chen, Qiang Wu, and
+[30] Ethan Perez, Florian Strub, Harm de Vries, Vincent Du-         Guangyu Sun. Ptq4vit: Post-training quantization for vision
+     moulin, and Aaron Courville. Film: visual reasoning with           transformers with twin uniform quantization, 2024. 3, 5
+     a general conditioning layer. In Proceedings of the Thirty-                                                                     [43] Chen Zhang, Rongchao Dong, Haojie Wang, Runxin Zhong,
+     Second AAAI Conference on Artificial Intelligence and Thir-                                                                              Jike Chen, and Jidong Zhai.  MAGPY: Compiling eager
+      tieth Innovative Applications of Artificial Intelligence Con-                                                        mode DNN programs by monitoring execution states.  In
+     ference and Eighth AAAI Symposium on Educational Ad-                                                              2024 USENIX Annual Technical Conference (USENIX ATC
+     vances in Artificial Intelligence. AAAI Press, 2018. 3                                                                               24), pages 683–698, Santa Clara, CA, 2024. USENIX Asso-
+[31] Dustin  Podell,  Zion  English,  Kyle  Lacey,  Andreas                                                                                    ciation. 4
+     Blattmann, Tim Dockhorn, Jonas M¨uller, Joe Penna, and
+                                                                     [44] Richard Zhang, Phillip Isola, Alexei A Efros, Eli Shechtman,
+     Robin Rombach. SDXL: Improving latent diffusion models
+                                                                 and Oliver Wang. The unreasonable effectiveness of deep
+      for high-resolution image synthesis. In The Twelfth Interna-
+                                                                               features as a perceptual metric. In CVPR, 2018. 7
+      tional Conference on Learning Representations, 2024. 7
+                                                                     [45] Wenlun Zhang, Yunshan Zhong, Shimpei Ando, and Kentaro
+[32] Olaf Ronneberger, Philipp Fischer, and Thomas Brox. U-
+                                                                      Yoshioka. Ahcptq: Accurate and hardware-compatible post-
+      net: Convolutional networks for biomedical image segmen-
+                                                                                training quantization for segment anything model, 2025. 3,
+      tation. In Medical Image Computing and Computer-Assisted
+                                                              5
+     Intervention – MICCAI 2015, pages 234–241, Cham, 2015.
+                                                                     [46] Tianchen Zhao, Tongcheng Fang, Haofeng Huang, Rui Wan,
+     Springer International Publishing. 3
+                                                              Widyadewi Soedarmadji, Enshu Liu, Shiyao Li, Zinan Lin,
+[33] Yu-Shan Tai, Ming-Guang Lin, An-Yeu, and Wu. Tsptq-vit:
+                                                           Guohao Dai, Shengen Yan, Huazhong Yang, Xuefei Ning,
+     Two-scaled post-training quantization for vision transformer,
+                                                                 and Yu Wang.  Vidit-q: Efficient and accurate quantization
+     2023. 3, 5
+                                                                           of diffusion transformers for image and video generation. In
+[34] Jack  Urbanek,  Florian  Bordes,  Pietro  Astolfi,  Mary
+                                                              The Thirteenth International Conference on Learning Rep-
+     Williamson, Vasu Sharma, and Adriana Romero-Soriano.
+                                                                               resentations, 2025. 3
+   A picture is worth more than 77 text tokens:  Evaluating
+      clip-style models on dense captions.   In Proceedings of
+     the IEEE/CVF Conference on Computer Vision and Pattern
+     Recognition (CVPR), pages 26700–26709, 2024. 7
+[35] Jianyi Wang, Kelvin CK Chan, and Chen Change Loy. Ex-
+     ploring clip for assessing the look and feel of images.  In
+     AAAI, 2023. 5
+[36] Zhou Wang, A.C. Bovik, H.R. Sheikh, and E.P. Simoncelli.
+    Image quality assessment: from error visibility to structural
+      similarity. IEEE Transactions on Image Processing, 13(4):
+     600–612, 2004. 7
+
+
+
+                                                     43726

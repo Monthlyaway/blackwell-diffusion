@@ -1,0 +1,1783 @@
+  PAROAttention: Pattern-Aware ReOrdering for
+            Efficient Sparse and Quantized
+       Attention in Visual Generation Models
+
+
+
+   Tianchen Zhao∗1,2, Ke Hong∗1, Xinhao Yang∗1, Xuefeng Xiao2, Huixia Li2, Feng Ling2,
+           Ruiqi Xie1, Siqi Chen1, Hongyu Zhu1, Zhang Yichong1, Yu Wang† 1
+
+                          1Tsinghua University, 2ByteDance Seed
+
+
+   Challenges:                                                                  Compression        CogVideoX       Flux                           Existing Approach: Accommodate Patterns
+                         With Specialized Sparse Mask Design                Techniques             (720P 6s)       (1024x1024)
+
+
+
+
+                                                                                  Block-wise
+                         Face challenge under low dense rate
+                                                                        Sparse Attention            Original Attention (FP16 + Dense)
+
+                 Our Approach: Reorganize Attention Patterns      Benefits
+
+
+                             Token
+                               Reorder                                                  PAROAttn          PAROAttn
+                                                                                                   (INT8 + 30% Dense)    (INT4 + 75% Dense)
+  Diverse           Visual         Unify into hardware-friendly block-wise pattern                                                                                 Block-wise        5.7x Attn Speedup  2.5x Attn Speedup                                                                                   Quantization Attention          Patterns
+                                                                                2.72x E2E Speedup 1.94x E2E Speedup
+
+Figure 1: PAROAttention unifies the diverse attention patterns through token reorder, which benefits
+both the sparsification and quantization.  It achieves nearly identical generation result from full-
+precision baseline without metrics degradation, under lower density (20%-30%) and bitwidth
+(INT8/INT4), achieving a 1.9∼2.7× end-to-end latency speedup.
+
+                                Abstract
+
+         In visual generation, the quadratic complexity of attention mechanisms results
+         in high memory and computational costs, especially for longer token sequences
+         required in high-resolution image or multi-frame video generation. To address
+           this, prior research has explored techniques such as sparsification and quantization.
+       However, these techniques face significant challenges under low density and re-
+        duced bitwidths. Through systematic analysis, we identify that the core difficulty
+        stems from the dispersed and irregular characteristics of visual attention patterns.
+         Therefore, instead of introducing specialized sparsification and quantization design
+         to accommodate such patterns, we propose an alternative strategy: “reorganizing”
+         the attention pattern to alleviate the challenges. Inspired by the local aggregatin
+         nature of visual feature extraction, we design a novel Pattern-Aware token Re-
+       Ordering (PARO) technique, which unifies the diverse attention patterns into
+        a hardware-friendly block-wise pattern. This unification substantially simplifies
+       and enhances both sparsification and quantization. We evaluate the performance-
+         efficiency trade-offs of various design choices and finalize a methodology tailored
+         for the unified pattern. Our approach, PAROAttention, achieves video and image
+        generation with lossless metrics, and nearly identical results from full-precision
+        (FP) baselines, while operating at notably lower density (20%-30%) and bitwidth
+        (INT8/INT4), achieving a 1.9∼2.7× end-to-end latency speedup.
+
+   ∗Equal contribution. work done when Tianchen Zhao intern at Bytedance
+   †Corresponding author: Yu Wang (yu-wang@tsinghua.edu.cn).
+
+
+39th Conference on Neural Information Processing Systems (NeurIPS 2025).
+
+                                                                      i-th
+                                        Head
+                                                                                        H   QKV 𝑋𝑋Linear                                                                                                                [W,F,H]
+                                                                                                                                          H-consecutive
+                                                                                                          F    𝑄𝑄Matmul            𝐾𝐾                      𝑉𝑉                                                                                              Reorga                                                                                                                           [H,W,F]                                                                                                 Video in 3D space                                                                                                                nize     Softmax                 𝑸𝑸𝑸𝑸𝑻𝑻                                                                                                                                                                           Selected
+                                 • Complicated sparse mask design        • Simple sparse mask design                                                   F-consecutive                                 • Non-sparse local region, large            • Fully sparse local region, less                   𝑊𝑊1 𝑊𝑊2 𝑊𝑊3𝑊𝑊1 𝑊𝑊2 𝑊𝑊3 𝑊𝑊1 𝑊𝑊2 𝑊𝑊3 𝑊𝑊1 𝑊𝑊2𝑊𝑊3
+                         sparse                                     error                                                             sparse                                                                                error                                                                                                                                                                                                                           𝐻𝐻1                                                                                                                                                                                                                                   𝐻𝐻2                                                                                                                                                                                                                                                   𝐻𝐻1                                                                                                                                                                                                                                                          𝐻𝐻2   Matmul𝑃𝑃
+                                 •                             Outliers                                          exist, Large quant error          •                                                          Less variation,                                                                                                                             [F,H,W] W                                                                                                                                                                                                                                                                                                  𝐹𝐹2                                                                           Small quant error      Tokens                                                                                                                                                                                                                                                                            𝐹𝐹1 in                                                                                   1D sequence   O Linear𝑷𝑷𝑷𝑷                       Hard to Sparse and Quant           Easy to Sparse and Quant               with order: [F,H,W]                  W-consecutive
+ (a)                  (b) PARO reorganizes to unify attention maps across diverse patterns             (c) Unify into Block-wise Patterns by Permutation            𝑂𝑂
+Figure 2: The Motivation of PAROAttention. (a) The computational flow of transformer. (b) The
+challenge for sparsification and quantization caused by visual attention pattern, and how PAROAtten-
+tion addresses it. (c) The illustration of 3D feature, and 1D token sequence with different orders.
+
+1  Introduction
+
+
+Diffusion transformers (DiTs [35]) have garnered significant research interest in visual generation
+tasks. However, their excessive resource cost poses challenges for broader applications. The adoption
+of "3D full attention" in models like CogVideoX [56] further increases token length. The quadratic
+complexity of attention mechanisms in token length results in substantial memory consumption and
+computational overhead when processing such long sequences. For instance, generating a 49-frame
+6-second 720P video involves 17K token length2. Attention computation contributes to the majority
+of the total latency, making it the primary bottleneck and requiring urgent optimization. As shown in
+Fig. 2(a), the two matrix multiplications QKT and PV (P is the attention map after softmax) has a
+computation cost quadratic to token length, making them the primary bottleneck in attention.
+
+Previous research has explored sparse attention mechanisms [58, 55] and quantization [61, 59, 60] to
+accelerate attention. While these techniques achieve notable success in language models [3, 8, 20, 18],
+they cannot be directly applied to visual generative models due to distinct attention patterns. As
+shown in Fig. 2-(b), different attention heads exhibit diverse patterns. These patterns vary not
+only in type (e.g., blockwise, multi-diagonal) but also in their structural characteristics—such as
+the number, width, and spacing of the diagonals. Recent sparse attention methods [57, 64, 45]
+explore designing specialized sparse masks for visual models, but still face significant challenges
+in maintaining quality at lower density rates (< 50%). Quantization techniques tailored to visual
+generation remain underexplored. Existing methods struggle to efficiently quantize PV computations
+to lower-bit integers (e.g., INT8/INT4), and often remain at FP16/FP8.
+
+We conduct a systematic analysis of the underlying reason for subpotimal performance of existing
+techniques under low density and bitwidths (as discussed in Sec. 3). Our findings reveal that the
+core challenge of sparsification and quantization stem from distinct characteristics of visual attention
+patterns. For sparsification, the dispersed and dynamically changing attention patterns lead to the
+absence of locally sparse regions, resulting in sparsification error. For quantization, the presence of
+multiple "diagonal" values act as outliers within data group, thereby increasing quantization error.
+Different from existing methods that design specialized sparsification and quantization techniques to
+accommodate the diverse patterns, we propose an alternative direction: To “reorganize” the attention
+patterns to ease the difficulty the design of both sparsification and quantization methodologies.
+
+To design proper technique to “reorganize” the attention pattern, we further analyze the underlying
+causes of the diverse visual attention patterns. Prior literature [33] reveals the local aggregation nature
+of visual attention, which suggest that attention tends to capture relationships between neighboring
+pixels. In vision transformers, the 3D physical space are flattened into 1D token sequences, which
+disrupts the data adjacency. For example, as shown in Fig. 2-(c), the neighboring tokens along
+F-dimension in 3D space are not consecutive, and have the same interval of H×W in 1D token
+sequence of default order [F, H, W]. The aggregation of these tokens with equal intervals forms
+the “multi-diagonal” pattern. Therefore, the multi-diagonal and block-wise patterns are intrinsically
+the same, representing local aggregation in different dimensions. By applying token reordering,
+we rearrange the tensor layout (e.g., permute from [F, H, W] to [H, W, F])) for each head to keep
+
+
+    1All videos in the figure are provided in the supplementary.
+   2We use this setting as example for most of the description below, the image token length N = 17550 =
+F ∗W ∗H = 13 ∗30 ∗45, where F, H, W stands for the frame number, height, and width in the latent space.
+
+
+                                       2
+
+elements of the local aggregation dimension contiguous. The “Pattern-Aware token ReOrder
+(PARO)” could transform diverse patterns into a unified, hardware-friendly block-wise pattern.
+
+Furthermore, we analyze the trade-offs among design choices in terms of accuracy, and efficiency,
+and design specialized sparsification and quantization techniques tailored to the unified block-wise
+pattern, constructing the PAROAttention method. We summarize our contributions as follows:
+
+        • We analyze and identify the key challenges of attention sparsification and quantization as
+        unique attention pattern characteristic, and propose to address it from a novel direction of
+        token reorder to reorganize and unify the attention pattern.
+        • We compare the strength and weakness of design choices, and develop specialized method-
+         ologies tailored for the unified pattern, along with CUDA kernels for practical acceleration.
+        • PAROAttention, achieves generation with lossless metrics, and nearly identical results from
+         full-precision (FP) baselines, while operating at notably lower density (20%-30%) and
+         bitwidth (INT8/INT4), achieving a 1.9∼2.7× end-to-end latency speedup.
+
+2  Related Works
+
+2.1  Visual Generative Models
+
+Diffusion transformers [35], which leverage transformer architectures [40, 9], have achieved out-
+standing performance and are widely adopted by recent image generation models such as PixArt [6]
+and Flux [19]. For video generation, earlier approaches, such as OpenSORA [15], apply "spatial-
+temporal" attention, which performs attention separately along the spatial and temporal dimensions.
+Other recent models like CogVideoX [56], Wan [41] adopt “3D full attention" instead, processing
+all spatial tokens across all frames simultaneously. The increased model size and token length pose
+significant challenges for efficient deployment.
+
+2.2  Sparse Attention for Generative Models
+
+Existing sparse attention research [3, 8, 5, 48, 29, 65] primarily focuses on designing sparse masks
+aligned with specific attention patterns, such as sliding window patterns [67, 49, 50] and attention sink
+patterns [51, 11] commonly observed in language models. However, visual generation involves unique
+attention patterns that require new forms of specialized sparse mask design. Recent studies have
+explored various mask designs tailored for visual generation, including window-based approaches
+(e.g., DiTFastAttn [57], STA [64]), spatial temporal patterns (e.g., SparseVideoGen [46, 54]), and
+hybrid mask combinations (e.g., MInference [18]). In contrast, SpargeAttention [62] does not rely on
+predefined sparse masks but instead generates them online based on QK embeddings. Despite these
+advancements, the dispersed and diverse distribution of attention values in visual tasks prevents these
+mask patterns from maintaining quality under low density. In this work, we address this challenge by
+reorganizing attention patterns through token reordering.
+
+2.3  Quantization for Generative Models
+
+Quantization [37, 66, 22, 31, 23] has proven to be highly effective across a wide range of applications.
+For visual generation, prior research [69, 36, 24, 70, 21, 16, 26] has identified unique challenges
+associated with quantizing DiTs, they primarily focused on quantizing the linear layers in transformers.
+However, the increasing token length has shifted the bottleneck to the attention mechanism. Recent
+advancements [61, 59], have explored quantizing QKT to INT4/8 while employing FP8 (8 bit
+floating-point) for PV . In this work, we address the unique challenges of attention quantization in
+visual generation, analyzing the underlying reasons behind the difficulty of quantizing the P matrix.
+We further extend our investigation to explore INT4/8 quantization for the PV computation.
+
+3  Preliminary Analysis
+
+Key Challenge for Sparse Attention: The goals of sparse attention design are two-folded: (1)
+preserving algorithmic performance by avoiding the removal of important attention values, and (2)
+enabling practical hardware acceleration. Since arbitrary sparsity patterns could not achieve practical
+
+
+                                       3
+
+acceleration [7], proper structured sparsity is necessary. However, as illustrated in Fig. 2, the dispersed
+and diverse nature of visual attention patterns presents significant challenges for designing structured
+sparsity. Firstly, diverse attention patterns vary in type (block-wise, multi-diagonal, and diagonal-in-
+block), as well as in structural characteristics (the number, width, and spacing of diagonals). These
+patterns also change dynamically across different timesteps and prompts. Designing proper structured
+sparsity pattern that accommodates all these variations and generalizes across different scenarios is
+extremely difficult. Secondly, the dispersed attention distribution makes it challenging to form fully
+sparse regions, thereby inevitably introducing errors in structured sparsity. Given these challenges,
+improving sparse mask design to accommodate diverse patterns may have limited effectiveness.
+Instead, we propose an alternative direction: reorganizing the attention pattern.
+
+Key Challenge for Attention Quantization:  The goal of quantization design is to minimize
+quantization error, and we begin by analyzing its sources. As shown in prior work [69], a major
+source of quantization error arises from large variations within a data group. In such cases, the
+computed scaling factor becomes excessively large, compressing the majority of values toward zero
+and leading to significant quantization error. Upon analysis, we find that the distributions of Q, K,
+and V do not exhibit substantial variation. The primary challenge lies in properly quantizing the
+attention matrix P. As illustrated in Fig. 2, in the "diagonal-like" patterns, the larger values along the
+diagonals act as “outliers” within each local region (i.e., quantization group), leading to substantial
+rounding errors. Addressing this issue is crucial for reducing quantization error. This also points to
+the need for reorganizing the attention distribution to reduce outliers.
+
+4  Methodology
+
+4.1  Pattern-aware Token Reordering (PARO)
+
+As concluded in Sec. 3, it is crucial to introduce a technique that reorganizes the attention distribution
+to mitigate challenging characteristics and promote a structure more favorable to sparsification and
+quantization. To explore this, we investigate the root causes of the diverse attention patterns. Inspired
+by the local aggregation nature discussed in Sec. 1, we observe that diverse patterns actually represents
+local aggregation along different dimensions. They could potentially be transformed into a localized
+block-wise pattern by gathering the locally aggregated tokens together through token reordering.
+
+However, determining the optimal reorder strategy for each attention head is a non-trivial challenge.
+First, the large number of tokens (Ntoken) leads to a vast search space of possible reorders, making
+optimization difficult. Second, the reorder strategy must be carefully designed to minimize hardware
+overhead. Third, it should simultaneously satisfy the distinct requirements of sparsification and
+quantization: sparsification benefits from fully sparse local regions, whereas quantization requires
+balanced distributions within local regions. To address these challenges, we focus on a specific subset
+of reorder - “permutations”, inspired by the observation that certain attention heads tend to aggregate
+information locally along a particular dimension. In the case of 3D video generation, where tokens
+are structured along three dimensions [F, H, W], we limit the reordering space to the six possible
+permutations (P33 = 6). We verify that the optimal permutation is sufficient to produce unified,
+block-wise patterns through empirical analysis as seen in Fig. 3. We further elaborate on how we
+address the above mentioned challenges as follows:
+
+Minimize Hardware Overhead: We first verify that the optimal permutation remains consistent
+across different timesteps and prompts. Based on this observation, we determine the permutation
+order offline, eliminating the need for runtime overhead associated with generating the reordering
+strategy. Consequently, the only remaining overhead is the online application of the permutation
+itself, which primarily involves data movement. This cost can be significantly reduced by fusing
+the permutation operation with preceding kernels. After fusion, explicit data movement from global
+memory on the GPU is avoided—only the output write-back addresses need to be adjusted. The
+resulting overhead is less than 1% of the preceding kernel (e.g., LayerNorm), and thus negligible
+compared to the cost of attention computation.
+
+Metric for Permutation Order: As discussed above, sparsification and quantization prefer different
+distributions. We design separate metrics and combine them to to determine the permutation order for
+each head. Given the post-softmax attention map P ∈RN×N, N = k × b, where b is the block size.
+P is tiled into k × k sub-matrices Pij ∈Rb×b. For sparsification, we choose a relatively small value
+ϵ (e.g., 1e-3), and classify the block as sparse if the vast majority of values (over threshold σ, e.g.,
+
+
+                                       4
+
+                                                                                                 Pre-Softmax         Post-Softmax
+
+                  𝑉    Quant 𝑉
+
+    Reorder    𝑋    𝑄    Quant 𝑄                                      Sparse     Matmul                Sparse               Matmul        Inv-
+                                  Mask      𝑄𝐾:      Softmax     Mask     Quant 𝑃     𝑃𝑉       Reorder                𝐾    Quant 𝐾
+
+
+                       •  Online                        permute                                     with                                                                                                                                               •  Incoherence 𝛹= "#$                                                                                                                                                %  ↑         Quantization error ↑                                                        Sparse                                                                          attention                                                                                                    for                                                                𝑄𝐾! and                                                                        𝑃𝑉   Permute                                        Sparse      •                                                                                                                                                                               % ∑|%|                    negligible                          overhead                                                                                                                                                   &                                                                                     •                                                                           Offline stored                                                                           sparse                                                                      masks                                                                                                   with                                                                           no
+     Order       •  Permute                            orders are            Plan       runtime mask generation overhead    𝛹= 𝟒𝟖𝟑      𝛹= 𝟗𝟑      𝛹= 𝟐𝟐                      offline determined
+       permute_order = [H,W,F]                                                                Timestep
+       x         =           x.reshape([F,H,W])
+                                                          𝑀𝑎𝑠𝑘       x         =           x.permute(permute_order)
+                                                                                       shared                                                                                               sparse                                                                                     mask                                               =  𝑛!"#$ ≥𝜎?   One       x         =           x.reshape([N])                                                                                                                  for                                                                                                   the latter                                                                                                                          half
+        Fused CUDA                      Kernel                                   for Online
+      Permutation                   with                         Negligible                            Overhead            (SparseBlock-Summetric)                SparseTimestep-AwareMask Sharing            Per-Row[1, 4096]          Block-wise[64, 64]      Block-wise[64, 64]+ Reorder
+ Pattern-aware Reordering (Sec. 4.1)    Block-wise Sparse Attention (Sec. 4.2)       Block-wise Quantized Attention (Sec. 4.3)
+
+    Offline determined permute order               # P_blk: [b,b]
+                                        Metric    for idx, P_blk in enumerate(P_blks):                                 Objective: argmin 𝑀)'
+                                                          sparse_pct                                                                     = (P_blk.abs()                                                                                    <                                                                                      epsilon).int().sum()                                                                                                           / (b * b)                                                                                                                                                                *(                                                     for                                                                                                                                                                                                     )'                                                                                                                                                                              )'                                                          incoherence[idx]                                                                           = P_blk.abs().max()                                                                                               / P_blk.abs().mean()                                                                                                                      𝛼∗𝑀*+,-*.                                                                                                                             1 −𝛼∗𝑀/0,12
+     [FHW]             [FWH]                     [HWF]                             [HFW]                                     [WHF]                                             [WFH]   Permute                                                          is_blk_sparse[idx]                                                                             = (sparse_pct                                                                                           >= sigma)                                                                                  =                                                                                                                                                                )(  +
+                                                      M_sparse                                                               = is_blk_sparse.sum()                                                                                     /                                                                                       N_blocks    Choose            permutation                      from                                     3  possible                                       Order                        6 𝑃3                                                                                                                                            𝑀*+,-*.                                                                                                                                                 𝑀/0,12)(                                                                                                                           ∑)(                                                                                                                                          ∑)(
+      cases 𝛩4 ∈{𝛩5, … , 𝛩6} for each head                 M_quant = incoherence.mean()
+
+Figure 3: The overall framework of PAROAttention. The pattern-aware token reordering (PARO)
+is applied to unify the attention pattern into hardware-friendly block pattern. Sparse attention and
+quantization techniques are designed tailored for this pattern.
+
+90%)) within the block are smaller than ϵ. The percentage of such sparse blocks is adopted as the
+sparse metric Msparse, it could be calculated as follows, where I stands for the indicator function.
+
+                                                                                                                  ij ≥σ   .    (1)   n<ϵij = Pbm=1 Pbn=1 I (|Pij(m, n)| < ϵ) , Msparse = k×k1 Pki=1 Pkj=1 I  n<ϵb×b
+
+For quantization, we follow the previous methods [69] and adopt “incoherence” Ψ (maximum value
+divided by the mean absolute value) as an indicator of quantization difficulty within data group
+x ∈Rg. The quantization metric Mquant is defined as follows:
+
+              Ψ(x) = max(|x|)                                                    ,  Mquant = k×k1 Pki=1 Pkj=1 Ψ(Pij).                  (2)                                  1 P |x|                                 g
+
+Finally, the Msparse and Mquant are normalized across all possible permutations Θi ∈{Θ1, ..., Θ6},
+and combined as the final metric M. The weighting coefficient α controls the relative importance of
+the two aspects, and the permutation with the lowest M Θi is chosen.
+
+                      Θi     M sparseΘi            M quantΘi         M  = α ∗        Θj  + (1 −α) ∗        Θj    .                    (3)
+                P
+                                    Θj                    M sparse       P Θj M quant
+
+
+4.2  Block-wise Sparse Attention
+
+After applying permutation, we obtain attention maps with unified and regular block-wise patterns.
+We further elaborate on comparing the strengths and limitations of different design choices to conclude
+the final PAROAttention sparsification design.
+
+Static vs. Dynamic Sparse Attention: There are two major schemes for sparse attention: the
+dynamic approach, which predicts sparse masks online, and the static approach, which calibrates
+sparse masks offline. Since the PARO attention reorganization is compatible with both schemes, we
+summarize their respective strengths and limitations below and justify our final selection:
+
+(1) In terms of preserving algorithmic performance, the dynamic approach bases on QK embeddings
+to predict the sparse mask. However, as shown in Fig. 3, the pre-softmax attention map (QKT ) con-
+tains relatively uniform values and lacks distinguishable sparse patterns, making accurate prediction
+of the attention pattern difficult. Furthermore, the QK embeddings often need to be downsampled to
+reduce computational overhead, which further compromises prediction accuracy. The static approach,
+on the other hand, benefits from access to the more informative post-softmax attention patterns.
+Nevertheless, it still faces challenges in designing sparse masks that accommodate the highly diverse,
+and dynamically changing attention distributions. Fortunately, with our token reordering strategy that
+transforms attention into a unified block-wise structure, these challenges are significantly alleviated.
+
+
+                                       5
+
+(2) In terms of hardware efficiency, the dynamic approach introduces runtime overhead for online
+sparse mask prediction. Reducing this cost often comes at the expense of prediction accuracy. The
+static approach, while avoiding this cost, incurs memory overhead for storing sparse masks and offline
+calibration overhead. To address this, we develop techniques to minimize these costs.
+
+Minimize Hardware Overhead: We ensure that the sparsification design of PAROAttention intro-
+duces minimal overhead by incorporating the following techniques:
+
+(1) Timestep-Aware Sparse Mask Sharing: As discussed above, offline determined static sparse
+mask face challenges when generalizing to dynamically changing sparse patterns. To address
+this, we systematically analyze the similarity of attention maps across multiple dimensions. Since
+sparsification is applied only to image tokens (account for 99% of all tokens), we observe extremely
+high similarity across different prompts (cosine similarity ≥0.99). However, lower similarity is
+witnessed across the timestep dimension and we adopt timestep-wise sparse masks. Despite improving
+accuracy, timestep-wise sparse masks increase memory usage. We observe that attention patterns
+change most during the early timesteps. Thus, we apply distinct timestep-wise masks only for the
+first half of timesteps and reuse a common mask for the remainer. We further reduce runtime memory
+cost by prefetching sparse masks for each head during inference, eliminating the need to store all
+masks simultaneously. When stored as binary bitmasks, each head’s sparse mask requires only 9.2
+KB, making the overall storage and data movement overhead negligible.
+
+(2) Block-Aligned Sparse Granularity for Efficient CUDA Execution: FlashAttention processes
+attention in a block-wise manner, we align our sparsification granularity with the FlashAttention
+block size. This allows for an extremely simple CUDA implementation, where entire blocks can be
+skipped without additional branching or logic overhead.
+
+(3) Efficient Offline Mask Generation: Although static methods allow sophisticated sparse metric
+design, we find that a simple block sum thresholding is sufficient. It also enables explicit control over
+density. Due to strong generalization across prompts, only 1–2 prompts are needed to determine the
+permutation order and generate the sparse masks, which only involves minute-level cost.
+
+4.3  Block-wise Quantized Attention
+
+As discussed in Sec. 3, the major source of quantization error comes from the data variation within
+quantization group. Prior literature [4, 69] introduces a metric a metric “incoherence” Ψ, as shown
+in eq. (2), to measure the relative “sharpness” of the data distribution within a group. Data groups
+with higher incoherence are more challenging to quantize. We conclude and justify our design choice
+for PAROAttention quantization design to reduce incoherence and ensure hardware efficiency as
+follows: (1) Block-Aligned Quantization Granularity (Grouping): We emphasize the importance
+of aligning the quantization grouping with the FlashAttention block size, considering both algorithmic
+performance and hardware efficiency. As illustrated in Fig. 3, adopting a naive per-row quantization
+scheme (analogous to per-token grouping for Q and K) is not only incompatible with the block-
+wise processing paradigm of FlashAttention but also introduces substantial incoherence due to
+the inherently "diagonal" structure of visual attention patterns. This highlights the necessity of
+block-wise quantization grouping. However, even within local blocks, the diagonal distribution
+persists, leading to high incoherence (e.g., ¯Ψ = 93), which necessitates further optimization to
+reduce quantization error. (2) Token Reorder for Incoherence Reduction: Prior work has proposed
+distribution-balancing quantization techniques for linear layers, such as scaling [27] and rotation [4].
+However, these approaches are not applicable to the PV computation in FlashAttention due to the
+iterative update mechanism of P, which is not explicitly materialized in order to save memory.
+Instead, we explore a novel direction: tuning the attention distribution via token reordering, which
+groups similar attention values together. As shown in Fig. 3, this reordering significantly reduces
+incoherence, thereby effectively mitigating quantization error.
+
+5  Experiments
+
+5.1  Experimental Setup
+
+Video and Image Generation: For video generation, we apply PAROAttn to the CogVideoX-5B [56]
+and Wan [41] (see Appendix Sec.1) model for 720P 6/10-second video with 30 sampling steps. To
+verify generalization, we collect calibration data with the first 2 prompts of the CogVideo example
+
+
+                                       6
+
+Table 1: Performance of PAROAttention CogVideoX text-to-video generation on VBench
+prompts. Baselines are evaluated using their official codebases. For fair comparison, we configure
+SparseVideoGen without skipping sparsification during the first 30% of timesteps. The “SpargeAttn
+(0.5 + PARO)” denotes the SpargeAttention method augmented with token reordering (PARO).
+
+
+                                            Efficiency                                     Quality
+    Type         Method                                                               Video Quality Metrics             FP Diff. Metrics
+                                     Dense Rate
+                                                                    / Bitwidth       CLIPSIM↑  VQA↑   ∆FScore↓  FVD-FP16↓  PSNR↑  SSIM↑   CosSim↑
+
+       -         FP16 Full Attn.           100.0%           0.203     92.53     0.000       0.000   ∞     1.000    1.000
+
+               DiTFastAttn (0.5)           50.0%           0.197     90.43     0.740       0.904      15.40    0.603    0.920
+               MInference (0.5)           50.0%           0.197     86.02     2.250       0.368      16.54    0.696    0.945
+                SpargeAttn (0.5)           50.0%           0.198     87.72     1.154       0.347      16.80    0.683    0.938
+            SpargeAttn (0.5 + PARO)        50.0%           0.198     89.26     0.671       0.259      17.32    0.693    0.948
+             SparseVideoGen (0.5)         50.0%           0.198     90.14     0.568       0.186      18.50    0.755    0.960
+   Sparse
+              PAROAttn (0.5)            50.0%           0.203     92.56     0.103       0.068      29.14    0.936    0.997
+
+                SpargeAttn (0.3)           30.0%           0.197     86.74     1.231       0.375      15.22    0.642    0.912
+            SpargeAttn (0.3 + PARO)        30.0%           0.197     89.96     1.142       0.339      16.89    0.683    0.946
+             SparseVideoGen (0.3)         30.0%           0.197     89.54     0.589       0.241      17.73    0.725    0.954
+              PAROAttn (0.3)            30.0%           0.204     92.66     0.101       0.153      22.89    0.829    0.984
+
+              PAROAttn (0.2)            20.0%           0.203     92.42     0.151       0.151      19.39    0.744    0.962
+             PAROAttn (0.125)           12.5%           0.201     90.21     0.203       0.218      15.93    0.690    0.937
+
+            RTN (INT8)      QK (INT8), PV (INT8)     0.190     92.09     0.571       0.480      18.88    0.750    0.956
+            RTN (INT4)      QK (INT4), PV (INT4)     0.184     69.25     3.360       1.446      11.99    0.500    0.905
+                  SageAttn       QK (INT8), PV (FP16)     0.203     92.24     0.131       0.047      29.58    0.927    0.997
+   Quant
+                SageAttnV2      QK (INT4), PV (FP8)     0.200     88.79     2.460       1.750      24.46    0.824    0.979
+
+             PAROAttn (INT8)    QK (INT8), PV (INT8)     0.203     92.57     0.096       0.026      29.01    0.935    0.996
+             PAROAttn (INT4)    QK (INT4), PV (INT4)     0.200     89.24     0.876       1.382      24.16    0.822    0.985
+
+   Sparse    PAROAttn (0.3+INT8)    30% + QK, PV (INT8)     0.201     91.68     0.884       0.533      21.49    0.779    0.976
+  +Quant   PAROAttn (0.5+INT4)    50% + QK, PV (INT4)     0.200     90.42     0.967       1.431      24.34    0.827    0.986
+
+
+
+
+  FP16 Full Attn.    DiTFastAttn     MInference   SparseVideoGen  SpargeAttn       SageAttn       RTN        SageAttnV2
+        (100%)               (50%)               (50%)               (50%)              (50%)        (QK INT8 + PV FP16) (QK INT4 + PV INT4)  (QK INT4 + PV FP8)
+
+
+
+
+
+    PAROAttn      PAROAttn      PAROAttn      PAROAttn     PAROAttn      PAROAttn      PAROAttn      PAROAttn
+         (50%)               (30%)               (20%)               (12.5%)         (30% + INT8)      (QK INT8 + PV INT8)  (QK INT4 + PV INT4)     (50% + INT4)
+
+
+
+
+
+Figure 4: Qualitative Results of CogVideoX generated videos for PAROAttention and baselines.
+
+
+
+dataset [38] and evaluate on a subset of prompts collected from VBench [17], covering all subtasks.
+For image generation, we apply PAROAttn to the Flux.1.Dev [19] model for 1024 resolution, with
+30 sampling steps. The calibration prompts are the same as video generation and the first 1024
+prompts from the COCO [28] dataset are used for evaluation. The block size for sparsification and
+quantization are chosen as 64 to align with the FlashAttention. Unlike prior work [45, 64], which
+avoids compressing the initial 25% of timesteps, our techniques are applied to all timesteps.
+
+Evaluation Metrics: We employ two types of metrics: (1) Quality Metrics: They measure the abso-
+lute quality of videos or images. For videos, we adopt CLIPSIM [43], VQA [44], and FlowScore [32]
+to measure text-video alignment, quality, and temporal consistency respectively. For images, we adopt
+CLIPScore [13] and ImageReward [53] to measure text-image alignment, and human preference.
+(2) Relative Difference Metrics: They quantify the difference between FP16 generation. For both
+video and image generation, PSNR and cosine similarity are used to measure low-level pixel-space
+differences. SSIM [42] evaluates structural similarity, while FVD-FP16 [39], and FID-FP16 [14]
+assess feature-space differences. In practice, we find that relative difference metrics are more sensitive
+and better reflect the quality of compression techniques (discussed in Appendix Sec.2).
+
+
+                                       7
+
+        Table 2: Performance of Flux text-to-image generation on COCO prompt set.
+
+
+                                            Efficiency                                      Quality
+    Type         Method                                                        Image Quality Metrics              FP Diff. Metrics
+                                     Dense Rate
+                                                                   / Bitwidth       CLIPScore↑  ImageReward↑  FID-FP16↓  PSNR↑  SSIM↑  CosSim↑
+
+        -        FP16 Full Attn.           100.0%            0.258           1.02           0.00    ∞      1.000     1.000
+
+               DiTFastAttn (0.75)          75.0%            0.258           0.96          28.31      16.73    0.687     0.956
+               MInference (0.75)          75.0%            0.260           0.97          34.88      14.68    0.602     0.933
+               SpargeAttn (0.75)           75.0%            0.260           0.97          29.04      16.76    0.680     0.951
+   Sparse
+             PAROAttn (0.75)           75.0%            0.259           1.01          19.47      20.95    0.812     0.947
+
+               DiTFastAttn (0.5)           50.0%            0.255           0.81          53.95      12.49    0.537     0.890
+               MInference (0.5)           50.0%            0.255           0.89          42.58      13.42    0.583     0.908
+                SpargeAttn (0.5)           50.0%            0.255           0.91          55.47      14.62    0.602     0.924
+
+              PAROAttn (0.5)           50.0%            0.259           1.04          30.39      16.20    0.683     0.944
+
+                  SageAttn      QK (INT8), PV (FP16)      0.258           1.00          14.77      23.47    0.863     0.986
+   Quant        SageAttnV2      QK (INT4), PV (FP8)      0.257           1.00          20.11      20.95    0.814     0.979
+
+             PAROAttn (INT8)    QK (INT8), PV (INT8)      0.258           1.00          15.34      23.04    0.856     0.986
+             PAROAttn (INT4)    QK (INT4), PV (INT4)      0.258           1.00          19.65      20.16    0.793     0.975
+
+   Sparse    PAROAttn (0.5+INT8)   50% + QK, PV (INT8)      0.259           1.04          29.56      16.28    0.680     0.947
+  +Quant   PAROAttn (0.75+INT4)   75% + QK, PV (INT4)      0.259           1.01          22.45      19.26    0.770     0.971
+
+
+
+  FP16 Full Attn. DiTFastAttn   MInference   SpargeAtttn   PAROAttn      SageAttn    SageAttnV2   PAROAttn    PAROAttn   PAROAttn
+        (100%)           (50%)            (50%)            (50%)            (50%)           (QK INT8 PV FP16)    (QK INT4 PV FP8)    (QK INT4 PV INT4)       (50%, INT8)          (75%, INT4)
+
+
+
+
+
+Figure 5: Qualitative Results of Flux generated images for PAROAttention and baseline methods.
+
+
+Baseline Methods: For sparsification, we select baselines of different schemes, including: DiT-
+FastAttn [57] (dynamic window mask), SpargeAttn [62] (dynamic block-wise mask), and MInfer-
+ence [18], SparseVideoGen [45] (multiple static mask, dynamic selection). PAROAttn adopts static
+mask, and achieve superior performance under lower dense rate. For quantization, we compare with
+naive RTN [34], SageAttn [61] (INT8 QK, FP16 PV ), and SageAttnV2 (INT4 QKT , FP8 PV ).
+PAROAttn quantizes PV to lower bitwidth (QK, PV INT8/INT4) with comparable performance.
+
+CUDA Kernel Implementation: We implement PAROAttn based on the SageAttnV2 [59] kernel,
+incorporating customized designs for sparsity and quantization.  Sparsification comparison are
+conducted on an NVIDIA A100 with CUDA 11.8, due to support limitations of baseline methods.
+The quantization comparison is conducted on NVIDIA RTX 4090 for FP8 and INT4 support.
+
+
+5.2  Main Results
+
+Text-to-video generation: We present the evaluation metrics in Tab. 1 and ualitative comparisons
+in Fig. 4, using a challenging prompt that features a complex scene with multiple objects (e.g.,
+artworks and people). We conclude our findings as follows: (1) Baseline sparsification methods
+exhibit notable performance degradation for multiple metrics, even at a relatively high dense rate
+of 50%, resulting in visible content distortion or blurred outputs. (2) In contrast, the PAROAttn
+sparsification method can generate images nearly identical to the FP16 full attention baseline, even
+at a 20% dense rate, and achieves metric scores that surpass those of the 50% baseline. (3) The
+PARO token reordering is compatible with dynamic sparsity approaches. Simply combining PARO
+with SpargeAttn at 30% density (PSNR: 16.89) achieves performance comparable to SpargeAttn at
+50% (PSNR: 16.8), yielding a speedup improvement from 1.67× to 2.22×, as shown in Fig. 6. (4)
+The PAROAttn quantization method maintains comparable performance while further quantizing
+the PV to lower-bit integers (e.g., PAROAttn (INT8) vs. SageAttn, and PAROAttn (INT4) vs.
+SageAttnV2). (5) The PAROAttn sparsification and quantization techniques could be combined
+together for improved speedup. With aligned metric scores, the most aggresive plan PAROAttn
+(0.5+INT4) achieves nearly 10x speedup compared with baseline methods with 1.5-2x speedup.
+
+
+                                       8
+
+                                               Latency              PSNR                  Sparse Overhead
+    1.2                                                        35        1.2                                                                          30
+                                                                                                                            29.14            1x
+                                                                                                                                                                   22.90                     29.58    29.01                                                                                                                                                    25     1                                                                         1     1x                                                              30                                                                                                         18.50                                        26.59                                                                                                                                                                             19.39                                                                                                         0.63x     16.80                                                                                                                                                    20    0.8                                                                                      0.8                                                                                                                            0.58x     17.53                                                                                                                   0.56x                                                 24.16                                                                                                                                                          16.89 Latency                                                              25          Latency                                                                                                                                                15.22                                            24.46                     0.58x                                                          21.49                              0.55x                                                                                                                                                    15    0.6                                                                                      0.6                                                                                                                                                                                                                                 PSNR                                                                                                PSNR                                                                                                                                          0.40 x                                                              20                                        0.39x
+                                                 0.34x    0.4                                                                                                                                                    0.35 x    0.35 x    0.37 x           10                                                                                      0.4
+                                                                    15.00                                                                                                       0.26 x                                                              15               Normalized 0.2                                                                          5  Normalized 0.2                                                   0.17x    0.11x
+     0                                                        10         0                                                                          0
+ (a)         FullFP16Attn.   SageAttn   PAROAttn(INT8)    AttnV2Sage   PAROAttn(INT4)   (0.3+INT8)PAROAttn (0.5+INT4)PAROAttn          (b)        FullFP16Attn.   SVG(0.5)   SpargeAttn(0.5)   PAROAttn(0.5)    SVG(0.3)   SpargeAttn(0.3)  (0.3+PARO)SpargeAttn PAROAttn(0.3)   PAROAttn(0.2)
+
+Figure 6: Normalized latency speedup (bar plot) and PSNR (line plot) trade-off under different
+(a) quantization and (b) sparse configurations.
+
+                                                   Block Uniform    Table 3: Ablation studies. “(- Token-Reorder)” denotes
+                                                   Block Sparse     PAROAttn without the token-reorder technique.
+    [F,H,W]         [W,H,F]        [H,F,W]
+                                                    Selected         Type        Method               FP Diff. Metrics
+                                                   Block Uniform                               PSNR↑  SSIM↑  LPIPS↓  CosSim↑
+                                                   Block Sparse                 PAROAttn (0.5)       29.14    0.936    0.045     0.997
+                                                        Sparse          (- Token-Reorder)    26.25    0.907    0.069     0.992
+    [F,W,H]         [W,F,H]        [H,W,F]                                                     (- Timestep-Share)   29.09    0.937    0.044     0.997
+
+                                                      PAROAttn (PV INT8)    30.17    0.940    0.039     0.995
+Figure 7: Attention patterns under dif-      Quant          (- Token-Reorder)    29.00    0.930    0.049     0.995
+ferent permute orders.                                                         (- Block-Group)     27.50    0.906    0.063     0.994
+
+Text-to-image generation: We present the evaluation metrics in Tab. 2 and qualitative results in
+Fig. 5. The conclusions observed in previous sections hold consistently. Due to the shorter token
+lengths, sparsification becomes more challenging, and most baseline methods introduce noticeable
+artifacts and content distortion at a 50% density rate. In contrast, PAROAttn effectively preserves
+both visual quality and content, even at low density rates and when combined with quantization.
+
+Hardware Resource Savings: We compare the latency speedup and performance-efficiency trade-
+off with baseline method’s CUDA kernel implementation in Fig. 6. We conclude the key findings
+as follows: (1) The PAROAttn kernel achieves both superior speedup and algorithmic performance
+with aligned sparsity. For instance, at a 50% density rate, PAROAttn achieves a 1.73× speedup,
+outperforming SpargeAttn (1.67×) and SparseVideoGen (1.42×), attributed to its simplified design
+and reduced overhead. (2) PAROAttn’s sparsification achieves speedups approaching the theoretical
+upper bound for computation reduction (e.g., 1.73× at 50% density, 2.71× at 30%), demonstrating
+its hardware-friendly nature. (3) PAROAttn introduces minimal runtime overhead (<1%), compared
+with SpargeAttn (6–9%) and SparseVideoGen (10–15%). (5) PAROAttn supports quantization of
+PV to lower-bit formats (e.g., INT8/INT4), achieving similar performance to SageAttn while notably
+improving speedup (e.g., from 1.72× to 1.83×, and from 2.56× to 2.97×).
+
+6  Analysis
+
+We conduct extensive analyses to demonstrate the effectiveness of PAROAttn, we highlight key
+results here and provide additional details in the Appendix.
+
+Ablation Studies: We present ablation studies of PAROAttn’s techniques in Tab. 3. Removing
+token reorder leads to significant metric degradation for both sparsity and quantization. Similarly,
+eliminating timestep sharing and storing sparse masks for all timesteps does not improve performance,
+demonstrating that later timesteps can effectively share sparse masks. Additionally, replacing the
+block-wise quantization group with a row-wise approach for PV quantization results in notable
+degradation, highlighting the importance of the block-wise quantization group.
+
+Overhead Analysis: The additional cost of PAROAttn is two-fold: The runtime overhead is mini-
+mized, as shown in Fig. 6. The offline mask generation incurs only minute-level cost, which is faster
+than the hyperparameter tuning required for SpargeAttn or the mask generation in SparseVideoGen.
+
+Effectiveness of PARO permute metric: We visualize the attention map of the 5th head in the
+1st transformer block under six different token permutation orders in Fig. 7. The permutation
+successfully transforms the “multi-diagonal” patterns into block-wise patterns. Notably, for the
+permutation [H, F, W], although the values are uniformly distributed within the block, insufficient
+sparsity is observed. In contrast, the selected permutation [H, W, F] exhibits both sparse and uniform
+blocks, demonstrating the effectiveness of the metrics for permutation order.
+
+
+                                       9
+
+Acknowledgement
+
+This research was supported by National Natural Science Foundation of China (No.62203257,
+62325405,62031017,62406159), Tsinghua University  Initiative Scientific Research Program,
+Tsinghua-Efort Joint Research Center for EAI Computation and Perception, Beijing National Re-
+search Center for Information Science, Technology (BNRist), Beijing Innovation Center for Future
+Chips, and State Key laboratory of Space Network and Communications.
+
+References
+
+ [1] Tensor core. https://resources.nvidia.com/en-us-tensor-core,. 26
+
+ [2] Xilinx dsp. https://docs.amd.com/r/2021.2-English/ug1483-model-composer-sys-gen-user-guide/
+     DSP48E,. 26
+
+ [3] Moonshot AI. Moba: Mixture of block attention. Technical report, MoonshotAI, 2025. 2, 3
+
+ [4] Saleh Ashkboos, Amirkeivan Mohtashami, Maximilian L Croci, Bo Li, Martin Jaggi, Dan Alistarh,
+     Torsten Hoefler, and James Hensman. Quarot: Outlier-free 4-bit inference in rotated llms. arXiv preprint
+     arXiv:2404.00456, 2024. 6
+
+ [5] Aiyue Chen, Bin Dong, Jingru Li, Jing Lin, Yiwu Yao, and Gongyi Wang. Rainfusion: Adaptive video
+     generation acceleration via multi-dimensional visual redundancy. arXiv preprint arXiv:2505.21036, 2025.
+     3
+
+ [6] Junsong Chen, Jincheng Yu, Chongjian Ge, Lewei Yao, Enze Xie, Yue Wu, Zhongdao Wang, James Kwok,
+     Ping Luo, Huchuan Lu, and Zhenguo Li. Pixart-α: Fast training of diffusion transformer for photorealistic
+     text-to-image synthesis, 2023. 3
+
+ [7] Shail Dave, Riyadh Baghdadi, Tony Nowatzki, Sasikanth Avancha, Aviral Shrivastava, and Baoxin Li.
+     Hardware acceleration of sparse and irregular tensor computations of ml models: A survey and insights.
+     Proceedings of the IEEE, 109(10):1706–1752, 2021. 4
+
+ [8] DeepSeek. Nested sparse attention. arXiv preprint arXiv:2502.11089, 2025. 2, 3
+
+ [9] Alexey Dosovitskiy, Lucas Beyer, Alexander Kolesnikov, Dirk Weissenborn, Xiaohua Zhai, Thomas
+      Unterthiner, Mostafa Dehghani, Matthias Minderer, Georg Heigold, Sylvain Gelly, et al. An image is worth
+    16x16 words: Transformers for image recognition at scale. arXiv preprint arXiv:2010.11929, 2020. 3
+
+[10] Tianyu Fu, Yi Ge, Yichen You, Enshu Liu, Zhihang Yuan, Guohao Dai, Shengen Yan, Huazhong Yang,
+     and Yu Wang. R2r: Efficiently navigating divergent reasoning paths with small-large model token routing.
+     arXiv preprint arXiv:2505.21600, 2025. 28
+
+[11] Tianyu Fu, Haofeng Huang, Xuefei Ning, Genghan Zhang, Boju Chen, Tianqi Wu, Hongyi Wang, Zixiao
+     Huang, Shiyao Li, Shengen Yan, Guohao Dai, Huazhong Yang, and Yu Wang. Moa: Mixture of sparse
+      attention for automatic large language model compression, 2024. 3
+
+[12] Tianyu Fu, Tengxuan Liu, Qinghao Han, Guohao Dai, Shengen Yan, Huazhong Yang, Xuefei Ning, and
+    Yu Wang. Framefusion: Combining similarity and importance for video token reduction on large visual
+     language models. arXiv preprint arXiv:2501.01986, 2024. 28
+
+[13] Jack Hessel, Ari Holtzman, Maxwell Forbes, Ronan Bras, and Choi Yejin. Clipscore: A reference-free
+     evaluation metric for image captioning. pages 7514–7528, 01 2021. 7
+
+[14] Martin Heusel, Hubert Ramsauer, Thomas Unterthiner, Bernhard Nessler, and Sepp Hochreiter. Gans
+      trained by a two time-scale update rule converge to a local nash equilibrium. In Proceedings of the 31st
+     International Conference on Neural Information Processing Systems, NIPS’17, page 6629–6640, Red
+     Hook, NY, USA, 2017. Curran Associates Inc. 7
+
+[15] HPC-AI. Open-Sora. https://github.com/hpcaitech/Open-Sora, 2024. 3
+
+[16] Yushi Huang, Ruihao Gong, Jing Liu, Yifu Ding, Chengtao Lv, Haotong Qin, and Jun Zhang. Qvgen:
+     Pushing the limit of quantized video generative models. arXiv preprint arXiv:2505.11497, 2025. 3
+
+[17] Ziqi Huang, Yinan He, Jiashuo Yu, Fan Zhang, Chenyang Si, Yuming Jiang, Yuanhan Zhang, Tianxing Wu,
+     Qingyang Jin, Nattapol Chanpaisit, et al. Vbench: Comprehensive benchmark suite for video generative
+     models. arXiv preprint arXiv:2311.17982, 2023. 7
+
+
+                                       10
+
+[18] Huiqiang Jiang, Yucheng Li, Chengruidong Zhang, Qianhui Wu, Xufang Luo, Surin Ahn, Zhenhua Han,
+    Amir H. Abdi, Dongsheng Li, Chin-Yew Lin, Yuqing Yang, and Lili Qiu. Minference 1.0: Accelerating
+      pre-filling for long-context llms via dynamic sparse attention, 2024. 2, 3, 8, 24
+
+[19] Black  Forest  Labs.    Flux.1:  A  high-quality  text-to-image model.   https://github.com/
+    black-forest-labs/flux, 2024. Accessed [current date]. 3, 7
+
+[20] Xunhao Lai, Jianqiao Lu, Yao Luo, Yiyuan Ma, and Xun Zhou.  Flexprefill: A context-aware sparse
+      attention mechanism for efficient long-sequence inference, 2025. 2
+
+[21] Muyang Li, Yujun Lin, Zhekai Zhang, Tianle Cai, Xiuyu Li, Junxian Guo, Enze Xie, Chenlin Meng,
+     Jun-Yan Zhu, and Song Han. Svdqunat: Absorbing outliers by low-rank components for 4-bit diffusion
+     models. arXiv preprint arXiv:2411.05007, 2024. 3
+
+[22] Shiyao Li, Yingchun Hu, Xuefei Ning, Xihui Liu, Ke Hong, Xiaotao Jia, Xiuhong Li, Yaqi Yan, Pei Ran,
+    Guohao Dai, et al. Mbq: Modality-balanced quantization for large vision-language models. In Proceedings
+      of the Computer Vision and Pattern Recognition Conference, pages 4167–4177, 2025. 3
+
+[23] Shiyao Li, Xuefei Ning, Luning Wang, Tengxuan Liu, Xiangsheng Shi, Shengen Yan, Guohao Dai,
+    Huazhong Yang, and Yu Wang. Evaluating quantized large language models. In Proceedings of the 41st
+     International Conference on Machine Learning, pages 28480–28524, 2024. 3
+
+[24] Xiuyu Li, Yijiang Liu, Long Lian, Huanrui Yang, Zhen Dong, Daniel Kang, Shanghang Zhang, and
+     Kurt Keutzer. Q-diffusion: Quantizing diffusion models. In Proceedings of the IEEE/CVF International
+     Conference on Computer Vision, pages 17535–17545, 2023. 3
+
+[25] Haokun Lin, Teng Wang, Yixiao Ge, Yuying Ge, Zhichao Lu, Ying Wei, Qingfu Zhang, Zhenan Sun, and
+    Ying Shan. Toklip: Marry visual tokens to clip for multimodal comprehension and generation. arXiv
+     preprint arXiv:2505.05422, 2025. 28
+
+[26] Haokun Lin, Haobo Xu, Yichen Wu, Jingzhi Cui, Yingtao Zhang, Linzhan Mou, Linqi Song, Zhenan
+     Sun, and Ying Wei. Duquant: Distributing outliers via dual transformation makes stronger quantized llms.
+     Advances in Neural Information Processing Systems, 37:87766–87800, 2024. 3
+
+[27]  Ji Lin, Jiaming Tang, Haotian Tang, Shang Yang, Xingyu Dang, and Song Han. Awq: Activation-aware
+     weight quantization for llm compression and acceleration. arXiv preprint arXiv:2306.00978, 2023. 6
+
+[28] Tsung-Yi Lin, Michael Maire, Serge Belongie, Lubomir Bourdev, Ross Girshick, James Hays, Pietro
+     Perona, Deva Ramanan, C. Lawrence Zitnick, and Piotr Dollár. Microsoft coco: Common objects in
+      context, 2015. 7
+
+[29] Akide Liu, Zeyu Zhang, Zhexin Li, Xuehai Bai, Yizeng Han, Jiasheng Tang, Yuanjie Xing, Jichao Wu,
+    Mingyang Yang, Weihua Chen, et al. Fpsattention: Training-aware fp8 and sparsity co-design for fast
+     video diffusion. arXiv preprint arXiv:2506.04648, 2025. 3
+
+[30] Jiacheng Liu, Chang Zou, Yuanhuiyi Lyu, Junjie Chen, and Linfeng Zhang. From reusing to forecasting:
+     Accelerating diffusion models with taylorseers. arXiv preprint arXiv:2503.06923, 2025. 28
+
+[31] Tengxuan Liu, Shiyao Li, Jiayi Yang, Tianchen Zhao, Feng Zhou, Xiaohui Song, Guohao Dai, Shengen
+     Yan, Huazhong Yang, and Yu Wang. Pm-kvq: Progressive mixed-precision kv cache quantization for
+     long-cot llms. arXiv preprint arXiv:2505.18610, 2025. 3
+
+[32] Yaofang Liu, Xiaodong Cun, Xuebo Liu, Xintao Wang, Yong Zhang, Haoxin Chen, Yang Liu, Tieyong
+     Zeng, Raymond Chan, and Ying Shan. Evalcrafter: Benchmarking and evaluating large video generation
+     models. arXiv preprint arXiv:2310.11440, 2023. 7
+
+[33] Ze Liu, Yutong Lin, Yue Cao, Han Hu, Yixuan Wei, Zheng Zhang, Stephen Lin, and Baining Guo. Swin
+     transformer: Hierarchical vision transformer using shifted windows. In Proceedings of the IEEE/CVF
+     International Conference on Computer Vision (ICCV), 2021. 2
+
+[34] Markus Nagel, Marios Fournarakis, Rana Ali Amjad, Yelysei Bondarenko, Mart Van Baalen, and Tijmen
+     Blankevoort. A white paper on neural network quantization. arXiv preprint arXiv:2106.08295, 2021. 8
+
+[35] William Peebles and Saining Xie. Scalable diffusion models with transformers, 2023. 2, 3
+
+[36] Yuzhang Shang, Zhihang Yuan, Bin Xie, Bingzhe Wu, and Yan Yan. Post-training quantization on diffusion
+     models. In Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition, pages
+     1972–1981, 2023. 3
+
+
+                                       11
+
+[37] Keda Tao, Haoxuan You, Yang Sui, Can Qin, and Huan Wang. Plug-and-play 1.x-bit kv cache quantization
+      for video large language models. arXiv preprint arXiv:2503.16257, 2025. 3
+
+[38] THUDM. Cogvideox-5b. https://huggingface.co/THUDM/CogVideoX-5b, 2025. 7
+
+[39] Thomas Unterthiner, Sjoerd van Steenkiste, Karol Kurach, Raphaël Marinier, Marcin Michalski, and
+     Sylvain Gelly. Fvd: A new metric for video generation. 2019. 7
+
+[40] Ashish Vaswani, Noam Shazeer, Niki Parmar, Jakob Uszkoreit, Llion Jones, Aidan N Gomez, Łukasz
+      Kaiser, and Illia Polosukhin. Attention is all you need. Advances in neural information processing systems,
+     30, 2017. 3
+
+[41] Team Wan, Ang Wang, Baole Ai, Bin Wen, Chaojie Mao, Chen-Wei Xie, Di Chen, Feiwu Yu, Haiming
+     Zhao, Jianxiao Yang, Jianyuan Zeng, Jiayu Wang, Jingfeng Zhang, Jingren Zhou, Jinkai Wang, Jixuan
+     Chen, Kai Zhu, Kang Zhao, Keyu Yan, Lianghua Huang, Mengyang Feng, Ningyi Zhang, Pandeng Li,
+     Pingyu Wu, Ruihang Chu, Ruili Feng, Shiwei Zhang, Siyang Sun, Tao Fang, Tianxing Wang, Tianyi Gui,
+     Tingyu Weng, Tong Shen, Wei Lin, Wei Wang, Wei Wang, Wenmeng Zhou, Wente Wang, Wenting Shen,
+    Wenyuan Yu, Xianzhong Shi, Xiaoming Huang, Xin Xu, Yan Kou, Yangyu Lv, Yifei Li, Yijing Liu, Yiming
+    Wang, Yingya Zhang, Yitong Huang, Yong Li, You Wu, Yu Liu, Yulin Pan, Yun Zheng, Yuntao Hong,
+    Yupeng Shi, Yutong Feng, Zeyinzi Jiang, Zhen Han, Zhi-Fan Wu, and Ziyu Liu. Wan: Open and advanced
+      large-scale video generative models. arXiv preprint arXiv:2503.20314, 2025. 3, 6, 21
+
+[42] Zhou Wang, Alan C Bovik, Hamid R Sheikh, and Eero P Simoncelli. Image quality assessment: From
+      error visibility to structural similarity. IEEE transactions on image processing, 13(4):600–612, 2004. 7
+
+[43] Chenfei Wu, Lun Huang, Qianxi Zhang, Binyang Li, Lei Ji, Fan Yang, Guillermo Sapiro, and Nan Duan.
+     Godiva: Generating open-domain videos from natural descriptions. arXiv preprint arXiv:2104.14806,
+     2021. 7
+
+[44] Haoning Wu, Erli Zhang, Liang Liao, Chaofeng Chen, Jingwen Hou, Annan Wang, Wenxiu Sun, Qiong
+     Yan, and Weisi Lin. Exploring video quality assessment on user generated contents from aesthetic and
+     technical perspectives. In Proceedings of the IEEE/CVF International Conference on Computer Vision,
+     pages 20144–20154, 2023. 7
+
+[45] Haocheng Xi, Shuo Yang, Yilong Zhao, Chenfeng Xu, Muyang Li, Xiuyu Li, Yujun Lin, Han Cai, Jintao
+     Zhang, Dacheng Li, Jianfei Chen, Ion Stoica, Kurt Keutzer, and Song Han. Sparse videogen: Accelerating
+     video diffusion transformers with spatial-temporal sparsity, 2025. 2, 7, 8
+
+[46] Haocheng Xi, Shuo Yang, Yilong Zhao, Chenfeng Xu, Muyang Li, Xiuyu Li, Yujun Lin, Han Cai, Jintao
+     Zhang, Dacheng Li, et al. Sparse videogen: Accelerating video diffusion transformers with spatial-temporal
+      sparsity. arXiv preprint arXiv:2502.01776, 2025. 3, 24
+
+[47] Yifei Xia, Fangcheng Fu, Wentao Zhang, Jiawei Jiang, and Bin Cui. Efficient multi-task llm quantization
+     and serving for multiple lora adapters. Advances in Neural Information Processing Systems, 37:63686–
+     63714, 2024. 28
+
+[48] Yifei Xia, Suhan Ling, Fangcheng Fu, Yujie Wang, Huixia Li, Xuefeng Xiao, and Bin Cui. Training-free
+     and adaptive sparse attention for efficient long video generation, 2025. 3
+
+[49] Chaojun Xiao, Pengle Zhang, Xu Han, Guangxuan Xiao, Yankai Lin, Zhengyan Zhang, Zhiyuan Liu, and
+    Maosong Sun. Infllm: Training-free long-context extrapolation for llms with an efficient context memory,
+     2024. 3
+
+[50] Guang Xuan Xiao, Jiaming Tang, Jingwei Zuo, Junxian Guo, Shang Yang, Haotian Tang, Yao Fu, and
+    Song Han. Duoattention: Efficient long-context llm inference with retrieval and streaming heads. arXiv
+     preprint arXiv:2410.10819, 2024. 3
+
+[51] Guangxuan Xiao, Yuandong Tian, Beidi Chen, Song Han, and Mike Lewis. Efficient streaming language
+     models with attention sinks, 2024. 3
+
+[52] Xingrun Xing, Zheng Liu, Shitao Xiao, Boyan Gao, Yiming Liang, Wanpeng Zhang, Haokun Lin, Guoqi
+      Li, and Jiajun Zhang. Efficientllm: Scalable pruning-aware pretraining for architecture-agnostic edge
+     language models. arXiv preprint arXiv:2502.06663, 2025. 28
+
+[53] Jiazheng Xu, Xiao Liu, Yuchen Wu, Yuxuan Tong, Qinkai Li, Ming Ding, Jie Tang, and Yuxiao Dong.
+     Imagereward: Learning and evaluating human preferences for text-to-image generation, 2023. 7
+
+
+                                       12
+
+[54] Shuo Yang, Haocheng Xi, Yilong Zhao, Muyang Li, Jintao Zhang, Han Cai, Yujun Lin, Xiuyu Li,
+     Chenfeng Xu, Kelly Peng, et al. Sparse videogen2: Accelerate video generation with sparse attention via
+     semantic-aware permutation. arXiv preprint arXiv:2505.18875, 2025. 3
+
+[55] Zhuoyi Yang et al.  Seerattention: Learning intrinsic sparse attention in your llms.  arXiv preprint
+     arXiv:2410.13276, 2024. 2
+
+[56] Zhuoyi Yang, Jiayan Teng, Wendi Zheng, et al. Cogvideox: Text-to-video diffusion models with an expert
+     transformer. arXiv preprint arXiv:2408.06072, 2024. 2, 3, 6
+
+[57] Zhihang Yuan, Hanling Zhang, Lu Pu, Xuefei Ning, Linfeng Zhang, Tianchen Zhao, Shengen Yan,
+    Guohao Dai, and Yu Wang. DiTFastattn: Attention compression for diffusion transformer models. In The
+     Thirty-eighth Annual Conference on Neural Information Processing Systems, 2024. 2, 3, 8, 24
+
+[58] Manzil Zaheer, Guru Guruganesh, Avinava Dubey, et al. Big bird: Transformers for longer sequences.
+     arXiv preprint arXiv:2007.14062, 2020. 2
+
+[59] Jintao Zhang, Haofeng Huang, Pengle Zhang, Jia Wei, Jun Zhu, and Jianfei Chen. Sageattention2: Efficient
+      attention with thorough outlier smoothing and per-thread int4 quantization, 2024. 2, 3, 8
+
+[60] Jintao Zhang, Jia Wei, Pengle Zhang, Xiaoming Xu, Haofeng Huang, Haoxu Wang, Kai Jiang, Jun Zhu,
+     and Jianfei Chen. Sageattention3: Microscaling fp4 attention for inference and an exploration of 8-bit
+      training. arXiv preprint arXiv:2505.11594, 2025. 2
+
+[61] Jintao Zhang, Jia Wei, Pengle Zhang, Jun Zhu, and Jianfei Chen. Sageattention: Accurate 8-bit attention
+      for plug-and-play inference acceleration. In International Conference on Learning Representations (ICLR),
+     2025. 2, 3, 8
+
+[62] Jintao Zhang, Chendong Xiang, Haofeng Huang, Jia Wei, Haocheng Xi, Jun Zhu, and Jianfei Chen.
+     Spargeattn: Accurate sparse attention accelerating any model inference. arXiv preprint arXiv:2502.18137,
+     2025. 3, 8
+
+[63] Jintao Zhang, Chendong Xiang, Haofeng Huang, Jia Wei, Haocheng Xi, Jun Zhu, and Jianfei Chen.
+     Spargeattn: Accurate sparse attention accelerating any model inference, 2025. 21, 24, 28
+
+[64] Peiyuan Zhang, Yongqi Chen, Runlong Su, Hangliang Ding, Ion Stoica, Zhenghong Liu, and Hao Zhang.
+     Fast video generation with sliding tile attention. arXiv preprint arXiv:2502.04507, 2025. 2, 3, 7
+
+[65] Peiyuan Zhang, Haofeng Huang, Yongqi Chen, Will Lin, Zhengzhong Liu, Ion Stoica, Eric P Xing, and
+    Hao Zhang. Faster video diffusion with trainable sparse attention. arXiv preprint arXiv:2505.13389, 2025.
+    3
+
+[66] Pengle Zhang, Jia Wei, Jintao Zhang, Jun Zhu, and Jianfei Chen. Accurate int8 training through dynamic
+     block-level fallback. arXiv preprint arXiv:2503.08040, 2025. 3
+
+[67] Zhenyu Zhang, Ying Sheng, Tianyi Zhou, Tianlong Chen, Lianmin Zheng, Ruisi Cai, Zhao Song, Yuandong
+     Tian, Christopher Ré, Clark Barrett, Zhangyang Wang, and Beidi Chen. H2o: Heavy-hitter oracle for
+      efficient generative inference of large language models, 2023. 3
+
+[68] Lin Zhao, Tianchen Zhao, Zinan Lin, Xuefei Ning, Guohao Dai, Huazhong Yang, and Yu Wang. Flasheval:
+     Towards fast and accurate evaluation of text-to-image diffusion generative models. In Proceedings of the
+    IEEE/CVF Conference on Computer Vision and Pattern Recognition, pages 16122–16131, 2024. 28
+
+[69] Tianchen Zhao, Tongcheng Fang, Haofeng Huang, Enshu Liu, Rui Wan, Widyadewi Soedarmadji, Shiyao
+      Li, Zinan Lin, Guohao Dai, Shengen Yan, Huazhong Yang, Xuefei Ning, and Yu Wang. Vidit-q: Efficient
+     and accurate quantization of diffusion transformers for image and video generation, 2025. 3, 4, 5, 6
+
+[70] Tianchen Zhao, Xuefei Ning, Tongcheng Fang, Enshu Liu, Guyue Huang, Zinan Lin, Shengen Yan,
+    Guohao Dai, and Yu Wang. Mixdq: Memory-efficient few-step text-to-image diffusion models with
+     metric-decoupled mixed precision quantization. In European Conference on Computer Vision, pages
+     285–302. Springer, 2024. 3
+
+
+
+
+
+                                       13
+
+NeurIPS Paper Checklist
+
+      1. Claims
+        Question: Do the main claims made in the abstract and introduction accurately reflect the
+         paper’s contributions and scope?
+
+       Answer: [Yes]
+          Justification: Our claim—that we improve attention sparsification and quantization in
+         visual generation models through a novel approach based on attention pattern reorganiza-
+        tion—accurately reflects the paper’s core contribution and scope.
+
+         Guidelines:
+              • The answer NA means that the abstract and introduction do not include the claims
+          made in the paper.
+              • The abstract and/or introduction should clearly state the claims made, including the
+              contributions made in the paper and important assumptions and limitations. A No or
+        NA answer to this question will not be perceived well by the reviewers.
+              • The claims made should match theoretical and experimental results, and reflect how
+          much the results can be expected to generalize to other settings.
+              •  It is fine to include aspirational goals as motivation as long as it is clear that these goals
+              are not attained by the paper.
+      2. Limitations
+
+        Question: Does the paper discuss the limitations of the work performed by the authors?
+
+       Answer: [Yes]
+
+          Justification: We discuss the limitations in the appendix.
+
+         Guidelines:
+
+              • The answer NA means that the paper has no limitation while the answer No means that
+              the paper has limitations, but those are not discussed in the paper.
+              • The authors are encouraged to create a separate "Limitations" section in their paper.
+              • The paper should point out any strong assumptions and how robust the results are to
+              violations of these assumptions (e.g., independence assumptions, noiseless settings,
+           model well-specification, asymptotic approximations only holding locally). The authors
+            should reflect on how these assumptions might be violated in practice and what the
+              implications would be.
+              • The authors should reflect on the scope of the claims made, e.g., if the approach was
+            only tested on a few datasets or with a few runs. In general, empirical results often
+            depend on implicit assumptions, which should be articulated.
+              • The authors should reflect on the factors that influence the performance of the approach.
+            For example, a facial recognition algorithm may perform poorly when image resolution
+                is low or images are taken in low lighting. Or a speech-to-text system might not be
+            used reliably to provide closed captions for online lectures because it fails to handle
+              technical jargon.
+              • The authors should discuss the computational efficiency of the proposed algorithms
+            and how they scale with dataset size.
+              • If applicable, the authors should discuss possible limitations of their approach to
+             address problems of privacy and fairness.
+              • While the authors might fear that complete honesty about limitations might be used by
+             reviewers as grounds for rejection, a worse outcome might be that reviewers discover
+              limitations that aren’t acknowledged in the paper. The authors should use their best
+            judgment and recognize that individual actions in favor of transparency play an impor-
+               tant role in developing norms that preserve the integrity of the community. Reviewers
+              will be specifically instructed to not penalize honesty concerning limitations.
+      3. Theory assumptions and proofs
+
+        Question: For each theoretical result, does the paper provide the full set of assumptions and
+        a complete (and correct) proof?
+
+
+                                       14
+
+   Answer: [NA]
+   Justification: The paper does not contain theoretical results.
+   Guidelines:
+       • The answer NA means that the paper does not include theoretical results.
+       • All the theorems, formulas, and proofs in the paper should be numbered and cross-
+        referenced.
+       • All assumptions should be clearly stated or referenced in the statement of any theorems.
+       • The proofs can either appear in the main paper or the supplemental material, but if
+        they appear in the supplemental material, the authors are encouraged to provide a short
+        proof sketch to provide intuition.
+       • Inversely, any informal proof provided in the core of the paper should be complemented
+       by formal proofs provided in appendix or supplemental material.
+       • Theorems and Lemmas that the proof relies upon should be properly referenced.
+4. Experimental result reproducibility
+   Question: Does the paper fully disclose all the information needed to reproduce the main ex-
+   perimental results of the paper to the extent that it affects the main claims and/or conclusions
+   of the paper (regardless of whether the code and data are provided or not)?
+   Answer: [Yes]
+   Justification: The paper provide detailed implementation details in Sec. 5.1 and the Ap-
+   pendix, the code for reproducing the result will also be provided in the supplementary
+   materials.
+   Guidelines:
+       • The answer NA means that the paper does not include experiments.
+       • If the paper includes experiments, a No answer to this question will not be perceived
+       well by the reviewers: Making the paper reproducible is important, regardless of
+       whether the code and data are provided or not.
+       •  If the contribution is a dataset and/or model, the authors should describe the steps taken
+        to make their results reproducible or verifiable.
+       • Depending on the contribution, reproducibility can be accomplished in various ways.
+       For example, if the contribution is a novel architecture, describing the architecture fully
+       might suffice, or if the contribution is a specific model and empirical evaluation, it may
+       be necessary to either make it possible for others to replicate the model with the same
+        dataset, or provide access to the model. In general. releasing code and data is often
+       one good way to accomplish this, but reproducibility can also be provided via detailed
+        instructions for how to replicate the results, access to a hosted model (e.g., in the case
+        of a large language model), releasing of a model checkpoint, or other means that are
+        appropriate to the research performed.
+       • While NeurIPS does not require releasing code, the conference does require all submis-
+        sions to provide some reasonable avenue for reproducibility, which may depend on the
+        nature of the contribution. For example
+        (a)  If the contribution is primarily a new algorithm, the paper should make it clear how
+            to reproduce that algorithm.
+        (b)  If the contribution is primarily a new model architecture, the paper should describe
+            the architecture clearly and fully.
+        (c)  If the contribution is a new model (e.g., a large language model), then there should
+             either be a way to access this model for reproducing the results or a way to reproduce
+           the model (e.g., with an open-source dataset or instructions for how to construct
+            the dataset).
+        (d) We recognize that reproducibility may be tricky in some cases, in which case
+            authors are welcome to describe the particular way they provide for reproducibility.
+            In the case of closed-source models, it may be that access to the model is limited in
+         some way (e.g., to registered users), but it should be possible for other researchers
+            to have some path to reproducing or verifying the results.
+5. Open access to data and code
+
+
+                                  15
+
+   Question: Does the paper provide open access to the data and code, with sufficient instruc-
+   tions to faithfully reproduce the main experimental results, as described in supplemental
+   material?
+
+   Answer: [Yes]
+
+   Justification: The code will be provided in the supplementary materials.
+
+   Guidelines:
+
+       • The answer NA means that paper does not include experiments requiring code.
+       • Please see the NeurIPS code and data submission guidelines (https://nips.cc/
+      public/guides/CodeSubmissionPolicy) for more details.
+       • While we encourage the release of code and data, we understand that this might not be
+        possible, so “No” is an acceptable answer. Papers cannot be rejected simply for not
+        including code, unless this is central to the contribution (e.g., for a new open-source
+       benchmark).
+       • The instructions should contain the exact command and environment needed to run to
+       reproduce the results. See the NeurIPS code and data submission guidelines (https:
+      //nips.cc/public/guides/CodeSubmissionPolicy) for more details.
+       • The authors should provide instructions on data access and preparation, including how
+        to access the raw data, preprocessed data, intermediate data, and generated data, etc.
+       • The authors should provide scripts to reproduce all experimental results for the new
+       proposed method and baselines. If only a subset of experiments are reproducible, they
+       should state which ones are omitted from the script and why.
+       • At submission time, to preserve anonymity, the authors should release anonymized
+        versions (if applicable).
+       • Providing as much information as possible in supplemental material (appended to the
+        paper) is recommended, but including URLs to data and code is permitted.
+
+6. Experimental setting/details
+
+   Question: Does the paper specify all the training and test details (e.g., data splits, hyper-
+   parameters, how they were chosen, type of optimizer, etc.) necessary to understand the
+   results?
+
+   Answer: [Yes]
+
+   Justification: The paper provide detailed implementation details in Sec. 5.1 and the Ap-
+   pendix, the code for reproducing the result will also be provided in the supplementary
+   materials.
+
+   Guidelines:
+
+       • The answer NA means that the paper does not include experiments.
+       • The experimental setting should be presented in the core of the paper to a level of detail
+         that is necessary to appreciate the results and make sense of them.
+       • The full details can be provided either with the code, in appendix, or as supplemental
+        material.
+
+7. Experiment statistical significance
+
+   Question: Does the paper report error bars suitably and correctly defined or other appropriate
+   information about the statistical significance of the experiments?
+
+   Answer: [Yes]
+
+   Justification: Despite no error bar is given, we control the seed for all generation, and
+   construct sufficiently large evaluation set to ensure statistical significance.
+
+   Guidelines:
+
+       • The answer NA means that the paper does not include experiments.
+       • The authors should answer "Yes" if the results are accompanied by error bars, confi-
+       dence intervals, or statistical significance tests, at least for the experiments that support
+        the main claims of the paper.
+
+
+                                  16
+
+        • The factors of variability that the error bars are capturing should be clearly stated (for
+        example, train/test split, initialization, random drawing of some parameter, or overall
+        run with given experimental conditions).
+        • The method for calculating the error bars should be explained (closed form formula,
+          call to a library function, bootstrap, etc.)
+        • The assumptions made should be given (e.g., Normally distributed errors).
+        •  It should be clear whether the error bar is the standard deviation or the standard error
+         of the mean.
+        •  It is OK to report 1-sigma error bars, but one should state it. The authors should
+         preferably report a 2-sigma error bar than state that they have a 96% CI, if the hypothesis
+         of Normality of errors is not verified.
+        • For asymmetric distributions, the authors should be careful not to show in tables or
+          figures symmetric error bars that would yield results that are out of range (e.g. negative
+          error rates).
+        •  If error bars are reported in tables or plots, The authors should explain in the text how
+         they were calculated and reference the corresponding figures or tables in the text.
+ 8. Experiments compute resources
+    Question: For each experiment, does the paper provide sufficient information on the com-
+    puter resources (type of compute workers, memory, time of execution) needed to reproduce
+    the experiments?
+    Answer: [Yes]
+     Justification: The methodology is an effieicnt post-training compression method, the cost is
+    discussed in detail in “overhead analysis” section.
+    Guidelines:
+        • The answer NA means that the paper does not include experiments.
+        • The paper should indicate the type of compute workers CPU or GPU, internal cluster,
+         or cloud provider, including relevant memory and storage.
+        • The paper should provide the amount of compute required for each of the individual
+         experimental runs as well as estimate the total compute.
+        • The paper should disclose whether the full research project required more compute
+         than the experiments reported in the paper (e.g., preliminary or failed experiments that
+         didn’t make it into the paper).
+ 9. Code of ethics
+    Question: Does the research conducted in the paper conform, in every respect, with the
+    NeurIPS Code of Ethics https://neurips.cc/public/EthicsGuidelines?
+    Answer: [Yes]
+     Justification: The research conducted in the paper conform, in every respect, with the
+    NeurIPS Code of Ethics
+    Guidelines:
+        • The answer NA means that the authors have not reviewed the NeurIPS Code of Ethics.
+        • If the authors answer No, they should explain the special circumstances that require a
+         deviation from the Code of Ethics.
+        • The authors should make sure to preserve anonymity (e.g., if there is a special consid-
+         eration due to laws or regulations in their jurisdiction).
+10. Broader impacts
+    Question: Does the paper discuss both potential positive societal impacts and negative
+     societal impacts of the work performed?
+    Answer: [Yes]
+     Justification: We discuss the broader societal impacts in the appendix.
+    Guidelines:
+        • The answer NA means that there is no societal impact of the work performed.
+
+
+                                   17
+
+        • If the authors answer NA or No, they should explain why their work has no societal
+        impact or why the paper does not address societal impact.
+        • Examples of negative societal impacts include potential malicious or unintended uses
+           (e.g., disinformation, generating fake profiles, surveillance), fairness considerations
+           (e.g., deployment of technologies that could make decisions that unfairly impact specific
+         groups), privacy considerations, and security considerations.
+        • The conference expects that many papers will be foundational research and not tied
+          to particular applications, let alone deployments. However, if there is a direct path to
+        any negative applications, the authors should point it out. For example, it is legitimate
+          to point out that an improvement in the quality of generative models could be used to
+         generate deepfakes for disinformation. On the other hand, it is not needed to point out
+          that a generic algorithm for optimizing neural networks could enable people to train
+        models that generate Deepfakes faster.
+        • The authors should consider possible harms that could arise when the technology is
+        being used as intended and functioning correctly, harms that could arise when the
+        technology is being used as intended but gives incorrect results, and harms following
+        from (intentional or unintentional) misuse of the technology.
+        •  If there are negative societal impacts, the authors could also discuss possible mitigation
+          strategies (e.g., gated release of models, providing defenses in addition to attacks,
+        mechanisms for monitoring misuse, mechanisms to monitor how a system learns from
+        feedback over time, improving the efficiency and accessibility of ML).
+11. Safeguards
+    Question: Does the paper describe safeguards that have been put in place for responsible
+    release of data or models that have a high risk for misuse (e.g., pretrained language models,
+    image generators, or scraped datasets)?
+
+    Answer: [Yes]
+
+     Justification: We discuss the safeguards along with societal impact in the appendix.
+
+    Guidelines:
+
+        • The answer NA means that the paper poses no such risks.
+        • Released models that have a high risk for misuse or dual-use should be released with
+         necessary safeguards to allow for controlled use of the model, for example by requiring
+          that users adhere to usage guidelines or restrictions to access the model or implementing
+         safety filters.
+        • Datasets that have been scraped from the Internet could pose safety risks. The authors
+        should describe how they avoided releasing unsafe images.
+        • We recognize that providing effective safeguards is challenging, and many papers do
+         not require this, but we encourage authors to take this into account and make a best
+          faith effort.
+12. Licenses for existing assets
+    Question: Are the creators or original owners of assets (e.g., code, data, models), used in
+    the paper, properly credited and are the license and terms of use explicitly mentioned and
+    properly respected?
+
+    Answer: [Yes]
+
+     Justification: The assets are properly cited in the paper, and licenses are provided in the code
+    in supplementary.
+
+    Guidelines:
+
+        • The answer NA means that the paper does not use existing assets.
+        • The authors should cite the original paper that produced the code package or dataset.
+        • The authors should state which version of the asset is used and, if possible, include a
+       URL.
+        • The name of the license (e.g., CC-BY 4.0) should be included for each asset.
+        • For scraped data from a particular source (e.g., website), the copyright and terms of
+         service of that source should be provided.
+
+
+                                   18
+
+        • If assets are released, the license, copyright information, and terms of use in the
+        package should be provided. For popular datasets, paperswithcode.com/datasets
+        has curated licenses for some datasets. Their licensing guide can help determine the
+         license of a dataset.
+        • For existing datasets that are re-packaged, both the original license and the license of
+         the derived asset (if it has changed) should be provided.
+        • If this information is not available online, the authors are encouraged to reach out to
+         the asset’s creators.
+
+13. New assets
+
+    Question: Are new assets introduced in the paper well documented and is the documentation
+    provided alongside the assets?
+
+    Answer: [NA]
+
+     Justification: The paper does not release new assets.
+
+    Guidelines:
+
+        • The answer NA means that the paper does not release new assets.
+        • Researchers should communicate the details of the dataset/code/model as part of their
+        submissions via structured templates. This includes details about training, license,
+          limitations, etc.
+        • The paper should discuss whether and how consent was obtained from people whose
+          asset is used.
+        • At submission time, remember to anonymize your assets (if applicable). You can either
+         create an anonymized URL or include an anonymized zip file.
+
+14. Crowdsourcing and research with human subjects
+
+    Question: For crowdsourcing experiments and research with human subjects, does the paper
+    include the full text of instructions given to participants and screenshots, if applicable, as
+    well as details about compensation (if any)?
+
+    Answer: [NA]
+
+     Justification: The paper does not involve crowdsourcing nor research with human subjects.
+
+    Guidelines:
+
+        • The answer NA means that the paper does not involve crowdsourcing nor research with
+       human subjects.
+        • Including this information in the supplemental material is fine, but if the main contribu-
+         tion of the paper involves human subjects, then as much detail as possible should be
+         included in the main paper.
+        • According to the NeurIPS Code of Ethics, workers involved in data collection, curation,
+         or other labor should be paid at least the minimum wage in the country of the data
+          collector.
+15. Institutional review board (IRB) approvals or equivalent for research with human
+    subjects
+
+    Question: Does the paper describe potential risks incurred by study participants, whether
+    such risks were disclosed to the subjects, and whether Institutional Review Board (IRB)
+    approvals (or an equivalent approval/review based on the requirements of your country or
+     institution) were obtained?
+
+    Answer: [NA]
+
+     Justification: The paper does not involve crowdsourcing nor research with human subjects.
+
+    Guidelines:
+
+        • The answer NA means that the paper does not involve crowdsourcing nor research with
+       human subjects.
+        • Depending on the country in which research is conducted, IRB approval (or equivalent)
+      may be required for any human subjects research. If you obtained IRB approval, you
+        should clearly state this in the paper.
+
+
+                                   19
+
+        • We recognize that the procedures for this may vary significantly between institutions
+        and locations, and we expect authors to adhere to the NeurIPS Code of Ethics and the
+         guidelines for their institution.
+        • For initial submissions, do not include any information that would break anonymity (if
+          applicable), such as the institution conducting the review.
+16. Declaration of LLM usage
+    Question: Does the paper describe the usage of LLMs if it is an important, original, or
+    non-standard component of the core methods in this research? Note that if the LLM is used
+    only for writing, editing, or formatting purposes and does not impact the core methodology,
+     scientific rigorousness, or originality of the research, declaration is not required.
+    Answer: [NA]
+     Justification: The core method development in this research does not involve LLMs as any
+    important, original, or non-standard components.
+    Guidelines:
+        • The answer NA means that the core method development in this research does not
+         involve LLMs as any important, original, or non-standard components.
+        • Please refer to our LLM policy (https://neurips.cc/Conferences/2025/LLM)
+          for what should or should not be described.
+
+
+
+
+
+                                   20
+
+A  Experimental Results for Wan 2.1 Model
+
+We present the results of applying PAROAttn and baseline sparsification and quantization methods to
+the Wan-2.1[41] 14B T2V model in Tab. 4, along with qualitative results in Fig. 8. Notably, when
+applying SpargeAttention[63], we observed numerical instability leading to NaN outputs; hence,
+its results are omitted from the table. These findings are consistent with those presented for the
+CogVideoX model in Table 1 of the main paper. We summarize our key observations as follows:
+
+(1) PAROAttn consistently outperforms baseline sparsification methods across varying density.
+As shown in Tab. 4, PAROAttn significantly outperforms the baseline method SparseVideoGen
+across different metrics and settings. Remarkably, PAROAttn with a 0.3 density still surpasses
+SparseVideoGen at 0.5 density.
+
+(2) PAROAttn preserves both visual quality and content even under more aggressive sparsity.
+As illustrated in Fig. 8, PAROAttn at 0.3 density produces frames nearly identical to the dense
+baseline. In contrast, PAROAttn at 0.5 density introduces noticeable degradation with changes in
+both content and style.
+
+(3) PAROAttn achieves comparable performance to baseline quantization methods with higher
+speedups. As demonstrated in Tab. 4 and Fig. 8, PAROAttn’s quantization scheme further compresses
+the PV computation to INT8/INT4 on top of the SageAttn baseline, maintaining performance while
+delivering greater speedup.
+
+
+Table 4: Performance of PAROAttention Wan 2.1 text-to-video generation on VBench prompts.
+Baselines are evaluated using their official codebases. For fair comparison, we configure SparseV-
+ideoGen without skipping sparsification during the first 30% of timesteps.
+
+
+                                        Efficiency                                     Quality
+   Type        Method                                                           Video Quality Metrics             FP Diff. Metrics
+                                  Dense Rate
+                                                              / Bitwidth       CLIPSIM↑  VQA↑   ∆FScore↓  FVD-FP16↓  PSNR↑  SSIM↑   CosSim↑
+
+      -       FP16 Full Attn.          100.0%           0.215     93.49     0.000       0.000   ∞     1.000    1.000
+
+          SparseVideoGen (0.5)        50.0%           0.199     91.56     0.468       0.476      15.32    0.613    0.900
+            PAROAttn (0.5)           50.0%           0.213     92.85     0.114       0.251      22.02    0.806    0.978
+  Sparse
+          SparseVideoGen (0.3)        30.0%           0.196     90.13     0.612       0.679      13.17    0.475    0.839
+            PAROAttn (0.3)           30.0%           0.208     91.97     0.153       0.278      21.73    0.786    0.978
+
+                SageAttn      QK (INT8), PV (FP16)     0.201     92.24     0.126       0.209      20.43    0.720    0.970
+              SageAttnV2     QK (INT4), PV (FP8)     0.200     88.53     1.260       0.749      17.86    0.678    0.954
+
+  Quant    PAROAttn (INT8)   QK (INT8), PV (INT8)     0.213     92.89     0.128       0.362      20.13    0.706    0.967
+           PAROAttn (INT4)   QK (INT4), PV (INT4)     0.206     89.77     0.896       0.412      19.30    0.741    0.965
+
+
+B  Additional Qualitative Results and Analysis of Metrics Selection:
+
+Analysis of Additional Qualitative Results: We present additional qualitative comparisons of spar-
+sification methods, along with their corresponding metric scores, in Fig. 9. We compare PAROAttn
+against SpargeAttn and SparseVideoGen on the CogVideoX model under density levels of 50% and
+30%. As shown in the figure, PAROAttn produces nearly identical frames at both density levels,
+whereas SpargeAttn and SparseVideoGen introduce noticeable blurriness and content distortion.
+In particular, SpargeAttn at 30% density exhibits prominent square-shaped color blocks, and the
+generated content becomes barely recognizable. We further analyze the corresponding changes in
+metric scores in the next paragraph.
+
+Findings and Recommendation of Metrics: In Fig. 9, we observe that quality-related metric (VQA)
+and FP difference metric (PSNR) exhibit different trends as the dense rate varies. Specifically, for
+PAROAttn, the quality-related VQA metric remains stable even with 30% density, while the FP
+difference-related PSNR metric gradually decays. It reveals that the FP difference-related metrics are
+more challenging to maintain because they focus on low-level differences and can detect very minor
+detail changes that quality-related metrics might miss. As a result, they are suitable for scenarios
+where only minor differences are expected. However, they may not be reliable when comparing
+samples with significant differences, in which case quality-related metrics are more appropriate.
+
+
+                                       21
+
+       FP16 Full Attn.    PAROAttn.      PAROAttn.      PAROAttn.     PAROAttn.
+               (100%)              (50%)               (30%)                 (INT8)                (INT4)
+         PSNR: -            PSNR: 22.02        PSNR: 21.73        PSNR: 20.13       PSNR: 19.30
+         VQA: 93.49          VQA: 92.85         VQA: 91.97         VQA: 92.89         VQA: 89.77
+          Speedup: 1.00x        Speedup: 1.73x       Speedup: 2.71x       Speedup: 1.83x      Speedup: 2.97x
+
+
+
+
+
+                         SparseVideoGen.  SparseVideoGen.    SageAttn.    SageAttnV2.
+                               (50%)             (30%)        (QK INT8, PV FP16)  (QK INT4, PV FP8)
+
+                          PSNR: 15.32        PSNR: 13.17        PSNR: 20.43        PSNR: 17.86
+                           VQA: 91.56         VQA: 90.13         VQA: 92.24         VQA: 88.53
+                              Speedup: 1.42x       Speedup: 2.11x      Speedup: 1.72x      Speedup: 2.56x
+
+
+
+
+
+               Figure 8: Qualitative results of Wan 2.1 model video generation.
+
+
+FP16 Full Attn.    PAROAttn.      PAROAttn.      SpargeAttn.    SpargeAttn.   SparseVideoGen. SparseVideoGen.
+      (100%)               (50%)               (30%)               (50%)             (30%)              (50%)              (30%)
+PSNR: -            PSNR: 29.14        PSNR: 22.90        PSNR: 16.80        PSNR: 15.22      PSNR: 18.50       PSNR: 17.53
+VQA: 92.53          VQA: 92.56          VQA: 92.66         VQA: 87.72         VQA: 86.74       VQA: 90.14        VQA: 89.54
+ Speedup: 1.00x        Speedup: 1.73x       Speedup: 2.71x       Speedup: 1.67x      Speedup: 2.62x     Speedup: 1.42x      Speedup: 2.11x
+
+
+
+
+
+           Figure 9: Additional qualitative results of sparsification for CogVideoX.
+
+
+Ablation study on skipping scheme in SparseVideoGen. In the original SparseVideoGen paper and
+its official code release, sparsification is deliberately omitted for the first two Transformer blocks and
+the initial 30% of timesteps. In the main paper, for fair comparison, we donot adopt such “skipping”
+scheme for SparseVideoGen. We conduct an ablation study on the effect of this "skipping" scheme,
+with results shown in Sec. B and Fig. 11. As observed, removing the skipping strategy leads to a
+notable degradation in generation quality (PSNR drops from 25.37 to 18.50), significant content
+distortion, and visibly blurred outputs. In contrast, PAROAttn maintains high generation quality even
+without skipping early timesteps or transformer blocks.
+
+C  Additional Results for CUDA Kernel Efficiency Improvement
+
+We provide detailed results comparing different CUDA kernel implementations in Sec. C and Sec. C.
+The reported speedups are measured based on attention computation alone (excluding the QKVO
+projections), using a token length of 17,750—corresponding to 6-second 720P video generation
+with CogVideoX. Experiments for sparsification baselines are conducted on an NVIDIA A100 GPU
+
+
+                                       22
+
+                                                     FP16 Full Attn.    PAROAttn.    SparseVideoGen. SparseVideoGen.
+                                                                                  (100%)              (50%)           (50%, w. Skip)      (50%, w.o. Skip)
+                                                                   PSNR: -            PSNR: 29.14        PSNR: 25.37       PSNR: 18.50
+                                                                     VQA: 92.53         VQA: 92.56         VQA: 91.89        VQA: 90.14
+                                                                             Speedup: 1.00x       Speedup: 1.73x       Speedup: 1.42x      Speedup: 1.42x
+
+
+          Method          PSNR↑  SSIM↑  CosSim ↑
+
+  SparseVideoGen (0.5, w.o. skip)    18.50    0.755     0.960
+   SparseVideoGen (0.5, w. skip)    25.37    0.871     0.984
+
+       PAROAttention (0.5)         29.14    0.936     0.997
+
+
+Figure 10: Ablation of skipping timestep and                                             Figure 11: Qualitative examples from the ab-
+transformer blocks for SparseVideoGen.                                                lation study on skipping timesteps and Trans-
+                                        former blocks in SparseVideoGen.
+
+
+
+(consistent with the supported hardware in the baseline code release), while quantization results are
+evaluated on an RTX 4090 GPU to leverage support for INT4 and FP8 quantization.
+
+Comparison of Latency Speedups: We detailedly present the experimental results for PAROAttn’s
+CUDA kernel implementation with baseline sparsification and quantization methods in Sec. C. We
+discuss the findings in Sec. 5.2 “Hardware Resource Savings” of the main paper in detail as follows:
+
+
+        • Baseline Sparsification methods exhibit notable performance degradation. Both the
+       SparseVideoGen and SpargeAttn achieve PSNR lower than 20, even with a relative high
+         density of 50%, worse than the PAROAttn with both sparsification and quantization applied
+        (0.3+INT8 with PSNR 21.49, 0.5+INT4 with PSNR 24.34).
+
+        • PAROAttn’s sparsification method can generate nearly identical frames, even with
+       lower dense rate. As seen in Sec. C and Fig. 9, the PAROAttn generation result highly
+        resembles the full-precision baseline, while achieveing substantial speedups.
+
+        • The PARO token reordering is compatible with dynamic sparsification approaches. In
+        Sec. C, the “SpargeAttention (0.3 + PARO)” means adopting the PARO token reordering
+        with SpargeAttn, it notably improves the performance to exceeding the “SpargeAttn (0.5)”,
+        and improve the speedup from 1.67x to 2.11x.
+
+        • PAROAttn introduces minimal overhead. The overhead of sparsification is presented in
+        Sec. C, since the PAROAttn adopts static sparse scheme, it avoids the online static mask
+        generation overhead. The remaining overhead is the online permutation, and loading of
+         the sparse mask, which are also diminished with the kernel fusion and prefetch techniques,
+         discussed further in the “overhead of permutation/prefetch” paragraph below.
+
+        • PAROAttn supports quantization of PV to lower-bit formats Comparing the PAROAttn
+        (INT8/4) with SageAttn (V1/V2), PAROAttn could further quantizes the PV computation
+        from FP16/FP8 to INT8/INT4 with similar performance, and notable better speedup (1.72x
+         to 1.83x, and 2.56x to 2.97x).
+
+
+Overhead of Permutation: We present an overhead analysis of integrating permutation within
+the Rotary Position Embedding (RoPE) operator. As shown, this integration introduces only negli-
+gible overhead (0.03%), demonstrating that permutation can be fused with prior operators without
+performance impact.
+
+Overhead of Prefetch: As discussed in Section 4.2 of the main paper, static sparse attention
+introduces additional memory overhead due to the need to store the sparse mask in GPU memory.
+Since we adopt timestep-wise and transformer-block-wise sparse masks, the memory cost of storing
+the binary sparse mask is approximately 1GB. To mitigate this cost, we introduce a prefetch scheme
+that only loads the sparse mask for the current transformer block and timestep, reducing memory
+usage to the KB level. Additionally, we employ a double-buffering pipeline technique that allows for
+simultaneous sparse mask loading and attention computation, minimizing the time spent on sparse
+mask loading. Overall, the prefetching incurs only 0.33% of the total latency.
+
+
+                                       23
+
+          Method         PSNR↑  Speedup↑  Overhead ↓           Method       PSNR ↑  Speedup ↑
+          FlashAttention                 -        1.00x             -                 FlashAttention              -        1.00x
+      SpargeAttention (0.5)        16.80      1.67x      6%               SageAttnV1         29.58      1.72x
+     SparseVideoGen (0.5)       18.50      1.42x      10%           PAROAttn (INT8)       29.01      1.83x
+      PAROAttention (0.5)        29.14      1.73x      0%              SageAttnV2         24.46      2.56x
+      SpargeAttention (0.3)        15.22      2.62x      9%            PAROAttn (INT4)       24.16      2.97x
+  SpargeAttention (0.3 + PARO)    16.89      2.62x      9%         PAROAttn (0.3 + INT8)    21.49      5.72x
+     SparseVideoGen (0.3)       17.53      2.11x      15%         PAROAttn (0.5 + INT4)    24.34      9.28x
+      PAROAttention (0.3)        22.90      2.71x      0%
+
+                                                     Table  6:  Comparison  of  latency
+Table 5: Comparison of latency speedup for sparsifica- speedup for quantization methods on
+tion methods on NVIDIA A100.                 NVIDIA RTX4090.
+
+
+
+Table 7: Overhead of permutation. The latency comparison of whether adopting permutation to
+rope operator. The “w.” and “w.o.” stands for with and without
+
+                                     w.o. permute   w. permute   overhead
+                   Latency (ms)     1.2488       1.2492     0.03%
+
+
+D  Implementation Details and Analysis of Baseline Sparsification Methods
+
+Implementation details: We select MInference [18], DiTFastAttn [57], SparseVideoGen [46], and
+SpargeAttention [63] for video generation. We visualize the sparse mask generated by baseline sparse
+methods in Fig. 12.
+
+        • MInference: We adapt the sparse attention scheme designed for language models to visual
+         attention masks, making the following modifications: First, since we skip sparsification
+         for the larger text tokens, the "attention sink" phenomenon—where the first few tokens
+         are significantly larger than the rest—is not observed. As a result, the “∆-shaped” pattern
+        degrades to a single diagonal pattern, which can be viewed as a special case of the "vertical-
+         slash" pattern. We select between the remaining "vertical-slash" and "block-wise" patterns
+        based on cosine similarity, following the original implementation. Consistent with the
+          original paper, the “vertical-slash” pattern is determined by selecting the top K% of vertical
+       and diagonal lines with the largest summed values, where K can be tuned to adjust the
+         sparsity rate. For the "block-wise" pattern, we use 8×8 blocks and determine whether to
+          retain each block based on its summed value.
+        • DiTFastAttn: Consistent with the original paper, we determine the window length by
+         selecting the smallest window where the sum of values within the window reaches K% of
+         the total attention values.
+
+        • SparseVideoGen: We use the official code implementation, the num-sampled-rows are cho-
+        sen as the default value 32 and 64 for CogVideo and Wan. Specifically, for fair comparison,
+      we donot adopt skipping sparsification for the first timesteps, and set first-times-fp as 0. We
+         also present the ablation of such skipping scheme in Sec. C.
+        • SpargeAttn: We use the official code implementation to test the performance of the
+       CogVideoX model. When adapting SpargeAttn to Wan, a numerical stability issue arises,
+        causing the attention computation to produce NaN values; therefore, we omit these results.
+       The hyperparameters for SpargeAttn are tuned using the script provided in the official code.
+
+
+
+Table 8: Overhead of prefetching. The latency comparison of whether adopting prefetch for
+attention.
+
+                                 w.o prefetch   w. prefetch   overhead
+                   Latency (ms)     1296.5       1300.8     0.33%
+
+
+
+                                       24
+
+        For a density of 50%, we set l1 = 0.09 and pvl1 = 0.095. For a density of 30%, we choose
+         l1 = 0.13 and pvl1 = 0.135.
+
+Visualization of attention masks: We present a comparison of sparse masks for PAROAttention
+and baseline sparse attention methods. The first column shows the post-softmax attention patterns.
+As can be seen, for the SparseVideoGen method, while it successfully identifies the “diagonal in
+block” temporal attention pattern, the diagonal selection within the block remains inaccurate even
+at a relatively high dense rate. In contrast, PAROAttn effectively preserves attention values while
+exploiting sparsity. For DiTFastAttn, the window-based attention struggles with the multiple diagonal
+pattern and fails to capture diagonals located far from the center. Similarly, MInference’s diagonal
+pattern is unable to accurately preserve the naturally block-wise attention pattern.
+
+
+
+
+
+                                       SparseVideoGen          PAROAttn
+                                                               L1 Norm: 0.8695                   L1 Norm: 0.0135
+                                                       RMSE: 0.1163                   RMSE: 0.0030
+                                                                     Cos: 0.6819                         Cos: 0.9999
+
+
+
+
+
+                                             DiTFastAttn             PAROAttn
+                                                              L1 Norm: 0.2106                     L1 Norm: 0.0321
+                                                       RMSE: 0.1174                    RMSE: 0.0227
+                                                                     Cos: 0.9808                           Cos: 0.9993
+
+
+
+
+
+                                          MInference
+                                                                L1 Norm: 0.0629             PAROAttn
+                                                        RMSE: 0.0346                    L1 Norm: 0.0059
+                                                                      Cos: 0.9982                    RMSE: 0.0027
+                                                                                                          Cos: 1.0000
+
+Figure 12: Comparison of attention masks for PAROAttention and baseline sparse attention
+methods. We present the relative difference metrics (L1 Norm, RMSE, CosSim) to measure the
+difference between the original and masked attention map.
+
+
+E  The Effectiveness of PAROAttention Quantization Technique
+
+Incoherence Analysis: To demonstrate the effectiveness of PAROAttention’s quantization technique,
+we present the data distribution within the quantization group (a 64×64 block) in Fig. 13. As shown,
+similar values are successfully aggregated into localized blocks, and the outliers present in the original
+data distribution are significantly reduced. This reduces the incoherence range from 200-1200 to
+12-20, and thus significantly reducing the quantization error.
+
+Comparison with FP8 quantization: In SageAttnV2 (Table 6), the authors analyze the cosine
+similarity between the quantized P matrix and its original FP counterpart, concluding that INT8
+quantization introduces too much error and thus opting for FP8. However, after applying pattern-
+aware token reordering, the incoherence within the attention map data groups is significantly reduced,
+
+
+                                       25
+
+              Incoherence: 1273.8                   Incoherence: 216.42
+
+                     0.08
+                     0.06                                                                                                                            0.04
+
+
+                                                                                                                                                       0.02                                   Value  0.040.02                                                                                                                                                                                                                                                              Value
+
+                      0                                                                                                                   0
+                            0                50               100              150              200              250                     0                50               100              150              200              250
+
+                                                                                                                                                     Ch         l  d
+
+              Incoherence: 12.72                    Incoherence: 20.55
+
+                        0.1                                                                                                          400μ
+                                   Value  0.05                                                                                                                                                                                                                                                      Value  200μ
+
+                      0                                                                                                                0
+                            0                50               100              150              200              250                     0                50               100              150              200              250
+
+ Figure 13: Incoherence for data within the quantization group before and after permutation.
+
+
+
+
+
+Figure 14: Quantization error with respect to FP for quantization of the attention map P. The
+red “FP” stands for the FP8 quantization error.
+
+
+leading to a notable decrease in quantization error. As shown in Fig. 14, the INT8 quantized attention
+map achieves significantly higher FP difference metric scores compared to its FP8 counterpart. This
+is because INT8 provides more mantissa bits to accurately represent subtle value differences.
+
+Reasons for exploring interger quantization: Despite FP8 quantization achieves good performance
+and valid acceleration with easy deployment. We summarize the reasons for exploring integer
+quantization as follows:
+
+        • Lower quantization error: Low-bit floating-point formats consist of both exponent bits and
+        mantissa bits. For example, the E5M2 FP8 format has 5 exponent bits and 2 mantissa bits.
+       The reduced number of mantissa bits limits its ability to represent small value differences,
+         potentially leading to performance degradation. In contrast, with the same bitwidth, integer
+        formats provide more mantissa bits (e.g., equivalently 7 mantissa bits for INT8), enabling
+       them to preserve subtle data differences and achieve lower quantization error. By applying
+         proper preprocessing to remove outliers within data groups, the need for additional exponent
+          bits to handle large dynamic variations is reduced. This advantage becomes even more
+        pronounced at lower bitwidths, such as 4-bit, where FP4 formats have only 1-2 mantissa
+           bits. As presented in Fig. 5 in the main paper, the all INT4 PAROAttention quantized Flux
+       model could still generate images with high quality. To conclude, integer quantization’s
+         representation power is essential for lower bitwidth quantization.
+        • Support non-GPU hardware platforms. Despite Nvidia TensorCore [1] demonstrate
+         simialr computing power for FP8 and INT8 matrix multiplication. However, for domain-
+          specific accelerator design [2], adopting INT8 matrix multiplication could be more resource-
+          efficient than FP8. Therefore, integer quantization is valuable for AI accelerator hardware
+        design beyond GPU.
+
+F  Generalization of Sparse Attention Mask
+
+We present a visualization of the post-softmax attention patterns across different timesteps, prompts,
+and classifier-free guidance (CFG) settings in Fig. 15. The relative metric scores (L1 Norm, RMSE,
+cosine similarity) are calculated based on the attention pattern at timestep 5, as indicated by the
+red text. As shown, the type of attention pattern remains consistent across timesteps, prompts, and
+
+
+                                       26
+
+CFG. However, the detailed attention pattern may vary over timesteps, gradually stabilizing in later
+timesteps. To address this, we design timestep-wise sparse masks and share the sparse mask for later
+timesteps.
+
+
+
+
+
+Figure 15: Visualization of post softmax attention pattern for different timesteps, prompts, and
+classifier-free-guidance (CFG). The metric scores are calculated relative to the attention pattern
+with red text.
+
+
+G  Additional Visualization of Permutation for Flux
+
+We present the attention pattern for flux under different permutations. The permutation also effectively
+produces concentrated and regular block-wise pattern.
+
+
+
+
+
+           [H, W]           Selected [W, H]            Selected [H, W]            [W, H]
+
+
+
+
+
+           [H, W]            Selected [W, H]         Selected [H, W]            [W, H]
+
+    Figure 16: Visualization of the attention pattern for flux under different permutation.
+
+
+
+                                       27
+
+H  Discussion of application of PAROAttn
+
+As discussed in the "Discussion of Adaptability" section of the main paper, we introduce pattern-
+aware token reordering (permutation) as a universal and efficient preprocessing step for attention
+patterns. Its effectiveness stems from the unique properties of vision transformers, where 3D (or 2D)
+spatial information is flattened into a 1D token sequence, disrupting local adjacency. By concentrating
+attention patterns into more regular and block-wise structures, it benefits a wide range of application
+scenarios.
+
+For Compression Techniques: The advantages of this approach extend beyond the specific design
+of PAROAttention and are applicable to various compression techniques, such as timestep-wise
+sharing [30], efficient reasoning [68, 10, 12], efficient architecture design [25, 52, 47]. For dynamic
+sparse attention methods, such as SpargeAttn [63], the relative importance of blocks becomes more
+apparent, simplifying the task of generating sparse masks from QK embeddings. Additionally, the
+concentrated patterns can improve caching strategies for feature reuse.
+
+For Model Training: PAROAttention’s permutation design also sheds light on the meaning of
+attention patterns, which could inspire future improvements in model training. For instance, it could
+encourage different attention heads to focus on aggregating information along different dimensions,
+leading to more specialized and efficient learning.
+
+Beyond Visual Generative Models: The effectiveness of permutation arises from the unique
+properties of vision transformers, but its applicability is not limited to visual generative models. It
+could potentially be extended to multi-modal large language models and large vision models for
+perception tasks, offering similar benefits in these domains.
+
+I  Limitations and Broader Impacts
+
+The methodology can be further improved from several perspectives. Permutation represents a
+constrained subset of possible token reordering, and we adopt simple block sum as sparse metric,
+exploring more advanced reordering techniques or sparse metric could further enhance performance.
+PAROAttn introduces a novel direction by leveraging token reordering to reorganize attention patterns.
+The idea is not limited to post-training compression, and could be extended to broader applications,
+such as enabling native sparse attention or training acceleration.
+
+
+
+
+
+                                       28

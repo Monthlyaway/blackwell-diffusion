@@ -1,0 +1,1396 @@
+               DSAQuant: Denoising-Stage-Aligned
+           Quantization-Aware Training for Video Generation
+
+
+
+
+                              Shuaiting Li1,2     Zelin Gao1,4     Haibin Shen2    Yujun Shen1
+                                        Haotong Qin3†     Yinghao Xu4,1†
+
+                                       1Robbyant    2ZJU     3PolyU    4HKUST
+                                                   †Corresponding Authors
+2026
+Sep                     Video diffusion models (VDMs) haveAbstractachieved impressive progress in text-to-video
+                              generation, but their high memory and computational costs hinder practical deploy-3
+                           ment. Quantization-aware training (QAT) is an effective solution for compressing
+                        and accelerating advanced generative models without runtime overhead at infer-
+                             ence. However, existing QAT methods suffer from a distinctive challenge in VDMs:
+                           while they often preserve prompt semantics, global layout, and coarse motion, the
+                           quantized model severely degrades visual details, texture fidelity, and sharpness.
+                             In this paper, we trace this degradation to the timestep-agnostic design of conven-[cs.CV]                           tional quantization pipelines, which overlooks the stage-wise functionality of video
+                             denoising. In VDMs, early denoising steps mainly establish global structure and
+                           motion, whereas middle and late steps refine local appearance and high-frequency
+                                  details. Based on this insight, we propose DSAQuant, a Denoising-Stage-Aligned
+                          Quantization-aware training framework for VDMs. During training, Denoising-
+                           Stage Oriented Supervision preserves teacher distillation in early steps for stable
+                               structure planning, while shifting later steps toward target-driven optimization to
+                          enhance detail reconstruction. During inference, Denoising-Stage Gated Guidance
+                              disables CFG in the final denoising steps to prevent it from amplifying quantization-
+                          induced errors into high-frequency artifacts. Extensive experiments on the Wan
+                         and CogVideoX families under W4A4 and W3A3 settings show that DSAQuant
+                              consistently outperforms the SOTA QAT baseline, improving the VBench average
+                            score by up to 6.60 under aggressive W3A3 quantization while preserving strong
+                              text-video alignment. These results demonstrate that effective VDM quantization
+                              requires not only reducing quantization error, but also aligning quantization training
+                         and inference with the stage-wise nature of video diffusion.arXiv:2609.04031v1
+                               Project page: https://robbyant-research.github.io/DSAQuant/
+                             Code: https://github.com/robbyant-research/DSAQuant
+
+              1  Introduction
+
+                 Video diffusion models (VDMs) [30, 27, 13] produce state-of-the-art text-to-video at compute and
+               memory costs that block real deployment, making quantization a critical path to practical use. Existing
+                      post-training quantization (PTQ) methods [33, 14, 1] rely on online transformations whose per-layer
+                   runtime overhead on high-dimensional video tokens largely offsets the low-bit speedup, leaving
+                  advanced VDMs with limited practical benefit from low-bit PTQ.
+
+                   Quantization-aware training (QAT) sidesteps this overhead by directly optimizing the model under
+                    low-bit constraints, with no auxiliary activation transformation at inference time. However, the
+
+
+                           Preprint.
+
+only existing QAT framework tailored for VDMs [9] employs a timestep-agnostic MSE distillation
+pipeline, which applies the same teacher-imitation objective and the same classifier-free guidance
+(CFG) schedule across every denoising step. Yet video denoising itself is not timestep-agnostic: early
+steps establish global layout and motion, whereas middle and late steps refine textures and frame-level
+sharpness. Figure 1 makes the consequence concrete: a conventional quantized VDM still follows
+the prompt and reproduces the global layout (Fig. 1a), yet its imaging-quality and sharpness scores
+collapse while prompt-alignment scores stay close to FP (Fig. 1a), and a stage-wise substitution
+experiment localizes the challenge to the middle and late timesteps (Fig. 1b). A timestep-agnostic
+quantization strategy is thus structurally mismatched to VDMs.
+
+We trace this mismatch to two timestep-agnostic design choices. On the training side, a low-bit
+student forced to imitate the FP teacher in late steps may spend scarce discrete capacity matching
+the teacher’s continuous-space fitting residual, without improving its own target prediction for detail
+reconstruction. On the inference side, the FP-level conditional and unconditional predictions
+converge in late steps, so the true guidance signal vanishes, while the two branches are quantized
+through independent activation grids whose errors are only weakly aligned and tend to accumulate
+rather than cancel; CFG then multiplicatively amplifies this uncorrelated quantization noise into the
+high-frequency artifacts we observe.
+
+Building on this two-sided diagnosis, we propose DSAQuant, a denoising-stage-aligned QAT
+framework with two complementary components, one for each diagnosed failure. Denoising-Stage
+Oriented Supervision addresses the training-side capacity drain: we replace uniform MSE distillation
+with an exponential schedule that smoothly transfers supervision from a pure KD objective at t = 0
+to a pure target-loss objective at t = 1. Early steps, therefore, inherit KD’s variance reduction
+against the noisy STE gradient and stably anchor global structure, while late steps decouple the
+quantized student from the FP teacher’s continuous-space fitting residual, freeing discrete capacity
+for genuine detail reconstruction. Denoising-Stage Gated Guidance addresses the inference-side
+noise amplification: we disable CFG in the final few denoising steps, removing the multiplicative
+amplifier that converts weakly aligned cond/uncond quantization errors into high-frequency artifacts,
+while preserving the strong text-video alignment that CFG provides at earlier steps. The two changes
+are orthogonal and complementary: the training-side change gives the quantized model the capacity
+to produce correct details, while the inference-side change ensures those details survive guidance. We
+validate DSAQuant across diverse VDMs (CogVideoX-2B/1.5-5B, Wan2.1-1.3B/14B, Wan2.2-5B)
+under both W4A4 and W3A3, achieving consistent and substantial improvements over the SOTA
+QAT baseline QVGen.
+
+Our contributions are summarized as follows:
+
+        • We identify and empirically localize a stage-dependent failure mode in quantized VDMs:
+         timestep-agnostic quantization preserves prompt semantics but severely degrades the detail-
+         refinement capability of middle and late denoising steps.
+
+        • We propose DSAQuant, a denoising-stage-aligned QAT framework with two complementary
+        components: Denoising-Stage Oriented Supervision with an exponential schedule that
+        decouples the quantized student from the FP teacher’s continuous-space residual and frees
+         discrete capacity for late-step detail; and Denoising-Stage Gated Guidance, supported by a
+         noise-amplification analysis showing that CFG multiplicatively amplifies the weakly aligned
+        cond/uncond quantization errors in late timesteps.
+
+        • Extensive experiments on diverse VDMs (CogVideoX-2B/1.5-5B, Wan2.1-1.3B/14B,
+       Wan2.2-5B) under W4A4 and W3A3 settings demonstrate consistent and substantial im-
+        provements over SOTA QAT baselines, validating the effectiveness of our framework.
+
+
+2  Related Work
+
+Video diffusion models. Video Diffusion models (VDMs) based on diffusion transformer [20]
+architectures have achieved remarkable success in high-quality video generation [30, 27, 13, 35].
+However, advanced video DiTs often contain billions of parameters and require multi-step denoising
+over long spatio-temporal sequences, leading to substantial latency and memory costs. To improve
+efficiency, prior works have explored step distillation [31, 18], sparse attention [29], step caching [19,
+38, 36] and quantization [33, 4, 9].
+
+
+                                       2
+
+ (a) Challenges of conventional QAT             (b) Stage-wise quantization analysis
+   Full-precision                                                     Denoising trajectory
+                                                   FP-All early                 late
+
+                    0                                                                                                                  Reference
+                                                        no quantization
+
+                                                                                          Longclip score: 42.52 visionreward: 7.51
+  Conventional QAT
+                                                 Q-Early                                                                                     Slightly different
+                                                                                                                                                 structure, but
+                                                                                                                                high quality
+                                                                quantize early steps
+
+                                                                                          Longclip score: 42.72 visionreward: 7.90
+
+                                               Q-Late                                                          Same structure,
+                 ✓ Good Structure                                                                                      but damage
+                          and motion
+                                                                quantize late steps                                                             appearance
+                 ✕Bad Appearancel                                        Longclip score: 41.87 visionreward: 3.17
+                          and Texture     💡   Quantization errors affect different denoising stages differently
+
+Figure 1: Analysis of conventional QAT on VDMs (please zoom in for details). (a) Conventional
+methods generally preserve layout and motion, but suffer severe degradation in details and texture.
+(b) We apply quantization to different denoising stages of VDMs: quantizing early steps slightly
+perturbs layout but preserves perceptual quality, while quantizing late steps significantly damages
+visual quality.
+
+Quantization for diffusion models. Quantization [12] reduces model size and inference cost by
+representing weights and activations with low-bit values. Most video diffusion quantization methods
+focus on post-training quantization (PTQ). Q-DiT [2] applies PTQ to VDMs with dynamic activation
+quantization, and ViDiT-Q [33] further improves PTQ with mixed precision. S2Q-VDiT [4] leverages
+salient data and sparse token distillation. However, recent PTQ methods can still suffer from quality
+loss under activation quantization, and rotation-based transformations may introduce non-negligible
+runtime overhead in DiTs. QVGen [9] first explored quantization-aware training (QAT) for VDMs,
+showing that previous QAT methods on image diffusion [5, 17] can be applied to VDMs, and further
+improves weight quantization with auxiliary modules. We focus on the most relevant works in the
+main text and provide a more comprehensive discussion in Appendix A.
+
+3  Preliminary
+
+3.1  Video Diffusion Sampling
+
+Video diffusion models (VDMs) generate videos through an iterative denoising process. Let x1 be
+the clean video latent and ϵ ∼N(0, I) be Gaussian noise. We use t ∈[0, 1] to denote the sampling
+progress from noise to data, and write the noising path as
+
+                                     xt = αtx1 + σtϵ,                                       (1)
+
+where α0 = 0, σ0 = 1, α1 = 1, and σ1 = 0. This notation includes DDIM-style sampling by
+choosing αt = p¯ατ(t) and σt = p1 −¯ατ(t), and flow matching by choosing, e.g., αt = t and
+σt = 1 −t.
+
+Under this formulation, the original training target can be written generically as
+
+                                          yt = atx1 + btϵ,                                        (2)
+
+At each step, the denoising network tries to predict a diffusion target f(xt, c, t), where the target can
+be noise, velocity, or a data-related quantity.
+
+3.2  Stage-Wise Quantization Analysis for Video Denoising
+
+The denoising process of VDMs is stage-dependent: with signal-to-noise ratio SNRt = α2t/σ2t , early
+steps have low SNR and rely on the text condition and generative prior to establish global semantics,
+scene layout, and coarse motion, while late steps operate on latents that already carry recognizable
+structure and focus on refining local appearance, high-frequency textures, and frame-level sharpness.
+
+Despite this stage-wise functionality, conventional quantization-aware training (QAT) treats every
+denoising step uniformly [5, 17, 9]: it optimizes a quantized model f q to match the full-precision
+
+
+                                       3
+
+Figure 2: Overview of DSAQuant. (a) During training, Denoising-Stage Oriented Supervision
+smoothly transfers supervision from KD in early steps to the target loss in late steps via an exponential
+schedule, freeing late-step capacity for detail reconstruction. (b) During inference, Denoising-Stage
+Gated Guidance disables CFG in the final few steps, removing the multiplicative amplifier of
+cond/uncond quantization mismatch.
+
+model f fp across all steps indiscriminately. However, as shown in Figure 1(a), directly applying such
+uniform QAT to VDMs leads to a distinctive degradation pattern: the quantized model preserves
+prompt semantics, global layout, and coarse motion, but suffers from blurred textures, corrupted
+details, reduced sharpness, and unstable local motion.
+
+To identify the source of this degradation, we perform a stage-wise quantization analysis (Figure 1(b)),
+in which different sampling stages are quantized separately while the remaining stages are kept full-
+precision. Quantizing only the early steps slightly perturbs global layout but preserves perceptual
+quality, while quantizing the middle and late steps reproduces the full failure mode. Consistent with
+the stage-wise picture above, conventional QAT fails not because it destroys semantic generation,
+but because its timestep-agnostic objective is inadequate for the detail-sensitive late stages. These
+observations motivate a denoising-stage-aligned framework that adapts both training supervision and
+inference guidance to the role each sampling stage plays.
+
+4  Method
+
+The failure mode identified in Sec. 3.2 traces to two timestep-agnostic design choices: a uniform
+distillation objective during training, and a fixed CFG scale during inference. To address them, we
+present DSAQuant, a Denoising-Stage-Aligned QAT framework with two stage-aware components:
+Denoising-Stage Oriented Supervision (Sec. 4.1) and Denoising-Stage Gated Guidance (Sec. 4.2).
+
+4.1  Training Stage: Denoising-Stage Oriented Supervision
+
+The standard target-driven loss used in pretraining of diffusion models is:
+                               LTarget(t) = ∥f q(xt, c, t) −yt∥22 .                              (3)
+
+Instead, traditional QAT paradigms [5, 9, 17] usually train the quantized model by imitating the
+full-precision model, using distillation loss:
+
+                       LKD(t) = ∥f q(xt, c, t) −f(xt, c, t)∥22 .                            (4)
+
+In early high-noise steps, the noisy latent xt contains limited information about the clean target x1. In
+this regime, teacher imitation is useful in two complementary ways. First, constraining the quantized
+model to follow the full-precision teacher preserves functional similarity in semantic control, spatial
+layout, and coarse motion, thereby anchoring the global denoising trajectory. Second, the distillation
+
+
+                                       4
+
+target provides a lower-variance supervision signal than the sample-wise native target: it replaces the
+uncertain target yt with the teacher’s estimate of the conditional denoising direction, which stabilizes
+STE-based QAT updates. We analyze this variance-reduction effect in Appendix B.
+
+However, uniform distillation becomes less suitable in late denoising steps. At this stage, the global
+structure has largely been formed, and the model mainly refines local appearance, high-frequency
+textures, object boundaries, and frame-level sharpness. Under low-bit quantization, forcing it to
+imitate the teacher at every step can therefore waste its limited capacity on matching the teacher
+residuals rather than minimizing the true diffusion or flow target error. Since late-stage errors directly
+manifest as blur, texture corruption, and loss of sharpness, the supervision should be oriented toward
+detail refinement.
+
+We therefore propose Denoising-Stage Oriented Supervision, a smooth denoising-stage hybrid
+objective that preserves teacher distillation in early steps and gradually shifts later steps toward the
+original diffusion or flow target. Formally, we define the overall training objective as a time-dependent
+weighted sum of the distillation loss and the native target loss:
+
+                      Lmix(t) = λKD(t)LKD(t) + λTarget(t)LTarget(t)                       (5)
+
+We design a normalized exponential scheduler to smoothly govern the transition. The weighting
+functions are formulated as:
+                         exp(α(1 −t)) −1
+                λKD(t) =                             ,   λTarget(t) = 1 −λKD(t)                  (6)
+                            exp(α) −1
+
+Here, α > 0 controls the strength of the exponential decay. By construction, λKD(0) = 1 and
+λTarget(1) = 1: early steps are fully driven by KD, anchoring layout and stabilizing the STE gradient,
+while late steps are driven by the target loss, freeing discrete capacity for high-frequency detail.
+
+4.2  Inference Stage: Denoising-Stage Gated Guidance
+
+Classifier-free guidance (CFG) is commonly used during inference to improve text-video alignment.
+We write CFG in the equivalent form
+                       ˆfω(xt, c, t) = f(xt, ∅, t) + ω (f(xt, c, t) −f(xt, ∅, t)) ,                    (7)
+
+where ω is the guidance strength. Let yt = yt(x1, ϵ, t) denote the sample-wise original diffusion
+or flow target. The target is shared by the conditional and unconditional branches. We denote the
+optimal conditional and unconditional predictors as
+                      mc(t) = E[yt | xt, c],    m∅(t) = E[yt | xt].                        (8)
+
+For the quantized model, we decompose the two predictions as
+                   fcq (t) = mc(t) + ηqc(t),    f∅(t)q  = m∅(t) + ηq∅(t),                     (9)
+where ηqc(t) and ηq∅(t) denote quantization-induced deviations from the ideal predictors.
+Substituting Eq. (9) into Eq. (7), the guided prediction error with respect to the true target becomes
+   ˆfω(t)q  −yt = m∅(t) −yt +    ηq∅(t)   +ω  mc(t) −m∅(t) +    ηqc(t) −ηq∅(t)        .  (10)
+               |target{zresidual}   uncond| {zquant} error         ideal|  guidance{z  direction}    branch| quantization{z   mismatch}
+
+This decomposition shows that CFG amplifies not only the ideal guidance direction, but also the
+mismatch between the conditional and unconditional quantization errors. In quantized VDMs, the
+two branches can induce different activation distributions, leading to different clipping and rounding
+with dynamic activation quantization. Therefore, the quantization errors from the two branches are
+only weakly correlated; their difference tends to accumulate rather than cancel, and CFG amplifies
+this mismatch (analysis in Appendix C).
+
+Early denoising benefits from CFG for prompt alignment and global structure formation. As
+the denoising process progresses, xt encapsulates increasingly rich video details, leading to
+a relative decrease in shared semantic information; consequently, the ideal guidance gradu-
+ally diminishes.  However, as xt deviates further from the initial Gaussian distribution, the
+quantization error continuously amplifies.  As a result, the branch mismatch paradoxically
+emerges as the dominant factor in the trailing timesteps, which could lead to high-frequency
+artifacts.  As evidenced in Fig. 3, the mismatch error rises rapidly in those late timesteps.
+
+
+                                       5
+
+Table 1: Performance comparison across different quantization methods on VBench [11]. “∗”
+indicates results taken from the QVGen [9] paper. “†” denotes QVGen’s original asymmetric results
+from the public checkpoint. “Full Prec.” denotes the full-precision (BF16) model. Best results are
+highlighted in bold.
+
+ Method        #Bits Sym Imaging ↑Aesthetic↑   Motion          ↑Background     Subject       Scene        Overall             (W/A)       Quality    Quality   Smoothness↑DynamicDegree   Consistency↑ Consistency↑ Consistency↑ Consistency↑Average↑
+                                         Wan2.1 1.3B (CFG = 5.0, 480p, fps = 16)
+ Full Prec.     16/16   –     64.22     57.85       97.25       71.11       95.72        93.34        26.07        24.70      66.28
+ ViDiT-Q∗       4/6  ×    56.24     50.18       94.81       52.43       89.67        82.53        13.45        19.58      57.36
+ SVDQuant∗    4/6  ✓    58.16     51.27       97.05       49.44       93.74        91.71        14.18        23.26      59.85
+ LSQ∗          4/4  ×    59.11     49.09       98.35       71.11       92.66        91.67        10.38        18.83      61.40
+ Q-DM∗         4/4  ×    60.40     52.50       97.22       76.67       93.37        89.26        13.28        21.63      63.04
+ EfficientDM∗   4/4  ×    60.70     53.57       96.18       56.39       93.74        91.70        11.77        21.19      60.66
+ QVGen†        4/4  ×    59.36     54.23       96.92       73.89       93.54        90.57        11.66        23.14      62.90
+ QVGen         4/4  ✓    59.88     54.92       97.18       69.72       94.58        90.95        18.05        23.17      63.56
+ Ours           4/4  ✓    63.52     58.01       96.66       80.00       95.52        92.96        26.54        24.49      67.21
+                                        CogVideoX-2B (CFG = 6.0, 480p, fps = 8)
+ Full Prec.     16/16   –     58.21     54.37       97.42       65.27       94.62        92.54        37.07        25.10      65.57
+ ViDiT-Q∗       4/6  ×    54.72     43.01       92.18       43.22       90.76        81.02        26.25        20.41      56.45
+ S2Q-VDiT∗    4/6  ✓    53.71     52.31       98.09       36.11       96.15        93.99        34.23        24.90      61.18
+ LSQ∗          4/4  ×    58.73     54.20       97.57       45.00       92.97        92.41        24.06        23.17      61.01
+ Q-DM∗         4/4  ×    54.96     52.71       98.00       48.61       93.82        91.86        28.02        23.87      61.48
+ EfficientDM∗   4/4  ×    55.96     51.97       98.03       46.67       94.10        91.70        27.76        24.28      61.31
+ QVGen†        4/4  ×    56.41     53.21       97.88       60.83       94.06        91.66        27.82        24.54      63.30
+ QVGen         4/4  ✓    56.14     52.04       97.50       57.77       93.92        91.23        29.33        24.47      62.80
+ Ours           4/4  ✓    59.05     55.01       97.49       57.22       94.32        92.47        34.26        25.54      64.42
+                                         Wan2.2 5B (CFG = 5.0, 720p, fps = 16)
+ Full Prec.     16/16   –     64.31     59.03       98.23       66.11       96.56        94.82        35.18        25.54      67.47
+ QVGen         4/4  ✓    62.85     57.95       97.92       62.50       95.63        93.21        25.52        24.79      65.04
+ Ours           4/4  ✓    63.46     59.86       98.66       64.17       96.10        95.02        29.08        25.33      66.46
+                                        CogVideoX1.5-5B (CFG = 6.0, 720p, fps = 16)
+ Full Prec.     16/16   –     65.36     59.42       98.39       60.83       96.57        95.00        38.43        26.29      67.54
+ QVGen         4/4  ✓    65.70     56.58       98.81       47.50       96.58        94.05        30.42        25.23      64.35
+ Ours           4/4  ✓    66.63     59.17       98.82       54.17       97.04        94.94        38.17        26.04      66.87
+
+We therefore propose a gated guidance sched-
+uler:
+  q       f∅(t)q  + ω fcq (t) −f∅(t)q      ,   t ≤τ,ˆfω(t) =    q
+         fc (t),                          t > τ.
+                                          (11)
+
+which removes the amplification of the branch
+quantization mismatch in the final few steps.
+(Computationally, the unconditional branch can
+                                             Figure 3: Cond/uncond prediction MSE acrossalso be skipped during these late steps, since it
+                                             denoising timesteps for FP vs. quantized models.is no longer used.)
+                                         While the FP model’s MSE stays near zero through-
+                                                   out, the quantized model’s MSE rises sharply in
+5  Experiments                                 late timesteps (boxed region), showing that branch
+                                                quantization mismatch dominates the (vanishing)
+5.1  Implementation details                    ideal guidance signal.
+
+Models and Baselines. Following QVGen [9], we conduct experiments on advanced open-source
+DMs, including CogVideoX-2B, CogVideoX1.5-5B [30], Wan2.1 1.3B and Wan2.1 14B. We further
+include Wan2.2 5B [27], a model with highly compressed VAE for fast generation. We adopt previous
+powerful PTQ and QAT methods as baselines: ViDiT-Q [33], SVDQuant [14], S2Q-VDIT [4],
+LSQ [3], Q-DM [17], EfficientDM [5], and QVGen [9]. We primarily compare our method against
+QVGen because it’s the first and only QAT framework tailored for VDMs, to our knowledge.
+
+Quantization settings. Following QVGen [9], we use static per-channel weight quantization and
+dynamic per-token activation quantization. We use symmetric W4A4 quantization for kernel com-
+patibility [14, 1] and additionally report asymmetric W3A3 results for aggressive low-bit settings.
+Because QVGen does not release its training data, we reproduce it with the same data, iterations,
+and quantizers as ours. Following [15, 23], we exclude timestep-conditioned linear layers from
+quantization because their finite-set inference outputs can be precomputed as LUTs (Appendix G).
+
+Training. Following [7], we employ synthesized data based on text prompts from a filtered and
+LLM-extended version of VidProM [26] for training. Detailed settings can be found in Appendix E.
+
+
+                                       6
+
+Table 2: Performance comparison on VBench [11] with augmented prompts under W4A4 and
+W3A3 settings. “†” denotes QVGen’s original asymmetric results from the public checkpoint. “Full
+Prec.” denotes the full-precision (BF16) model. Best results are highlighted in bold.
+  Method    #Bits Sym Imaging↑Aesthetic↑   Motion          ↑Background     Subject       Scene        Overall          (W/A)       Quality    Quality   Smoothness↑DynamicDegree   Consistency↑ Consistency↑ Consistency↑ Consistency↑Average↑
+                                       CogVideoX 2B (CFG = 5.0, 480p, fps = 16)
+  Full Prec.  16/16     -     60.18     60.71       97.21       72.22       93.66        91.40        51.10        27.22      69.21
+  QVGen     4/4  ✓    60.53     59.87       97.15       64.80       93.43        90.41        50.07        27.13      67.94
+  Ours        4/4  ✓    61.86     62.37       97.36       61.28       94.12        90.73        53.34        27.34      68.55
+  QVGen     3/3  ×    56.61     56.75       97.17       47.22       93.34        88.65        45.45        26.21      63.93
+  Ours        3/3  ×    59.65     59.98       97.34       44.72       93.69        90.39        49.21        26.87      65.23
+                                        Wan2.1 1.3B (CFG = 5.0, 480p, fps = 16)
+  Full Prec.  16/16     -     64.73     65.12       97.99       70.28       96.69        93.62        46.05        25.77      70.00
+  QVGen†    4/4  ×    62.93     63.25       98.30       62.77       95.75        93.13        40.45        25.04      67.71
+  QVGen     4/4  ✓    58.42     59.50       97.21       63.06       94.56        89.43        32.50        24.14      64.85
+  Ours        4/4  ✓    63.99     64.36       97.95       73.33       96.30        93.17        44.10        25.62      69.85
+  QVGen     3/3  ×    58.00     57.30       98.32       35.55       94.63        90.24        32.00        22.57      61.08
+  Ours        3/3  ×    62.50     62.27       97.96       68.05       95.54        92.09        37.73        25.30      67.68
+                                        Wan2.2 5B (CFG = 5.0, 720p, fps = 16)
+  Full Prec.  16/16     -     66.95     65.96       98.65       57.22       97.68        94.25        48.25        26.17      69.39
+  QVGen     4/4  ✓    64.84     63.68       98.49       52.22       96.75        93.78        44.68        25.43      67.48
+  Ours        4/4  ✓    66.06     66.36       98.86       55.27       97.70        94.75        46.21        25.86      68.88
+  QVGen     3/3  ×    63.44     62.36       98.40       46.11       96.57        93.04        41.48        24.34      65.72
+  Ours        3/3  ×    64.18     65.46       98.74       55.27       97.52        94.15        45.67        25.82      68.35
+                                        Wan2.1 14B (CFG = 5.0, 720p, fps = 16)
+  Full Prec.  16/16     -     67.41     65.85       97.88       73.05       97.08        92.87        45.93        26.03      70.76
+  QVGen     4/4  ✓    66.51     65.35       97.84       62.16       96.14        92.59        41.96        25.15      68.34
+  Ours        4/4  ✓    67.60     65.88       98.38       68.89       97.33        93.75        43.69        26.04      70.20
+  QVGen     3/3  ×    64.31     64.45       97.32       58.33       95.64        92.74        38.11        25.17      67.01
+  Ours        3/3  ×    66.35     65.57       98.74       64.44       97.22        94.52        45.96        25.87      69.83
+Table 3: Performance comparison on VBench-2.0 [34]. “∗” indicates results taken from the
+QVGen [9] paper. “†” denotes QVGen’s original asymmetric results from the public checkpoint.
+“Full Prec.” denotes the full-precision (BF16) model. Best results are highlighted in bold.
+  Method   #Bits (W/A) Sym Creativity↑Commonsense↑Control↑Human Fidelity↑Physics↑Average↑
+                            Wan2.1 1.3B (CFG = 5.0, 480p, fps = 16)
+  Full Prec.    16/16        -      50.0          63.9         35.2         78.7         59.7      57.5
+  QVGen†       4/4    ×      43.3          61.6         31.0         81.1         57.2      54.8
+  Ours          4/4    ×      48.5          63.9         35.7         76.2         59.0      56.7
+  QVGen        4/4    ✓      46.5          57.5         28.0         70.1         57.2      51.9
+  Ours          4/4    ✓      45.0          62.4         35.0         74.0         57.3      54.8
+  QVGen        3/3    ×      37.3          51.9         23.6         72.3         52.6      47.5
+  Ours          3/3    ×      43.9          61.5         31.0         67.1         58.9      52.5
+                            Wan2.1 14B (CFG = 5.0, 720p, fps = 16)
+  Full Prec.    16/16        -      55.2          64.0         37.3         81.6         62.8      60.2
+  QVGen∗       4/4    ×      48.0          55.5         40.0         80.5         62.2      57.2
+  QVGen        4/4    ✓      52.8          59.3         37.6         79.1         62.4      58.2
+  Ours          4/4    ✓      54.6          63.4         37.8         81.3         62.4      59.9
+  QVGen        3/3    ×      47.2          60.7         31.2         77.3         57.6      54.8
+  Ours          3/3    ×      48.5          62.0         38.3         80.3         58.0      57.4
+
+
+Evaluation. Our evaluation protocol incorporates multiple benchmarks. Following prior works [33,
+4, 9], we evaluate 8 standard dimensions in VBench [11]. We additionally utilize VBench-2.0 [34] to
+gauge adherence to physical laws and reasoning. Furthermore, following [37], we measure Vision
+Reward and instruction following using high-motion prompts. Finally, the visual clarity of the videos
+is quantified via Laplacian Variance (LV).
+
+5.2  Main results
+
+Comparison with baselines. Tab. 1 presents the evaluation results on the standard VBench, alongside
+a comparison with existing PTQ and QAT frameworks. Under the 4-bit symmetric quantization setting,
+our method consistently outperforms QVGen and even surpasses its 4-bit asymmetric counterpart.
+Notably, on the Wan-1.3B model, our approach achieves a +8.49 improvement in scene consistency
+and a 3.64 gain in image quality. The consistent performance gains observed on the DDIM-based
+CogVideo further validate the generalizability of our method. Additional W3A3 VBench results are
+provided in Appendix H.
+
+
+                                        7
+
+Table 4: Component ablation on Wan2.1-1.3B (W4A4, sym). We evaluate Denoising-Stage
+Oriented Supervision (mixed loss) and Denoising-Stage Gated Guidance (CFG-drop) independently.
+“Base” denotes the engineering-only quantized baseline with neither component. “LV” denotes
+Laplacian Variance. Best results are highlighted in bold; our full framework is shaded.
+
+                   Mixed  CFG   #Bits                         VBench1↑                                     Visual Quality↑
+  Method
+                          loss    drop  (W/A)   Imaging   Aesthetic  Dynamic     Scene        Overall                    Vision     Instruc
+                                                                                      Avg   LV
+                                                Quality    Quality    Degree    Consistency   Consistency              Reward   Following
+                                             Wan 1.3B (CFG = 5.0, 480p, fps = 16)
+  FP                 –      –     16/16    64.22      57.85      71.11       26.07        24.70      66.3   808     7.51       37.5
+  FP + CFG-drop       –   ✓    16/16    63.57      57.99      70.56       27.50        24.74      66.4   850
+  Base          ×   ×      4/4     62.86      56.32      71.67       22.94        24.35      65.1   674     1.59       25.8
+  Base + CFG-drop   ×   ✓      4/4     61.67      56.75      77.50       25.58        24.20      66.3   842     4.51       28.9
+  Base + Mixed loss  ✓   ×      4/4     64.06      57.47      76.67       25.16        24.55      66.2   806     4.04       29.1
+  Ours         ✓   ✓      4/4     63.52      58.01      80.00       26.54        24.49      67.2  1026    6.47       34.5
+
+Table 5: Ablation on the mixing schedule of Denoising-Stage Oriented Supervision (Wan2.1-1.3B,
+W4A4, sym). “linear” uses a linear schedule; “expα” uses the exponential schedule of Eq. 6 with
+parameter α. CFG-drop is applied by default. Our choice (exp5) is shaded; best results are in bold.
+
+    Method      #Bits  Sym                         VBench1↑                                     Visual Quality↑
+              (W/A)         Imaging   Aesthetic  Dynamic     Scene        Overall                    Vision     Instruc
+                                                                          Avg   LV
+                                 Quality    Quality    Degree    Consistency   Consistency              Reward   Following
+                                      Wan 1.3B (CFG = 5.0, 480p, fps = 16)
+     FP        16/16    –     64.22      57.85      71.11       26.07        24.70      66.3   808     7.51       37.5
+          linear     4/4   ✓     62.81      57.13      70.55       20.21        23.84      65.2   862     3.80       29.7
+ Mix
+  loss   exp1     4/4   ✓     63.42      57.03      73.61       22.60        23.85      65.9   887     4.11       28.4
+        exp5     4/4   ✓     63.52      58.01      80.00       26.54        24.49      67.2  1026    6.47       34.5
+        exp10    4/4   ✓     63.50      57.76      74.70       18.79        23.43      65.6   785     4.19       24.8
+
+
+Results on complex prompts and lower bitwidths. We further evaluate quantized models under
+augmented prompts, which contain more complex scenes and instructions. Results are summarized in
+Tab. 2. Across all tested Wan backbones, our W4A4 models consistently outperform prior quantization
+baselines and remain close to the full-precision models. For example, our method improves the
+average score over QVGen by 1.40–2.14 points at 4-bit, while reducing the gap to full precision to
+less than 0.6 points on all models. Moreover, our method remains robust under more aggressive
+3-bit quantization, achieving 2.63–6.60 higher average scores than QVGen. Furthermore, we assess
+our models on VBench-2.0. As shown in Tab. 3, on Wan2.1-14B, our method maintains high
+performance even at 3-bit settings. These results demonstrate that our method preserves strong
+generation capability even for challenging prompts and lower bit-width settings. Representative
+qualitative comparisons are shown in Appendix K, with full video comparisons provided in the
+supplementary material.
+
+5.3  Ablation study
+
+To demonstrate the effect of each design, we employ W4A4 quantization on Wan 1.3B for ablation
+studies. Besides VBench, we also evaluate VisionReward and LV for a comprehensive comparison.
+
+Ablation on two key designs. First, we evaluate the two proposed components in a 2-by-2 ablation, as
+summarized in Tab. 4. Denoising-Stage Oriented Supervision improves perceptual quality by aligning
+supervision with denoising stages, while Denoising-Stage Gated Guidance (CFG-drop) targets late-
+step guidance amplification. Combining the two components yields the best overall performance,
+suggesting that the training-side and inference-side designs are complementary. Representative
+qualitative comparisons are provided in the supplementary material.
+
+Ablation on schedulers for Denoising-Stage-Oriented Supervision. Table 5 compares linear
+and exponential schedules for balancing distillation loss and target loss. The exponential schedule
+with α = 5 performs best, achieving the highest VBench average and visual quality scores. This
+suggests that a moderately sharp decay of the distillation loss better balances teacher guidance at
+early timesteps and target-loss optimization at later timesteps, while an overly aggressive decay with
+α = 10 harms performance.
+
+Ablation on the threshold of Denoising-Stage-Gated Guidance. Fig. 4 illustrates the impact of the
+CFG-drop threshold on both visual clarity and VBench scores. We observe that applying CFG-drop
+
+
+                                        8
+
+Table 6: Training cost on four VDMs, reported in raw GPU-days. QVGen∗times are taken
+from the QVGen paper [9] (measured on H100); ours are measured on H20 under the settings in
+Appendix E. The per-row GPU is shown explicitly to avoid hardware-implicit comparison.
+
+          Method   GPU   CogVideoX-2B   Wan 1.3B   CogVideoX1.5-5B   Wan 14B
+         QVGen∗   H100        9.44          11.11       ∼51       ∼182
+           Ours      H20         6.07           8.19       ∼65       ∼64
+
+
+Table 7: Memory and inference latency on the Wan series, measured under 81 frames at 480p.
+
+                                   Storage       Peak inference  A6000        4090D
+     Model         Methods
+                              (GB)        memory (GB)    latency (s)       latency (s)
+
+                  FP16         2.6            8.7            313           246    Wan 2.1-1.3B                    Ours w4a4   0.7 (-73.1%)   7.0 (-19.5%)    264 (-15.7%)    193 (-21.5%)
+                  FP16        26.6           37.7           1845       OOM    Wan 2.1-14B                    Ours w4a4   6.7 (-74.8%)   20.7 (-45.1%)   1268 (-31.3%)   930
+                  FP16         9.5            16.9           129           100    Wan 2.2-5B                    Ours w4a4   2.4 (-74.7%)   10.9 (-35.5%)   80 (-38.0%)     58 (-42.0%)
+
+
+even to only the final three timesteps yields a substantial boost in both metrics, effectively suppressing
+the amplification of quantization errors induced by CFG. However, when CFG-drop is extended
+beyond ten steps, the VBench score begins to decline, suggesting that premature removal of CFG
+compromises the semantic integrity of the generated video. Consequently, we set the threshold to
+nine steps, achieving a near-optimal balance between VBench performance and visual clarity.
+
+
+5.4  Efficiency analysis
+
+Training efficiency. Table 6 reports raw GPU-
+days together with the GPU type used for each
+method. In our training setup, H100 is approx-
+imately 2.5×–2.8× faster than H201, so after
+normalizing both methods to H100-equivalent
+GPU-days, DSAQuant reduces training cost
+by roughly 2×–7×, with the largest gap on
+Wan 14B, indicating favorable scaling to large
+video diffusion models.
+                                             Figure 4: Ablation on the threshold of Denoising-
+Inference efficiency. Table 7 shows that our                                             Stage Gated Guidance (CFG-drop).
+W4A4 model consistently improves inference
+efficiency on the Wan series. Compared with FP16, it reduces storage by over 73%, peak memory by
+up to 45.1%, and A6000 latency by up to 38.0%. Notably, our quantized Wan 14B can run on 4090D,
+while the FP16 model leads to OOM. Moreover, our technique is orthogonal to attention acceleration
+methods, and combined results are provided in Appendix J.
+
+
+6  Conclusion
+
+We present DSAQuant, a denoising-stage aligned quantization-aware training framework for video
+diffusion models. Our key observation is that conventional QAT preserves coarse semantics but
+disrupts the detail-refinement capability of later denoising steps, resulting in degraded visual fidelity.
+DSAQuant addresses this issue through Denoising-stage-Oriented Supervision during training and
+Denoising-stage-Gated Guidance during inference, aligning both supervision and guidance with the
+stage-wise behavior of video denoising. Experiments demonstrate that DSAQuant improves visual
+quality, sharpness, and temporal stability while maintaining text-video alignment, highlighting the
+importance of stage-aware design for high-fidelity VDM quantization.
+
+   1The H100 SXM and H20 are rated at 989 and 148 BF16 TFLOPS, respectively, per NVIDIA’s official specifications;
+the practical training-throughput gap is narrower than the ∼6.7× peak ratio because H20’s higher HBM bandwidth (4.0 vs.
+3.35 TB/s) partially compensates the compute deficit on memory-bound operators (attention, optimizer updates, gradient
+synchronization).
+
+
+                                       9
+
+Acknowledgments
+
+We would like to thank Yichong Lu, Jiahao Wang, Yufeng Yuan, Nan Zhou, Jiahao Shao, and Yudong
+Jin for their insightful discussions.
+
+
+References
+
+ [1] Saleh Ashkboos, Amirkeivan Mohtashami, Maximilian L. Croci, Bo Li, Pashmina Cameron,
+     Martin Jaggi, Dan Alistarh, Torsten Hoefler, and James Hensman. Quarot: Outlier-free 4-bit
+     inference in rotated llms, 2024.
+
+ [2] Lei Chen, Yuan Meng, Chen Tang, Xinzhu Ma, Jingyan Jiang, Xin Wang, Zhi Wang, and
+    Wenwu Zhu. Q-dit: Accurate post-training quantization for diffusion transformers, 2024.
+
+ [3] Steven K. Esser, Jeffrey L. McKinstry, Deepika Bablani, Rathinakumar Appuswamy, and
+    Dharmendra S. Modha.  Learned step size quantization.  In International Conference on
+     Learning Representations, 2020.
+
+ [4] Weilun Feng, Haotong Qin, Chuanguang Yang, Xiangqi Li, Han Yang, Yuqi Li, Zhulin An,
+     Libo Huang, Michele Magno, and Yongjun Xu. S2Q-VDiT: Accurate quantized video diffusion
+     transformer with salient data and sparse token distillation. arXiv preprint arXiv:2508.04016,
+     2025.
+
+ [5] Yefei He, Jing Liu, Weijia Wu, Hong Zhou, and Bohan Zhuang.  Efficientdm:  Efficient
+     quantization-aware fine-tuning of low-bit diffusion models.  In The Twelfth International
+     Conference on Learning Representations, 2024.
+
+ [6] Yefei He, Luping Liu, Jing Liu, Weijia Wu, Hong Zhou, and Bohan Zhuang. Ptqd: Accurate
+      post-training quantization for diffusion models, 2023.
+
+ [7] Xun Huang, Zhengqi Li, Guande He, Mingyuan Zhou, and Eli Shechtman.  Self forcing:
+     Bridging the train-test gap in autoregressive video diffusion. arXiv preprint arXiv:2506.08009,
+     2025.
+
+ [8] Yushi Huang, Ruihao Gong, Jing Liu, Tianlong Chen, and Xianglong Liu. Tfmq-dm: Temporal
+      feature maintenance quantization for diffusion models, 2024.
+
+ [9] Yushi Huang, Ruihao Gong, Jing Liu, Yifu Ding, Chengtao Lv, Haotong Qin, and Jun Zhang.
+    QVGen: Pushing the limit of quantized video generative models. In The Fourteenth International
+     Conference on Learning Representations, 2026.
+
+[10] Yushi Huang, Ruihao Gong, Xianglong Liu, Jing Liu, Yuhang Li, Jiwen Lu, and Dacheng Tao.
+     Temporal feature matters: A framework for diffusion model quantization, 2025.
+
+[11] Ziqi Huang, Yinan He, Jiashuo Yu, Fan Zhang, Chenyang Si, Yuming Jiang, Yuanhan Zhang,
+     Tianxing Wu, Qingyang Jin, Nattapol Chanpaisit, et al. Vbench: Comprehensive benchmark
+      suite for video generative models. In Proceedings of the IEEE/CVF Conference on Computer
+     Vision and Pattern Recognition, pages 21807–21818, 2024.
+
+[12] Benoit Jacob, Skirmantas Kligys, Bo Chen, Menglong Zhu, Matthew Tang, Andrew Howard,
+     Hartwig Adam, and Dmitry Kalenichenko. Quantization and training of neural networks for
+      efficient integer-arithmetic-only inference, 2017.
+
+[13] Weijie Kong, Qi Tian, Zijian Zhang, Rox Min, Zuozhuo Dai, Jin Zhou, Jiangfeng Xiong, Xin
+      Li, Bo Wu, Jianwei Zhang, Kathrina Wu, Qin Lin, Junkun Yuan, Yanxin Long, Aladdin Wang,
+    Andong Wang, Changlin Li, Duojun Huang, Fang Yang, Hao Tan, Hongmei Wang, Jacob Song,
+     Jiawang Bai, Jianbing Wu, Jinbao Xue, Joey Wang, Kai Wang, Mengyang Liu, Pengyu Li,
+     Shuai Li, Weiyan Wang, Wenqing Yu, Xinchi Deng, Yang Li, Yi Chen, Yutao Cui, Yuanbo
+     Peng, Zhentao Yu, Zhiyu He, Zhiyong Xu, Zixiang Zhou, Zunnan Xu, Yangyu Tao, Qinglin Lu,
+     Songtao Liu, Dax Zhou, Hongfa Wang, Yong Yang, Di Wang, Yuhong Liu, Jie Jiang, and Caesar
+     Zhong. Hunyuanvideo: A systematic framework for large video generative models, 2025.
+
+
+                                       10
+
+[14] Muyang Li, Yujun Lin, Zhekai Zhang, Tianle Cai, Junxian Guo, Xiuyu Li, Enze Xie, Chenlin
+    Meng, Jun-Yan Zhu, and Song Han. Svdquant: Absorbing outliers by low-rank component for
+      4-bit diffusion models. In The Thirteenth International Conference on Learning Representations,
+     2025.
+
+[15] Shuaiting Li, Juncan Deng, Zeyu Wang, Kedong Xu, Rongtao Deng, Hong Gu, Haibin Shen,
+     and Kejie Huang. Efficiency meets fidelity: A novel quantization framework for stable diffusion,
+     2025.
+
+[16] Xiuyu Li, Yijiang Liu, Long Lian, Huanrui Yang, Zhen Dong, Daniel Kang, Shanghang Zhang,
+     and Kurt Keutzer. Q-diffusion: Quantizing diffusion models, 2023.
+
+[17] Yanjing Li, Sheng Xu, Xianbin Cao, Xiao Sun, and Baochang Zhang. Q-dm: An efficient low-
+      bit quantized diffusion model. In Thirty-seventh Conference on Neural Information Processing
+     Systems, 2023.
+
+[18] Shanchuan Lin, Xin Xia, Yuxi Ren, Ceyuan Yang, Xuefeng Xiao, and Lu Jiang. Diffusion
+     adversarial post-training for one-step video generation, 2025.
+
+[19] Zhengyao Lv, Chenyang Si, Junhao Song, Zhenyu Yang, Yu Qiao, Ziwei Liu, and Kwan-Yee K.
+    Wong. Fastercache: Training-free video diffusion model acceleration with high quality. In The
+     Thirteenth International Conference on Learning Representations, 2025.
+
+[20] William Peebles and Saining Xie. Scalable diffusion models with transformers. In Proceedings
+      of the IEEE/CVF International Conference on Computer Vision, pages 4195–4205, 2023.
+
+[21] Yuzhang Shang, Zhihang Yuan, Bin Xie, Bingzhe Wu, and Yan Yan. Post-training quantization
+    on diffusion models, 2023.
+
+[22] Junhyuk So, Jungwon Lee, Daehyun Ahn, Hyungjun Kim, and Eunhyeok Park. Temporal
+    dynamic quantization for diffusion models, 2023.
+
+[23] Yang Sui, Yanyu Li, Anil Kag, Yerlan Idelbayev, Junli Cao, Ju Hu, Dhritiman Sagar, Bo Yuan,
+     Sergey Tulyakov, and Jian Ren. Bitsfusion: 1.99 bits weight quantization of diffusion model.
+    Advances in Neural Information Processing Systems, 37:76775–76818, 2024.
+
+[24] Shilong Tian, Hong Chen, Chengtao Lv, Yu Liu, Jinyang Guo, Xianglong Liu, Shengxi Li, Hao
+     Yang, and Tao Xie. Qvd: Post-training quantization for video diffusion models, 2024.
+
+[25] Changyuan Wang, Ziwei Wang, Xiuwei Xu, Yansong Tang, Jie Zhou, and Jiwen Lu. Towards
+     accurate post-training quantization for diffusion models, 2024.
+
+[26] Wenhao Wang and Yi Yang. Vidprom: A million-scale real prompt-gallery dataset for text-to-
+     video diffusion models. 2024.
+
+[27] WanTeam, Ang Wang, Baole Ai, Bin Wen, Chaojie Mao, Chen-Wei Xie, Di Chen, Feiwu Yu,
+    Haiming Zhao, Jianxiao Yang, Jianyuan Zeng, Jiayu Wang, Jingfeng Zhang, Jingren Zhou,
+     Jinkai Wang, Jixuan Chen, Kai Zhu, Kang Zhao, Keyu Yan, Lianghua Huang, Mengyang Feng,
+     Ningyi Zhang, Pandeng Li, Pingyu Wu, Ruihang Chu, Ruili Feng, Shiwei Zhang, Siyang Sun,
+    Tao Fang, Tianxing Wang, Tianyi Gui, Tingyu Weng, Tong Shen, Wei Lin, Wei Wang, Wei
+    Wang, Wenmeng Zhou, Wente Wang, Wenting Shen, Wenyuan Yu, Xianzhong Shi, Xiaoming
+    Huang, Xin Xu, Yan Kou, Yangyu Lv, Yifei Li, Yijing Liu, Yiming Wang, Yingya Zhang,
+     Yitong Huang, Yong Li, You Wu, Yu Liu, Yulin Pan, Yun Zheng, Yuntao Hong, Yupeng Shi,
+    Yutong Feng, Zeyinzi Jiang, Zhen Han, Zhi-Fan Wu, and Ziyu Liu. Wan: Open and advanced
+      large-scale video generative models, 2025.
+
+[28] Junyi Wu, Haoxuan Wang, Yuzhang Shang, Mubarak Shah, and Yan Yan. Ptq4dit: Post-training
+     quantization for diffusion transformers, 2024.
+
+[29] Haocheng Xi, Shuo Yang, Yilong Zhao, Chenfeng Xu, Muyang Li, Xiuyu Li, Yujun Lin, Han
+     Cai, Jintao Zhang, Dacheng Li, Jianfei Chen, Ion Stoica, Kurt Keutzer, and Song Han. Sparse
+     videogen: Accelerating video diffusion transformers with spatial-temporal sparsity, 2025.
+
+
+                                       11
+
+[30] Zhuoyi Yang, Jiayan Teng, Wendi Zheng, Ming Ding, Shiyu Huang, Jiazheng Xu, Yuanming
+     Yang, Wenyi Hong, Xiaohan Zhang, Guanyu Feng, Da Yin, Yuxuan Zhang, Weihan Wang, Yean
+     Cheng, Bin Xu, Xiaotao Gu, Yuxiao Dong, and Jie Tang. Cogvideox: Text-to-video diffusion
+    models with an expert transformer, 2025.
+
+[31] Tianwei Yin, Qiang Zhang, Richard Zhang, William T. Freeman, Fredo Durand, Eli Shechtman,
+    and Xun Huang. From slow bidirectional to fast autoregressive video diffusion models. In
+    CVPR, 2025.
+
+[32] Jintao Zhang, Kaiwen Zheng, Kai Jiang, Haoxu Wang, Ion Stoica, Joseph E Gonzalez, Jianfei
+    Chen, and Jun Zhu. Turbodiffusion: Accelerating video diffusion models by 100-200 times.
+     arXiv preprint arXiv:2512.16093, 2025.
+
+[33] Tianchen Zhao, Tongcheng Fang, Haofeng Huang, Rui Wan, Widyadewi Soedarmadji, Enshu
+     Liu, Shiyao Li, Zinan Lin, Guohao Dai, Shengen Yan, Huazhong Yang, Xuefei Ning, and
+    Yu Wang. Vidit-q: Efficient and accurate quantization of diffusion transformers for image and
+     video generation. In The Thirteenth International Conference on Learning Representations,
+     2025.
+
+[34] Dian Zheng, Ziqi Huang, Hongbo Liu, Kai Zou, Yinan He, Fan Zhang, Yuanhan Zhang,
+     Jingwen He, Wei-Shi Zheng, Yu Qiao, and Ziwei Liu. Vbench-2.0: Advancing video generation
+    benchmark suite for intrinsic faithfulness, 2025.
+
+[35] Zangwei Zheng, Xiangyu Peng, Tianji Yang, Chenhui Shen, Shenggui Li, Hongxin Liu, Yukun
+     Zhou, Tianyi Li, and Yang You. Open-sora: Democratizing efficient video production for all,
+     2024.
+
+[36] Xin Zhou, Dingkang Liang, Kaijin Chen, Tianrui Feng, Xiwu Chen, Hongkai Lin, Yikang Ding,
+     Feiyang Tan, Hengshuang Zhao, and Xiang Bai. Less is enough: Training-free video diffusion
+     acceleration via runtime-adaptive caching. arXiv preprint arXiv:2507.02860, 2025.
+
+[37] Hongzhou Zhu, Min Zhao, Guande He, Hang Su, Chongxuan Li, and Jun Zhu. Causal forcing:
+     Autoregressive diffusion distillation done right for high-quality real-time interactive video
+     generation, 2026.
+
+[38] Chang Zou, Xuyang Liu, Ting Liu, Siteng Huang, and Linfeng Zhang. Accelerating diffusion
+     transformers with token-wise feature caching. In The Thirteenth International Conference on
+     Learning Representations, 2025.
+
+
+
+
+
+                                       12
+
+A  More Related Work
+
+Quantization for image diffusion models. Early diffusion quantization studies mainly focus on
+image generation. PTQ methods such as Q-Diffusion [16], PTQD [6], and related works [21, 25]
+show that diffusion models require timestep-aware calibration because activation distributions vary
+substantially along the denoising trajectory. Temporal Dynamic Quantization [22], TFMQ-DM [8],
+and Temporal Feature Matters [10] further exploit temporal information to reduce quantization
+error across denoising steps. For DiT-based image generators, PTQ4DiT [28] and Q-DiT [2] study
+activation outliers and dynamic activation quantization in transformer diffusion backbones, while
+SVDQuant [14] isolates difficult outlier components with a low-rank branch. Beyond PTQ, QAT
+methods such as Q-DM [17] and EfficientDM [5] finetune quantized diffusion models with teacher
+distillation, improving low-bit fidelity compared with calibration-only approaches. More recent
+image-diffusion quantization frameworks also explore extremely low-bit weights and timestep-related
+feature handling [23, 15].
+
+From image diffusion quantization to video diffusion quantization. Although these image-
+diffusion methods establish strong baselines, directly transferring them to VDMs is non-trivial. Video
+DiTs process much longer token sequences, making online transformations, rotation-based smoothing,
+or auxiliary compensation modules more costly at inference time. More importantly, video generation
+is sensitive not only to single-frame perceptual quality but also to temporal consistency, motion
+structure, and late-stage detail refinement.  Existing VDM quantization methods mainly follow
+PTQ-style designs. QVD [24] targets video-specific activation distributions by observing skewed
+temporal features and inter-channel range disparities, then introduces high temporal discriminability
+quantization and scattered channel range integration to preserve temporal guidance and improve
+quantization-level coverage. ViDiT-Q [33] extends PTQ to image and video diffusion transformers
+by analyzing DiT-specific quantization errors and designing a DiT-oriented quantization scheme; its
+mixed-precision variant further allocates precision to sensitive layers and timesteps. S2Q-VDiT [4]
+focuses on the long-token calibration difficulty of video DiTs, using Hessian-aware salient data
+selection and attention-guided sparse token distillation to select more informative calibration samples
+and emphasize influential tokens. QVGen [9] introduces QAT to VDMs by adapting the teacher-
+distillation pipeline used in image diffusion quantization. In contrast, our work shows that this
+timestep-agnostic QAT objective is mismatched with the stage-wise behavior of video denoising:
+early steps benefit from teacher anchoring, while late steps require target-oriented detail refinement
+and reduced CFG-induced quantization-noise amplification.
+
+B  Gradient Variance Analysis of Early-Stage Distillation
+
+This section analyzes the variance-reduction aspect of early-stage distillation.  The trajectory-
+anchoring effect follows from the KD objective itself, which explicitly penalizes deviations between
+the quantized student and the full-precision teacher.
+
+We use the notation in Sec. 4.1. For a fixed noisy latent, condition, and timestep, let
+            z = (xt, c, t),    sQ(z) = f q(xt, c, t),    JQ(z) = ∇θQf q(xt, c, t),         (12)
+
+where JQ denotes the surrogate Jacobian used by the Straight-Through Estimator (STE). Under
+squared-error training, the optimal predictor for the native diffusion or flow target is the conditional
+mean
+                              m(z) = E[yt | z] .                                   (13)
+We decompose the sample-wise target as
+                   yt = m(z) + ξt,     E[ξt | z] = 0,     Cov(ξt | z) = Σt(z).              (14)
+
+Then the conditional expected target loss satisfies
+
+             Eh                    ∥sQ(z) −yt∥22 | z i = ∥sQ(z) −m(z)∥22 + Tr Σt(z).                 (15)
+
+Thus, the sample-wise target loss has the correct population optimum, but its stochastic gradient
+contains posterior target noise. Specifically, the sample gradient of the target loss in Eq. 3 is
+
+                    gTarget(z, yt) = ∇θQLTarget(t) = 2JQ(z)⊤(sQ(z) −yt) .               (16)
+
+
+                                       13
+
+and therefore
+                          Cov(gTarget | z) = 4JQ(z)⊤Σt(z)JQ(z).                        (17)
+In early denoising steps, xt is dominated by noise and contains limited information about the clean
+video latent x1. For flow, velocity, and data-related targets of the generic form yt = atx1 + btϵ,
+many plausible clean endpoints remain compatible with the same noisy state. Consequently, the
+posterior covariance Σt(z) can be large, and Eq. (17) shows that this uncertainty is directly injected
+into the STE gradient. Such high-variance updates are especially harmful in low-bit QAT, where
+small gradient fluctuations can frequently move latent weights across quantization bin boundaries.
+
+Distillation replaces the sample-wise target with the full-precision teacher prediction. A well-trained
+teacher can be written as
+                                 f(xt, c, t) = m(z) + δ(z),                               (18)
+where δ(z) denotes the teacher residual with respect to the conditional mean. The sample gradient of
+the distillation loss in Eq. 4 is
+                gKD(z) = ∇θQLKD(t) = 2JQ(z)⊤(sQ(z) −f(xt, c, t)) .                (19)
+Conditioned on the same z, the teacher output is deterministic, so the label-induced conditional
+covariance is removed:
+                             Cov(gKD | z) = 0.                                   (20)
+Distillation therefore trades the variance term induced by ξt for the teacher residual δ(z). In early
+high-noise steps, the posterior target variance is large, while the teacher provides a stable estimate of
+the conditional denoising direction. KD is therefore preferable as a variance-reduction mechanism: it
+stabilizes QAT updates and anchors the global denoising trajectory.
+
+This argument also explains why distillation should not dominate all timesteps. As denoising
+approaches the low-noise refinement regime, the variance-reduction benefit of KD becomes less
+dominant, while the teacher residual δ(z) and the limited capacity of the quantized hypothesis space
+become more important. In this regime, optimizing the native target loss better aligns the quantized
+model with detail reconstruction instead of forcing it to imitate the full-precision teacher residual.
+This motivates our denoising-stage schedule, which uses KD in early steps and gradually shifts
+supervision toward the target loss in later steps.
+
+C  Two-Stage Analysis of Late-Step CFG Quantization Error
+
+We analyze late-step quantization degradation as a two-stage process: a mismatch first forms be-
+tween the conditional and unconditional branch errors, and CFG then amplifies this mismatch. To
+isolate quantization effects from denoising-trajectory accumulation, we compare FP and quantized
+predictions under the same latent state, prompt, and timestep. Define
+                        ec(t) = fcq (t) −fc(t),     e∅(t) = f∅(t)q   −f∅(t),                   (21)
+where fc, f∅and fcq , f∅areq    the FP and quantized conditional and unconditional predictions, respec-
+tively.
+
+Stage I: Formation of branch mismatch. We first explain why the two branch errors need not
+cancel under dynamic activation quantization. Consider a dynamic quantizer
+                                h
+                 Q(h) = s(h) round             ,     e(h) = Q(h) −h,                  (22)
+                                        s(h)
+where the scale s(h) is computed from the current activation tensor, token, or channel group. Although
+the two CFG branches share the same weights and noisy latent, they receive different text conditions.
+As these signals propagate through cross-attention, normalization, and feed-forward layers, they
+induce different activation distributions:
+                         hℓc̸ = hℓ∅,     sℓc = s(hℓc),     sℓ∅= s(hℓ∅).                       (23)
+In general, sℓc̸ = sℓ∅, so the branches are rounded on different quantization grids. Their layer-wise
+errors are therefore not perfectly aligned, and the accumulated output-level errors ec(t) and e∅(t)
+need not cancel. We characterize their alignment by
+                                            E[⟨ec(t), e∅(t)⟩]
+                                  ρt =                                   .                             (24)
+                pE∥ec(t)∥22E∥e∅(t)∥22
+
+
+                                       14
+
+Table 8: Identical CFG-drop controls on Wan2.1-1.3B. We compare each model with and without
+the same late-step CFG-drop schedule. QVGen and Base use symmetric W4A4 quantization; the
+full-precision model uses BF16.
+                     #Bits        VBench Avg↑               LV↑       Method
+                 (W/A)  w/o drop  w/ drop  ∆    w/o drop  w/ drop  ∆
+         Full Prec.   16/16     66.28     66.44   +0.16     808      850    +42
+      QVGen      4/4      63.50     64.73   +1.23     665      856    +191
+       Base         4/4      65.09     66.31   +1.22     674      842    +168
+
+
+This formulation does not assume independence: the branches may share correlated error because
+they use the same weights and latent input. The relevant quantity is the residual mismatch after any
+correlated components cancel.
+
+Let
+                      σ2c(t) = E∥ec(t)∥22,    σ2∅(t) = E∥e∅(t)∥22,                      (25)
+and define the branch mismatch as
+                                ∆q(t) = ec(t) −e∅(t).                                 (26)
+
+Its expected energy is
+                    E∥∆q(t)∥22 = σ2c(t) + σ2∅(t) −2ρtσc(t)σ∅(t).                       (27)
+Equation (27) separates two causes of a larger late-step mismatch.  First, the individual branch
+errors can increase as increasingly structured late-stage activations become more sensitive to low-bit
+quantization. Second, weaker cross-branch error correlation reduces cancellation between the two
+errors. Together, these effects enlarge ∆q(t) before CFG is applied.
+
+Stage II: Amplification of branch mismatch by CFG.  The FP and quantized guided predictions
+under the same state are
+             ˆfω(t) = f∅(t) + ω fc(t) −f∅(t)  ,      ˆfω(t)q  = f∅(t)q  + ω fcq (t) −f∅(t)q      .       (28)
+Their difference gives the final guided quantization error:
+                 δqω(t) = ˆfω(t)q   −ˆfω(t) =     e∅(t)   +ω   ec(t) −e∅(t)    .              (29)
+                                                             single-branch|{z} error      branch|    mismatch{z   ∆q(t)}
+
+Equation (29) makes the second stage explicit: after the branch mismatch ∆q(t) has formed in Stage
+I, CFG directly scales its contribution to the final guided error by ω.
+
+This amplification is most harmful in late denoising steps. In this regime, the useful FP guidance
+direction
+                                          fc(t) −f∅(t)                                     (30)
+becomes relatively weak because the latent already contains rich visual structure, while the branch
+mismatch formed in Stage I can continue to grow. The amplified term ω∆q(t) can therefore dominate
+the useful guidance signal and appear as high-frequency artifacts. Denoising-Stage Gated Guidance
+removes this multiplier in the final steps by using only the conditional prediction, suppressing Stage
+II amplification after the useful FP guidance direction has diminished.
+
+D  General and Quantization-Specific Effects of CFG-Drop
+
+Late-step CFG suppression can also benefit full-precision diffusion sampling, raising the question of
+whether CFG-drop is merely a general sampling heuristic. To separate this generic effect from its role
+in quantized models, we apply an identical CFG-drop schedule to the full-precision model, QVGen,
+and our engineering-only quantized baseline (Base), while keeping all other inference settings fixed.
+Table 8 reports both the VBench average and Laplacian Variance (LV), where LV measures visual
+sharpness.
+
+CFG-drop yields a small improvement for the full-precision model, so we do not attribute its entire
+effect exclusively to quantization. However, both quantized models receive substantially larger
+
+
+                                       15
+
+gains in VBench average and, especially, visual sharpness. These controlled results show that
+the improvement cannot be explained solely by a generic sampling benefit. Instead, CFG-drop is
+particularly effective under low-bit quantization, consistent with the mechanism in Appendix C: once
+the late-stage branch mismatch has formed, removing CFG prevents this quantization-specific error
+from being further amplified.
+
+E  Detailed Training Settings
+
+The detailed training settings including batch size, steps, training frames, and learning rate are
+provided in Tab. 9. We train our model on H20 GPUs with 140GB memory. By default we use local
+batch=1 for training, so the global batch size is equal to the number of GPUs we use.
+
+For training data, we use synthetic samples. For Wan2.1-1.3B, we synthesize data from prompts in the
+filtered and LLM-extended version of VidProM [26], following previous works [7]. For Wan2.1-14B,
+we directly use the synthetic latent data released by TurboDiffusion [32]. For the other models, to
+reduce data synthesis cost, we decode the TurboDiffusion latents into videos with the Wan2.1 VAE
+and then re-encode the videos with the corresponding model-specific VAE to obtain latent training
+data.
+
+Table 9: Detailed training settings for each model. We set bz=1 for each gpu to evaluate training time.
+
+                    Batch   Total  Warmup                             Time
+ Models                                     Lr   Frames   Resolution
+                         size    steps     steps                             (H20 days)
+
+ CogVideoX-2B      32    2000    200     3e-5    49       480p         6.07
+ CogVideoX1.5-5B    32    2000    200     5e-5    81       720p      ∼65
+ Wan2.1 1.3B        24    2000    200     3e-5    81       480p         8.19
+ Wan2.1 14B         64    1000    100     3e-5    81       480p      ∼64
+ Wan2.2 5B          32    4000    400     3e-5    81       480p          6.9
+
+
+F  Detailed Evaluation Settings
+
+Following QVGen [9], we set the random seed according to the process rank at the beginning of
+evaluation, ensuring that each generated video is sampled from different random noise. We use 128
+GPUs for inference on Wan2.1-14B and 32 GPUs for all other models.
+
+G  Timestep-Conditioned Linear Layers and LUT Precomputation
+
+Previous quantization research [23, 15, 8] on image diffusion models has demonstrated that pre-
+computing time features during inference can enhance accuracy without compromising inference
+efficiency. This is feasible because, during the inference phase, timesteps are discrete integers (e.g.,
+1,000 distinct values ranging from 0 to 999), forming a finite set. Therefore, we can pre-compute
+the time features for all timesteps and store them on the CPU. During inference, only the specific
+feature corresponding to the current timestep is dynamically loaded onto the GPU. Consequently, all
+timestep-related linear layers can be entirely removed without incurring any additional GPU memory
+overhead. Below, we detail the procedure for precomputing the Look-Up Table (LUT) for CogVideoX
+and Wan, alongside a size comparison between the generated LUT and the original linear layers.
+
+We analyze the timestep-conditioned computation in CogVideoX-2B and Wan2.1-T2V-1.3B. Let the
+inference scheduler use a fixed set of denoising timesteps
+                         TK = {t1, t2, . . . , tK},                                 (31)
+where we use K = 50 in the main comparison. Unless otherwise specified, all storage costs are
+computed with fp16/bf16 precision, i.e., 2 bytes per scalar.
+
+G.1  CogVideoX-2B
+
+For CogVideoX-2B, the hidden dimension and timestep embedding dimension are
+               Dc = 30 × 64 = 1920,    Ec = 512,    Lc = 30.                  (32)
+
+
+                                       16
+
+Given a scheduler timestep t, CogVideoX first computes a sinusoidal timestep embedding and then
+maps it through a timestep MLP:
+                                    pt = SinEmbDc(t) ∈RDc,                               (33)
+                                  ht = TEmb(pt) ∈REc.                                (34)
+
+Here SinEmbDc(·) is deterministic and has no trainable linear weight. The trainable timestep MLP
+can be written as
+                            ht = W t(2) σ W t(1) pt + b(1)t  + b(2)t   ,                          (35)
+
+where σ(·) denotes the activation function.
+
+Each CogVideoX transformer block contains two timestep-conditioned AdaLN-Zero modules, one
+before attention and one before the feed-forward network. For block ℓ∈{1, . . . , Lc} and AdaLN
+index r ∈{1, 2}, the timestep-conditioned modulation vector is
+                                 aℓ,r(t) = Wℓ,rσ(ht) + bℓ,r ∈R6Dc.                          (36)
+
+This vector is split into six per-channel vectors:
+                     aℓ,r(t) = βvℓ,r(t), γvℓ,r(t), gvℓ,r(t), βeℓ,r(t), γeℓ,r(t), geℓ,r(t)  ,                (37)
+
+where
+                    βvℓ,r, γvℓ,r, gvℓ,r ∈RDc,    βeℓ,r, γeℓ,r, geℓ,r ∈RDc.                    (38)
+
+The final output AdaLN produces only shift and scale:
+                                  o(t) = Woσ(ht) + bo ∈R2Dc,                             (39)
+                          o(t) = [βo(t), γo(t)] ,     βo(t), γo(t) ∈RDc.                     (40)
+
+Therefore, for a fixed inference timestep set TK, the CogVideoX timestep LUT can be defined as
+
+              LCog = {aℓ,r(ts), o(ts) | ts ∈TK, ℓ= 1, . . . , Lc, r ∈{1, 2}} .              (41)
+
+The number of cached scalar values is
+
+                              |LCog| = K (2Lc · 6Dc + 2Dc) .                            (42)
+
+Substituting K = 50, Lc = 30, and Dc = 1920 gives
+
+                   |LCog| = 50 (2 · 30 · 6 · 1920 + 2 · 1920) = 34,752,000.                 (43)
+
+Thus, the fp16/bf16 LUT size is
+
+               34,752,000 × 2 = 69,504,000 bytes ≈69.50 MB ≈66.28 MiB.             (44)
+
+The total number of timestep-related linear parameters in CogVideoX-2B is
+                       NCog = (DcEc + Ec) + (E2c + Ec)
+                                    |       time embedding{z  MLP     }
+                     + 2Lc ((6Dc)Ec + 6Dc)
+                                      |    block AdaLN{z  linears   }
+                     + (2Dc)Ec + 2Dc .                                  (45)
+                                      | final AdaLN{z  linear }
+
+Substituting Dc = 1920, Ec = 512, and Lc = 30:
+
+                            NCog = 357,801,728.                                 (46)
+
+Therefore, the fp16/bf16 parameter storage is
+
+             357,801,728 × 2 = 715,603,456 bytes ≈715.60 MB ≈682.45 MiB.          (47)
+
+
+                                       17
+
+G.2  Wan2.1-T2V-1.3B
+
+For Wan2.1-T2V-1.3B, the hidden dimension, sinusoidal frequency dimension, and number of
+transformer layers are
+                Dw = 1536,    Fw = 256,   Lw = 30.                       (48)
+
+Given timestep t, Wan first computes a sinusoidal embedding:
+                                      rt = SinEmbFw(t) ∈RFw.                              (49)
+
+Then the global timestep embedding is computed as
+                            et = We(2) σ W e(1) rt + b(1)e  + b(2)e  ∈RDw.                      (50)
+
+Wan then computes a global six-way timestep projection:
+                           e0t = reshape (Wpσ(et) + bp) ∈R6×Dw.                        (51)
+
+Unlike CogVideoX-2B, Wan does not use a separate large timestep-conditioned linear layer inside
+each transformer block. Instead, each block ℓhas a learned modulation tensor
+                          Mℓ∈R6×Dw.                                     (52)
+
+The block-specific timestep modulation is obtained by a lightweight element-wise addition:
+                                    qℓ(t) = Mℓ+ e0t ∈R6×Dw.                              (53)
+
+This tensor is split into six vectors:
+
+                         qℓ(t) =                            h βaℓ(t), γaℓ(t), gaℓ(t), βfℓ(t), γfℓ(t), gfℓ(t)i ,                    (54)
+where the superscripts a and f denote the self-attention and feed-forward branches, respectively.
+
+The final output head also uses the global timestep embedding et. Let the head modulation be
+                               Mhead ∈R2×Dw.                                   (55)
+
+Then
+                                qhead(t) = Mhead + et ∈R2×Dw,                           (56)
+which is split as
+                                 qhead(t) = [βhead(t), γhead(t)] .                             (57)
+
+Therefore, for Wan2.1-T2V-1.3B, it is sufficient to cache only the global timestep quantities:
+                        LWan =  ets, e0ts   ts ∈TK   .                             (58)
+
+The number of cached scalar values is
+                          |LWan| = K (Dw + 6Dw) = 7KDw.                          (59)
+
+Substituting K = 50 and Dw = 1536 gives
+                          |LWan| = 50 × 7 × 1536 = 537,600.                          (60)
+
+Thus, the fp16/bf16 LUT size is
+                 537,600 × 2 = 1,075,200 bytes ≈1.075 MB ≈1.025 MiB.               (61)
+
+The total number of timestep-related linear parameters in Wan2.1-T2V-1.3B is
+                    NWan = (FwDw + Dw) + (D2w + Dw)
+                                   |         time embedding{z  MLP      }
+                    + (6Dw)Dw + 6Dw .                                 (62)
+                                     | global time{zprojection }
+
+Substituting Fw = 256 and Dw = 1536:
+                          NWan = 16,920,576.                                  (63)
+
+Therefore, the fp16/bf16 parameter storage is
+               16,920,576 × 2 = 33,841,152 bytes ≈33.84 MB ≈32.27 MiB.             (64)
+
+
+                                       18
+
+        Table 10: Comparison of timestep-related linear parameters and 50-step LUT size.
+
+
+  Model               Time-related linear scope     Params          Weight size         50-step LUT content             LUT size
+
+                        time embedding MLP
+                                                                                                                       all block AdaLN parameters
+  CogVideoX-2B      + block AdaLN linears    357,801,728   715.60 MB / 682.45 MiB                                 69.50 MB / 66.28 MiB
+                                                                       + final AdaLN parameters
+                   + final AdaLN linear
+                        time embedding MLP                                                 global et ∈R1536
+  Wan2.1-T2V-1.3B                              16,920,576    33.84 MB / 32.27 MiB                                  1.075 MB / 1.025 MiB
+                  + global time projection                                         and e0t ∈R6×1536
+
+                  Table 11: Supplementary table for VBench results in Tab. 1.
+
+
+                                                        VBench1↑
+            #Bits
+ Method
+          (W/A)   Imaging   Aesthetic    Motion    Dynamic  Background     Subject       Scene        Overall
+                                                                                                  Avg
+                     Quality    Quality   Smoothness   Degree    Consistency   Consistency   Consistency   Consistency
+
+                                     Wan2.1 1.3B (CFG = 5.0, 480p, fps = 16)
+
+ FP       16/16    64.22      57.85       97.25       71.11       95.72         93.35        26.07        24.70      66.28
+
+ QVGen    3/3     59.48      50.33       97.91       42.50       94.78         89.96        11.68        20.32      58.37
+ Ours       3/3     61.90      54.56       96.41       77.77       94.46         90.88        22.46        24.11      65.32
+
+                                      Wan2.2 5B (CFG = 5.0, 720p, fps = 16)
+
+ QVGen    3/3     60.65      54.95       97.97        55.0        95.08         92.43        19.56        23.49      62.39
+ Ours       3/3     61.22      58.53       98.50       60.00       95.74         94.92        24.26        25.27      64.81
+
+
+
+G.3 Why LUT Precomputation is Feasible
+
+For both models, the cached quantities are deterministic functions of the discrete scheduler timestep
+and fixed model weights:
+                                L(t) = fθ(t),      t ∈TK,                               (65)
+
+where θ denotes the frozen parameters of the timestep-conditioned linear layers.
+
+Importantly, these quantities do not depend on the latent tokens, text tokens, attention activations, or
+feed-forward activations:
+                             ∂L(t)         ∂L(t)
+                      = 0,       = 0.                              (66)
+                     ∂X         ∂C
+
+Thus, given a fixed inference scheduler, the timestep-conditioned linear outputs can be precomputed
+once before denoising:
+                                  {fθ(t1), fθ(t2), . . . , fθ(tK)} ,                             (67)
+
+and reused throughout the denoising process by indexing the LUT with the current timestep.
+
+This removes online execution of the timestep-related linear layers while preserving the original
+LayerNorm, affine modulation, attention, feed-forward, and residual-gating computation paths.
+
+
+G.4  Storage Comparison
+
+The total storage cost comparison is summarized in Tab. 10.
+
+
+H  Supplementary Results for Main Experiments
+
+This section provides supplementary VBench results, summarized in Tab. 11, for the main compar-
+ison in Tab. 1. We focus on the more aggressive W3A3 setting for Wan2.1-1.3B and Wan2.2-5B,
+complementing the main-table results with per-dimension scores under standard prompts.
+
+
+I  Full VBench Results For Ablation Studies
+
+Due to page constraints in the main text, the ablation study section only reports five sensitive metrics
+from VBench. The comprehensive evaluation results across all metrics are summarized in Tabs. 12
+and 13.
+
+
+                                       19
+
+                   Table 12: Supplementary table for ablation study in Tab. 4.
+
+
+
+                  Mixed  CFG   #Bits                                           VBench1↑
+ Method
+                         loss    drop  (W/A)   Imaging   Aesthetic    Motion    Dynamic  Background     Subject       Scene        Overall
+                                                                                                                       Avg
+                                               Quality    Quality   Smoothness   Degree    Consistency   Consistency   Consistency   Consistency
+
+                                                  Wan 1.3B (CFG = 5.0, 480p, fps = 16)
+
+ FP                 –      –     16/16    64.22      57.85       97.25       71.11       95.72         93.35        26.07        24.70      66.28
+
+ Base          ×   ×      4/4     62.86      56.32       96.23       71.67       94.68         91.69        22.94        24.35      65.09
+ Base + CFG-drop   ×   ✓      4/4     61.67      56.75       96.57       77.50       96.57         92.57        25.58        24.20      66.31
+ Base + Mixed loss  ✓   ×      4/4     64.06      57.47       96.07       76.67       94.45         91.52        25.16        24.55      66.24
+ Ours         ✓   ✓      4/4     63.52      58.01       96.67       80.00       95.52         92.96        26.54        24.49      67.20
+
+                   Table 13: Supplementary table for ablation study in Tab. 5.
+
+
+            #Bits                                           VBench1↑
+ Method
+          (W/A)
+                   Imaging   Aesthetic    Motion    Dynamic  Background     Subject       Scene        Overall
+                                                                                                  Avg
+                     Quality    Quality   Smoothness   Degree    Consistency   Consistency   Consistency   Consistency
+
+                                       Wan 1.3B (CFG = 5.0, 480p, fps = 16)
+
+ FP       16/16    64.22      57.85       97.25       71.11       95.72         93.35        26.07        24.70      66.28
+
+  linear      4/4      62.8       57.1        97.80       70.55       95.88         93.73        20.22        23.84      65.24
+
+ exp1       4/4     63.42      57.03       97.52       73.61       95.71         93.79        22.60        23.85      65.94
+
+ exp5       4/4     63.53      58.01       96.67       80.00       95.52         92.96        26.54        24.49      67.20
+
+ exp10      4/4     63.50      57.71       97.70       74.72       95.77         93.49        18.79        23.43      65.64
+
+
+J  Further inference acceleration
+
+We further integrate SageAttention to accelerate inference. The results are summarized in Tab. 14.
+
+Table 14: Inference latency when combining W4A4 quantization with SageAttention. All results are
+measured under 81 frames at 480p.
+
+               Model        Methods            4090D latency(s)
+
+                              Ours                     193
+             Wan 2.1-1.3B
+                              Ours + SageAttention        140
+
+                              Ours                     930
+             Wan 2.1-14B
+                              Ours + SageAttention        698
+
+                              Ours                      58
+             Wan 2.2-5B
+                              Ours + SageAttention        53
+
+
+
+K  Visual Comparison
+
+We provide representative qualitative comparisons across three Wan family backbones: Wan2.1-
+1.3B, Wan2.1-14B, and Wan2.2-5B. All samples are generated with the same prompts and inference
+settings as the quantitative evaluation, allowing a direct comparison between DSAQuant and prior
+QAT baselines. These examples complement the numerical results by highlighting differences in
+text-video alignment, texture fidelity, local detail preservation, and quantization-induced artifacts.
+Specifically, Figs. 5 and 6 show W4A4 and W3A3 results on Wan2.1-1.3B, Figs. 7 and 8 show results
+on Wan2.2-5B, and Figs. 9 and 10 show results on Wan2.1-14B. Full video comparisons are provided
+in the supplementary material.
+
+L  Limitations, Broader impacts
+
+Limitations. Our experiments are currently conducted on bidirectional video diffusion models.
+Recent advances in autoregressive video generation show strong potential for real-time generation,
+and evaluating DSAQuant on such models is an important direction for future work.
+
+
+                                       20
+
+Figure 5: 4bit quantization on Wan2.1 1.3b model with prompt:"CG animation digital art, a majestic jellyfish
+floating gracefully through the oceanic depths. The jellyfish has intricate patterns on its translucent body, with
+vibrant hues of blue, green, and purple. Its bioluminescent tentacles emit a soft, mesmerizing glow, creating an
+ethereal underwater landscape. The tentacles sway gently as the jellyfish glides, illuminating the surrounding
+water with a captivating light show. The ocean background is filled with schools of colorful fish and drifting
+coral reefs. The jellyfish is surrounded by a serene, tranquil atmosphere. Soft, ambient ocean sounds play in the
+background. Low-angle, slow-motion shot focusing on the jellyfish and its glowing tentacles."
+
+
+Broader impacts. This work improves the efficiency of video diffusion models through quantization-
+aware training. By reducing memory and computational costs while preserving visual fidelity,
+DSAQuant can make high-quality video generation more accessible and practical on resource-
+constrained hardware. This may benefit creative production, education, assistive applications, and
+interactive media. However, efficient video generation also raises potential risks. Lowering the
+deployment cost of high-fidelity VDMs may make it easier to generate misleading synthetic videos,
+impersonation content, privacy-violating media, or other harmful outputs. Efficiency gains may
+also increase overall usage, partially offsetting the environmental benefits of reduced per-sample
+computation. We therefore encourage the deployment of such models together with safeguards such
+as watermarking, provenance tracking, content filtering, safety classifiers, and clear disclosure of
+synthetic content.
+
+M LLM Usage
+
+In this paper, Large Language Models (LLMs) were used to assist with polishing the text and
+formatting the tables.
+
+
+
+
+
+                                       21
+
+Figure 6: 3bit quantization on Wan2.1 1.3b model with prompt:"CG animation digital art, an African elephant
+taking a peaceful walk through a lush green forest at dawn. The elephant has a grayish-brown coat with soft folds
+and wrinkles, and gentle eyes. It walks slowly, with its trunk raised slightly, sniffing the air. The forest is filled
+with tall trees and vibrant greenery, with colorful flowers blooming. Birds fly overhead, chirping melodiously.
+The sky is a beautiful orange hue as the sun rises. The elephant moves gracefully, with each step careful and
+deliberate. The background features intricate foliage and subtle shadows. Soft lighting creates a warm and
+serene atmosphere. Low-angle shot from behind, focusing on the elephant’s tranquil expression and movement."
+
+
+
+
+
+Figure 7: 4bit quantization on Wan2.2 5b model with prompt:"CG animation digital art, a sleek racing bicycle
+speeding down a winding mountain road. The bike is a deep metallic silver color with intricate patterns etched
+along its frame.  It accelerates rapidly, the rider gripping the handlebars tightly with focused determination.
+The rider has short, wavy brown hair and piercing blue eyes, wearing a tight-fitting black helmet and a snugly
+fitting silver jersey. They lean forward slightly, their arms pumping hard to maintain momentum. The road is
+rugged, covered in loose gravel and rocks, with trees lining the sides. The sun sets behind them, casting dramatic
+shadows. The background features a sunset sky with wispy clouds and hints of orange and pink hues. The
+bike’s wheels spin furiously as it gains speed, creating a whirlwind of dust and debris. The scene captures the
+adrenaline rush of a thrilling bicycle race. Close-up, low-angle view."
+
+
+
+                                       22
+
+Figure 8: 3bit quantization on Wan2.2 5b model with prompt:"A playful feline sprinting joyfully across a lush
+green meadow dotted with wildflowers. The cat has sleek fur, expressive green eyes, and a fluffy tail that wags
+excitedly as it bounds forward. The meadow stretches out behind it, with vibrant sunflowers and buttercups
+swaying gently in the breeze. The sky above is a bright azure, filled with fluffy white clouds. The cat’s joyful
+run is captured from a dynamic low-angle perspective, showcasing its agility and boundless energy. The scene
+is bathed in warm golden light, enhancing the cat’s lively demeanor. Grass and petals trail behind the cat as it
+dashes towards the horizon. The background features a serene rural landscape, with small cottages and winding
+country roads visible in the distance. The overall composition is energetic and full of life, perfectly capturing the
+essence of a cat running happily."
+
+
+
+
+
+Figure 9: 4bit quantization on Wan2.1 14b model with prompt:"CG animation concept art, a young woman with
+natural beauty applying makeup in the morning. She is wearing a simple white blouse and black pencil skirt.
+Her hair is styled in loose waves, framing her face. She is sitting at a vanity table with soft lighting illuminating
+her work. She is using a compact mirror to apply foundation, concealer, and blush. Her fingers move gracefully
+as she blends and applies products. She pauses occasionally to check her reflection and adjust her technique.
+The background features a minimalist room with a few scattered items and a vintage vanity set. Soft, gentle
+brush strokes and subtle motions. Low-angle shot from above, focusing on her hands and facial expressions."
+
+
+
+
+                                       23
+
+Figure 10: 3bit quantization on Wan2.1 14b model with prompt:"A thrilling motorcycle speeding down a
+winding mountain road at night. The sleek black motorcycle with bright red accents accelerates rapidly, leaving
+behind a trail of dust. The rider, a muscular man with short cropped hair, wears a black leather jacket and jeans.
+His helmet is off, revealing a determined and focused expression. He grips the handlebars tightly, leaning slightly
+into the turn. The motorcycle’s engine roars as it gains momentum, reflecting the intense speed and power. The
+background is a dimly lit mountain landscape, with flickering streetlights and twinkling stars. The scene captures
+the adrenaline rush and raw energy of the motorcycle’s acceleration. Nighttime low-angle shot from the side."
+
+
+
+
+
+                                       24

@@ -1,0 +1,1151 @@
+     FAIR-Calib: Frontier-Aware Instability-Reweighted Calibration for
+       Post-Training Quantization of Diffusion Large Language Models
+
+
+
+   Haoyu Huang 1  Linlin Yang 2 ‡ Sheng Xu 3 Boyu Liu 4 Guodong Guo 5 Zhongqian Fu 6 † Hang Zhou 6
+                                      Baochang Zhang 4 7 †
+
+
+                                                                                                                       FP:                                                                                                                                   Fragile                                                                                                                                                 Quantized:                                                                                                                                        Rank                                                                                                                                                                                                    Flip
+                 Abstract                                                                                                                      Top-3                                                                                                                                             Logits                                                                                                                                                 at position                                                                                                                                                   step                                                                                                                                                                   Top-3 Logits                                                                                                                                                                                                    at                                                                                                                                                                                                  position                                                                                                                                                                                                   step                                                                                                    Commit�, State                                                                                                                                                                        ������                                                                                                          & Irreversible�,                                                                                                                                                                                                                            ������QuantizationError     Diffusion Large Language                          Models (dLLMs) re-                  Token A                                                                                                                               A                                                                                                                                                                                                                                             Error                                                                                                                                                                                 Tiny    Token
+     fine tokens iteratively but commit them  irre-                  Token B                                Margin   Token B
+     versibly, leading to a “stability lag” where early                   Token C                                      Token C
+     decisions remain fragile even after being written.
+   We reveal that Post-Training Quantization (PTQ)
+                                ❌     error easily flips these borderline decisions at the                                                                                                                                                                                                         Irreversible Commit
+     write frontier, which are then permanently locked                             Commit Token A                                 Token B
+                                                                                                                                                               Rank flip due to noise gets permanently locked.
+     in and amplified. To address this, we propose                                       (a) An illustration of rank flip in baseline quantization method
+    Frontier-Aware Instability-Reweighted Calibra-
+     tion (FAIR-Calib), a two-stage PTQ framework
+     for dLLMs. Stage I probes a full-precision teacher
+     to estimate a position prior that combines frontier
+      hits and masked-stage reliability. Stage II per-
+    forms off-policy, layer-wise calibration by min-
+     imizing a reweighted hidden-state MSE, effec-
+      tively prioritizing the protection of fragile frontier
+      states without requiring expensive end-to-end dif-
+     fusion rollouts. We further theoretically justify                              (b) Distributions of stability lag        (c) Sequential MSE amplification in baseline
+    our weighted objective as a surrogate for output          Figure 1. (a) Schematic: naive quantization perturbs relative logits
+   KL divergence. Empirically, FAIR-Calib consis-         and permanently commits the wrong token, highlighting a key fail-
+     tently outperforms state-of-the-art baselines on          ure mode of current quantization methods under diffusion decod-
+                                                                          ing. (b) Complementary cumulative distribution function (CCDF)
+   LLaDA and Dream (W4A4), significantly reduc-
+                                                                     of the stability lag δlag in the generation region (Nsamples = 32). Al-
+     ing frontier decision flips and suppressing post-         though most positions stabilize shortly after commit, the heavy tail
+    commit mismatches across diverse benchmarks.           indicates fragile commit states that keep oscillating post-commit,
+                                                          showing that commitment̸ = stabilization. The calibrated base-
+                                                                          line exhibits an even heavier tail than FP, implying that standard
+1. Introduction                                                  calibration does not remove fragility. (c) Decode divergence w.r.t                                                                    the FP (metric: mse prob) as a function of diffusion step. The
+                                                                     baseline shows progressive, step-wise amplification of error onceTransformer-based large language models have achieved re-
+                                                              a false commit occurs (red marker), indicating that small local
+markable generalization and instruction-following abilities                                                                     perturbations can trigger sustained divergence across subsequent
+                                                                           steps.
+   †Project lead. ‡Corresponding author. 1National College for
+Excellent Engineers, Beihang University, Beijing, China 2State
+Key Laboratory of Media Convergence and Communication, Com-
+munication University of China, Beijing, China 3Independent re-    at the scale of tens to hundreds of billions of parameters,
+searcher 4School of Artificial Intelligence, Beihang University,    as exemplified by the LLaMA (Touvron et al., 2023) and
+Beijing, China 5Ningbo Institute of Digital Twin, Eastern Institute   Qwen (Yang et al., 2025) model families.
+of Technology, Ningbo, China 6Huawei Noah’s Ark Lab, China
+7Artificial Intelligence Research Center, Lobachevsky State Uni-    Recently, diffusion large language models (dLLMs) have
+versity, Nizhny Novgorod 603022, Russia. Correspondence to:   emerged as a promising alternative to autoregressive decod-
+Linlin Yang <lyang@cuc.edu.cn>.                                                                 ing, offering iterative refinement and flexible infilling by
+                      rd                                             initializing an entire response sequence upfront and denois-Proceedings of the 43   International Conference on Machine
+Learning, Seoul, South Korea. PMLR 306, 2026. Copyright 2026    ing it with bidirectional attention over multiple steps (Nie
+by the author(s).                                                     et al., 2025; Zhu et al., 2025; Ye et al., 2025). This iter-
+
+                                                1
+
+                          Frontier-Aware Instability-Reweighted Calibration for PTQ of dLLMs
+
+ative masked refinement is conceptually related to earlier   work for dLLM quantization. Our framework consists of
+non-left-to-right decoding paradigms (Ghazvininejad et al.,   two synergistic stages:  (i) Teacher Probing: We utilize
+2019; Stern et al., 2019; Chang et al., 2022). However,    the full-precision teacher to estimate a position-aware prior.
+such multi-step global refinement substantially increases    This prior uniquely integrates frontier irreversibility (up-
+inference-time compute and memory footprints, making    weighting positions at commit time) and masked-stage relia-
+post-training quantization (PTQ) crucial for practical de-     bility (accounting for teacher confidence). We show that this
+ployment (Frantar et al., 2022; Frantar & Alistarh, 2023;     prior is largely mechanism-driven and exhibits robust cross-
+Xiao et al., 2023; Lin et al., 2024; Ashkboos et al., 2024;    corpus transferability. (ii) Off-policy Weighted Calibration:
+Sun et al., 2024).                            We perform efficient layer-wise hidden-state alignment us-
+                                                           ing the estimated weights. By employing a teacher-forcing
+However, quantizing dLLMs is not a straightforward exten-
+                                                               surrogate, FAIR-Calib avoids expensive end-to-end diffu-
+sion of autoregressive PTQ: Lin et al. (2025) systematically
+                                                             sion rollouts while effectively stabilizing the write frontier.
+transferred classic low-bit PTQ from autoregressive LLMs
+                                                             Empirically, FAIR-Calib significantly reduces write-step
+to dLLMs and found that naive transfer degrades notably on
+                                                            decision flips and post-commit mismatches including both
+challenging reasoning tasks. We attribute this brittleness to
+                                                         “mean-disagree” and “never-agree” cases. Furthermore, our
+a diffusion-specific inference mechanism: dLLM decoding
+                                                  method successfully mitigates the sequential error amplifi-
+proceeds by repeatedly predicting token distributions for all
+                                                               cation typically triggered by false commits, as evidenced by
+positions and unmasking a subset of mask positions into con-
+                                                      improved probability-MSE traces. Our major contributions
+crete tokens, reducing the mask set step by step. We refer to
+                                                                 in this paper are summarized as:
+this irreversible write as a commit. This irreversibility means
+that once a token is written, it becomes part of the condi-
+                                                                            • We identify and quantify brittleness in dLLM decoding
+tioning context and cannot be revised, even if the model’s
+                                                           induced by irreversible commit under fragile commit
+posterior belief about that position continues to evolve. Con-
+                                                                             states, where low-bit quantization flips borderline write
+sequently, the decoding process becomes particularly brittle
+                                                                 decisions and the resulting errors are locked in and
+under perturbations: as illustrated in Figure 1(a), quantiza-
+                                                                 amplified across refinement steps.
+tion perturbations can easily flip a borderline decision at the
+write frontier, creating an error that is permanently locked        • We propose FAIR-Calib, a two-stage PTQ framework
+in.                                                                  for dLLMs (Figure 2): Stage I probes an FP teacher
+                                                                     to estimate a frontier-aware, reliability-gated posi-We trace this brittleness to a fundamental mismatch: com-
+                                                                      tion prior, and Stage II performs off-policy layer-wisemitment̸ = stabilization. As visualized in Figure 1(b), even
+                                                                     teacher-forcing calibration via a weighted hidden-statein full precision, many positions exhibit a significant stabil-
+                                               MSE, avoiding expensive diffusion rollouts.ity lag δlag. We define δlag as the number of diffusion steps
+after the first irreversible commit until the model’s top-1                                                                            • We justify an additive time×position weighting and
+prediction becomes consistent with the final decoded token            its weighted hidden-state MSE surrogate under mild
+for all subsequent steps. This means that many positions                                                              assumptions, and empirically show consistent W4A4
+continue to oscillate in their top-1 prediction long after be-                                                                gains on Dream/LLaDA across diverse benchmarks,
+ing committed. The heavy tail of this distribution reveals                                                            with fewer teacher-forced commit-step flips, reduced
+a non-negligible subset of fragile commit states, where de-                                                           post-commit mismatch, and suppressed error amplifi-
+cisions remain context-sensitive and can keep oscillating                                                                       cation.
+post-commit. Standard calibration in PTQ methods exac-
+erbates this issue, prolonging the instability and exposing
+more positions to the irreversible flips described above. Cru-    2. Related Works
+cially, these locked-in flips do not remain isolated; instead,
+they can lead to severe degradation in generation quality.    2.1. Diffusion Language Models
+Because the incorrect token is fixed as context, it forces                                                           Diffusion models were generalized to discrete state spaces
+the model to refine subsequent tokens based on the error.                                                             via denoising diffusion over categorical variables (Austin
+Figure 1(c) confirms this trajectory: once a false commit                                                                     et al., 2021). Subsequent works explored diffusion-style
+occurs at a fragile frontier (red marker), the divergence from                                                                     text generation by iterative denoising of token sequences or
+the teacher does not vanish but undergoes a progressive,                                                                     latent representations, enabling non-left-to-right generation
+step-wise amplification across subsequent refinement steps,                                                          with global revision (Li et al., 2022; Gong et al., 2022). This
+severely degrading generation quality.                                                          refinement view is also related to earlier iterative decod-
+To address these challenges, we propose the Frontier-Aware    ing paradigms that repeatedly revise low-confidence posi-
+Instability-Reweighted Calibration (FAIR-Calib) frame-    tions (Ghazvininejad et al., 2019; Stern et al., 2019; Chang
+                                                                        et al., 2022). More recently, diffusion large language models
+
+
+                                                2
+
+                          Frontier-Aware Instability-Reweighted Calibration for PTQ of dLLMs
+
+                                             Stage I: Teacher Probing (GSM8K-CoT)                                   Fragile Commit
+                                                                                                                                Amplification
+                      Step T                       Step T-1                         Step 1                                                tiny logit
+                                                                   [MASK] [MASK] [MASK] [MASK]                                                    [MASK]       [MASK] [MASK]                                                                                [MASK]                              margin
+
+                                                                                                                                                                   quant                                                                                                                                                                                        noise                          Predict                                  Predict                            ...             Predict                            AA  BB                                                                                                                                                                                                                                            flips
+                        Commit                            Commit                              Commit                 irreversible
+
+                                                                   [MASK]       [MASK] [MASK]                                                    [MASK]              [MASK]
+                   monotone-mask: committed tokens never revert                                                     Fixed weight
+              Step T                                                                       Step 0               curve
+
+             (time×position
+                weights)                                         generation window
+                       Additive accumulation:
+
+                                       Stage II: Static Weighted Calibration (teacher forcing)
+                                                FP teacher                                               �∗
+                                                  Attention         FFN                                             Quantized DLM          Input (full real tokens)                                                  Weighted hidden-state MSE:
+                                                                                                         with Preserved
+                                               Quantized model                                                   Generation
+                                          PTQ with                                                                      affine flattening             time step                                                                                                                     Quality                                                         transforms                                                                           (U,V) ��              token                     position                �:             commit                         set                             at step                                               Q-Attention        Q-FFN                  Layer        Layer           ···   Layer                  �:   :                row-wise                         normalized                                    confidence             ��:score on masked positions�                                                               ℓ=1        ℓ=2           ℓ=ℒ
+                             : the set of masked positions                                                                 layer-wise sequential calibration
+
+Figure 2. FAIR-Calib overview. Stage I probes the FP teacher to estimate a fixed position prior ¯w that highlights irreversible commit
+positions and masked-stage reliability. Stage II performs layer-wise teacher-forcing calibration with a ¯w-weighted hidden-state MSE to
+obtain a W4A4 model without diffusion rollouts.
+
+
+scale masked refinement to Transformer LLMs by initial-    3. Method
+izing an answer window with masks and denoising it with
+                                                                    3.1. Preliminariesbidirectional attention over multiple steps (Nie et al., 2025;
+Zhu et al., 2025; Ye et al., 2025). While enabling flexible    3.1.1. PTQ WITH AFFINE FLATTENING TRANSFORMS
+infilling, their stepwise commit and long-horizon refinement
+                                        We follow a standard post-training quantization (PTQ) setup,increase inference cost and introduce new brittleness modes
+                                                             quantizing weights and activations to low bit-width withoutfor compression such as PTQ.
+                                                         updating pretrained FP weights. In addition, we adopt the
+                                                 same layer-wise learnable affine transformation design as2.2. Post-training Quantization for Large Language
+                                                        FlatQuant (Sun et al., 2024) to flatten weight/activation   Models
+                                                                  distributions before applying uniform quantization.
+Post-training quantization (PTQ) compresses pretrained
+                                                        Let Q = {qmin, . . . , qmax} be the integer grid determinedLLMs by quantizing weights and/or activations with a small
+                                                  by bit-width b. Given a scale s > 0 and an (optional) zero-
+calibration set (Zhu et al., 2024). Reconstruction-based PTQ
+                                                              point z, the quantizer maps a real-valued variable u to
+explicitly minimizes layer-wise output/hidden discrepan-
+cies, e.g., GPTQ-style second-order updates (Frantar et al.,       ¯u = clip  us + z  , qmin, qmax  ,    Q(u) = s(¯u −z),
+2022).  For low-bit joint weight–activation quantization                                                              (1)
+(e.g., W4A4), distribution mismatch and outliers are key   where ⌊·⌉denotes rounding-to-nearest and clip clamps to
+bottlenecks, motivating activation smoothing (Xiao et al.,    the valid integer range. In this paper, we use symmetric
+2023), rotation-based conditioning (Ashkboos et al., 2024),    quantization and set z = 0.
+and affine flattening transforms (Sun et al., 2024), along
+                                                      For each linear layer y = Wx, we introduce an invertible
+with complementary advances such as activation-aware scal-
+                                                                    affine reparameterization
+ing/clipping and system-oriented stacks (Lin et al., 2024;
+Shao et al., 2023; Yao et al., 2022; Tseng et al., 2024). Most        y = U −1 W    W = UWV −1,  = V x,   (2)                                f ex,  f                     exPTQ methods are developed under autoregression and do
+                                                     and compute the quantized output as
+not account for diffusion decoding with irreversible com-
+mits; our work targets this gap.                                          yq = U −1 QW (fW) QX(ex)  ,            (3)
+                                                     where QW and QX are uniform affine quantizers (with their
+                                             own scales and, if used, zero-points).
+
+                                                3
+
+                          Frontier-Aware Instability-Reweighted Calibration for PTQ of dLLMs
+
+We calibrate the quantization-related parameters for each    commits. It separates where errors are amplified from how
+layer on a small calibration set D, while keeping pretrained    calibration is performed.
+weights frozen. Denoting the FP and quantized layer map-
+           ⋆           q                                 Stage I: teacher probing. We run a small number of full-
+pings by F ℓ(·) and F ℓ(·; θℓ), respectively, we solve a se-                                                             precision teacher rollouts under stochastic (random) com-
+quential layer-wise reconstruction problem:
+                                                             mits and construct a fixed position prior ¯w over the genera-
+                   h   q            ⋆     i                tion window. This choice of random commits is deliberate:        min Ex∼D ∥F ℓ(x; θℓ) −F ℓ(x)∥22  .        (4)              θℓ                                                                        it aligns the probing process with the randomized masking
+                                                  mechanisms used during dLLM training (Nie et al., 2025)
+In our method, this generic reconstruction loss is instantiated                                                      and provides a policy-agnostic coverage of the masked state
+as a position-weighted hidden-state MSE that emphasizes                                                            space, ensuring that ¯w reflects the model’s intrinsic struc-
+fragile commit positions (Section 4).                                                                      tural sensitivity. The prior combines (i) a frontier-hit signal
+                                                                    that marks when a position is committed (irreversible), and
+3.1.2. MASKED DIFFUSION DECODING AS A MARKOV                                                                                     (ii) a masked-stage teacher-reliability signal computed from
+     CHAIN                                                              the teacher distribution while the position remains masked.
+Let V be the vocabulary and N the full sequence length. We    Weights are additively accumulated across diffusion steps
+denote the prompt length by Np and the generation window    and then window-aligned/normalized.
+(answer region) by indices G = {Np+1, . . . , N}. We index    Stage II: static weighted calibration. Using ¯w, we cali-
+reverse diffusion from t = T (fully masked) to t = 0 (final).                                                                brate the quantized model with standard layer-wise teacher-
+A masked diffusion decoder maintains a partially observed    forcing on fully observed tokens, minimizing a position-
+state                                                       weighted hidden-state MSE. This avoids expensive end-to-
+           St ≡X(t) ∈(V ∪{[MASK]})N,          (5)    end diffusion rollouts during calibration while prioritizing
+where some positions are concrete tokens and others are    high-impact frontier commits and using masked-stage relia-
+[MASK]. Let M(St) = {i : St[i] = [MASK]} be the set     bility to obtain a robust, transferable prior.
+of masked positions.                                                                 Crucially, this design stems from the insight that positional
+Given state St, a model M (FP teacher M ⋆or quantized    vulnerability is an intrinsic structural property dictated by
+model M q) produces per-position logits zM,i(St) ∈R|V|     the model weights and decoding dynamics. Therefore, the
+and categorical distributions                               importance prior estimated from the masked probing phase
+                                                      can be effectively reused in a full-text calibration setting
+           pM,i(· | St) = softmax(zM,i(St)).         (6)    without loss of relevance.
+
+A decoding policy selects a commit set Ct ⊆M(St) and     3.3. Frontier-Aware Time×Position Weights
+writes tokens at committed positions. We emphasize that
+dLLM decoding is not necessarily “posterior sampling”; it   We design a position-wise weight wi by probing the FP
+is an algorithmic transition rule.                              teacher decoding dynamics. At each step t along a teacher
+                                                                      rollout, we accumulate two additive components in answer
+Initialization and p(ST ). The initial state ST is typically                                                               region:
+prompt + fully masked generation window:
+
+       ST = [x1:Np, [MASK], . . . , [MASK]],       (7)                                                    wi ←wi + λ0(t) 1{i ∈bCt} + λ1 ect,i 1{i ∈M(St)}, (9)
+                     |     N−Np{z        }
+                                                         where: (i) bCt is the realized write frontier (a sampled Ct) in
+which induces a degenerate initial distribution                 the teacher rollout; 1{i ∈bCt} is the frontier-hit indicator
+                                                                     at step t.  (ii) ect,i is a row-wise normalized masked-state               p(ST ) = δ(ST = ¯ST ),                (8)    teacher sharpness score (e.g., token-probability, negative
+                                                              entropy, or margin), used as a reliability gate when ag-
+i.e., a Dirac delta at the deterministic initialization ¯ST .        gregating a transferable static prior for off-policy Stage II
+                                                                  calibration. (iii) λ0(t) follows an early-boost schedule toQuantization-induced local noise propagates and scales
+                                                      emphasize earlier commits that influence more subsequentwithin the Markov decoding chain, demanding spatio-
+                                                                  steps; λ1 scales the fragility term. Importantly, the weighttemporally aware calibration.
+                                                                          is additively accumulated across steps, which will be the-
+                                                                  oretically justified in Section 4. We probe with random
+3.2. Overview of FAIR-Calib
+                                                   commits to obtain training-aligned, policy-agnostic cover-
+We propose a two-stage post-training quantization frame-    age of partially-masked states; all accuracy evaluations still
+work tailored for diffusion language models with irreversible    follow each model’s default inference-time policy.
+
+                                                4
+
+                          Frontier-Aware Instability-Reweighted Calibration for PTQ of dLLMs
+
+Window alignment and floor.  In prompt-conditioned    bution is
+dLLM generation, diffusion acts primarily on the answer                            T
+window G while the prompt is a fixed condition. We           PM(τ) = p(ST ) Y KMt (St−1 | St),      (11)
+therefore align w to the last-K generation window (e.g.,                             t=1
+K = 256) and apply a small floor weight outside G for
+                                                   where KMt   is the one-step transition kernel. The outputnumerical stability in layerwise calibration.
+                                                                  distribution is the marginal of S0:
+3.4. Off-Policy Static Teacher-Forcing Calibration with              µM(S0) = X   PM(τ).          (12)
+   Weighted Hidden MSE
+                                                                                        τ:S0(τ)=S0
+Direct end-to-end optimization over diffusion trajectories                                                 Our ultimate theoretical objective for calibration is distribu-
+during calibration would require rolling out the quantized                                                                 tion alignment between FP and quantized outputs:
+model for all steps and updating quantization parameters
+iteratively, which is prohibitively expensive and is incom-                  min KL(µ⋆∥µq),                (13)
+patible with standard layer-wise PTQ calibration. Instead,
+                                                     which is intractable to compute directly, because evaluating
+we use an off-policy surrogate: rather than calibrating on
+                                     µM requires marginalizing over all possible commit-set
+the on-policy masked states induced by a commit policy, we
+                                                           choices and token assignments across T steps.
+feed fully observed real tokens (no masks) and align hidden
+representations between the quantized model and the FP
+                                                                    4.2. From Output Divergence to Trajectory Divergenceteacher. For each layer/block ℓin a sequential order, we
+calibrate only θℓwhile keeping other layers fixed:          The objective KL(µ⋆∥µq) compares the final decoded out-
+                                                                 puts, but it is difficult to evaluate because µM marginal-
+                                                                 izes over all intermediate commit decisions across T steps.
+             " N                                   2 #  We therefore upper bound the output divergence by the di-
+arg min E(x,y)∼D X ¯wi  hqℓ,i(x, y; θ≤ℓ) −h⋆ℓ,i(x, y)      ,  vergence between the entire decoding trajectories, which
+      θℓ                                                          2    admits a Markovian decomposition into per-step terms.                   i=1
+                                                     (10)
+                                       Lemma 4.1 (Data processing upper bound). Let g(τ) = S0
+where θ≤ℓdenotes that layers < ℓhave been already cali-   be the mapping from a trajectory to its final state. Then
+brated and frozen. Section 4 shows that this objective is a
+                                                         KL(µ⋆∥µq) ≤KL(P⋆(τ)∥Pq(τ)).        (14)principled surrogate for reducing KL(µ⋆∥µq) under mild
+assumptions, where µ⋆and µq are the final decoded out-
+                                          Lemma 4.1 formalizes that matching the full trajectory distri-put distributions of the teacher and the quantized model
+                                                             bution is sufficient: any mismatch in outputs must originate(formalized in Section 4.1).
+                                                    from mismatches along the trajectory.
+
+4. Theoretical Analysis                               Next, we use the chain rule for KL on Markov path mea-
+                                                                 sures, where d⋆t denotes the teacher’s occupancy measure,
+Takeaway. Under model-independent random commits      i.e., the marginal distribution of St when rolling out the
+and mild smoothness, KL(µ⋆∥µq) admits an additive    teacher from p(ST ).
+time×position upper bound with contributions only from                                      Lemma 4.2 (Markov chain KL decomposition). Assume
+committed positions, and each term is controlled by a
+                                                        both chains share the same initial distribution p(ST ). Let
+squared hidden-state discrepancy—justifying our Stage II
+                                             PM(τ) = p(ST ) QTt=1 KMt (St−1  | St) for M ∈{⋆, q}.¯w-weighted hidden-state MSE surrogate.
+                                                   Then
+Our analysis proceeds in three steps: (i) upper bound the       KL(P⋆(τ)∥Pq(τ))
+output KL by a trajectory KL and decompose it across
+                                                             T                                           (15)timesteps;  (ii) show each per-step divergence only in-
+                                   = X ESt∼d⋆t [KL(K⋆t (· | St) ∥Kqt (· | St))] ,volves committed positions; (iii) bound token-level KL by
+                                                                 t=1
+squared logit error and then by hidden-state MSE, yielding
+a tractable weighted surrogate. All necessary proofs and    where d⋆t is the teacher occupancy measure at step t.
+additional remarks are provided in Appendix B.
+                                                            Together, Lemma 4.1 and Lemma 4.2 reduce the problem
+                                                                to bounding the one-step kernel divergence KL(K⋆t (·  |4.1. Output Divergence Objective
+                                                St)∥Kqt (· | St)) under teacher-visited states. We next show
+Let τ = (ST , ST −1, . . . , S0) denote a decoding trajectory.    this per-step divergence is sparse and only involves the
+Under policy π and model M, the induced trajectory distri-   committed positions.
+
+                                                5
+
+                          Frontier-Aware Instability-Reweighted Calibration for PTQ of dLLMs
+
+4.3. Per-Step KL Decomposition under Commit Policies   Remark 4.5 (Inference-time policies vs. random-commit
+                                                                 analysis). Proposition 4.4 assumes a model-independent
+To derive a structural, policy-agnostic time×position prior,
+                                                 commit distribution π (random commit), which yields an
+we analyze the Markov kernel divergence under model-
+                                                           exact sparse decomposition over committed positions and
+independent random commits, where it admits an exact
+                                                           motivates additive time×position accumulation. We inten-
+sparse decomposition over committed positions. We formal-
+                                                                  tionally analyze and probe under this training-aligned pro-
+ize the intuition that only committed positions contribute to
+                                                                 cess: random masking/commits match the corruption used
+the per-step KL.
+                                                                  in dLLM pretraining/SFT (e.g., independent random masks;
+Let π be a commit-set distribution and assume it is model-     cf. LLaDA (Nie et al., 2025)), and provide broad, policy-
+independent under random commit. Given St, we sample    agnostic coverage of partially-masked states. In practice,
+Ct ∼π(· | St) and then sample tokens for i ∈Ct from    inference adopts model-dependent commit policies (Dream:
+pM,i(· | St), while copying all other positions deterministi-    entropy-driven; LLaDA: confidence-driven), so teacher and
+cally. The transition kernel can be expressed as:              quantized models may induce different commit sets, in-
+                                                          troducing an additional policy-shift term (Appendix B.1).
+ KMt (St−1 | St)                                        Stage I yields a policy-agnostic structural prior, and we
+                   "                #          verify improvements under each model’s default inference-
+ = X   π(Ct | St) Y pM,i(St−1[i] | St)   (16)    time policy via reduced teacher-forced commit-step flips
+    Ct⊆M(St)             i∈Ct                          and suppressed non-teacher-forced error amplification (Sec-
+   · 1{St−1[¬Ct] = St[¬Ct]}.                                  tion 5.4).
+
+Assumption 4.3 (Disjoint-support monotone-mask transi-   With Proposition 4.4, Eq. (18) makes explicit which (t, i)
+tions). For any state St, committed positions always emit to-    updates can contribute to the trajectory divergence. We
+kens in V (excluding [MASK]), and uncommitted positions     therefore construct a static position prior by (i) Monte Carlo
+deterministically remain [MASK]. Equivalently, the mask     frontier-hit accumulation with time reweighting λ0(t), and
+pattern of St−1 uniquely determines the realized commit      (ii) a masked-stage reliability gate to stabilize the estimate
+set Ct via M(St−1) = M(St) \ Ct. Hence, conditional     for off-policy reuse in Stage II; see Appendix B.9.
+next-state distributions induced by different commit sets
+have disjoint support. Notably, the decoding of both Dream     4.4. From Token KL to Squared Logit Error via
+and LLaDA is monotone by design: once a position is com-       Smoothness
+mitted to a vocabulary token, it is never remasked in later
+steps.                                                   Define the log-sum-exp function f(z) = log Pv exp(zv).
+                                                                            Its gradient is ∇f(z) = softmax(z) and its Hessian isProposition 4.4 (Per-step KL reduces to committed po-
+sitions). Assume the commit-set distribution π(·  | St) is                                                   ∇2f(z) = Diag(p) −pp⊤,  p = softmax(z),   (19)
+model-independent (random commit) and Assumption 4.3
+holds. Then for any fixed St,                           whose operator norm satisfies ∥∇2f(z)∥2 ≤ 21 for all z.
+  KL(K⋆t (· | St)∥Kqt (· | St))                         Hence f is (1/2)-smooth. This property holds because the
+                                             maximum eigenvalue of a covariance matrix of a categorical
+                                     #
+                                                                  distribution is at most (1/2).       "X                      KL(p⋆,i(· | St) ∥pq,i(· | St))   .  = ECt∼π(·|St)
+                   i∈Ct                         Lemma 4.6 (Softmax KL is a Bregman divergence bounded
+                                                     (17)   by squared logit error). Let p = softmax(z) and q =
+                                                          softmax(z′). Then
+Combining Lemmas 4.1–4.2 and Proposition 4.4 yields an
+upper bound:
+                                                        KL(p∥q) = Df(z′∥z) ≤1   −z∥22,      (20) KL(µ⋆∥µq)                                                                          4∥z′
+
+     T                                         = f(u)                                                            −f(v) −⟨∇f(v), u −v⟩is the                                      #                                                    where Df(u∥v)        "X ≤ X                        KL(p⋆,i(· | St)∥pq,i(· | St))                                                                                  .    Bregman                                                                   divergence                                                                                       of f.       ESt∼d⋆t ECt
+    t=1             i∈Ct
+                                                     (18)
+                                                                    4.5. Bridging to Weighted Hidden-State MSE
+Proposition 4.4 shows that, under model-independent com-
+mits, the per-step divergence decomposes into a sum of    Define the suffix network gℓas the mapping from layer-ℓ
+token-level KL terms only on committed positions. This    hidden states to logits at the same position (i.e., the remain-
+yields a “sum over time, then sum over positions” structure,    ing blocks, final normalization, and output head), so that
+which directly motivates additive time×position accumula-    zM,i(St) = gℓ(hMℓ,i(St)) for M ∈{⋆, q}. Assume gℓis Lℓ-
+tion.                                                        Lipschitz on the calibration domain: ∥gℓ(u) −gℓ(v)∥2 ≤
+
+                                                6
+
+                          Frontier-Aware Instability-Reweighted Calibration for PTQ of dLLMs
+
+Table 1. W4A4 results on the LLaDA family. Accuracy (%) on PIQA, BoolQ, WinoGrande, ARC-E, ARC-C, HellaSwag, TruthfulQA-
+MC2, MMLU, HumanEval, and GSM8K. Higher is better.
+
+ Model         Method    PIQA  BoolQ  Wino. ARC-E ARC-C  Hella.  Truth MMLU Human. GSM8K  Avg.
+
+               FP           74.84   63.73   73.64   75.08    47.44   72.90  45.30   65.80    33.54     68.92   62.12
+             RTN         69.26   64.01   61.80   64.31    34.47   60.41  38.80   51.05    12.20     35.03   49.13
+ LLaDA-Base    QuaRot      73.61   65.69   72.22   72.35    46.16   69.96  43.35   62.04    25.00     57.39   58.78
+                   FlatQuant    74.16   62.51   72.16   73.23    46.84   71.15  42.90   63.80    29.70     57.24   59.37
+                 FAIR-Calib  74.92   62.69   72.93   74.45    48.38   71.27  43.91   64.11    33.54     64.75   61.09
+
+               FP           82.86   88.38   77.35   94.00    88.47   76.89  48.47   64.36    46.95     70.36   73.81
+             RTN         77.26   84.68   70.09   88.71    79.66   65.93  45.17   57.27    37.80     61.71   66.83
+ LLaDA-Instruct  QuaRot      81.23   87.98   75.06   93.30    85.42   73.27  47.77   61.99    40.24     67.10   71.34
+                   FlatQuant    81.83   87.98   75.53   92.55    87.31   74.15  46.39   62.58    39.02     66.45   71.38
+                 FAIR-Calib  82.10   88.29   76.01   92.77    87.46   74.50  47.44   62.58    43.29     69.60   72.40
+
+               FP           82.97   88.47   77.27   93.12    87.12   76.91  48.76   64.51    46.95     69.22   73.53
+             RTN         76.28   85.99   70.09   88.71    82.37   66.53  46.39   57.78    38.41     61.49   67.40
+ LLaDA-1.5      QuaRot      80.74   87.07   75.53   91.89    85.82   73.96  47.46   61.97    42.07     63.99   71.05
+                   FlatQuant    81.28   86.92   76.01   92.95    85.12   73.97  46.48   62.96    46.34     67.40   71.94
+                 FAIR-Calib  82.70   87.89   76.01   94.00    86.10   74.29  48.01   63.12    46.95     68.46   72.75
+
+
+             Table 2. W4A4 results on the Dream family. Accuracy (%) on the same benchmark suite. Higher is better.
+
+ Model         Method    PIQA  BoolQ  Wino. ARC-E ARC-C  Hella.  Truth MMLU Human. GSM8K  Avg.
+
+              FP           75.41   84.46   73.32   83.84    59.13   73.65  44.17   71.36    58.54     76.19   70.01
+            RTN         61.70   59.63   55.64   51.60    34.30   55.20  41.42   36.94     6.71     16.83   42.00
+ Dream-Base    QuaRot      72.52   74.77   63.46   75.72    48.72   66.92  40.40   59.74    23.17     49.51   57.49
+                  FlatQuant    71.65   79.14   65.98   77.19    50.51   69.54  43.23   64.96    38.41     60.20   62.08
+                FAIR-Calib  73.07   80.31   69.53   80.51    53.92   70.60  43.40   66.91    41.46     66.64   64.64
+
+              FP           75.79   85.66   72.69   84.68    61.43   73.89  47.12   69.79    57.93     81.10   71.01
+            RTN         63.33   59.94   56.04   59.51    40.53   56.54  41.12   41.28    13.05     26.29   45.76
+ Dream-Instruct  QuaRot      71.11   76.91   64.96   78.20    52.30   67.28  39.92   64.17    32.32     64.25   61.14
+                  FlatQuant    71.82   79.66   66.38   80.89    55.29   69.82  44.27   64.18    41.46     66.03   63.98
+                FAIR-Calib  73.12   81.77   70.80   83.46    58.02   70.98  46.99   64.04    44.51     72.86   66.66
+
+
+Lℓ∥u −v∥2. Then ∥zq,i(St) −z⋆,i(St)∥22 ≤L2ℓ∥hqℓ,i(St) −     5.2. Main Results
+h⋆ℓ,i(St)∥22. Combining Lemma 4.6 with Proposition 4.4                                      We report W4A4 accuracy on a broad benchmark suite
+yields
+                                                                for LLaDA and Dream, comparing FP, RTN, QuaRot,
+                                                          FlatQuant, and FAIR-Calib under the implementation de-
+                                                                             tails described above. Tables 1 and 2 summarize the results
+  KL(µ⋆∥µq)
+                                                                for the LLaDA and Dream families, respectively. Overall,
+ ≤L2  T                             #      FAIR-Calib consistently improves over baselines while us-          ℓ X ESt∼d⋆t ECt         "X ∥hqℓ,i(St) −h⋆ℓ,i(St)∥22   .      ing a shorter calibration sequence length (1024) by default.      4
+         t=1             i∈Ct
+                                                     (21)
+                                                                    5.3. Ablation Study
+Details of the suffix-network Lipschitz bridge are provided
+                                                     Ablation on components. Table 3 shows that using ei-in Appendix B.3. This provides a principled justification for
+                                                                ther frontier-hit only or masked-stage reliability onlyminimizing a weighted hidden-state MSE as a KL-consistent
+                                                       improves over the uniform PTQ baseline, while combiningsurrogate, and explains why directly applying softmax-KL
+                                                  them (FAIR-Calib) achieves the best average accuracy onto hidden features is unnecessary.
+                                                  Dream-Base across the 10-benchmark suite. This suggests
+                                                             the two signals are complementary: frontier hits prioritize
+5. Experiments                                           positions with high downstream impact due to irreversible
+                                                       commits, while masked-stage reliability provides an offline5.1. Implementation Details
+                                                                        reliability prior that, in expectation, downweights positions
+We evaluate W4A4 on LLaDA and Dream, comparing    where the teacher is frequently ambiguous during masking,
+RTN/QuaRot/FlatQuant under matched PTQ settings. FAIR-    thereby reducing the finite-sample noise when estimating
+Calib probes a fixed prior from the FP teacher and performs    and reusing a static prior across corpora in Stage II.
+weighted layer-wise calibration; details in Appendix C.
+
+                                                7
+
+                          Frontier-Aware Instability-Reweighted Calibration for PTQ of dLLMs
+
+Table 3. Ablation on components. Average W4A4 accuracy
+(%) on Dream-Base over the same 10-benchmark suite. frontier-
+hit only keeps only the write-frontier indicator term with λ0(t);
+masked-stage reliability only keeps only the masked-stage relia-
+bility term with λ1; FAIR-Calib combines both.
+
+          Method                     Avg.
+             baseline                     61.76
+               frontier-hit only               63.12
+            masked-stage reliability only   62.89
+            FAIR-Calib                  64.64
+
+
+Table 4. Probing and time-weighting ablations. Average W4A4
+accuracy (%) on Dream-Base over the same 10-benchmark suite.
+Left: varying the probing budget Nprobe for estimating the prior
+¯w. Right: the frontier-hit time-weight schedule λ0(t).
+
+ (a) Probing budget Nprobe.        (b) Time weighting λ0(t).
+
+      Nprobe   Avg.              λ0 schedule   Avg.
+                                                                 Figure 3. Probability MSE w.r.t the FP (mse prob) as a function of
+      128      63.15             w/o λ0        62.89         diffusion step. Wrong commit amplifies downstream error, while
+      256      63.56              uniform       63.21        FAIR-Calib suppresses this error.
+      512      64.64                 late-boost     62.58
+      1024     64.63                early-boost    64.64
+
+
+
+Sensitivity to probing budget. Table 4a varies the probing
+sample size Nprobe used in Stage I. Accuracy improves with
+Nprobe and saturates around 512–1024 samples, suggesting
+that ¯w can be estimated reliably with a moderate probing
+budget. Unless stated otherwise, we use Nprobe=512.
+
+Effect of time weighting. Table 4b compares different λ0(t)
+schedules for the frontier-hit term. Early-boost performs
+best, consistent with the intuition that earlier commits influ-
+ence more subsequent refinement steps and thus have higher
+downstream impact. Late-boost underperforms, suggesting    Figure 4. Teacher-forced commit-step flips. On teacher-forced
+that emphasizing late commits is less effective at mitigating      states, we count write-decision mismatches w.r.t the FP teacher
+irreversible error amplification.                                       at commit steps (mean±std over N=32). FAIR-Calib reduces flip,
+                                                           showing better alignment at the irreversible write frontier.
+
+5.4. Mechanistic Diagnostics
+
+False-commit error amplification. We first measure the
+end-to-end consequence under inference-time commit pol-    along diffusion steps. We compare the token a quantized
+icy. We track the per-step discrepancy w.r.t the FP teacher    model would write at the teacher’s commit positions against
+(probability MSE) and mark the first false commit where the    the teacher’s write decision, and count mismatches per se-
+written token disagrees with the teacher. Figure 3 shows that,   quence (a flip at (t, i)). FAIR-Calib reduces the average
+for the uniformly calibrated baseline, a single false commit     flip count from 2.9 ± 1.4 to 1.9 ± 0.9 over N=32 sam-
+is typically followed by an abrupt rise in discrepancy that    ples (Figure 4), indicating improved alignment at the write
+persists over subsequent refinement steps, consistent with     frontier.
+irreversibility at the write frontier. In contrast, FAIR-Calib
+                                                     Cross-corpus rank consistency of position weights. We
+substantially suppresses this error growth, yielding a flatter
+                                                                find that the probed prior ¯w is largely mechanism-driven
+discrepancy trajectory after the first wrong write. This mo-
+                                                                   rather than corpus-specific: mean normalized ¯w curves com-
+tivates a controlled test that isolates whether quantization
+                                                        puted on GSM8K-CoT and WikiText2 exhibit substantial
+increases write-decision flips at the frontier.
+                                                        rank consistency (Spearman). Notably, the masked-stage
+Teacher-forced commit-step  flips.  To  isolate write-     reliability gate is important for transferability, while the
+decision errors from state-distribution shift, we evaluate     frontier-hit-only variant shows near-zero cross-corpus agree-
+quantized models on teacher-forced intermediate states    ment. Detailed diagnostic is provided in Appendix D.2.
+
+                                                8
+
+                          Frontier-Aware Instability-Reweighted Calibration for PTQ of dLLMs
+
+6. Conclusion                                           Bisk, Y., Zellers, R., Gao, J., Choi, Y., et al. Piqa: Rea-
+                                                            soning about physical commonsense in natural language.
+We propose FAIR-Calib to tackle the instability in dLLM                                                              In AAAI Conf. Artif. Intell., volume 34, pp. 7432–7439,
+quantization caused by irreversible commit decisions. By                                                           2020.
+integrating a frontier-aware reliability prior with off-policy
+hidden-state alignment, our framework significantly reduces    Chang, H., Zhang, H., Jiang, L., Liu, C., and Freeman,
+commit-step flips and downstream error propagation. Em-     W. T. Maskgit: Masked generative image transformer. In
+pirically, FAIR-Calib outperforms existing PTQ methods     IEEE/CVF Conf. Comput. Vis. Pattern Recog., pp. 11315–
+(e.g., QuaRot, FlatQuant) on Dream and LLaDA at W4A4      11325, 2022.
+precision, providing an efficient and robust solution for com-
+                                                       Chen, M. Evaluating large language models trained on code.pressing diffusion-based language models.
+                                                           arXiv preprint arXiv:2107.03374, 2021.
+
+Acknowledgements                                      Clark, C., Lee, K., Chang, M.-W., Kwiatkowski, T., Collins,
+                                                        M., and Toutanova, K. Boolq: Exploring the surprising
+The work was supported by the National Key Research and        difficulty of natural yes/no questions.  arXiv preprint
+Development Program of China (No.2023YFC3306401)      arXiv:1905.10044, 2019.
+and  National  Natural  Science  Foundation  of China
+62576018. This research was also supported by Zhejiang    Clark, P., Cowhey, I., Etzioni, O., Khot, T., Sabharwal, A.,
+Provincial Natural Science Foundation of China under Grant      Schoenick, C., and Tafjord, O. Think you have solved
+No. LD24F020007, Beijing Natural Science Foundation       question answering? try arc, the ai2 reasoning challenge.
+L244043; The experimental part was supported by the Min-      arXiv preprint arXiv:1803.05457, 2018.
+istry of Economic Development of the Russian Federation
+                                                    Cobbe, K., Kosaraju, V., Bavarian, M., Chen, M., Jun, H.,
+(agreement identifier 000000C313925P3X0002, grant No
+                                                                Kaiser, L., Plappert, M., Tworek, J., Hilton, J., Nakano,
+139-15-2025-004 dated 17.04.2025).
+                                                                    R., et al. Training verifiers to solve math word problems.
+                                                           arXiv preprint arXiv:2110.14168, 2021.
+Impact Statement
+                                                                Frantar, E. and Alistarh, D. Sparsegpt: Massive language
+This work studies post-training quantization for diffusion      models can be accurately pruned in one-shot. In Int. Conf.
+large language models to reduce memory footprint and in-     Mach. Learn., pp. 10323–10337. PMLR, 2023.
+ference compute, which can lower deployment cost and
+                                                                   Frantar, E., Ashkboos, S., Hoefler, T., and Alistarh, D. Gptq:energy consumption and improve accessibility on resource-
+                                                         Accurate post-training quantization for generative pre-constrained hardware. The proposed method does not in-
+                                                                 trained transformers. arXiv preprint arXiv:2210.17323,troduce new model capabilities; it focuses on calibration
+                                                           2022.procedures and diagnostic metrics for quantized inference.
+As with many compression techniques, quantization may                                                         Ghazvininejad, M., Levy, O., Liu, Y., and Zettlemoyer, L.
+alter model outputs in subtle ways, so we recommend task-                                                            Mask-predict: Parallel decoding of conditional masked
+relevant evaluation and monitoring before deployment in                                                         language models.  arXiv preprint arXiv:1904.09324,
+user-facing settings. Our experiments use standard pub-                                                           2019.
+lic benchmarks and do not involve collecting or inferring
+sensitive personal information. Overall, we expect the pri-   Gong, S., Li, M., Feng, J., Wu, Z., and Kong, L. Diffuseq:
+mary impact of this work to be improved efficiency and      Sequence to sequence text generation with diffusion mod-
+reproducibility for deploying diffusion-style LLMs.                 els. arXiv preprint arXiv:2210.08933, 2022.
+
+                                                      Hendrycks, D., Burns, C., Basart, S., Zou, A., Mazeika,
+References                                            M., Song, D., and Steinhardt,  J.   Measuring mas-
+                                                                  sive multitask language understanding. arXiv preprintAshkboos,  S., Mohtashami, A., Croci, M. L., Li, B.,
+                                                           arXiv:2009.03300, 2020.  Cameron, P., Jaggi, M., Alistarh, D., Hoefler, T., and
+  Hensman, J. Quarot: Outlier-free 4-bit inference in ro-   Kingma, D. and Gao, R. Understanding diffusion objectives
+   tated llms. Adv. Neural Inform. Process. Syst., 37:100213–      as the elbo with simple data augmentation. Adv. Neural
+  100240, 2024.                                              Inform. Process. Syst., 36:65484–65516, 2023.
+
+Austin, J., Johnson, D. D., Ho, J., Tarlow, D., and Van     Li, X., Thickstun,  J., Gulrajani,  I., Liang,  P. S., and
+  Den Berg, R. Structured denoising diffusion models in      Hashimoto, T. B.  Diffusion-lm improves controllable
+   discrete state-spaces. Adv. Neural Inform. Process. Syst.,       text generation. Adv. Neural Inform. Process. Syst., 35:
+  34:17981–17993, 2021.                                 4328–4343, 2022.
+
+                                                9
+
+                         Frontier-Aware Instability-Reweighted Calibration for PTQ of dLLMs
+
+Lin, H., Xu, H., Wu, Y., Guo, Z., Zhang, R., Lu, Z., Wei, Y.,    Xiao, G., Lin, J., Seznec, M., Wu, H., Demouth, J., and Han,
+  Zhang, Q., and Sun, Z. Quantization meets dllms: A sys-      S. Smoothquant: Accurate and efficient post-training
+  tematic study of post-training quantization for diffusion       quantization for large language models.  In Int. Conf.
+   llms. arXiv preprint arXiv:2508.14896, 2025.              Mach. Learn., pp. 38087–38099. PMLR, 2023.
+
+Lin, J., Tang, J., Tang, H., Yang, S., Chen, W.-M., Wang,    Yang, A., Li, A., Yang, B., Zhang, B., Hui, B., Zheng, B.,
+  W.-C., Xiao, G., Dang, X., Gan, C., and Han, S. Awq:      Yu, B., Gao, C., Huang, C., Lv, C., et al. Qwen3 technical
+  Activation-aware weight quantization for on-device llm       report. arXiv preprint arXiv:2505.09388, 2025.
+  compression and acceleration. Proceedings of Machine
+                                                       Yao, Z., Yazdani Aminabadi, R., Zhang, M., Wu, X., Li,  Learning and Systems, 6:87–100, 2024.
+                                                                   C., and He, Y. Zeroquant: Efficient and affordable post-
+Lin, S., Hilton, J., and Evans, O. Truthfulqa: Measuring       training quantization for large-scale transformers. Adv.
+  how models mimic human falsehoods. In Proceedings of      Neural Inform. Process. Syst., 35:27168–27183, 2022.
+  the 60th annual meeting of the association for computa-
+                                                        Ye, J., Xie, Z., Zheng, L., Gao, J., Wu, Z., Jiang, X., Li,   tional linguistics (volume 1: long papers), pp. 3214–3252,
+                                                                      Z., and Kong, L. Dream 7b: Diffusion large language  2022.
+                                                           models. arXiv preprint arXiv:2508.15487, 2025.
+Merity,  S., Xiong,  C., Bradbury,  J., and Socher, R.
+                                                                  Zellers, R., Holtzman, A., Bisk, Y., Farhadi, A., and Choi,  Pointer  sentinel mixture models.    arXiv  preprint
+                                                                Y. Hellaswag: Can a machine really finish your sentence?  arXiv:1609.07843, 2016.
+                                                           arXiv preprint arXiv:1905.07830, 2019.
+Nie, S., Zhu, F., You, Z., Zhang, X., Ou, J., Hu, J., Zhou, J.,
+                                                       Zhu, F., Wang, R., Nie, S., Zhang, X., Wu, C., Hu, J., Zhou,  Lin, Y., Wen, J.-R., and Li, C. Large language diffusion
+                                                                                          J., Chen, J., Lin, Y., Wen, J.-R., et al. Llada 1.5: Variance-  models. arXiv preprint arXiv:2502.09992, 2025.
+                                                           reduced preference optimization for large language diffu-
+Sakaguchi, K., Bras, R. L., Bhagavatula, C., and Choi, Y.      sion models. arXiv preprint arXiv:2505.19223, 2025.
+  Winogrande: An adversarial winograd schema challenge
+                                                      Zhu, X., Li, J., Liu, Y., Ma, C., and Wang, W. A survey on   at scale. Communications of the ACM, 64(9):99–106,
+                                                    model compression for large language models. Transac-  2021.
+                                                                  tions of the Association for Computational Linguistics,
+Shao, W., Chen, M., Zhang, Z., Xu, P., Zhao, L., Li, Z.,      12:1556–1577, 2024.
+  Zhang, K., Gao, P., Qiao, Y., and Luo, P. Omniquant:
+  Omnidirectionally calibrated quantization for large lan-
+  guage models. arXiv preprint arXiv:2308.13137, 2023.
+
+Shi, J. and Titsias, M. K. Demystifying diffusion objectives:
+  Reweighted losses are better variational bounds. arXiv
+  preprint arXiv:2511.19664, 2025.
+
+Stern, M., Chan, W., Kiros, J., and Uszkoreit, J. Insertion
+  transformer: Flexible sequence generation via insertion
+  operations. In Int. Conf. Mach. Learn., pp. 5976–5985.
+  PMLR, 2019.
+
+Sun, Y., Liu, R., Bai, H., Bao, H., Zhao, K., Li, Y., Hu, J., Yu,
+  X., Hou, L., Yuan, C., et al. Flatquant: Flatness matters
+   for llm quantization. arXiv preprint arXiv:2410.09426,
+  2024.
+
+Touvron, H., Lavril, T., Izacard, G., Martinet, X., Lachaux,
+  M.-A., Lacroix, T., Rozi`ere, B., Goyal, N., Hambro, E.,
+  Azhar, F., et al. Llama: Open and efficient foundation lan-
+  guage models. arXiv preprint arXiv:2302.13971, 2023.
+
+Tseng, A., Chee, J., Sun, Q., Kuleshov, V., and De Sa,
+  C. Quip#: Even better llm quantization with hadamard
+  incoherence and  lattice codebooks.   arXiv preprint
+  arXiv:2402.04396, 2024.
+
+                                                10
+
+                          Frontier-Aware Instability-Reweighted Calibration for PTQ of dLLMs
+
+A. Algorithmic Details of FAIR-Calib
+
+For completeness, we provide the full pseudo-code of FAIR-Calib in Algorithm A, including teacher-probed stability weight
+construction and the subsequent static weighted calibration.
+
+Algorithm A FAIR-Calib: teacher-probed stability weights + static weighted calibration
+Require: FP teacher M ⋆, quant model M q, probing set Dprobe, calibration set Dcal, steps T, gen window G, schedules
+   λ0(t), λ1
+Ensure: Fixed prior ¯w and calibrated quant parameters of M q
+  Stage I: compute a global prior ¯w by teacher probing
+  for sample (x, y) ∼Dprobe do
+    Run FP teacher rollout with random commit to obtain {St}Tt=0, { bCt}, and {ect,i}
+    Accumulate w(x,y)i  ←PTt=1 λ0(t)1{i ∈bCt} + λ1 ect,i1{i ∈M(St)}
+    Normalize w(x,y) (e.g., divide by maxi w(x,y)i     ) and add to global sum
+  end for
+  Window-align and normalize the aggregated weights to obtain ¯w
+  Stage II: layer-wise static calibration with fixed ¯w
+  for layer/block ℓin a sequential layer-wise order do
+     for sample (x, y) ∼Dcal do
+       Teacher-forcing forward (full real tokens) through M ⋆and current M q
+    Lℓ←PNi=1 ¯wi ∥hqℓ,i(x, y) −h⋆ℓ,i(x, y)∥22
+      Update only quantization/calibration parameters of layer/block ℓby minimizing Lℓ
+    end for
+  end for
+
+
+
+B. Additional proofs and remarks
+
+B.1. Remark: model-dependent commit policies
+
+For confidence-driven commit policies (e.g., top-k on confidence), the commit-set distribution π(Ct  | St, M) depends
+on model outputs, and teacher vs quant may induce different π⋆and πq. In that case, the per-step kernel KL admits an
+additional policy-shift term:
+
+                                                                   #                            "X                                                                                                                                               ,                                                                             KL(p⋆,i∥pq,i)              KL(K⋆t ∥Kqt ) = KL(π⋆(· | St)∥πq(· | St)) + ECt∼π⋆
+                                                                           i∈Ct
+
+under Assumption 4.3. Controlling KL(π⋆∥πq) would require on-policy rollouts or reasoning through discrete commit
+selection, which is typically expensive and not aligned with layer-wise PTQ. We therefore use model-independent random
+commits in Stage I to fix π and obtain the clean per-position decomposition in Proposition 4.4, yielding a stable, policy-
+agnostic importance prior. Random commits also provide broad coverage of partially masked states without coupling the
+probe to a specific inference policy. Stage II then focuses on reducing the token-level divergence term via the weighted
+hidden-state MSE surrogate.
+
+B.2. Remark: why additive λ0 + λ1 is natural
+
+The Markov KL decomposition yields a sum over timesteps of per-step divergences; per-step divergences further sum
+over updated positions. Thus any importance-weighted surrogate has a canonical linear (additive) accumulation form.
+Multiplicative coupling is not implied by the bound and may introduce unnecessary variance.
+
+
+B.3. Remark: suffix-network Lipschitz bridge (details).
+
+For any intermediate layer index ℓ, we can write the model as a composition of a prefix up to layer ℓand a suffix network gℓ
+that maps hℓ,i to the final logits at position i (i.e., blocks ℓ+1:L, final layer normalization, and the output projection). This
+
+                                                11
+
+                          Frontier-Aware Instability-Reweighted Calibration for PTQ of dLLMs
+
+avoids treating intermediate-layer features as ”logits” and makes the bridge precise: zM,i(St) = gℓ(hMℓ,i(St)). Assuming
+gℓis Lℓ-Lipschitz on the teacher-forced calibration domain is standard in PTQ analyses and can be viewed as a local
+smoothness condition of the remaining network around the in-domain hidden states. Then the token-level KL at committed
+
+                                                                                         ℓ                                                        ∥hqℓ,i −h⋆ℓ,i∥22, and plugging this into Proposition 4.4positions admits the bound KL(p⋆,i∥pq,i) ≤14∥zq,i −z⋆,i∥22 ≤L24
+yields Eq. (21). In Stage II, we calibrate blocks layer-wise by directly minimizing a position-weighted hidden-state MSE,
+which reduces these per-position hidden discrepancies and thus controls an explicit upper bound on the accumulated token
+divergences on the write frontier.
+
+
+B.4. Remark: Off-policy Stage-II as a practical surrogate
+
+The bound above is stated on teacher-visited masked states St ∼d⋆t under the probing policy (random commit), while
+Stage II calibration uses teacher-forced fully observed tokens for efficiency. Our goal here is to motivate the additive
+time×position structure and a KL-consistent feature-space surrogate: reducing hidden/logit discrepancies at high-¯w positions
+decreases a principled upper bound on token-level divergences on the write frontier, up to a domain-mismatch residual. We
+empirically validate that this surrogate indeed improves frontier behavior via reduced teacher-forced commit-step flips and
+suppressed post-commit error amplification (Section 5.4).
+
+
+B.5. Proof of Lemma 4.1
+Proof. By definition, µM = g#PM is the pushforward measure of PM through g. KL divergence contracts under measurable
+mappings (data processing inequality), hence KL(g#P⋆∥g#Pq) ≤KL(P⋆∥Pq).
+
+B.6. Proof of Lemma 4.2
+
+Proof. Using the chain rule for KL on path distributions:
+
+                                                               T
+                                                      K⋆t (St−1 | St)                                   p(ST ) Qt K⋆t (St−1 | St)                                    = X                                                                                                                                                         .          (B.1)           KL(P⋆∥Pq) = Eτ∼P⋆  log                                                             Eτ∼P⋆  log
+                                   p(ST ) Qt Kqt (St−1 | St)     t=1        Kqt (St−1 | St)
+Conditioning on St under P⋆yields
+
+                     K⋆t (St−1 | St)                    K⋆t (St−1 | St)
+                  Eτ∼P⋆  log         = ESt∼d⋆t  ESt−1∼K⋆t (·|St) log                                 (B.2)                      Kqt (St−1 | St)                     Kqt (St−1 | St)
+                           = ESt∼d⋆t [KL(K⋆t (· | St)∥Kqt (· | St))] .                       (B.3)
+
+Summing over t completes the proof.
+
+
+B.7. Proof of Proposition 4.4
+
+Proof. Condition on a commit set Ct. Under random commit, both models share the same mixing weight π(Ct | St), and
+the conditional kernel factorizes over committed positions:
+
+           KMt,Ct(St−1 | St) = h Y pM,i(St−1[i] | St)i · 1{St−1[¬Ct] = St[¬Ct]}.                  (B.4)
+                                            i∈Ct
+
+All uncommitted positions are deterministic copies and thus contribute zero KL, yielding
+
+              KL K⋆t,Ct(· | St) ∥Kqt,Ct(· | St) = X KL(p⋆,i(· | St) ∥pq,i(· | St)) .                   (B.5)
+                                                            i∈Ct
+
+Finally, by Assumption 4.3, the supports of {KMt,Ct(· | St)}Ct are disjoint across different Ct. Therefore, the KL between
+the mixtures equals the mixture of KLs (no log-sum slack), giving the desired equality after taking expectation over Ct.
+
+B.8. Proof of Lemma 4.6
+
+Proof. A standard identity gives KL(softmax(z)∥softmax(z′)) =  Df(z′∥z).  For an L-smooth convex function,
+Df(u∥v) ≤L2 ∥u −v∥22. Here L = 1/2, thus Df(z′∥z) ≤14∥z′ −z∥22.
+
+                                                12
+
+                          Frontier-Aware Instability-Reweighted Calibration for PTQ of dLLMs
+
+B.9. Why these weights: reweighting the KL upper bound
+
+The bound (Eq. 18) suggests an additive time×position structure that different positions contribute unequally to the output
+divergence: a position matters only when it is updated, and its impact depends on both when it is updated and how sensitive
+its token distribution is to perturbations. This motivates estimating structural importance over (t, i) and then aggregating
+it into a static position prior. More broadly, reweighting across diffusion timesteps admits a variational interpretation:
+reweighted diffusion losses correspond to tighter time-dependent variational bounds and can reduce data–model KL,
+providing theoretical support for principled (monotone) time reweighting beyond uniform ELBO weighting (Kingma &
+Gao, 2023; Shi & Titsias, 2025).
+
+(A) Structural importance via frontier hits. Under model-independent random commits, 1{i ∈bCt} is an unbiased
+indicator of whether position i contributes to the per-step kernel divergence at time t. Thus, accumulating
+
+                                               T
+                                            whiti ≜ X λ0(t) 1{i ∈bCt}                                        (B.6)
+                                                  t=1
+
+can be viewed as a Monte Carlo estimator of the structural time×position contribution suggested by Eq. (18), where λ0(t)
+implements a monotone time reweighting to reflect downstream amplification of early irreversible writes.
+
+(B) Transferable prior estimation via masked-stage reliability. Stage II performs off-policy teacher-forcing calibration
+without masks, so ¯w must be a static prior that is robust to corpus shift and finite probing budget. We therefore add a
+masked-stage reliability gate
+                                             T
+                                           wreli ≜ X λ1 ect,i 1{i ∈M(St)},                                     (B.7)
+                                               t=1
+where ect,i is high when the teacher distribution is sharp while i is masked. This term is not a structural coefficient of the
+KL decomposition; rather, it reduces the variance of the probed prior by downweighting intrinsically ambiguous masked
+contexts, which empirically improves cross-corpus rank consistency of ¯w and stabilizes its reuse in Stage II.
+Final weight. We set wi ≜whiti + wreli  and window-align/normalize it to obtain the fixed prior ¯w used in Stage II.
+
+C. Implementation Details
+
+Models and datasets.  We evaluate W4A4 post-training quantization on two diffusion LLM families: LLaDA
+(Base/Instruct/1.5) (Nie et al., 2025; Zhu et al., 2025) and Dream (Base/Instruct) (Ye et al., 2025). Unless stated otherwise,
+we use each model’s default inference-time commit policy for all accuracy evaluations (Dream: entropy-driven; LLaDA:
+confidence-driven). We report performance on a diverse benchmark suite covering commonsense reasoning and NLU
+(PIQA (Bisk et al., 2020), BoolQ (Clark et al., 2019), WinoGrande (Sakaguchi et al., 2021), ARC-E/C (Clark et al., 2018),
+HellaSwag (Zellers et al., 2019)), truthfulness (TruthfulQA-MC2 (Lin et al., 2022)), broad knowledge and multi-task
+understanding (MMLU (Hendrycks et al., 2020)), code generation (HumanEval (Chen, 2021)), and mathematical reasoning
+(GSM8K (Cobbe et al., 2021)). Following the official evaluation scripts provided in the released repositories, we adopt the
+repository-default scoring mode for each benchmark.
+
+Baselines. We compare FAIR-Calib against vanilla RTN, QuaRot (Ashkboos et al., 2024), and FlatQuant (Sun et al., 2024)
+under the same W4A4 PTQ setting. All baselines use 128 calibration sequences from WikiText2 (Merity et al., 2016).
+QuaRot is calibrated with GPTQ, while FlatQuant and RTN use RTN-style reconstruction. Following the default settings of
+each method, QuaRot and FlatQuant calibrate with sequence length 2048 for Dream and 4096 for LLaDA; unless stated
+otherwise, FAIR-Calib uses a shorter calibration length of 1024 for both model families.
+
+FAIR-Calib specifics. We adopt per-channel and per-token symmetric quantization for weights and activations, respectively.
+Stage I (probing) runs the FP teacher for T=256 diffusion steps with random commit to estimate a fixed prior ¯w over
+a K-token generation window (default K=256). We probe on 512 GSM8K questions from the train split, formatting
+each prompt with a standard zero-shot CoT instruction (e.g., “Let’s think step by step.”). We then compute masked-stage
+reliability scores ect,i from token probability (row-wise min–max normalized over masked positions). For the frontier-hit
+term, we use a polynomial early-boost schedule
+                                                             t −1  α
+                              λ0(t) = λ0 · max                    , ρ   ,      t = 1, . . . , T,                           (C.8)
+                                     T −1
+
+                                                13
+
+                          Frontier-Aware Instability-Reweighted Calibration for PTQ of dLLMs
+
+where larger t corresponds to earlier steps; we set λ0=1.0, α=1.5, and ρ=0.1. Stage II (calibration) performs standard
+teacher-forcing layer-wise calibration on WikiText2, minimizing the ¯w-weighted hidden-state MSE, with λ1=1.0.
+
+D. More Mechanistic Diagnostics
+
+D.1. Post-commit mismatch diagnostics.
+
+We measure post-commit self-consistency along a decoding trajectory. For a position i that is first written at step twrite(i) with
+token ˆxi, we re-evaluate the model’s top-1 prediction at the same position i for all later steps while keeping the committed
+token fixed in the state, and record whether the current top-1 prediction matches ˆxi. We report: (i) mean disagree rate, the
+average fraction of post-commit steps where the top-1 prediction disagrees with ˆxi, averaged over committed positions;
+(ii) never agree rate, the fraction of committed positions whose top-1 prediction never matches ˆxi at any subsequent step.
+Figure A shows that quantization increases post-commit mismatch under a uniform baseline, while FAIR-Calib consistently
+reduces both metrics, with a larger reduction on never agree rate.
+
+
+
+
+
+Figure A. Post-commit mismatch metrics. We report never agree rate (left) and mean disagree rate (right), averaged over
+evaluation samples (mean±std), for the FP teacher, a uniformly calibrated W4A4 baseline, and FAIR-Calib. Quantization exacerbates
+post-commit mismatch, while FAIR-Calib reduces both metrics, especially the “never-agree” failures.
+
+
+D.2. Cross-corpus rank consistency of position weights
+
+To test whether the probed weight prior reflects corpus statistics or decoding dynamics, we compute mean normalized
+weight curves over the generation window on two corpora (GSM8K-CoT vs. WikiText2) and report Spearman (and Pearson)
+correlations between the two mean curves. Since per-sample weights are normalized before averaging, the absolute scale
+of the mean curve (often centered around ∼0.5) is not informative; we focus on the relative ordering across positions
+(Spearman). Figure B compares four probing regimes:
+
+   • (a) fixed-trajectory random commit (16 samples; fixed seed), where both corpora share the same commit-set sampling
+      trajectory, yielding high consistency;
+
+   • (b) less-stochastic commits (256 samples; entropy score with top-k commit), which reduces within-corpus variability
+     but introduces a policy-dependent frontier-update pattern and yields lower cross-corpus agreement;
+
+   • (c) independent-trajectory random commit (256 samples), where stochastic trajectory variation reduces mean-curve
+     consistency relative to the fixed-trajectory setting, yet substantial correlation remains, indicating a persistent mechanism-
+     driven component.
+
+   • (d) Under the same setting as (c), frontier-hit only yields near-zero cross-corpus agreement (Spearman ≈−0.056),
+     suggesting that frontier-hit statistics alone are dominated by trajectory noise and corpus-specific effects, and motivating
+     the masked-stage reliability gate for constructing a transferable static prior.
+
+                                                14
+
+                          Frontier-Aware Instability-Reweighted Calibration for PTQ of dLLMs
+
+
+
+
+
+                                        (a)                                                                             (b)
+
+
+
+
+
+                                           (c)                                                                              (d)
+
+Figure B. Cross-corpus consistency of the time×position weight prior. Mean normalized weight curves over the 256-token generation
+window for GSM8K-CoT (blue) and WikiText2 (orange) under four probing settings (top to bottom). Titles report Spearman and Pearson
+correlations between the two mean curves; shaded bands visualize across-sample variability.
+
+
+
+
+D.3. Decision-Margin Preservation at Commit Steps
+
+To further substantiate whether FAIR-Calib better preserves write-relevant decisions after quantization, we analyze the
+frontier decision margin at commit steps. We first run the full-precision teacher to obtain a reference decoding trajectory.
+For each diffusion step t and position i, let xfin(i) denote the token finally committed at position i by the teacher decoding
+trajectory. We then evaluate each quantized model on the same pre-commit state from the teacher trajectory and compute its
+logit margin with respect to this teacher-committed target token:
+
+
+                              margin(t, i) = logitt,i(xfin(i)) − max  logitt,i(v),                           (D.9)
+                                                                                     v̸=xfin(i)
+
+
+where the logits are produced by the quantized student model. In other words, the teacher trajectory provides the reference
+target token xfin(i), while the margin measures how strongly the quantized model ranks this teacher-committed token over
+its strongest competing alternative under the same write-frontier state.
+
+As shown in Figure C, FAIR-Calib achieves a higher average frontier margin at commit steps than the unweighted baseline.
+Since both methods are evaluated against the same teacher-committed target token xfin(i), this diagnostic directly measures
+whether quantization changes the model’s preference away from the teacher’s write decision. The average margin increases
+from 6.56±0.62 to 7.23±0.64, providing more direct evidence that the proposed frontier-aware weighting better preserves
+fragile write-relevant decisions after quantization.
+
+
+D.4. Stability Lag Analysis for Dream and LLaDA
+
+We further analyze why FAIR-Calib yields larger gains on Dream than on LLaDA. We attribute this difference to their
+distinct decoding dynamics. In particular, we measure the stability lag of commit decisions, which characterizes how long a
+position remains fragile after it is selected for commitment. A heavier tail in the stability-lag distribution indicates that the
+model’s decisions stay unstable for more steps, making them more vulnerable to quantization-induced perturbations.
+
+As shown in Figure D, Dream exhibits a heavier tail in instability, which means its decisions stay fragile for longer after the
+commit step compared to LLaDA. Since FAIR-Calib is specifically designed to protect these fragile states, it naturally yields
+higher gains where the ”stability lag” issue is more acute. LLaDA is inherently more stable, yet FAIR-Calib still provides
+consistent, non-trivial improvements.
+
+                                                15
+
+                          Frontier-Aware Instability-Reweighted Calibration for PTQ of dLLMs
+
+
+
+
+
+Figure C. Average frontier margin at commit steps. FAIR-Calib better preserves the decision margin of fragile write-frontier states after
+quantization. The average frontier margin increases from 6.56±0.62 for the unweighted baseline to 7.23±0.64 under FAIR-Calib.
+
+
+Table A. Comparison on LLaDA-Instruct under W3A4 quantization. Compared with FlatQuant, FAIR-Calib improves the overall
+average from 69.58 to 70.41, yielding a gain of +0.83 points.
+
+ Method    PIQA BoolQ WinoGrande ARC-e ARC-c  HellaSwag  TruthfulQA MMLU HumanEval GSM8K-CoT AVG
+
+  Real-valued  82.86   88.38      77.35      94.00   88.47     76.89        48.47      64.36      46.95         70.36      73.81
+  FlatQuant    79.54   87.65      74.06      91.71   83.05     71.12        46.15      60.60      36.59         65.34      69.58
+ FAIR-Calib  79.88   87.52      74.90      91.71   85.42     71.29        47.52      60.78      38.41         66.66      70.41
+
+
+E. Additional Generalization Results
+
+In this section, we provide two additional studies to further examine the generality of the proposed frontier-aware calibration
+objective. First, we evaluate FAIR-Calib under a more challenging W3A4 quantization setting, where quantization noise is
+stronger and commitment-flip errors are expected to be more severe. Second, we integrate the proposed position-weighted
+objective into a QDrop-style calibration framework that directly optimizes quantization parameters, in order to verify that
+the proposed objective is not tied to a specific PTQ pipeline.
+
+
+E.1. Lower-Bit Quantization under W3A4
+
+We first evaluate FAIR-Calib under the more challenging W3A4 setting. We use the same LLaDA-Instruct model, PTQ
+pipeline, calibration setup, and evaluation protocol as in the main experiments, and only change the quantization precision
+from W4A4 to W3A4. We compare FAIR-Calib with FlatQuant under this lower-bit setting.
+
+As shown in Table A, FAIR-Calib remains effective under the lower-bit W3A4 setting. Compared with W3A4 FlatQuant,
+FAIR-Calib improves the overall average from 69.58 to 70.41, with a gain of +0.83 points. The improvements are especially
+clear on ARC-c, HumanEval, TruthfulQA, GSM8K-CoT, and WinoGrande, where FAIR-Calib improves the corresponding
+scores by +2.37, +1.82, +1.37, +1.32, and +0.84 points, respectively. These results suggest that the proposed frontier-aware
+weighting remains beneficial in the more challenging low-bit regime, where quantization-induced perturbations are stronger
+and write-frontier states are more vulnerable.
+
+
+E.2. Extension to QDrop-Style Calibration
+
+We further examine whether the proposed weighting strategy can be applied beyond the specific calibration pipeline used
+in FAIR-Calib. To this end, we integrate the proposed position-weighted hidden-state reconstruction objective into a
+QDrop-style calibration framework. Unlike the main FAIR-Calib pipeline, this setting directly optimizes quantization
+parameters, including scale and zero-point, rather than relying on affine transformation learning. For a fair comparison, we
+keep the same W8A8 quantization setting, model, calibration data, and evaluation protocol, and only replace the vanilla
+calibration objective with the proposed position-weighted version.
+
+                                                16
+
+                          Frontier-Aware Instability-Reweighted Calibration for PTQ of dLLMs
+
+
+
+
+
+Figure D. Stability-lag analysis for Dream and LLaDA. Dream exhibits a heavier tail in instability, suggesting that its commit decisions
+remain fragile for longer after the commit step. This explains why FAIR-Calib tends to yield larger gains on Dream: the proposed
+frontier-aware objective is designed to protect precisely these fragile write-relevant states.
+
+
+Table B. Comparison with the QDrop-style baseline under W8A8 quantization. The proposed position-weighted objective substantially
+improves the QDrop-style baseline, increasing the average score from 70.66 to 73.17.
+
+
+ Method                     PIQA BoolQ WinoGrande ARC-e ARC-c HellaSwag TruthfulQA MMLU HumanEval GSM8K-CoT AVG
+
+  Real-valued                          82.86  88.38      77.35      94.00   88.47     76.89       48.47      64.36      46.95         70.36      73.81
+ QDrop-style                         80.69  88.20      75.45      92.06   87.46     72.21       47.14      61.78      36.59         65.05      70.66
+ QDrop-style + position-weighted MSE  82.93  88.44      77.19      93.30   88.47     76.74       47.14      64.06      43.29         70.13      73.17
+ FAIR-Calib                          82.64  88.35      77.19      93.30   88.47     76.93       48.58      64.43      46.95         71.27      73.81
+
+
+
+As shown in Table B, the proposed position-weighted objective substantially improves the QDrop-style baseline. The
+average score increases from 70.66 to 73.17, yielding a gain of +2.51 points. This brings the QDrop-style pipeline much
+closer to the real-valued model, whose average score is 73.81. In addition, the full FAIR-Calib pipeline achieves an average
+score of 73.81 under W8A8 quantization, matching the real-valued model in overall average performance. These results
+indicate that the proposed frontier-aware objective is not specific to a single PTQ implementation. Instead, it can serve as a
+general calibration principle for protecting fragile write-frontier states during post-training quantization.
+
+F. Efficiency Discussion
+
+We discuss efficiency from two aspects: (i) calibration efficiency, and (ii) compression efficiency
+
+
+F.1. Calibration efficiency
+
+Stage-I probing cost. Stage I runs a full-precision teacher for T diffusion steps under random commits, using Nprobe
+samples, and only records lightweight statistics (frontier-hit indicators and masked-stage sharpness) over the K-token
+generation window. Thus the probing complexity is
+
+                                Cprobe = O(Nprobe · T · Cost(FP forward per step)) ,                            (F.10)
+
+                                                17
+
+                          Frontier-Aware Instability-Reweighted Calibration for PTQ of dLLMs
+
+with a small constant factor because no gradients are stored and only a window-aligned weight vector is accumulated. In
+our default setting (T=256, Nprobe=512, K=256), the probing budget is moderate and independent of any layer-wise
+calibration iterations.
+
+Stage-II off-policy calibration avoids diffusion rollouts. A key efficiency feature of FAIR-Calib is that Stage II does
+not perform end-to-end diffusion rollouts for the quantized model during calibration. Instead, we use teacher-forcing on
+fully observed sequences and apply sequential layer-wise reconstruction with the fixed prior ¯w (Eq. (10)). This makes the
+calibration cost comparable to conventional layer-wise PTQ:
+
+                           Ccal = O(L · Ncal · Cost(forward/backward on a single layer/block)) ,                   (F.11)
+
+where L is the number of blocks and Ncal is the number of calibration sequences (we use 128 sequences from WikiText2 by
+default). Crucially, this avoids the multiplicative factor of T that would arise if one calibrated by differentiating through
+diffusion trajectories.
+
+Shorter sequences and no on-policy state collection. FAIR-Calib uses a shorter calibration sequence length by default
+(1024 for both Dream and LLaDA), while some strong baselines calibrate with longer sequences (e.g., 2048/4096 depending
+on the model family). Moreover, because ¯w is computed once in Stage I and reused statically, Stage II does not require
+collecting on-policy masked states induced by a model-dependent commit policy, which would otherwise increase calibration
+complexity and engineering overhead.
+
+Memory footprint during calibration. Stage II requires comparing teacher and quantized hidden states, but this can be
+implemented in a streaming manner: teacher activations can be computed under no grad and consumed immediately
+for the corresponding layer/block calibration. Thus, the peak memory overhead over standard layer-wise PTQ is typically
+limited to holding (i) the current layer’s teacher hidden states and (ii) the quantized layer’s activations needed for local
+reconstruction, rather than storing full diffusion trajectories. The substantially reduced calibration-time memory footprint
+(Table C) makes FAIR-Calib practical beyond server-class GPUs. In particular, the peak memory during calibration is
+reduced to ∼12–15 GB for LLaDA/Dream in our setup, which falls within the budget of widely available consumer-grade
+GPUs (e.g., 16–24 GB). This lower footprint allows practitioners to run calibration locally, and also leaves additional
+headroom to increase the calibration batch size, sequence length, or the number of calibration steps when needed.
+
+Table C. Calibration GPU memory footprint. Peak GPU memory usage during calibration (reported memory in MB; lower is better).
+Reduction is the ratio Baseline / FAIR-Calib.
+
+                            Model           Baseline   FAIR-Calib   Reduction
+
+                             LLaDA-Base      32923      12121       2.72×
+                                 LLaDA-Instruct    32923      12121       2.72×
+                              LLaDA-1.5       32923      12121       2.72×
+                               Dream-Base       29943      14869       2.01×
+                                   Dream-Instruct    29943      14869       2.01×
+
+
+F.2. Compression efficiency
+
+Weight memory reduction under W4A4. At deployment, low-bit PTQ primarily reduces the storage of model weights.
+Ignoring small metadata terms, the weight memory scales approximately as
+
+                              Mem(weights) ≈bw · Mem(FP16 weights),                                 (F.12)
+                                              16
+
+suggesting an ideal ∼4× reduction when bw=4. In practice, the realized memory footprint also includes auxiliary tensors
+such as per-channel scales, as well as runtime buffers and framework overhead, so the end-to-end reduction is typically
+smaller than the ideal ratio. Table D summarizes the deployment-time memory footprint after quantization. Across both
+model families, W4A4 quantization calibrated by FAIR-Calib reduces memory by ∼3.1–3.2× compared with FP, while
+keeping the inference-time decoding procedure unchanged (same number of diffusion steps and commit policy).
+
+
+
+
+
+                                                18
+
+                          Frontier-Aware Instability-Reweighted Calibration for PTQ of dLLMs
+
+
+
+
+
+Table D. Deployment memory footprint after quantization. Memory usage in GB for FP vs. W4A4 (FAIR-Calib). Memory saving is
+the ratio FP / FAIR-Calib.
+
+                       Model         FP (GB)    FAIR-Calib (GB)   Memory saving
+
+                       LLaDA-Base        15.89            4.91             3.24×
+                           LLaDA-Instruct     15.89            4.91             3.24×
+                        LLaDA-1.5         15.88            4.90             3.24×
+                         Dream-Base         13.95            4.44             3.14×
+                             Dream-Instruct      13.95            4.44             3.14×
+
+
+
+
+
+                                                19

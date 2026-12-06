@@ -1,0 +1,936 @@
+    DLLMQuant: A Post-Training Quantization Framework Tailored for
+                  Diffusion-Based Large Language Models
+
+
+
+                          Chen Xu * 1 Zhixuan Chen * 1 Dawei Yang ‡ 1
+
+
+                 Abstract                                   to identify important tokens, and prioritizes these
+                                                              tokens when minimizing quantization error. 3)
+     Diffusion-based large language models (DLLMs)             Certainty-Guided Quantization (CGQ) incorpo-
+    have shown promise for non-autoregressive text                rates mask status and token scores as core weight-
+     generation, but their deployment is constrained              ing criteria for error compensation, enabling PTQ
+    by large model sizes and heavy computational               to better align with the unique weight distribution
+     costs. Post-training quantization (PTQ), a widely              of DLLMs. Experiments show that DLLMQuant
+    used method for compressing and accelerating              achieves significant performance gains (e.g., over
+    Large Language Models (LLMs), suffers from             10-point accuracy improvement on GSM8K for
+     severe accuracy degradation and reduced gener-        LLADA under 4-bit quantization) while enhanc-
+     alization performance when directly applied to              ing efficiency.
+   DLLMs (e.g., AWQ suffers a 16% accuracy drop
+    on LLADA under W4A4). This paper explores
+    how the unique mechanisms of Dynamic Lan-
+                                                        1. Introduction    guage Models (DLLMs) conflict with quantiza-
+      tion, identifying three core issues: 1) During the         Diffusion-based large language models (DLLMs) have re-
+      iterative generation process of DLLMs, dynamic          cently attracted growing attention due to their unique advan-
+    masking ratios are inherently involved, leading to         tages and potential applications. Drawing inspiration from
+     notable differences in token distributions across         diffusion (Rombach et al., 2022) processes, they leverage
+    decoding steps. Unfortunately, these distinct dis-        forward masking and reverse recovery to predict masked
+     tributions are not sufficiently captured by current         tokens. By reframing text generation as a denoising task,
+   PTQ calibration approaches; 2) Quantization er-      DLLMs enable parallel decoding while enhancing control
+     rors propagate and accumulate progressively dur-        over output structure.  Notably, they demonstrate strong
+     ing iterations in DLLMs, leading to a gradual          scalability and even outperform autoregressive-based large
+     decline in the performance of quantized mod-        language models (LLMs) (Kasneci et al., 2023; Bai et al.,
+     els as decoding steps advance; 3) The stability        2023; Touvron et al., 2023) in specific scenarios—such as
+     of unmasked tokens, combined with the proba-         addressing the reversal curse (Berglund et al., 2023)—high-
+      bilistic nature of masked tokens, gives rise to an          lighting the potential of diffusion models in handling com-
+     overall feature distribution that is uncoordinated         plex language tasks.
+    and unsuitable for PTQ. To address these issues,
+                                                    However, DLLMs (Nie et al., 2025; Ye et al., 2025) still   we propose DLLMQuant, a PTQ framework tai-
+                                                            face critical challenges in practical deployment, centered     lored for DLLMs, which incorporates three novel
+                                                  on an intractable efficiency-quality trade-off exacerbated     techniques: 1) Temporal-Mask Adaptive Sam-
+                                                  by computational burdens and large model scales. Specif-     pling (TMAS), a calibration method that accounts
+                                                                        ically, simultaneous decoding of multiple tokens tends to     for both time and mask factors, with the capac-
+                                                       degrade generation quality, yet decoding fewer tokens at      ity to capture distributions across timesteps. 2)
+                                                     once leads to a multiplicative increase in the average com-     Interaction-Aware Activation Quantization (IA-
+                                                              putational cost per-tokens or even hundreds of times that    AQ), which utilizes bidirectional attention scores
+                                                            of autoregressive-based LLMs with comparable scale (Bai
+   1Houmo AI, China.   Correspondence  to:  Dawei Yang     et al., 2023; Touvron et al., 2023; Dubey et al., 2024). This
+<dawei.yang@houmo.ai>.                                                  dilemma arises from two key factors: First, the diffusion
+                      rd                                mechanism inherent in DLLMs, which initializes an entireProceedings of the 43   International Conference on Machine
+Learning, Seoul, South Korea. PMLR 306, 2026. Copyright 2026    response sequence upfront and performs iterative generation
+by the author(s).                                            with bidirectional attention, resulting in enormous computa-
+
+
+                                                1
+
+      DLLMQuant: A Post-Training Quantization Framework Tailored for Diffusion-Based Large Language Models
+
+            Activation Range Across Time Steps         decoded based on model confidence scores. The evolving
+    4                                                      process introduces significant disparities in feature distribu-
+                                                                 tions across both the token and channel dimensions within
+    2                                                          certain layers, which undermines the effectiveness of ex-
+                                                                   isting PTQ methods (Lin et al., 2024; Frantar et al., 2022;Range
+    0                                             Ashkboos et al., 2024). Conventional PTQ methods adopt
+                                                        a uniform treatment of all tokens, which fails to capture
+    2                                                       the intrinsic variability in token importance across differ-Activation                                                    Activation Range      ent decoding stages. This leads to substantial performance    4
+                                           Upper Bound         degradation when such methods are applied to DLLMs.
+                                            Lower Bound
+    6                                           To this end, we propose DLLMQuant, a first PTQ frame-
+     0       20       40       60       80
+                        Time Step                    work tailored for DLLMs. DLLMQuant incorporates three
+                                                         novel techniques: 1) Temporal-Mask Adaptive Sampling
+Figure 1.  Activation range of outputs from the the first block   (TMAS), which is a calibration sampling scheme tailored
+in LLADA-8B across different time steps, showing significant                                                                for the iterative generation process of DLLMs. It captures
+variations.
+                                                          temporal variations and masking ratio changes during decod-
+                                                                 ing. By strategically selecting calibration data, it restores
+                                                   most of the performance of INT4 quantized models after
+tional overhead. Second, their large parameter sizes, which     calibration, emerging as an effective sampling strategy for
+are comparable to those of autoregressive-based LLMs. To     correcting quantization errors. 2) Interaction-Aware Activa-
+enable sufficient interaction between tokens, DLLMs are de-    tion Quantization (IA-AQ), which mitigates the accumula-
+signed with feed-forward network (FFN) layers that are even     tion of errors in iterative steps. Our analysis identifies that
+larger than those in autoregressive-based LLMs. Thus, com-    quantization of the matrix multiplication following softmax
+pressing DLLMs and reducing their computational footprint    operation in the attention mechanism is a primary source
+becomes critical for deployment on resource-constrained    of error propagation. IA-AQ resolves this by computing
+devices.                                                     quantization parameters for the attention module’s value
+                                                         matrix via interaction-aware metrics, sharply reducing er-Post-Training Quantization (PTQ), which quantizes weights
+                                                                  rors at this critical point. 3) Certainty-Guided Quantizationand activations into low-precision formats, effectively re-
+                                                 (CGQ), which is a weight quantization strategy that lever-duces memory usage and computational overhead, achiev-
+                                                          ages DLLMs’ unique masking and re-masking mechanismsing notable success in LLMs (Hu et al., 2025; Xu et al.,
+                                                                   to alleviate the adverse effects of weight quantization. By in-2025a;b; Frantar et al., 2022; Xiao et al., 2023). However,
+                                                                  tegrating these three methods, DLLMQuant bridges existingdirectly applying these PTQ approaches to DLLMs leads
+                                                               quantization techniques with DLLM architectures, reconcil-to substantial performance degradation, particularly in gen-
+                                                           ing the performance of quantized systems with the uniqueeralization capabilities. For instance, applying AWQ (Lin
+                                                            requirements of DLLMs. Our contributions are summarizedet al., 2024) to LLADA-8B (Nie et al., 2025) model leads
+                                                             as follows:to more than 16% accuracy decline.
+
+We perform a comprehensive analysis and identify three
+                                                                            • We identify three critical factors that affect the quanti-
+critical issues.  Firstly, DLLMs decode a fixed-length se-
+                                                                     zation performance of DLLMs: issues in calibration se-
+quence that is initialized entirely with mask tokens through
+                                                                          lection, temporal accumulation of quantization errors,
+multiple iterations. This iterative process leads to divergent
+                                                        and distinct feature distributions induced by unique
+input distributions across time steps. For example, as shown
+                                                            decoding and re-masking mechanisms.
+in Fig. 1, feature distributions at early steps differ markedly
+from those at later ones. This temporal distribution shift        • We propose TMAS, a calibration scheme adapted to it-
+poses a significant challenge for PTQ due to the difficulty          erative generation in DLLMs; CGQ and IA-AQ, which
+of capturing distributions across all time steps. Secondly,         leverage interaction-aware metrics and certainty guid-
+the iterative generation mechanism introduces another bar-        ance to facilitate activation and weight quantization
+rier: the output at each time step serves as input for the          tailored to DLLMs.
+next prediction, causing quantization errors to propagate
+and accumulate over iterations. As a result, the performance        • We present DLLMQuant, which seamlessly integrates
+of quantized models undergoes a progressive decline as iter-      TMAS, IA-AQ, and CGQ with existing PTQ meth-
+ations proceed. Thirdly, DLLMs employ unique masking         ods, significantly boosting DLLM quantization perfor-
+and remasking strategies: tokens already decoded remain        mance. As one of the first studies in this domain, we
+fixed across iterations, while masked tokens are selectively         will release the code to facilitate further exploration
+
+                                                 2
+
+      DLLMQuant: A Post-Training Quantization Framework Tailored for Diffusion-Based Large Language Models
+
+    and advance research in this field.                        represents the channel-wise quantization step size, and
+                                                                    qmin, qmax specify quantization bounds.
+2. Related Work                                      For the quantization of activations, we adopt the widely-used
+                                                               per-tensor asymmetric uniform quantization. The quantiza-2.1. Diffusion-based Large Language Models
+                                                                 tion process is expressed as follows:
+To address issues such as slow generation speed and reversal
+curse in autoregressive LLMs, LLaDA (Nie et al., 2025) first                                       X −z
+proposed DLLM. Inspired by diffusion models (Croitoru        Q(X) = clamp                    , qmin, qmax       (3)
+                                                                                 s
+et al., 2023), LLaDA characterizes distributions via two
+processes: a forward data masking process and a reverse                                                           Here, X ∈Rb×ic denotes the activation matrix, z represents
+process parameterized by a vanilla Transformer (Fedus et al.,                                                               the asymmetric quantization zero point, which is computed
+2022) to predict masked tokens. The core of LLaDA is a                                                            as Xmin/s. For a linear layer, the loss introduced by quan-
+mask predictor, a parametric model pθ(·  | xt) that takes                                                                   tizing both W and X can be formulated as:
+xt as input and predicts all masked tokens (denoted M)
+simultaneously. Cross-entropy loss is applied to the masked
+tokens:
+                                             L(Wq, Xq) = ∥W X −Deq(Wq)Deq(Xq)∥2F    (4)
+              "  L                  #                  1
+ L(θ) ≜−Et,x0,xt X 1[xit = M] log pθ(xi0|xt)   (1)
+                        t                                      Here, Deq is the de-quantization process, Xq and Wq repre-
+                      i=1
+                                                                sent the quantized versions of W and X. Notable methods
+                                                                    like AWQ (Lin et al., 2024) leverage such loss functions towhere x0 is sampled from the training data, t is sampled
+                                                         guide selection of smoothing coefficients and weight prun-uniformly from [0, 1], and xt is sampled from the forward
+process. The indicator function 1[·] ensures that the loss is     ing. GPTQ (Frantar et al., 2022) builds on OBQ (LeCun
+                                                                      et al., 1989), which uses the Hessian matrix to compensatecomputed only for masked tokens. This enables DLLMs to
+                                                                for quantization error. Combined with Eq. 4, the Hessiandecode multiple tokens simultaneously while maintaining
+                                                       can be computed as:excellent context-aware capabilities. DiffuLLaMA (Gong
+et al., 2024) introduces an ingenious ”transformation” ap-
+proach: it converts pretrained autoregressive models (e.g.,           H = XX⊤                     (5)
+LLaMA (Touvron et al., 2023)) into DLLMs via adaptive
+training, significantly reducing the cost compared to train-                                                                    2.3. Post-Training Quantization for LLMs
+ing from scratch. LLaDA-1.5 (Zhu et al., 2025) success-
+fully applies RLHF-like preference alignment techniques to    Most large language models (LLMs) are constructed on the
+DLLMs, solving the core problem of large variance in diffu-    Transformer (Fedus et al., 2022) framework, which is inher-
+sion models’ ELBO estimation and significantly improving    ently characterized by high memory usage and substantial
+the model’s alignment ability. Multimodal models based    computational demands. Post-training quantization (PTQ)
+on DLLM—such as LaViDa (Li et al., 2025) and LLaDA-    has established itself as a widely employed strategy for com-
+V (You et al., 2025)—have achieved state-of-the-art perfor-    pressing LLMs, as it can effectively cut down memory and
+mance in multimodal understanding tasks, demonstrating    computational consumption while maintaining the model’s
+the great potential of the end-to-end diffusion paradigm in    accuracy. Among the various PTQ techniques, GPTQ (Fran-
+the multimodal domain.                                            tar et al., 2022) and AWQ (Lin et al., 2024) stand out and
+                                                      have undergone extensive research. GPTQ makes use of
+2.2. Quantization                                        Hessian-based error compensation to reduce quantization
+                                                                   errors, allowing for high compression ratios. AWQ, on
+Quantization involves mapping floating-point numbers to    the other hand, takes into account how activation distri-
+discrete intervals using integer values. When it comes to    butions influence weight quantization, thereby improving
+weight quantization, our focus lies on per-channel symmet-    the performance of the quantization process. Beyond these
+ric uniform quantization, which is a scheme that has been    foundational approaches, several advanced techniques have
+widely adopted. The quantization process is defined as    been developed to enhance PTQ further. QuaRot (Ashk-
+follows:                                               boos et al., 2024) utilizes Hadamard transformations to get
+                                                                   rid of outliers without changing the output, which in turn
+           W                          improves the effectiveness of GPTQ. GPTVQ (Van Baalen
+     Q(W ) = clamp             , qmin, qmax         (2)
+                           s                                  et al., 2024) delves into non-uniform quantization schemes
+                                                   from a vector viewpoint, providing better adaptability to
+Here, W ∈Roc×ic denotes the weight matrix, s ∈Roc    weight distributions.
+
+                                                3
+
+      DLLMQuant: A Post-Training Quantization Framework Tailored for Diffusion-Based Large Language Models
+
+However, these methods fail to account for the unique chal-     ically, we conduct an experiment on the LLADA-8B model
+lenges inherent in DLLM architectures, resulting in signif-    with 100 denoising steps and 4 blocks, plotting the activa-
+icant accuracy degradation. Our proposed DLLMQuant,    tion ranges of 1,000 random samples across all time steps on
+grounded in the interplay between quantization and the core     the PIQA (Bisk et al., 2020b) dataset. It should be explained
+mechanisms of DLLMs, is orthogonal to existing PTQ ap-    that DLLMs divide the total time steps into a number of
+proaches. This characteristic enables its seamless integra-    blocks (such as 4 in this case) and then decode each block
+tion with prior methods, thereby facilitating the effective     sequentially. As shown in Fig. 1, feature distributions grad-
+quantization of DLLMs.                                        ually change, with neighboring time steps being similar and
+                                                                  distant ones being distinctive.
+3. Method                                             Considering both the high similarity of output distributions
+                                                              across consecutive time steps and the block-based inference
+In this paper, we propose DLLMQuant, a framework de-
+                                                      decoding mechanism of DLLMs, we propose a time- and
+signed for efficient quantization of DLLMs.   It specif-
+                                                     mask-aware calibration method. Specifically, as detailed in
+ically addresses three core issues:  quantization errors
+                                                         Alg. 1, we sample inputs at specific intervals and propor-
+accumulate across iterations, distinct token distributions
+                                                                     tions, ensuring they cover diverse masking ratios and span
+across decoding steps and significant disparities in feature
+                                                                 different time steps. This approach has the capability to
+distributions across both token and channel dimensions.
+                                                             represent distributions across all time steps. The sampled
+DLLMQuant tackles these issues from three aspects: opti-
+                                                                calibration can restore most of the performance of INT4
+mizing calibration via Temporal-Mask Adaptive Sampling
+                                                           quantized models after calibration, rendering it an effective
+(TMAS), improving weight quantization with Certainty-
+                                                        sampling scheme for collecting calibration data in quantiza-
+Guided Quantization (CGQ), and enhancing activation quan-
+                                                                tion error correction. A detailed discussion of the relevant
+tization through Interaction-Aware Activation Quantization
+                                                              configurations can be found in Appendix A.2.
+(IA-AQ). TMAS generates calibrations with proportionally
+selected data across time steps and masking ratios, ensur-
+                                                   Algorithm 1 Temporal-Mask Adaptive Sampling (TMAS)ing the quantized model performs well throughout iterative
+generation. CGQ refines weight quantization compensation    Require: Inputs X, Block count B, Time steps T
+by incorporating token mask positions along with their fi-   Ensure: Calibration dataset Dc
+nal confidence scores. IA-AQ mitigates quantization error       1: s ←⌊T/B⌋{Steps per block},  n ←⌊512/B⌋{
+accumulation by leveraging bidirectional attention patterns       Samples per block}
+during activation quantization.                                       2: p ←n · [0.3, 0.2, 0.2, 0.3] {Target proportion of per
+                                                   mask ratio interval}
+All of the aforementioned solutions are plug-and-play, allow-                                                                          3: C ←zeros(B, 4) {Sampling counter matrix},  Dc ←
+ing seamless integration with other quantization techniques                                                                    ∅{Initialize calibration data}
+to enhance the quantization performance of DLLMs. These                                                                          4: Function ClassifyMaskRatio(r):
+solutions are detailed in subsequent sections.                                                                          5:   return [0, 1, 2, 3][(r ≥0.2)+(r ≥0.5)+(r ≥0.8)]
+                                                                          6: for x ∈X do
+3.1. Temporal-Mask Adaptive Sampling                                                                          7:    for t = T −1 to 0 do
+Current PTQ methods typically rely on calibration con-      8:      yt ←Model(x)
+structed by collecting activation information through ran-      9:       rt ←|yt|unmasked/|yt|total
+dom or uniform sampling. While these sampling methods     10:   m ←ClassifyMaskRatio(rt),   block ←⌊t/s⌋
+                                                                  11:        if C[block, m] < p[m] thencan preserve reasonable generalization capabilities for stan-
+dard LLMs, their direct application to DLLMs often leads     12:      Dc ←Dc∪{x},   C[block, m] ←C[b, m]+1
+                                                                  13:     end ifto significant performance degradation. This performance
+                                                                  14:   end fordegradation stems from the failure of existing methods to
+                                                                  15: end foraccount for two key traits inherent to DLLMs: iterative de-
+coding processes and dynamic masking ratios. These two
+factors collectively lead to variations in output distributions
+                                                                    3.2. Interaction-Aware Activation Quantizationacross different timesteps.
+                                                         Previous research has identified that quantization errorsGiven that the DLLMs use the same mask prediction net-
+                                                            tend to accumulate across layers (Dao et al., 2022; Hu et al.,work to process inputs at all time steps, determining an
+                                                          2025), making deeper neural networks more difficult toeffective calibration sampling policy becomes a significant
+                                                             quantize. In DLLMs, at any time step t, the input to thechallenge. We begin by analyzing the output distributions
+                                                 mask prediction model (denoted as xt) is derived from xt+1,of the model’s first block across different time steps. Specif-
+                                                    which is the model’s output at the previous time step t + 1.
+
+                                                4
+
+      DLLMQuant: A Post-Training Quantization Framework Tailored for Diffusion-Based Large Language Models
+
+
+
+                                                                                   100
+                                                                                                                                    (FP32) 10 12                                    xt 10
+
+                                                                                                                 3                                                                                        with 10
+
+                                                                                                                 4                                        x_t (INT4 QuaRot)                                                                  MSE 10                                                                                                                                                   x_t (INT4 DLLMQuant wo. IA-AQ)
+                                                                                                                 5                                        x_t (INT8 QuaRot)                                                                         10                                                                                                                                                   x_t (INT4 DLLMQuant w. IA-AQ)
+                                                                                                                                                   x_t (INT8 QuaRot*)
+                                                                         10 6
+                                                                               100   90   80   70   60   50   40   30   20   10
+Figure 2. Output distributions within LLADA-8B attention in                          Time Step (t)
+Block.1.layer.0. The softmax output (a) is notably sparse, whereas
+                                                                Figure 3. Cumulative quantization error of LLADA-8B over time
+the value matrix (b) exhibits significant distribution discrepancies
+                                                                       steps under different methods (QuaRot* denotes that matmul after
+across channels and tokens.
+                                                             softmax operation in attention remains unquantized.)
+
+
+Quantization errors, which inherently accumulate across
+                                                             the matrix multiplication (matmul) between the output oflayers, are further compounded by the number of denoising
+                                                              the softmax operation and value matrix in attention. In thesteps in this iterative process. This leads to a geometric
+                                                          case of INT8 QuaRot quantization, we conduct compara-growth of total error as the model progresses through later
+                                                                     tive experiments where this specific component was eitherdenoising steps. As shown in Eq. 6, the quantization error
+                                                            quantized or left unquantized. As shown in Fig. 3, the accu-L(Xt+1) at time step t + 1 propagates through the model’s
+                                                        mulated error when this component remains unquantized isiterations to time step t, causing a further increase in the
+                                                                   significantly lower than when it is quantized.quantization error L(xt) at time step t. Here, Qmodel denotes
+the quantized model, and Deq represents the dequantization   To explore this further, we visualize the output features of
+operation. In other words, to prevent quantization errors     this component, as shown in Fig. 2. The critical issue lies
+from accumulating across iterations, it is imperative to en-    in the alignment between the softmax output (Fig. 2(a))
+sure that the quantization error of each iteration is minimized    and Attention-V matrix (Fig. 2(b)): We observe that the
+as much as possible.                                      Attention-V matrix exhibits large value variability across
+                                                         channels and tokens. Since quantization relies on global
+                                                                           statistics, it misallocates precision. Coarse steps blur large-
+   L(xt) = xt −Deq(Q(xt + L(xt+1)))                    value regions, while small-value details are lost, which in-                                                          (6)
+     = QModel(xt+1) −QModel Deq(Q(xt+1))           creases error.  Meanwhile, the softmax output is highly
+                                                                 sparse, with meaningful values concentrated near the diago-
+We conduct experiments using the LLADA-8B model on     nal and most others negligible, exacerbates the non-uniform
+the PIQA dataset, comparing the mean squared error (MSE)    accumulation of quantization errors. The primary source
+differences between the full-precision model and models    of quantization error stems from the regions in Attention-V
+quantized to INT8 and INT4 using different methods at each     that correspond to the large-value areas of the softmax out-
+time step. As illustrated in Fig. 3, when the model is quan-    put. Thus, when evaluating quantization error, we should
+tized to 4-bit using QuaRot, quantization errors increase     prioritize these critical regions to effectively mitigate error
+significantly during iteration. The MSE loss eventually ex-    propagation across iterations.
+ceeds 1, making it challenging to maintain the performance
+of the original model. When our DLLMQuant does not                                                        2                                                         V −z
+incorporate the IA-AQ method, the MSE error still reaches         L(s) =       −V    · Deq(Osoftmax)      (7)
+                                                                         s                      Fnearly 0.1, which also degrades the model performance. In
+contrast, the final MSE error of the INT8 QuaRot method
+                                                 To mitigate the cumulative quantization errors, we propose
+does not exceed 0.01, indicating that the error barely accu-
+                                                             Interaction-Aware Activation Quantization (IA-AQ). Specif-
+mulates across iterations.
+                                                                          ically, as described in Eq. 7, when calculating the quantiza-
+We analyzed the quantization errors of the DLLM model     tion parameters for value matrix V prior to matrix multipli-
+under these methods and revealed a key factor contributing     cation, we redesign the quantization error metric by treating
+to error accumulation in low-bit quantization. Specifically,    the softmax output as a weighting term. In Eq. 7, z denotes
+this factor refers to the quantization error introduced by    the zero-point, s represents the scaling factor and Osoftmax
+
+                                                5
+
+      DLLMQuant: A Post-Training Quantization Framework Tailored for Diffusion-Based Large Language Models
+
+represents the output of the quantized softmax function. To
+determine the optimal scaling factor s, we begin with the                                                    ��+1                              ��standard quantization scaling ˆs and test α values (stepping     Books                            Booksby 0.02 from 1.0 to 0.8) to minimize L(α ⊙ˆs):                       DLLM
+                                                      are        Mask predictor         are                  ˆs = (Vmax −Vmin)/(Qmax −Qmin)          (8)
+                                                        the                                    the
+           s = α ⊙ˆs =  arg min L(α ⊙ˆs)          (9)                Quant    FP16                           α∈{1.0,0.8}                         ladder                                 ladder
+                                                                                   predict score predict score
+This method dynamically allocates quantization resources     Mask                           Mask
+to the regions in Attention-V that are prone to causing ma-                         is    0.2      for    0.1
+trix multiplication quantization errors, thereby reducing the
+                                           Maskquantization error of matrix multiplication and mitigating                                                                human  0.8   human  0.9     human
+the accumulation of errors across iterative deployments. The
+determination of α values has almost no impact on the quan-    Mask      body   0.3      tool   0.6      Mask
+tization latency.
+
+                                                                 Figure 4. DLLMs iterative inference with masking and remasking
+3.3. Certainty-Guided Quantization
+                                                                        strategies.The quantization errors of unmasked tokens (gray boxes)
+As previously described, DLLMs perform iterative decod-    and masked tokens with low confidence scores (blue boxes) do not
+                                                                           affect the input of the next iteration.
+ing with a fixed input-output length. Tokens that have been
+unmasked remain unchanged in subsequent iterations, while
+the masked portion is decoded based on the model’s final                                                            input for the next iteration. In contrast, both low-score to-
+output scores. Therefore, treating masked and unmasked                                                       kens and already decoded tokens do not affect subsequent
+tokens equally during quantization is inappropriate. Specifi-                                                             iterations—the positions corresponding to low-score tokens
+cally, as illustrated in Fig. 4, errors in unmasked or low-score                                                       remain masked in the following step.
+regions do not propagate through iterations and thus do not
+affect subsequent decoding steps.                          Hessian-based PTQ methods typically quantize weights
+                                                     column-wise and adjust subsequent unquantized columns
+Algorithm 2 Block-wise Quantization with Hessian Correc-    using statistically computed Hessian matrices to compen-
+tion                                                            sate for already quantized ones. However, conventional
+Require: Weight matrix W, Hessian matrix H, Block size B       Hessian statistical computation fails to account for the afore-
+Ensure: Quantized weight matrix Q                         mentioned characteristics of DLLMs, leading to subopti-
+ 1: Initialize Q ←0 ∈Rdrow×dcol, E ←0 ∈Rdrow×B           mal performance. Based on this insight, we propose the
+ 2: H−1 ←   Cholesky(H−1) ⊤{Cholesky decomposition    Certainty-Guided Quantization (CGQ) method for optimiz-
+    transpose}                                              ing weight quantization. Specifically, during quantization,
+ 3: for i = 0, B, 2B, . . . do                                           we place greater emphasis on the unmasked regions with
+ 4:    for j = i to i + B −1 do
+                                                            higher scores. In implementation, CGQ leverages weighted 5:      Q[:, j] ←quant (W[:, j]) {Quantize column j}
+ 6:      E[:, j −i] ←W[:,j]−Q[:,j] {Compute quantization er-    Hessian matrices to guide compensation during weight quan-
+                         [H−1]jj                                    tization. As shown in Eq. 10, when computing Hessian ma-
+         ror}                                                                               trix, CGQ integrates coefficients derived from mask regions
+ 7:     W[:, j : (i + B)] ←W[:, j : (i + B)] −E[:, j −i] ·
+                                                    and token final scores, thereby guiding weight updates to
+      H−1j,j:(i+B) {Update block weights}
+                                                      minimize quantization errors. 8:   end for
+ 9:   W[:, i + B  :] ←W[:, i + B  :] −E · H−1i:(i+B),(i+B):
+      {Update remaining weights}                        Z = X ⊙(1[Xt = M] + √sct) ,
+10: end for                                                                                                       (10)
+                                         H = Z × Z⊤,
+
+We analyze the statistical distribution of output scores and    Here, 1[Xt = M] is a custom weighted indicator func-
+find that only a small subset of tokens have relatively high     tion. Specifically, for masked regions (i.e., regions where
+scores, while the majority exhibit low scores. Notably, to-   Xt = M), it assigns a weight of 1; for unmasked regions
+kens with high scores are precisely those decoded in the      (i.e., regions where Xt̸ = M), it assigns a weight of 0.7.
+current iteration, and their variations directly influence the    Here, sct denotes the final confidence score assigned to
+
+                                                6
+
+      DLLMQuant: A Post-Training Quantization Framework Tailored for Diffusion-Based Large Language Models
+
+Table 1. Results of RTN, AWQ, QuaRot, and ours DLLMQuant with 4-bit quantization for both weight and activation among 9 tasks
+on LLADA-8B, LLADA-1.5-8B, DREAM-7B. DLLMQuant+ denotes DLLMQuant based on AWQ, and DLLMQuant++ denotes
+DLLMQuant based on QuaRot.
+
+  Model      Method          Truth.   Arc.   Hella.  Wino.  PIQA MMLU  C-EVAL  Hum.  GSM8K   Avg.
+
+             FP               47.49   44.03   54.06    74.9    74.65    65.85     69.54    32.92    67.48    59.87
+
+           RTN             40.45   41.83   45.40   64.72   67.95    49.26     57.95    14.02    16.56    44.23
+
+         AWQ             40.87   42.92   46.14   66.88   69.43    51.22     58.43    20.10    36.88    48.09
+ LLADA
+            DLLMQuant+     41.53   43.44   46.51   67.87   70.12    51.72     59.38    22.13    40.66    49.26
+
+              QuaRot           42.53   44.20   49.76   69.85   70.75    55.96     56.32    25.33    44.57    51.03
+            DLLMQuant++   43.53   44.18   51.00   71.85   73.94    57.77     61.22    28.92    56.25    54.29
+
+             FP                47.2    88.5    74.7     74.8    74.86     66.0      70.05     49.4      83.3     69.86
+
+           RTN             39.51   81.77   56.82   65.27   66.91    48.88     58.96    23.44    36.56    53.12
+
+         AWQ             40.96   82.22   66.84   67.93   69.32    51.12     60.03    30.07    57.95    58.49
+  LLADA-1.5
+            DLLMQuant+     42.14   83.38   70.09   68.69   70.22    51.63     61.28    32.44    59.55    59.94
+
+              QuaRot           43.21   84.23   65.34   69.55   70.17    56.23     57.66    37.33    65.86    61.06
+            DLLMQuant++   43.87   84.18   69.20   71.74   73.58    57.27     60.04    44.58    74.33    64.31
+
+             FP               49.76   59.80   73.30   74.50   75.66     69.5      64.89     57.9      77.2     66.94
+
+           RTN             41.25   54.34   58.32   64.52   66.26    51.51     49.89    28.90    30.82    49.53
+
+         AWQ             43.66   57.82   65.57   67.13   68.96     55.5      53.27    33.14    48.98    54.89
+ DREAM
+            DLLMQuant+     44.14   58.38   66.93   68.66   69.53    57.63     54.21    35.12    51.14    56.19
+
+              QuaRot           47.58   58.18   67.13   70.05   70.36     69.5      53.19    34.48    59.20    58.85
+            DLLMQuant++   47.86   59.43   70.14   71.54   72.09     69.5      55.89    44.50    66.17    61.90
+
+
+each token in model output. Notably, unmasked regions,   on NVIDIA A6000 GPUs, unless otherwise specified. As
+though no longer updated, remain non-negligible due to   DLLMQuant is an efficient post-training quantization (PTQ)
+their interaction with masked regions that provide contextual    framework, it eliminates the need for any fine-tuning.
+information. Thus, we assign weights of 0.7 to unmasked
+                                                Models and Datasets. We conducted experiments on the
+segments.Detailed ablation studies validating this weight set-
+                                          LLADA-8B (Nie et al., 2025), LLADA-1.5-8B (Zhu et al.,
+ting are provided in Appendix A.2. Subsequently, we feed
+                                                            2025), and DREAM-7B (Ye et al., 2025) models. Following
+the obtained Hessian matrix into Algorithm 2 to quantize
+                                                             the testing methods in the LLADA paper, we evaluate the
+the weights. By effectively accounting for token masking
+                                                          accuracy metric on TruthfulQA-MC2 (Lin et al., 2021), Arc-
+states and final scores, CGQ optimizes weight quantization
+                                                       Challenge (Clark et al., 2018), HellaSwag (Zellers et al.,
+and enhancing the performance of quantized models.
+                                                          2019), WinoGrande (Sakaguchi et al., 2021), PIQA (Bisk
+                                                                     et al., 2020a), MMLU (Hendrycks et al., 2021), and C-
+4. Experiments                            EVAL (Huang et al., 2023). Furthermore, we also evaluate
+                                          DLLMQuant using HumanEval (Chen et al., 2021) and
+In this section, we first describe the experimental setup,
+                                       GSM8k (Cobbe et al., 2021). HumanEval evaluates code
+including the models, datasets, and baselines. We then
+                                                           generation capabilities, while GSM8k assesses multistep
+present the results of comparative experiments across di-
+                                                        mathematical reasoning skills.
+verse datasets to validate the robustness of DLLMQuant. In
+addition, we conduct ablation studies and analyze the speed    Baseline Our primary baselines consist of vanilla RTN
+of both float16 and quantized models.                     and the PTQ methods for LLMs: AWQ (Lin et al., 2024),
+                                      GPTQ (Frantar et al., 2022), SmoothQuant (Xiao et al.,
+4.1. Setup                                            2023) and QuaRot (Ashkboos et al., 2024). The proposed
+                                          DLLMQuant method is seamlessly compatible with these
+We adopt symmetric uniform quantization for weights                                                          approaches; therefore, we adopt the implementations from
+and asymmetric uniform quantization for activations in                                                                    their official repositories to ensure fairness and effective-
+DLLMs.  Specifically, weight quantization is performed                                                               ness. For methods such as GPTQ that already incorporate
+with per-channel granularity, while activation quantization                                                               quantization optimization strategies for weights, we replace
+uses per-token granularity. All experiments are conducted                                                             the existing ones with our proposed CGQ. For calibration,
+
+
+                                                7
+
+      DLLMQuant: A Post-Training Quantization Framework Tailored for Diffusion-Based Large Language Models
+
+128 segments from the WinoGrande dataset are selected.   When both the mask and score are integrated, the model
+Floating-point results are provided as references. We use the     attains the highest performance on both the GSM8K and Hu-
+accuracy testing methods provided in the official LLADA   manEval benchmarks, which validates the complementary
+repository.                                                        effects of these two components in the CGQ method.
+
+4.2. Results                                                    Table 3. Ablation Study of Component Combinations in CGQ for
+                                                                           4-bit quantization on LLAMA-8B.
+Comparison results. We compare quantization perfor-
+                                                          Method          GSM8K Hum.
+mance across various DLLMs and tasks. As shown in Tab. 1,
+                                                              QuaRot                44.57    25.33
+results from nine tasks demonstrate that our DLLMQuant
+                                                       QuaRot+ CGQ with mask        45.07    25.76
+outperforms other methods on DLLMs, achieving the high-
+                                                       QuaRot+ CGQ with score        45.22    26.06
+est accuracy on nearly all tasks. Across the three DLLMs,
+                                                   QuaRot+ CGQ with score & mask    45.58    26.85
+it outperforms the original methods by an average of 2%
+based on the nine-task mean score. On some tasks such as
+TruthfulQA-MC2 and Arc-Challeng, the results based on                                         Memory  and  Speedup.  The  core  motivation  of
+QuaRot are not far behind DLLMQuant. However, on the                                          DLLMQuant lies in compressing diffusion-based large
+HumanEval and GSM8k tasks, other methods like QuaRot                                                        language models to a lower bitwidth, which aims to reduce
+degrade the model’s reasoning ability after quantization. In                                                        both inference latency and GPU memory consumption
+contrast, DLLMQuant effectively preserves the reasoning                                                        while maximizing  accuracy  retention,  thus  ensuring
+ability in generation tasks, achieving results comparable                                                                   practical applicability. As presented in Tab. 4, DLLMQuant
+to full-precision models. This is particularly important as                                                          achieves an average inference speedup of over 1.6× and
+reasoning in complex tasks such as HumanEval is crucial                                             memory savings exceeding 3.2×, marking  substantial
+for real-world applications, further highlighting the prac-                                                      improvements in inference efficiency. These advancements
+tical relevance of DLLMQuant’s performance. Complete                                                                       facilitate the deployment of DLLMs on consumer-grade
+comparative experiments are provided in Appendix A.1.                                                            devices such as the Nvidia 4090 GPU.
+
+Ablation results.  DLLMQuant improves the quantization    Table 4. Speedup and memory saving of three DLLMs, compared
+performance of DLLMs through three primary methods:    between our 4-bit implementation and FP16.
+TMAS, CGQ, and IA-AQ. To evaluate these methods, we                    Speed (Tokens/s)        Memory (GB)
+conduct decomposition experiments. As can be seen in    MODEL    FP  Quant Speed Up  FP  Quant Mem. Sav.
+Tab. 2, the addition of each individual method yields better    LLADA     34.59  50.14     1.71    15.89   4.91      3.24
+metrics than when that method is not included. Complete     LLADA-1.5 35.55  60.43     1.70    15.88   4.90      3.24
+comparative experiments are provided in Appendix A.1.      DREAM    23.27  35.84     1.54    13.95   4.44      3.14
+
+Table 2. The results of the ablation study on the proposed TMAS,
+CGQ, and IA-AQ based on AWQ/QuaRot baselines.
+                                                        5. Conclusion
+  Baseline  TMAS  IA-AQ  CGQ  Avg.
+                                                              In this paper, we address the critical challenge of quantizing
+                     -           -          -   48.09                                                             diffusion-based large language models (DLLMs). Conven-
+        ✓    ✓           48.55        tional PTQ methods, while effective for standard LLMs, per-
+ AWQ             ✓    ✓   48.63      form poorly when directly applied to DLLMs. We identify
+        ✓        ✓   49.06       three core issues: existing calibration methods fail to capture
+        ✓    ✓    ✓   49.26      token distributions that vary with time steps and masking
+                     -           -          -   51.03        ratios; quantization errors accumulate and amplify across it-
+        ✓    ✓           53.36       erations; and conventional quantization strategies mismatch
+             ✓    ✓   52.36    DLLM feature distributions, where fixed unmasked tokens  QuaRot                                                               coexist with probabilistic masked tokens. To address these
+        ✓        ✓   53.16                                                                    issues, we propose DLLMQuant with three key techniques:
+        ✓    ✓    ✓   54.29      Temporal-Mask Adaptive Sampling, which balances the size
+                                                     and representativeness of calibration, ensuring robust quan-
+In addition, as presented in Tab. 3, we performed ablation ex-    tization throughout iterations. Interaction-Aware Activation
+periments on the two key components of the CGQ method —    Quantization, which mitigates error accumulation by dynam-
+the mask state and score. From the results, it is evident that     ically allocating quantization resources. Certainty-Guided
+considering either of these two factors alone fails to achieve    Quantization, which boosts weight quantization by giving
+performance as good as considering both factors jointly.    priority to error compensation for high-confidence masked
+
+                                                8
+
+      DLLMQuant: A Post-Training Quantization Framework Tailored for Diffusion-Based Large Language Models
+
+tokens. Experiments on DLLMs demonstrate DLLMQuant
+outperforms baselines, with top accuracy on most tasks,
+preserved reasoning capabilities, and 2% average gains.
+DLLMQuant bridges PTQ methods and DLLM architec-
+tures, enabling efficient compression and acceleration with-
+out significant accuracy degradation.
+
+
+
+
+
+                                                9
+
+      DLLMQuant: A Post-Training Quantization Framework Tailored for Diffusion-Based Large Language Models
+
+Impact Statement                                   Amodei, D., McCandlish, S., Sutskever, I., and Zaremba,
+                                               W. Evaluating large language models trained on code,
+DLLMQuant addresses the critical efficiency bottleneck                                                          2021.
+of diffusion-based large language models (DLLMs), en-
+abling effective 4-bit post-training quantization with mini-    Clark, P., Cowhey, I., Etzioni, O., Khot, T., Sabharwal, A.,
+mal accuracy loss. By resolving key mismatches between      Schoenick, C., and Tafjord, O. Think you have solved
+conventional PTQ methods and DLLM architectures, it de-      question answering? try arc, the ai2 reasoning challenge.
+livers over 3× memory savings and 1.6× speedup, facilitat-      arXiv:1803.05457v1, 2018.
+ing deployment on resource-constrained devices. Beyond
+                                                    Cobbe, K., Kosaraju, V., Bavarian, M., Chen, M., Jun, H.,performance gains, this work paves the way for practical
+                                                                Kaiser, L., Plappert, M., Tworek, J., Hilton, J., Nakano,adoption of DLLMs in real-world applications—from low-
+                                                                     R., Hesse, C., and Schulman, J. Training verifiers to solvelatency text generation to multimodal understanding—while
+                                                    math word problems. arXiv preprint arXiv:2110.14168,preserving core capabilities like logical reasoning. It also
+                                                          2021.provides a framework for tailoring quantization to iterative,
+mask-aware model paradigms, inspiring further advance-                                                             Croitoru, F.-A., Hondru, V., Ionescu, R. T., and Shah, M.
+ments in efficient large-model compression.                                                             Diffusion models in vision: A survey. IEEE transac-
+                                                                     tions on pattern analysis and machine intelligence, 45(9):
+References                                           10850–10869, 2023.
+
+Ashkboos,  S., Mohtashami, A., Croci, M. L., Li, B.,   Dao, T., Fu, D., Ermon, S., Rudra, A., and R´e, C. Flashat-
+  Cameron, P., Jaggi, M., Alistarh, D., Hoefler, T., and       tention: Fast and memory-efficient exact attention with
+  Hensman, J. Quarot: Outlier-free 4-bit inference in ro-      io-awareness. Advances in neural information processing
+   tated llms. Advances in Neural Information Processing       systems, 35:16344–16359, 2022.
+  Systems, 37:100213–100240, 2024.
+                                                    Dubey, A., Jauhri, A., Pandey, A., Kadian, A., Al-Dahle,
+Bai, J., Bai, S., Chu, Y., Cui, Z., Dang, K., Deng, X., Fan,      A., Letman, A., Mathur, A., Schelten, A., Yang, A., Fan,
+   Y., Ge, W., Han, Y., Huang, F., et al. Qwen technical       A., et al. The llama 3 herd of models. arXiv e-prints, pp.
+   report. arXiv preprint arXiv:2309.16609, 2023.              arXiv–2407, 2024.
+
+Berglund, L., Tong, M., Kaufmann, M., Balesni, M., Stick-    Fedus, W., Zoph, B., and Shazeer, N. Switch transformers:
+   land, A. C., Korbak, T., and Evans, O. The reversal curse:      Scaling to trillion parameter models with simple and ef-
+  Llms trained on” a is b” fail to learn” b is a”.  arXiv        ficient sparsity. Journal of Machine Learning Research,
+  preprint arXiv:2309.12288, 2023.                           23(120):1–39, 2022.
+
+Bisk, Y., Zellers, R., Gao, J., Choi, Y., et al. Piqa: Reasoning     Frantar, E., Ashkboos, S., Hoefler, T., and Alistarh, D. Gptq:
+  about physical commonsense in natural language. In Pro-      Accurate post-training quantization for generative pre-
+  ceedings of the AAAI conference on artificial intelligence,       trained transformers. arXiv preprint arXiv:2210.17323,
+  volume 34, pp. 7432–7439, 2020a.                         2022.
+
+Bisk, Y., Zellers, R., Gao, J., Choi, Y., et al. Piqa: Reasoning    Gong, S., Agarwal, S., Zhang, Y., Ye, J., Zheng, L., Li, M.,
+  about physical commonsense in natural language. In Pro-     An, C., Zhao, P., Bi, W., Han, J., et al. Scaling diffu-
+  ceedings of the AAAI conference on artificial intelligence,       sion language models via adaptation from autoregressive
+  volume 34, pp. 7432–7439, 2020b.                         models. arXiv preprint arXiv:2410.17891, 2024.
+
+                                                        Hendrycks, D., Burns, C., Basart, S., Zou, A., Mazeika, M.,Chen, M., Tworek, J., Jun, H., Yuan, Q., de Oliveira Pinto,
+                                                          Song, D., and Steinhardt, J. Measuring massive multitask  H. P., Kaplan, J., Edwards, H., Burda, Y., Joseph, N.,
+                                                           language understanding. Proceedings of the International  Brockman, G., Ray, A., Puri, R., Krueger, G., Petrov,
+                                                         Conference on Learning Representations (ICLR), 2021.  M., Khlaaf, H., Sastry, G., Mishkin, P., Chan, B., Gray,
+   S., Ryder, N., Pavlov, M., Power, A., Kaiser, L., Bavar-                                                   Hu, X., Cheng, Y., Yang, D., Xu, Z., Yuan, Z., Yu, J., Xu,
+   ian, M., Winter, C., Tillet, P., Such, F. P., Cummings, D.,                                                                  C., Jiang, Z., and Zhou, S.  Ostquant: Refining large
+  Plappert, M., Chantzis, F., Barnes, E., Herbert-Voss, A.,                                                         language model quantization with orthogonal and scal-
+  Guss, W. H., Nichol, A., Paino, A., Tezak, N., Tang,                                                             ing transformations for better distribution fitting. arXiv
+   J., Babuschkin,  I., Balaji, S., Jain, S., Saunders, W.,                                                                 preprint arXiv:2501.13987, 2025.
+  Hesse, C., Carr, A. N., Leike, J., Achiam, J., Misra,
+   V., Morikawa, E., Radford, A., Knight, M., Brundage,   Huang, Y., Bai, Y., Zhu, Z., Zhang, J., Zhang, J., Su, T.,
+  M., Murati, M., Mayer, K., Welinder, P., McGrew, B.,      Liu, J., Lv, C., Zhang, Y., Lei, J., Fu, Y., Sun, M., and
+
+                                                10
+
+      DLLMQuant: A Post-Training Quantization Framework Tailored for Diffusion-Based Large Language Models
+
+  He, J.  C-eval: A multi-level multi-discipline chinese      and Whatmough, P. Gptvq: The blessing of dimensional-
+  evaluation suite for foundation models. arXiv preprint        ity for llm quantization. arXiv preprint arXiv:2402.15319,
+  arXiv:2305.08322, 2023.                                  2024.
+
+Kasneci, E., Seßler, K., K¨uchemann, S., Bannert, M.,    Xiao, G., Lin, J., Seznec, M., Wu, H., Demouth, J., and Han,
+  Dementieva, D., Fischer,  F., Gasser, U., Groh, G.,       S. Smoothquant: Accurate and efficient post-training
+  G¨unnemann, S., H¨ullermeier, E., et al. Chatgpt for good?       quantization for large language models.  In Interna-
+  on opportunities and challenges of large language models       tional conference on machine learning, pp. 38087–38099.
+   for education. Learning and individual differences, 103:    PMLR, 2023.
+  102274, 2023.
+                                                   Xu, C., Yue, Y., Xu, Z., Hu, X., Yu, J., Chen, Z., Zhou, S.,
+LeCun, Y., Denker, J., and Solla, S. Optimal brain damage.      Yuan, Z., and Yang, D. Rwkvquant: Quantizing the rwkv
+  Advances in neural information processing systems, 2,      family with proxy guided hybrid of scalar and vector
+  1989.                                                          quantization. arXiv preprint arXiv:2505.03803, 2025a.
+
+                                                     Xu, Z., Yue, Y., Hu, X., Yuan, Z., Jiang, Z., Chen, Z., Yu, J.,Li, S., Kallidromitis, K., Bansal, H., Gokul, A., Kato, Y.,
+                                                       Xu, C., Zhou, S., and Yang, D. Mambaquant: Quantizing  Kozuka, K., Kuen, J., Lin, Z., Chang, K. W., and Grover,
+                                                                  the mamba family with variance aligned rotation methods.  A. Lavida: A large diffusion language model for multi-
+                                                           arXiv preprint arXiv:2501.13484, 2025b.  modal understanding. arXiv preprint arXiv:2505.16839,
+  2025.                                                        Ye, J., Xie, Z., Zheng, L., Gao, J., Wu, Z., Jiang, X., Li,
+                                                                      Z., and Kong, L. Dream 7b, 2025. URL https://Lin, J., Tang, J., Tang, H., Yang, S., Chen, W.-M., Wang,
+                                             hkunlp.github.io/blog/2025/dream.  W.-C., Xiao, G., Dang, X., Gan, C., and Han, S. Awq:
+  Activation-aware weight quantization for on-device llm                                                     You, Z., Nie, S., Zhang, X., Hu, J., Zhou, J., Lu, Z., Wen,
+  compression and acceleration. Proceedings of machine                                                                        J.-R., and Li, C.  Llada-v: Large language diffusion
+  learning and systems, 6:87–100, 2024.                                                      models with visual instruction tuning.  arXiv preprint
+                                                           arXiv:2505.16933, 2025.
+Lin, S., Hilton, J., and Evans, O. Truthfulqa: Measuring
+  how models mimic human falsehoods, 2021.                 Zellers, R., Holtzman, A., Bisk, Y., Farhadi, A., and Choi,
+                                                                Y. Hellaswag: Can a machine really finish your sentence?
+Liu, Z., Oguz, B., Zhao, C., Chang, E., Stock, P., Mehdad,
+                                                           arXiv preprint arXiv:1905.07830, 2019.
+   Y., Shi, Y., Krishnamoorthi, R., and Chandra, V. Llm-qat:
+  Data-free quantization aware training for large language    Zhu, F., Wang, R., Nie, S., Zhang, X., Wu, C., Hu, J., Zhou,
+  models. arXiv preprint arXiv:2305.17888, 2023.                    J., Chen, J., Lin, Y., Wen, J.-R., et al. Llada 1.5: Variance-
+                                                           reduced preference optimization for large language diffu-
+Nie, S., Zhu, F., You, Z., Zhang, X., Ou, J., Hu, J., Zhou, J.,                                                               sion models. arXiv preprint arXiv:2505.19223, 2025.
+  Lin, Y., Wen, J.-R., and Li, C. Large language diffusion
+  models. arXiv preprint arXiv:2502.09992, 2025.
+
+Rombach, R., Blattmann, A., Lorenz, D., Esser, P., and
+  Ommer, B. High-resolution image synthesis with latent
+  diffusion models. In Proceedings of the IEEE/CVF con-
+  ference on computer vision and pattern recognition, pp.
+  10684–10695, 2022.
+
+Sakaguchi, K., Bras, R. L., Bhagavatula, C., and Choi, Y.
+  Winogrande: An adversarial winograd schema challenge
+   at scale. Communications of the ACM, 64(9):99–106,
+  2021.
+
+Touvron, H., Lavril, T., Izacard, G., Martinet, X., Lachaux,
+  M.-A., Lacroix, T., Rozi`ere, B., Goyal, N., Hambro, E.,
+  Azhar, F., et al. Llama: Open and efficient foundation lan-
+  guage models. arXiv preprint arXiv:2302.13971, 2023.
+
+Van Baalen, M., Kuzmin, A., Koryakovskiy, I., Nagel, M.,
+  Couperus, P., Bastoul, C., Mahurin, E., Blankevoort, T.,
+
+                                                11
+
+      DLLMQuant: A Post-Training Quantization Framework Tailored for Diffusion-Based Large Language Models
+
+A. Appendix
+
+A.1. Overall Results
+
+Tab. 5 presents the complete results of the ablation study on the proposed TMAS, CGQ, and IA-AQ based on AWQ/GPTQ
+baselines. It evaluates the average performance (Avg.) of 4-bit weight and activation quantization for the LLADA model
+across nine tasks.
+
+    Table 5. The complete results of the ablation study on the proposed TMAS, CGQ, and IA-AQ based on AWQ/GPTQ baselines.
+
+
+  Model   Method                          Truth.   Arc.    Hel.   Wino.  PIQA MMLU  C-EVAL  Hum.  GSM8K   Avg.
+
+       AWQ                             40.87   42.92   46.14   66.88   69.43    51.22     58.43    20.10    36.88    48.09
+
+       AWQ + TMAS + IA-AQ            41.12   43.22   46.29   67.41   70.12    51.48     59.25    21.07    37.92    48.55
+
+       AWQ + CGQ + IA-AQ              41.33   43.02   46.31   67.12   70.03    51.52     59.13    21.18    38.12    48.63
+
+       AWQ + TMAS + CGQ              41.37   43.12   46.35   67.68   70.23    51.46     59.47    22.10    39.78    49.06
+
+       AWQ + TMAS + CGQ + IA-AQ     41.53   43.44   46.51   67.87   70.12    51.72     59.38    22.13    40.66    49.26
+ LLADA
+          QuaRot                           42.53   44.20   49.76   69.85   70.75    55.96     56.32    25.33    44.57    51.03
+
+          QuaRot + TMAS + IA-AQ          43.04   44.09   50.11   70.93   71.77    56.34     58.13    27.92    48.23    53.36
+
+          QuaRot + CGQ + IA-AQ            43.18   43.92   50.05   70.85   71.85    56.56     58.33    27.87    48.63    52.36
+
+          QuaRot + TMAS + CGQ            43.33   44.17   50.76   71.25   72.34    56.96     59.47    28.04    52.18    53.16
+
+          QuaRot + TMAS + CGQ + IA-AQ   43.53   44.18   51.00   71.85   73.94    57.77     61.22    28.92    56.25    54.29
+
+
+Tab. 6 presents the performance of 4-bit weight and activation quantization for the LLADA model on GSM8K and
+HumanEval tasks, where the calibration sets are constructed based on different sampling methods and the quantization is
+based on RTN. Here, LLMQAT (Liu et al., 2023) employs a self-generated calibration approach.
+
+                     Table 6. Performance of 4-bit quantization for LLADA under different sampling methods.
+
+                       Method             GSM8K (%)       HumanEval (%)
+
+                   RTN + Random calib            16.56                  14.02
+                   RTN + LLMQAT                15.43                  13.34
+                   RTN + Uniform time             17.44                  15.82
+                   RTN + TMAS                   18.12                  16.56
+
+
+Tab. 7 illustrates the results of various quantization methods, including RTN, GPTQ, SmoothQuant, OSTQuant, and our
+DLLMQuant, with 4-bit weight and activation quantization on LLADA-8B and LLADA-1.5-8B across 9 tasks. When
+using 4-bit quantization, our DLLMQuant variants (DLLMQuant*, DLLMQuant**, DLLMQuant*+) demonstrate notable
+advantages. Compared to other methods like RTN, GPTQ, and SmoothQuant, DLLMQuant variants achieve higher average
+scores on both LLADA and LLADA-1.5 models. For instance, on LLADA-1.5, DLLMQuant*+ attains an average score
+of 65.21, which is substantially higher than the averages of many other methods. This shows that DLLMQuant can better
+preserve model performance under 4-bit quantization, effectively balancing the need for reduced memory and computational
+costs with maintaining high task-solving capabilities, outperforming existing quantization techniques in terms of accuracy
+retention.
+
+
+A.2. Ablation Experiments for Configuration Settings
+
+As shown in Alg. 1, we set the sampling proportion as [0.3, 0.2, 0.2, 0.3] and the sampling number as 512. Through multiple
+sets of ablation and control experiments, we found that on the basis of uniform distribution, slightly increasing the weight of
+the start and end time steps leads to better performance. As for the sampling number, there is a trend that a larger number
+brings better results. For example, when the number increases from 256 to 512, the performance improves notably, as can
+
+                                                12
+
+      DLLMQuant: A Post-Training Quantization Framework Tailored for Diffusion-Based Large Language Models
+
+Table 7. Results of RTN, GPTQ, SmoothQuant, OSTQuant (Hu et al., 2025),and ours DLLMQuant with 4-bit weight and activation
+quantization among 9 tasks on LLADA-8B, LLADA-1.5-8B) . DLLMQuant∗denotes DLLMQuant based on GPTQ, DLLMQuant∗
+denotes DLLMQuant based on SmoothQuant and DLLMQuant∗+ denotes DLLMQuant based on OSTQuant.
+
+  Model      Method         Truth.   Arc.   Hella.  Wino.  PIQA MMLU  C-EVAL  Hum.  GSM8K   Avg.
+
+             FP               47.49   44.03   54.06    74.9    74.65    65.85     69.54    32.92    67.48    59.87
+
+           RTN             40.45   41.83   45.40   64.72   67.95    49.26     57.95    14.02    16.56    44.23
+
+           GPTQ            41.07   42.78   47.10   66.78   69.85    52.45     58.66    21.03    38.81    48.73
+ LLADA
+            DLLMQuant∗     41.85   43.76   47.21   67.87   71.14    53.37     60.05    23.21    42.27    50.75
+
+              SmoothQuant     41.11   42.69   46.95   66.92   70.03    52.54     58.63    21.31    38.91    48.79
+             DLLMQuant∗∗    41.92   43.58   47.05   68.14   71.02    53.77     60.44    23.45    42.66    50.11
+
+             OSTQuant        45.13   44.20   50.25   71.65   72.18    58.34     59.32    29.13    60.57    54.53
+            DLLMQuant∗+   45.24   44.15   52.01   71.93   72.65    60.04     60.32    30.13    61.27    55.30
+
+             FP                47.2    88.5    74.7     74.8    74.86     66.0      70.05     49.4      83.3     69.86
+
+           RTN             39.51   81.77   56.82   65.27   66.91    48.88     58.96    23.44    36.56    53.12
+
+           GPTQ            41.15   81.41   67.34   68.54   69.82    51.52     60.40    31.61    58.24    58.89
+  LLADA-1.5
+            DLLMQuant∗     42.65   83.77   70.11   70.69   70.04    51.63     61.52    33.24    60.03    60.41
+
+              SmoothQuant     41.33   82.13   66.94   68.65   69.90    52.21     60.62    31.71    59.26    59.19
+             DLLMQuant∗∗    42.72   84.10   70.33   70.75   70.21    52.17     61.68    34.54    61.86    60.93
+
+             OSTQuant        45.32   85.11   68.33   70.07   71.32    55.32     65.79    43.31    73.14    64.19
+            DLLMQuant∗+   45.41   85.02   68.45   72.12   72.20    54.45     67.71    45.31    76.18    65.21
+
+
+be seen from the values in the GSM8K and HumanEval columns in the table (e.g., for the proportion [0.3, 0.2, 0.2, 0.3],
+GSM8K score rises from 55.91 to 56.25 and HumanEval score goes from 28.42 to 28.92). However, the gain from increasing
+the number from 512 to 1024 is not particularly obvious. Taking the same proportion [0.3, 0.2, 0.2, 0.3] as an example,
+the GSM8K score only increases from 56.25 to 56.27 and the HumanEval score changes from 28.92 to 28.03, indicating a
+marginal improvement. While more granular parameter tuning potentially achieve better results, our chosen configuration
+already enables TMAs to perceive temporal differences in DLLMs during sampling, thereby reducing quantization errors.
+
+In the CGQ method, Equation 10 assigns a weight of 1 to masked regions (i.e., where Xt = M) and a weight of 0.7 to
+unmasked regions (i.e., where Xt̸ = M). Here, sct represents the final confidence score allocated to each token in the
+model’s output. Notably, despite no longer being updated, unmasked regions retain significance due to their interactions with
+masked regions, which supply critical contextual information.To validate the appropriateness of the 0.7 weight, we conducted
+ablation experiments varying this parameter. As illustrated in the Fig. 5, when adjusting the weight value (plotted on the
+x-axis), the average accuracy (Avg Acc, y-axis) exhibits a distinct upward trend before stabilizing at a peak performance
+level around the 0.7 value. This clearly indicates that 0.7 represents a well-suited weight for unmasked regions. While more
+granular parameter tuning might potentially yield marginal improvements, our selected configuration effectively enables the
+quantization process to perceive and account for mask states, ensuring robust performance.
+
+
+A.3. Output distribution of specific layers in DLLMs
+
+Fig. 6 shows the distribution of softmax output in different blocks of LLADA. It can be observed that, across the entire
+model, the softmax outputs exhibit a relatively obvious sparsity. Except for the areas near the diagonal and some individual
+tokens with larger values, the values in other regions are very small.
+
+Fig. 7 shows per-channel distribution of the FFN outputs in the attention mechanism of the first block of LLADA. It can be
+observed that there is an obvious difference in value distribution between the first iteration (i.e., (a) in the figure) and the last
+iteration (i.e., (c) in the figure).
+
+The \onecolumn command above can be kept in place if you prefer a one-column appendix, or can be removed if you
+prefer a two-column appendix. Apart from this possible change, the style (font size, spacing, margins, page numbering, etc.)
+should be kept the same as the main body.
+
+
+
+                                                13
+
+      DLLMQuant: A Post-Training Quantization Framework Tailored for Diffusion-Based Large Language Models
+
+
+
+
+
+Table 8. Performance of 4-bit weight and activation quantization for LLADA under different sampling configurations in Quarot-based
+DLLMQuant.
+
+                        Proportion           num    GSM8K (%)     HumanEval (%)
+
+                             [0.25, 0.25, 0.25, 0.25]      256          55.65               28.13
+                               [0.3, 0.2, 0.2, 0.3]          256          55.91               28.42
+                               [0.2, 0.3, 0.3, 0.2]          256          55.51               27.92
+                               [0.2, 0.2, 0.2, 0.4]          256          55.56               27.96
+                               [0.4, 0.2, 0.2, 0.2]          256          55.62               28.02
+
+                             [0.25, 0.25, 0.25, 0.25]      512          55.77               28.36
+                               [0.2, 0.3, 0.3, 0.2]          512          55.62               28.14
+                               [0.3, 0.2, 0.2, 0.3]          512          56.25               28.92
+                               [0.2, 0.2, 0.2, 0.4]          512          55.85               28.33
+                               [0.4, 0.2, 0.2, 0.2]          512          55.73               28.17
+
+                             [0.25, 0.25, 0.25, 0.25]     1024          55.92               28.26
+                               [0.2, 0.3, 0.3, 0.2]         1024          55.56               28.22
+                               [0.3, 0.2, 0.2, 0.3]         1024          56.27               28.03
+                               [0.2, 0.2, 0.2, 0.4]         1024          55.79               28.12
+                               [0.4, 0.2, 0.2, 0.2]         1024          55.46               28.13
+
+
+
+
+
+                            60
+
+
+                            58
+
+
+                            56
+
+
+                            54
+                       Acc
+                               Avg. 52
+
+                            50
+
+
+                            48
+
+
+                            46
+
+                                    0.0        0.1        0.2        0.3        0.4        0.5        0.6        0.7        0.8
+
+
+
+            Figure 5. Ablation Study on the Weight of Unmasked Regions for the LLADA in Quarot-based DLLMQuant.
+
+
+
+
+
+                                                14
+
+      DLLMQuant: A Post-Training Quantization Framework Tailored for Diffusion-Based Large Language Models
+
+
+
+         block.0.softmax           block.3.softmax            block.6.softmax
+
+
+
+
+
+         block.9.softmax           block.12.softmax          block.15.softmax
+
+
+
+
+
+         block.18.softmax          block.21.softmax          block.24.softmax
+
+
+
+
+
+Figure 6. Output distribution of softmax in different blocks of LLADA. The softmax output exhibits pronounced sparsity: larger values are
+concentrated near the diagonal and only within a small subset of tokens, while the rest are negligible. This phenomenon is closely tied to
+the unique interaction mechanisms of DLLMs, including their carefully designed bidirectional attention and large key-value (KV) heads.
+
+
+
+
+
+                                                15
+
+      DLLMQuant: A Post-Training Quantization Framework Tailored for Diffusion-Based Large Language Models
+
+
+
+
+
+                                         (a) step0.block0.ffn
+
+
+
+
+
+                                         (b) step30.block0.ffn
+
+
+
+
+
+                                          (c) step100.block0.ffn
+
+Figure 7. The per-channel output distribution of ffn operation in the attention mechanism across different iteration steps of LLADA. It can
+be observed that the magnitude of the output values varies significantly across the hidden dimension, with substantial differences among
+individual channels.
+
+
+
+
+
+                                                16

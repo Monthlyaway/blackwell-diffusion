@@ -1,0 +1,831 @@
+     Q-DiT4SR: Exploration of Detail-Preserving Diffusion Transformer
+            Quantization for Real-World Image Super-Resolution
+
+
+
+       Xun Zhang 1 * Kaicheng Yang 1 * Hongliang Lu 1 Haotong Qin 2 Yong Guo 3 Yulun Zhang 1 †
+
+
+                 Abstract
+     Recently, Diffusion Transformers (DiTs) have
+    emerged in Real-World Image Super-Resolution                              LR            FP           QuaRot
+                                                                       ×4         2,717 / 17,048     359 / 2,664
+    (Real-ISR) to generate high-quality textures, yet
+     their heavy inference burden hinders real-world
+    deployment. While Post-Training Quantization
+                                                                             RealLQ250: 183      SVDQuant       QueST     Q-DiT4SR (ours)
+    (PTQ) is a promising solution for acceleration,            Params (M) / Ops (G)     465 / 2,776      359 / 2,664      465 / 2,776
+     existing methods in super-resolution mostly fo-         Figure 1. Visual comparison (×4) under W4A4 setting. Compared
+     cus on U-Net architectures, whereas generic DiT          with existing quantization methods, our quantized 4-bit Q-DiT4SR
+     quantization  is typically designed for text-to-          better preserves fine-grained textures, while remaining visually
+                                                                     close to the full-precision (FP) model. We also provide the param-
+    image tasks.  Directly applying these methods
+                                                                           eter (i.e., Params (M)) and operation numbers (i.e., Ops (G)).
+     to DiT-based super-resolution models leads to
+                                                       degraded by complex processes, with applications in medi-     severe degradation of local textures. Therefore,
+                                                                  cal imaging, satellite reconnaissance, and consumer photog-   we propose Q-DiT4SR, the first PTQ framework
+                                                       raphy (Wang et al., 2021; 2018; Zhang et al., 2021). Tradi-     specifically tailored for DiT-based Real-ISR. We
+                                                                    tional methods have evolved from CNNs (Dong et al., 2014;    propose H-SVD, a hierarchical SVD that inte-
+                                          Kim et al., 2016b; Lim et al., 2017; Zhang et al., 2018c)     grates a global low-rank branch with a local
+                                                    and Transformers (Liang et al., 2021; Liu et al., 2021; Za-     block-wise rank-1 branch under a matched param-
+                                                       mir et al., 2022) to diffusion-based models (Rombach et al.,     eter budget. We further propose Variance-aware
+                                                      2022; Ho et al., 2020; Song et al., 2021). State-of-the-art    Spatio-Temporal Mixed Precision: VaSMP al-
+                                                              diffusion methods, such as StableSR (Wang et al., 2024),     locates cross-layer weight bit-widths in a data-
+                                                     DiffBIR (Lin et al., 2024), and SeeSR (Wu et al., 2024c),     free manner based on rate-distortion theory, while
+                                                         demonstrate strong restoration capabilities by jointly lever-   VaTMP schedules intra-layer activation preci-
+                                                         aging semantic guidance and pixel-aware conditions.     sion across diffusion timesteps via dynamic pro-
+    gramming (DP) with minimal calibration. Ex-        Recent Diffusion Transformers (DiTs) (Peebles & Xie,
+     periments on multiple real-world datasets demon-        2023), built entirely on linear layers and self-attention,
+      strate that our Q-DiT4SR achieves SOTA perfor-        achieve superior restoration quality (Duan et al., 2025; Ai
+    mance under both W4A6 and W4A4 settings.          et al., 2024; Cheng et al., 2025). However, a typical DiT
+     Notably, the W4A4 quantization configuration       model is characterized by an extremely large parameter
+     reduces model size by 5.8× and computational        count and heavy computational complexity, accompanied
+     operations by 6.14×.  Our code and models       by substantial memory overhead. This computational bot-
+     will be available at https://github.com/         tleneck limits the practical deployment of DiT-based SR.
+   xunzhang1128/Q-DiT4SR.
+                                                              Post-training quantization (PTQ) (Li et al., 2021; Hubara
+1. Introduction                                                 et al., 2021; Nagel et al., 2019) compresses weights and ac-
+                                                                   tivations with light fine-tuning. However, quantizing diffu-Real-world image super-resolution (Real-ISR) aims to re-
+                                                             sion models is challenging: quantization errors accumulatestore high-quality images from low-resolution (LR) inputs
+                                                              across timesteps (Li et al., 2023a; So et al., 2023), activation
+  *Equal contribution  1Shanghai Jiao Tong University 2ETH     distributions vary dramatically (He et al., 2023; Shang et al.,
+Z¨urich 3Huawei.   Correspondence  to:  Yulun Zhang† <yu-    2023), and Real-ISR is sensitive to high-frequency distor-
+lun100@gmail.com>.                                                                    tions. While recent DiT quantization methods (Wu et al.,
+                      rd                                    2024a; Chen et al., 2025; Li et al., 2024; Yang et al., 2025)Proceedings of the 43   International Conference on Machine
+Learning, Seoul, South Korea. PMLR 306, 2026. Copyright 2026    have made progress, they either require extensive calibration
+by the author(s).                                              or suffer quality degradation under aggressive bit-widths
+
+                                                1
+
+  Q-DiT4SR: Exploration of Detail-Preserving Diffusion Transformer Quantization for Real-World Image Super-Resolution
+
+                                            FP                       2. Related Work                                                 PassionSR
+                                 W4A6        generation collapse
+                                                                    2.1. Image Super-Resolution
+
+                                          SVDQuant        Deep learning-based image super-resolution (SR) has
+                                                               semantic misalignment    evolved  from  early  convolutional  neural  networks
+                                               (CNNs) (Dong et al., 2014; Kim et al., 2016b;a) to archi-
+                                              Q-DiT4SR           tectures with residual learning (He et al., 2016; Lim et al.,
+                                                                           detail preservation      2017; Zhang et al., 2018a;c) and Transformers (Liang et al.,
+        FP         W4A6       Frequency                   2021; Chen et al., 2023a;b). For Real-World Image Super-
+Figure 2. Left: Visual comparisons (×4) on RealLR200 under    Resolution (Real-ISR) , GAN-based methods (Wang et al.,
+W4A6. Right: Frequency energy of the blocks.23.ff.net.2 layer    2018; 2021; Liang et al., 2021) pioneer perceptually realis-
+outputs from three W4A6 models, compared with the FP model.      tic restoration, while recent breakthroughs leverage latent
+(e.g., W4A4), inadequately addressing three key challenges:    diffusion models (Rombach et al., 2022). State-of-the-art
+(1) Many matrix decomposition approaches overly simplify    diffusion-based SR methods, such as StableSR (Wang et al.,
+model representations, making it difficult to retain the fine-    2024), DiffBIR (Lin et al., 2024), SeeSR (Wu et al., 2024c)
+grained image details required for texture reconstruction.   and OSEDiff (Wu et al., 2024b) achieve strong quality via
+(2) Despite pronounced inter-layer differences in DiT-based    semantic guidance and pixel-aware conditioning. Recent
+SR models, current mixed-precision quantization methods    work has demonstrated that Diffusion Transformer (DiT) ar-
+lack a calibration-free mechanism to assign different weight     chitectures, such as DiT4SR (Duan et al., 2025) and Dream-
+bit-widths across layers. (3) In diffusion-based Real-ISR,    Clear (Ai et al., 2024), achieve impressive performance.
+most activation quantization schemes adopt static precision    Notably, traditional SR models rely heavily on convolu-
+across timesteps, neglecting to exploit temporal dynamics.     tional layers, and most existing quantization methods are
+                                                                    tailored for such architectures. In contrast, recent DiT-basedTo address those challenges, we propose Q-DiT4SR, a
+                                         SR models depend mostly on linear layers, presenting newpost-training quantization (PTQ) framework that improves
+                                                            challenges for efficient low-bit quantization.both weight approximation and precision scheduling for
+efficient DiT-based Real-ISR. We propose H-SVD (Hier-                                                                    2.2. Quantization of Diffusion Models
+archical SVD) that decomposes weights into a global low-
+rank branch and a local block-wise rank-1 branch under    Quantizing diffusion models is challenging due to iter-
+matched parameter budget. We further propose Variance-    ative denoising and activation outliers across timesteps.
+aware Spatio-Temporal Mixed Precision: VaSMP allocates    Quantization-aware training (QAT) approaches (Zhou et al.,
+different weight bits across layers in a data-free manner,    2016; Esser et al., 2019; Qin et al., 2023; Zheng et al., 2024;
+while VaTMP schedules intra-layer activation precision    2025; Yang et al., 2025; Li et al., 2023b) can fine-tune mod-
+across timesteps. Experiments on real-world benchmarks     els for low-bit precision but require expensive retraining
+demonstrate Q-DiT4SR achieves SOTA performance under    and large-scale datasets. In contrast, post-training quan-
+W4A6 and W4A4 settings (see Fig. 1 and 2). Notably, our     tization (PTQ) enables deployment with light fine-tuning.
+W4A4 quantized model reduces size by 5.8× and operations    Early PTQ methods for general diffusion models, such as
+by 6.14× compared with the full-precision (FP) version.      Q-Diffusion (Li et al., 2023a) and PTQD (He et al., 2023),
+                                                         adapt calibration strategies for timestep-dependent distri-
+Our main contributions are summarized as follows:                                                               butions, while Temporal Dynamic Quantization (So et al.,
+   • We propose Q-DiT4SR, a PTQ framework for DiT-                                                     2023) introduces timestep-aware bit allocation. For Diffu-
+    based Real-ISR. To the best of our knowledge, our                                                              sion Transformers (DiTs), PTQ4DiT (Wu et al., 2024a) pro-
+    Q-DiT4SR is the first attempt to systematically explore                                                        poses channel reordering and block reconstruction, and Q-
+     aggressive low-bit PTQ for DiT-based Real-ISR.                                                DiT (Chen et al., 2025) introduces window attention-aware
+   • We propose H-SVD, a hierarchical SVD weight de-    rounding. SVDQuant (Li et al., 2024) employs low-rank de-
+     composition strategy, which significantly improves the    composition to mitigate outliers, enabling 4-bit quantization.
+     preservation of fine-grained textures critical for Real-   RobuQ (Yang et al., 2025) leverages Hadamard transforms
+    ISR under aggressive low-bit quantization.                for W1.58A2 quantization in DiTs. For SR-specific diffu-
+   • We propose variance-aware spatio-temporal mixed pre-    sion models, PassionSR (Zhu et al., 2025) tunes adaptive
+     cision: VaSMP for calibration-free cross-layer weight    scales in one-step models. However, most PTQ methods
+     precision allocation, and VaTMP for intra-layer acti-    require much calibration data and iterative optimization. In
+     vation precision scheduling across diffusion timesteps.    contrast, our approach achieves training-free PTQ with mini-
+   • Extensive experiments on multiple real-world datasets    mal calibration overhead: VaSMP allocates weight precision
+     demonstrate that our Q-DiT4SR achieves SOTA per-    offline without any calibration, while VaTMP requires only
+    formance under both W4A6 and W4A4 settings.         a tiny calibration set for activation precision allocation.
+
+                                                2
+
+  Q-DiT4SR: Exploration of Detail-Preserving Diffusion Transformer Quantization for Real-World Image Super-Resolution
+
+         Forward with H-SVD                       VaSMP                        Spatio-Temporal Grid
+                                                           Mean Weight Var
+                                                  L1                           3bit      3/5          3/4          3/3            Hadamard    ��    ���                                                  L2                           5bit      5/5           5/4          5/3              Transform
+                                                  L3                        ContinuousRelaxation    4bit      4/5           4/4          4/3
+                                                                                         Greedy   ...             ...                                                          Layer ...   ���           ��                                                         Discretization                    FP              Quantized
+                            FP                              LN-1                          5bit      5/5           5/4          5/3
+                                            LN                           4bit      4/5           4/4          4/3
+
+                                               Mean Activation Var                              5bit               4bit              3bit
+                                                                                                         Temporal
+                                                                                                               Scheduling
+                                                                                                  Dynamic
+    SVD-G        SVD-L       Residual                                                      Program
+              H-SVD                                     Timestep                                            Timestep                                                         VaTMP
+Figure 3. Overview of our proposed Q-DiT4SR framework. (a) Forward with H-SVD: we reconstruct and quantize DiT weights using a
+hierarchical decomposition that integrates SVD-G with SVD-L. (b) VaSMP: a cross-layer mixed-precision assignment for weights driven
+by mean weight variance. (c) VaTMP: a intra-layer scheduling that allocates activation precision across diffusion timesteps using mean
+activation variance. The spatio-temporal grid specifies per-(layer, timestep) bit configurations (weight/activation bit pairs) for deployment.
+
+2.3. Mixed-Precision Quantization                       uniform quantizer Quni(·) pre-optimized for N(0, 1):
+Mixed-precision quantization allocates different bit-widths                     H⊤n x
+                                                      QG(x) = σt · Quni               .            (2)
+per layer or component to balance accuracy and efficiency.                                      σt
+HAWQ (Dong et al., 2019) and its successors (Dong et al.,                                                  Weight Quantization. For a weight matrix W ∈Rout×in,
+2020; Yao et al., 2021) use Hessian-based sensitivity for bit                                                        a normalized Hadamard transform is also applied (Ashk-
+allocation, while BRECQ (Li et al., 2021) performs block-                                                      boos et al., 2024; Yang et al., 2025; Tseng et al., 2024; Liu
+wise reconstruction. Recent work extends to Transformers                                                                        et al., 2025b): WH = WHn. A truncated SVD is then com-
+and diffusion models: MixDQ (Zhao et al., 2024) decouples                                                        puted to retain a rank-r FP low-rank branch WLRB (e.g.,
+metric-based sensitivity for few-step text-to-image mod-                                                 r=32) (Yang et al., 2025; Li et al., 2024; Liu et al., 2025a).
+els, HQ-DiT (Liu & Zhang, 2024) introduces FP4 hybrid                                                  The residual Wres = WH −WLRB is then quantized using
+quantization, and MPQ-DM (Feng et al., 2025a) as well as                                                              the same uniform quantizer as used for activations:
+MPQ-DMv2 (Feng et al., 2025b) applies residual mixed-
+                                                                           Wres
+precision with temporal distillation. For large language mod-            Qw(Wres) = σo · Quni               ,          (3)
+                                                                                     σoels (LLMs), CoopQ (Zhao et al., 2025) and AMQ (Lee et al.,
+                                                     where σo is estimated independently for each output channel.2025) enable automated mixed-precision via interaction-
+                                                 The final weight is then quantized and reconstructed as (Liaware or AutoML-based strategies. However, most methods
+                                                                      et al., 2024; Yang et al., 2025; Liu et al., 2025a),require expensive calibration with large datasets or iterative
+forward passes. In contrast, our VaSMP allocates weight      Wˆ = (WLRB + Qw(Wres)) H⊤n .          (4)
+precision offline without any calibration, while VaTMP uses     Overall, this framework makes both weights and activations
+only a tiny calibration set with negligible computation to    approximately Gaussian, enabling efficient and stable PTQ.
+determine activation precision via variance statistics.
+                                                                    3.2. Hierarchical SVD
+3. Method                                                3.2.1. MOTIVATION
+3.1. Preliminaries                                         Diffusion-based image SR models are highly sensitive to
+Activation Quantization. Given activations X ∈RT ×C,    high-frequency details. Under the quantization backbone
+each token x = X⊤t,: ∈RC is transformed using a nor-    (Sec. 3.1), each weight matrix is decomposed into a FP low-
+malized Hadamard matrix Hn (Ashkboos et al., 2024;    rank branch and a quantized residual. While the low-rank
+Yang et al., 2025; Tseng et al., 2024; Liu et al., 2025b):   component captures dominant global structures, the residual
+Z = XHn. Under some assumptions, the transformed acti-    often contains critical high-frequency and local information,
+vations are approximately Gaussian on a per-token basis,     making it particularly vulnerable to low-bit quantization.
+         Zt,: ≈N 0, σ2t I  ,    σ2t = C1 ∥Zt,:∥22 .     (1)   To better preserve FP information flow, we propose a hier-
+where σt is estimated per token (Yang et al., 2025; Kolb    archical SVD (H-SVD) that integrates a complementary
+et al., 2023). Quantization is performed using a symmetric    global low-rank branch with a local block-wise rank-1
+
+
+                                                3
+
+  Q-DiT4SR: Exploration of Detail-Preserving Diffusion Transformer Quantization for Real-World Image Super-Resolution
+
+                                                            parameters, and the total budget of the local branch is
+                                                                            out  in
+                                                             PSVD-L(so, si) =        ·      · (so + si + 1).     (7)
+                                                                                    so    si
+                                       We search over all feasible block sizes                                                                                                                                                                                                                         Similarity
+                                                  S = {(so, si) : so | out, si | in} ,         (8)
+                                                     and select a configuration satisfying the constraint
+      FP         Top-128 PCs   Remaining PCs        Top-K                       PSVD-L(so, si) ≲PSVD-G(r),           (9)
+Figure 4. PCA analysis on RealSR Canon 001. Left: Top-128                                                           ensuring that SVD-L preserves fine-grained textures while
+principal components (PCs) are progressively removed from the
+                                                           using a parameter budget comparable to rank-r SVD-G.output of the blocks.23.ff.net.2 layer in the FP model. Removing
+dominant PCs leads to a significant degradation in SR quality,                                                             3.2.4. FORWARD COMPUTATION WITH H-SVD
+highlighting their importance in SR tasks. Right: Comparison
+between SVD-G and H-SVD under matched parameter budgets   The final weight is reconstructed with H-SVD:
+for the same non-quantized layer, with outputs projected onto the     Wˆ = (WSVD-G + WSVD-L) H⊤n
+FP PC space. The hierarchical decomposition aligns more closely                                                         (10)
+with the FP model, demonstrating the effectiveness of H-SVD.             + Qw(Wres −WSVD-L) H⊤n .
+                                                            Accordingly, the forward computation under quantization is
+branch in the transformed weight space (Fig. 3 (left)). By          y = Qw(Wres −WSVD-L) QG(x)
+                                                                                                                 (11)jointly modeling global and local structures, H-SVD enables                                         + (WSVD-G + WSVD-L) H⊤n x.
+a more faithful approximation of FP weights under a fixed
+                                            By allocating the same parameter budget as a rank-r global
+parameter budget. Empirically, as shown in Fig. 4 (left),
+                                     SVD branch, H-SVD leverages block-wise rank-1 local
+a small number of principal components (PCs) dominate
+                                                                structures to better preserve critical residual information.
+image SR quality, motivating the allocation of adaptation
+                                             As shown in Fig. 4 (right), WSVD-L retains the dominantcapacity across both global and local SVD components.
+                                                    components and aligns more closely with the FP model.
+
+3.2.2. GLOBAL SVD CONSTRUCTION                         3.3. Variance-Aware Spatio Mixed Precision
+Following Sec. 3.1, we first apply a Hadamard transform    3.3.1. MOTIVATION
+to the weight matrix to obtain a more balanced distribu-    Consider a scalar random variable z ∼N(0, σ2) quantized
+tion: WH = WHn. We then perform a truncated SVD    by a b-bit symmetric uniform quantizer. Under the standard
+on WH to extract a FP global approximation, denoted as     high-rate approximation, the quantization error satisfies
+WSVD-G. This global branch (SVD-G) captures the domi-                       E[e2] ∝σ2 2−2b,               (12)
+nant low-frequency components of the weight matrix, which                                                    where the step size scales as ∆= O(σ 2−b) for a Gaussian
+are crucial for preserving the overall structural behavior
+                                                          source clipped to [−ασ, ασ].
+of the FP model. The remaining residual is defined as
+Wres = WH −WSVD-G, which primarily contains fine-    Extending to a Hadamard-transformed weight matrix W(ℓ)H
+grained and local information that is difficult to approximate     in layer ℓ, let wℓ,o denote its o-th output-channel row with
+using a single global low-rank branch alone.                  variance σ2ℓ,o. Elementwise uniform quantization with bit-
+                                                        width bℓinduces a layer-wise distortion3.2.3. LOCAL SVD CONSTRUCTION
+Given the residual weight Wres ∈Rout×in, we construct      Dℓ(bℓ) ≜Eh ∥Q(W(ℓ)H ) −W(ℓ)H ∥2F i ∝Nℓ¯σ2ℓ2−2bℓ, (13)
+a local SVD branch (SVD-L) by partitioning Wres into                                                   where Nℓis the number of parameters in layer ℓand ¯σ2ℓ=
+some      non-overlapping                     blocks of size so × si. This yields
+      out           in                                                                 1  Poutℓo=1 σ2ℓ,o is the average output-channel variance.                                                                     outℓB =       ·   small blocks W(p,q) ∈Rso×si.       so    si
+                                                         Eq. (13) indicates that, under a shared uniform-quantization
+For each block, we apply a rank-1 SVD approximation
+                                                               design, the expected layer distortion is dominated by ¯σ2ℓ. In
+          W(p,q) ≈ˆW(p,q) = σp,q up,qv⊤p,q,         (5)    Fig. 5, weight variances exhibit strong inter-layer diversity
+where up,q ∈Rso, vp,q ∈Rsi, and σp,q ∈R+ denote the    and remain relatively stable within a layer.  It motivates
+top singular components. All block-wise approximations    an optimal data-free variance-aware spatio mixed precision
+are assembled to form the local SVD branch              (VaSMP) strategy that allocates weight bit-widths based on
+  WSVD-L = Assemble {W(p,q)}p,qˆ         ∈Rout×in.   (6)     ¯σ2ℓwithout any calibration data, as shown in Fig. 3 (middle).
+Let r denote the target rank used as a unified budget ref-                                                             3.3.2. BIT ALLOCATION WITH VASMP
+erence. A standard global SVD branch parameterizes
+WSVD-G = AB with A ∈Rout×r and B ∈Rr×in, lead-    Offline Statistics. All statistics are collected offline without
+ing to a parameter budget PSVD-G(r) = r (out + in). A    any calibration data.  For each layer ℓ, we compute the
+rank-1 block W(p,q)ˆ      requires Pblk(so, si) = so + si + 1    average output-channel variance ¯σ2ℓand parameter count Nℓ
+
+                                                4
+
+  Q-DiT4SR: Exploration of Detail-Preserving Diffusion Transformer Quantization for Real-World Image Super-Resolution
+
+1e-2
+
+
+                                                                                                                                                    4bit
+                                                                                     Var
+1e-3                                                                                                                                       Token     5bit                                                                                                                                                               Density
+                                                                                                                 Mean                                                    3bit
+1e-4
+
+                                                                                                       Timestep                   Mean Token Var
+                                                                 Figure 6. Activation variance and bit-width allocations across diffu-
+1e-5
+                                                                    sion timesteps. Left: Evolution of the mean token-wise activation
+                               Layer Index                              variance over diffusion timesteps, measured on the activations of
+Figure 5. Variance Distribution Analysis. The boxplot is generated                                                                    the block11.attn2.to v control layer. Background colors indicate
+by randomly selecting 32 different types of layers and calculating                                                                      the timestep-wise bit-width assignment. Right: Kernel density es-
+the variance of 128 randomly selected output channels for each                                                                     timation (KDE) of the mean token-wise activation variance, where
+layer. The variance of Hadamard-transformed weights varies by                                                                     the shaded area reflects the proportion of timesteps.
+orders of magnitude across layers, while remaining relatively stable
+across output channels within a single layer.
+in the Hadamard domain. We define the active set A ≜{ℓ:   where z(ℓ,t)n  ∈RC denotes the n-th token at timestep t.
+layer ℓparticipates in the forward computation}.
+                                                             3.4.2. BIT ALLOCATION WITH VATMP
+Continuous Relaxation. Motivated by Eq. (13), we mini-  We perform timestep-wise activation mixed-precision allo-
+mize the distortion under a target average bit-width Btarget:     cation within each layer after fixing the weight precision
+          min X Nℓ¯σ2ℓ2−2bℓ                            (Sec. 3.3, with H-SVD in Sec. 3.2 if enabled). The goal is to
+            {bℓ}ℓ∈A                                      minimize activation quantization distortion across diffusion                ℓ∈A
+                                                     (14)    timesteps under a fixed average activation-bit budget.
+                   s.t. X wℓbℓ= Btarget X wℓ,
+                ℓ∈A           ℓ∈A                   Distortion Modeling. Consider a scalar activation element
+where wℓ= Nℓ. Let                                     z (one channel of one token) at layer ℓand diffusion timestep
+        Pℓ∈A wℓlog2(max(¯σ2ℓ, ϵ))                 t after the Hadamard transform. We quantize z using a
+          log2 ¯σ =                                          ,      (15)    symmetric uniform quantizer with clipping threshold A > 0
+           Pℓ∈A wℓ
+                                                     and bit-width b ∈B (e.g., B = {2, 3, 4, 5, 6, 7, 8}):
+then the optimal continuous solution is
+                                                                   j clip(z,−A,A)                                                                             m
+                                                          ∆                                                                                                                                                     , ∆= 2b−1.2A      (18) b∗ℓ= Btarget + 12 log2(max(¯σ2ℓ, ϵ)) −log2 ¯σ  , ℓ∈A. (16)           QA,b(z) = ∆·
+                                                   Here clip(z, −A, A) = min(max(z, −A), A) and ⌊·⌉de-
+Greedy Discretization. We discretize {b∗ℓ} by initializing                                                             notes rounding-to-nearest. Following the Gaussian assump-
+bℓ←clip(⌊b∗ℓ⌋, bmin, bmax) and greedily allocating remain-                                                                  tion (Sec. 3.1), we model z ∼N(0, vℓ,t). Let Z ∼N(0, 1)
+ing bits. From Eq. (13), increasing bℓby one bit reduces                                                    and write z = √vℓ,t Z. We define a normalized distortion
+the distortion proportionally to Gainℓ∝¯σ2ℓ4−bℓ, which                                                                  coefficient on N(0, 1) with optimal clipping:
+serves as the priority score for bit assignment. The resulting
+                                                           κ(b) ≜min EZ∼N (0,1) (Z −QA,b(Z))2  , b ∈B,  (19)integer bit-widths are used for inference.                        A>0
+3.4. Variance-Aware Temporal Mixed Precision           and denote the corresponding optimal normalized clipping
+3.4.1. MOTIVATION                                        threshold as A⋆(b) = arg minA>0 E[(Z −QA,b(Z))2]. In
+Due to different layer families in diffusion SR backbones,    practice, for z ∼N(0, vℓ,t), we set the clipping threshold
+cross-layer activation mixed precision is unreliable. Af-    to A = √vℓ,t A⋆(b). Then the expected distortion satisfies
+ter the Hadamard transform, token activations are approxi-                                                              Dℓ,t(b) ≜Eh (z −Q√vℓ,tA⋆(b), b(z))2i = vℓ,t κ(b).  (20)
+mately Gaussian and exhibit a clear temporal variance trend
+(Fig. 6 (left)). Since uniform quantization distortion scales    Temporal Scheduling. For each layer ℓ, we assign timestep-
+with variance (Eq. (12)), timestep-wise variance naturally    wise activation bits {bℓ,t}Tℓt=1 under an average-bit budget
+serves as an intra-layer sensitivity indicator. As shown in                     Tℓ
+Fig. 3 (right lower), we therefore propose a variance-aware     X bℓ,t ≤Bℓ≜  Bacttarget Tℓ  .          (21)
+temporal mixed precision (VaTMP) strategy for activations.                 t=1
+Formally, for token activations X(ℓ,t) ∈RN×C at layer ℓ   We need to minimize the total distortion
+                                                                               Tℓ                        Tℓ
+and diffusion timestep t, we apply Z(ℓ,t) = X(ℓ,t)Hn, and                                                 min X κ(bℓ,t) vℓ,t,       s.t. X bℓ,t ≤Bℓ,   (22)
+define the timestep sensitivity as the mean token variance          {bℓ,t∈B}
+                                                                     t=1                    t=1                    N
+                     1
+                  vℓ,t ≜        X ∥z(ℓ,t)n  ∥22,          (17)    while restricting the solution to piecewise-constant sched-
+            N · C                                  ules over continuous timestep segments. For a segment [i, j)
+                        n=1
+
+                                                5
+
+  Q-DiT4SR: Exploration of Detail-Preserving Diffusion Transformer Quantization for Real-World Image Super-Resolution
+
+ Table 1. Quantitative comparison on four real-world benchmarks. Best and second best performance are highlighted in red and blue.
+                                                                (a) W4A6 setting
+
+                                    Q-Diffusion  EfficientDM   PTQ4DiT      QuaRot    SVDQuant    Q-DiT     PassionSR    FlatQuant    QueST
+   Datasets      Metrics     FP                                                                                                    Q-DiT4SR
+                           ICCV 2023  ICLR 2024  NeurIPS 2024  NeurIPS 2024  ICLR 2025 CVPR 2025 CVPR 2025 ICML 2025 ICCV 2025
+
+              LPIPS ↓    0.3897    0.7045       0.7049        0.4627        0.3925       0.3829      0.6843       0.4774      0.4921      0.8210      0.3880
+           MUSIQ ↑    64.69      57.75        59.42         56.83          61.09        61.51       57.01        50.55        53.74       40.11       64.32
+   DrealSR  MANIQA ↑  0.4483    0.4185       0.5027        0.3457        0.3875       0.3931      0.4159       0.3041      0.3296      0.3541      0.4378
+             ClipIQA ↑   0.5555    0.4200       0.3985        0.4060        0.4876       0.4885      0.3806       0.3705      0.3951      0.3287      0.5492
+             LIQE ↑     4.031      1.928        2.057         2.579          3.275        3.344       1.709        2.036        2.340       1.145       3.930
+
+              LPIPS ↓    0.3179    0.7106       0.7063        0.3928        0.3324       0.3371      0.6855       0.4218      0.4345      0.8656      0.3386
+           MUSIQ ↑    67.89      59.63        61.26         59.77          64.47        66.63       59.02        54.85        57.11       45.99       67.72
+   RealSR   MANIQA ↑  0.4620    0.4122       0.5117        0.3496        0.4041       0.4306      0.4344       0.3096      0.3337      0.3624      0.4566
+             ClipIQA ↑   0.5482    0.4348       0.4077        0.4239        0.4963       0.5180      0.4002       0.3830      0.4143      0.3350      0.5671
+             LIQE ↑     3.988      1.972        2.192         2.656          3.323        3.434       1.790        2.176        2.455       1.047       3.980
+
+           MUSIQ ↑    70.33      57.87        58.80         63.25          67.51        68.78       56.78        58.18        59.86       37.46       70.36
+         MANIQA ↑  0.4636    0.4067       0.5175        0.3469        0.4121       0.4240      0.4053       0.3001      0.3200      0.2910      0.4635
+  RealLR200
+             ClipIQA ↑   0.5814    0.4247       0.4350        0.4544        0.5226       0.5366      0.4243       0.4096      0.4365      0.3232      0.5851
+             LIQE ↑     4.303      1.898        2.199         2.831          3.743        3.922       1.590        2.360        2.655       1.032       4.312
+
+           MUSIQ ↑    71.70      58.91        59.60         63.95          68.95        69.81       58.19        58.82        61.10       36.99       71.46
+         MANIQA ↑  0.4614    0.4083       0.5218        0.3284        0.4078       0.4145      0.4047       0.2958      0.3116      0.3104      0.4579
+ RealLQ250
+             ClipIQA ↑   0.5744    0.4272       0.4385        0.4258        0.5136       0.5175      0.4280       0.3961      0.4229      0.3329      0.5724
+             LIQE ↑     4.332      1.968        2.277         2.806          3.847        3.936       1.624        2.317        2.609       1.035       4.345
+
+                                                             (b) W4A4 setting
+
+                                    Q-Diffusion  EfficientDM   PTQ4DiT      QuaRot    SVDQuant    Q-DiT     PassionSR    FlatQuant    QueST
+   Datasets      Metrics     FP                                                                                                    Q-DiT4SR
+                           ICCV 2023  ICLR 2024  NeurIPS 2024  NeurIPS 2024  ICLR 2025 CVPR 2025 CVPR 2025 ICML 2025 ICCV 2025
+
+              LPIPS ↓    0.3897    0.7113       0.7091        0.6970        0.5747       0.3821      0.6748       0.6900      0.6904      0.8322      0.4327
+           MUSIQ ↑    64.69      58.44        57.44         59.26          54.47        60.65       57.75        57.48        58.39       40.05       61.86
+   DrealSR  MANIQA ↑  0.4483    0.4991       0.4921        0.4949        0.3357       0.3768      0.4228       0.4684      0.4728      0.3515      0.4030
+             ClipIQA ↑   0.5555    0.3963       0.3704        0.3968        0.3506       0.4727      0.3953       0.3725      0.3991      0.3253      0.4894
+             LIQE ↑     4.031      1.904        1.917         1.960          1.807        3.154       1.856        1.863        1.949       1.156       3.197
+
+              LPIPS ↓    0.3179    0.7107       0.7126        0.6934        0.5384       0.3268      0.6806       0.6885      0.6871      0.8663      0.3665
+           MUSIQ ↑    67.89      60.20        59.84         60.34          57.13        63.14       59.97        58.95        59.41       45.74       66.36
+   RealSR   MANIQA ↑  0.4620    0.5082       0.5023        0.5104        0.3302       0.3864      0.4310       0.4802      0.4741      0.3612      0.4367
+             ClipIQA ↑   0.5482    0.4036       0.3748        0.4050        0.3470       0.4729      0.4064       0.3831      0.4083      0.3242      0.4956
+             LIQE ↑     3.988      2.003        2.039         2.141          1.844        3.115       2.009        1.958        1.996       1.050       3.179
+
+           MUSIQ ↑    70.33      57.95        57.35         57.63          56.34        67.37       58.16        55.96        56.47       37.21       68.98
+         MANIQA ↑  0.4636    0.5111       0.5141        0.5070        0.3010       0.4028      0.4267       0.4626      0.4460      0.2897      0.4265
+  RealLR200
+             ClipIQA ↑   0.5814    0.4257       0.4118        0.4204        0.3754       0.5168      0.4266       0.3948      0.4162      0.3122      0.5293
+             LIQE ↑     4.303      2.032        2.050         2.130          1.963        3.731       1.959        1.950        1.973       1.033       3.827
+
+           MUSIQ ↑    71.70      58.46        58.03         58.70          57.33        69.05       59.40        57.09        57.76       36.87       69.80
+         MANIQA ↑  0.4614    0.5154       0.5190        0.5153        0.3034       0.3939      0.4279       0.4720      0.4566      0.3084      0.3943
+ RealLQ250
+             ClipIQA ↑   0.5744    0.4297       0.4166        0.4348        0.3628       0.5053      0.4245       0.3970      0.4194      0.3318      0.5026
+             LIQE ↑     4.332      2.111        2.118         2.186          1.985        3.803       2.029        2.018        2.080       1.042       3.766
+
+assigned bit-width b, the segment cost is                      scaling factor and run on a single NVIDIA RTX A6000
+                                 j−1             GPU for both calibration and evaluation.
+           SegCostℓ(i, j; b) = κ(b) X vℓ,t.        (23)                                                          Calibration Dataset. We use an LR-only calibration set ran-
+                                      t=i
+                                                 domly sampled from the RealSR training split (32 images,
+We collect {vℓ,t} on a small low-resolution (LR) calibra-
+                                                 random 128 × 128 crops), and collect activation statistics
+tion set under quantized weights. We solve the resulting
+                                                        under the quantized inference pipeline.
+segmented scheduling problem via dynamic programming
+(DP) and deploy the inferred per-timestep activation-bit    Test Datasets. Following DiT4SR, we evaluate the models
+schedule. This procedure assigns higher precision to high-   on four widely used real-world benchmarks: DrealSR (Wei
+variance (more sensitive) timesteps and lower precision     et al., 2020), RealSR (Cai et al., 2019), RealLR200 (Wu
+to low-variance ones, while satisfying the same average     et al., 2024c), and RealLQ250 (Ai et al., 2024).
+activation-bit budget (e.g., 4bits), as shown in Fig. 6 (right).
+                                                        Metrics. Following DiT4SR, we use both full- and no-
+4. Experiments                                          reference metrics for evaluation.  Specifically, we adopt
+                                                LPIPS (Zhang et al., 2018b) as a full-reference perceptual
+4.1. Settings
+                                                                 metric, and MUSIQ (Ke et al., 2021), MANIQA (Yang et al.,
+We adopt DiT4SR (Duan et al., 2025) as the backbone for
+                                                          2022), CLIPIQA (Wang et al., 2023), and LIQE (Zhang
+all experiments. Quantization and evaluation are performed
+                                                                      et al., 2023) as no-reference quality metrics.
+on top of this model, where all MM-DiT blocks are quan-
+tized, while softmax layers are fixed at 8-bit precision for   Compared Methods. For PTQ, we select multiple methods:
+numerical stability. All experiments are conducted at a ×4   SVDQuant (Li et al., 2024), QuaRot (Ashkboos et al., 2024)
+
+
+                                                6
+
+  Q-DiT4SR: Exploration of Detail-Preserving Diffusion Transformer Quantization for Real-World Image Super-Resolution
+
+
+
+
+
+                         LR           FP (W32A32)         PTQ4DiT            QuaRot           SVDQuant
+
+
+
+
+
+DrealSR: P1171031 (W4A6)       Q-DiT              PassionSR             FlatQuant            QueST         Q-DiT4SR (ours)
+
+
+
+
+
+                         LR           FP (W32A32)         PTQ4DiT            QuaRot           SVDQuant
+
+
+
+
+
+RealSR: Nikon 048 (W4A6)       Q-DiT              PassionSR             FlatQuant            QueST         Q-DiT4SR (ours)
+
+
+
+
+
+                         LR            FP (W32A32)         PTQ4DiT            QuaRot           SVDQuant
+
+
+
+
+
+ RealLR200: 161 (W4A4)        Q-DiT              PassionSR             FlatQuant            QueST         Q-DiT4SR (ours)
+
+
+
+
+
+                         LR            FP (W32A32)         PTQ4DiT            QuaRot           SVDQuant
+
+
+
+
+
+ RealLQ250: 054 (W4A4)        Q-DiT              PassionSR             FlatQuant            QueST         Q-DiT4SR (ours)
+                                 Figure 7. Visual comparisons under W4A6 and W4A4 settings.
+
+  Table 2. Ablation study of SVD-L on RealSR under W4A6.         Table 3. Ablation study of VaSMP on RealSR under W4A6.
+
+  Rank MUSIQ ↑MANIQA ↑ClipIQA ↑LIQE ↑FLOPs (G) Param (M)          Methods         MUSIQ ↑   MANIQA ↑   CLIP-IQA ↑   LIQE ↑
+
+  4       66.71     0.4432     0.5432    3.782    207.37     454.78             Baseline               65.84        0.4286         0.5265       3.696
+  8       67.72     0.4566     0.5671    3.980    208.22     465.39          +H-SVD               67.46        0.4478         0.5475       3.834
+  16      67.80     0.4563     0.5447    3.880    209.91     486.62          +H-SVD +MP          66.84        0.4388         0.5335       3.838
+                                                                 +H-SVD +VaSMP      67.72        0.4566         0.5671       3.980  32      68.01     0.4560     0.5626    3.924    213.28     529.06
+
+and FlatQuant (Sun et al., 2025), DiT-specific approaches    close performance compared to the FP model across all
+Q-DiT (Chen et al., 2025) and PTQ4DiT (Wu et al., 2024a),    datasets and metrics, while consistently outperforming prior
+the diffusion-model method Q-Diffusion (Li et al., 2023a),    approaches. Notably, unlike most other methods, Q-DiT4SR
+and the image SR-oriented method PassionSR (Zhu et al.,    requires no calibration data to reach this performance level.
+2025). We also include PEFT methods QueST (Wang et al.,
+                                                    Under the more aggressive W4A4 setting, we further enable
+2025) and EfficientDM (He et al., 2024).
+                                        VaTMP to mitigate the accumulation of activation quanti-
+4.2. Main Results                                            zation error along the diffusion trajectory. As shown in Ta-
+Quantitative Results. Tables 1(a) and (b) report quantita-    ble 1(b), Q-DiT4SR achieves the best overall performance,
+tive comparisons with representative quantization methods    whereas existing methods exhibit consistent degradation
+on four real-world SR benchmarks under W4A6 and W4A4,    across datasets and metrics, indicating limited robustness
+respectively. Under the W4A6 setting, we disable VaTMP    under low activation precision. This highlights that W4A4
+since the activation precision is sufficiently high. Even     constitutes a more challenging regime for DiT backbones,
+without temporal mixed precision, Q-DiT4SR achieves very    where adaptive activation precision becomes critical.
+
+                                                7
+
+  Q-DiT4SR: Exploration of Detail-Preserving Diffusion Transformer Quantization for Real-World Image Super-Resolution
+
+  Table 4. Ablation study of VaTMP on RealSR under W4A4.
+
+    Methods                MUSIQ ↑   MANIQA ↑   CLIP-IQA ↑   LIQE ↑
+
+    Baseline                        64.94        0.4111         0.4899       3.191
+   +H-SVD +VaSMP               65.83        0.4227         0.4922       3.091
+   +H-SVD +VaSMP + VaTMP      66.36        0.4367         0.4956       3.179
+
+                                                      id
+                                                                                                                                      Block                                                                     Bit
+                    LR            FP             Baseline
+
+
+
+
+   RealLQ250: 151      +H-SVD    +H-SVD +VaSMP   Q-DiT4SR
+Figure 8. Ablation study of H-SVD, VaSMP and VaTMP. Visual
+                                                                            Timestepcomparison (×4) on RealLQ250 under the W4A4 setting.
+                                                               Figure 9. VaTMP scheduling result. Heatmap of the average
+                                                                        activation bit-width across DiT blocks and diffusion timesteps.
+We further observe that several methods with visibly noisy
+reconstructions (e.g. Q-Diffusion and EfficientDM) may    Table 5.  Practical memory and end-to-end speedup under the
+still obtain relatively high scores under certain no-reference   W4A4 setting.  Peak memory is measured during inference.
+IQA metrics such as MANIQA. This observation, also re-    Speedup is measured relative to the FP model.
+ported by PassionSR, suggests a mismatch between percep-     Method      Precision  Peak Mem. (MiB) ↓  E2E Speedup ↑
+tual quality and metric responses in heavily quantized diffu-                                                       FP        W32A32       15085.99           1.0×
+sion models, motivating future work on more quantization-     SVDQuant   W4A4         3722.83         ∼4.8×
+aware evaluation criteria for diffusion-based SR.              Q-DiT4SR   W4A4         3974.64         ∼4.5×
+
+Visual Comparison. Figure 7 presents qualitative compar-
+                                                                         tivity differences. In contrast, VaSMP performs cross-layerisons on multiple real-world benchmarks under different
+quantization settings. The first two rows correspond to    weight precision allocation guided by weight-variance statis-
+                                                                             tics, explicitly modeling inter-layer variance heterogeneity.the W4A6 configuration, while the last two rows are eval-
+uated under the more aggressive W4A4 setting. Across    This strategy consistently outperforms both H-SVD and MP,
+                                                           achieving the best results across all four IQA metrics.all datasets, our method consistently reconstructs sharper
+structures and more faithful high-frequency details, exhibit-   VaTMP. We evaluate VaTMP under the aggressive W4A4
+ing clearer edges and richer textures than existing quan-    setting on RealSR, with results reported in Table 4. Starting
+tization baselines.  Notably, even under the challenging    from the W4A4 baseline, combining H-SVD with VaSMP
+W4A4 regime, the visual quality produced by our method    already improves perceptual quality, showing that stronger
+Q-DiT4SR remains highly competitive, with only marginal    weight reconstruction and variance-aware weight preci-
+perceptual differences compared to the FP model.             sion allocation remain effective even under low activation
+                                                               precision.  Building on this, VaTMP performs variance-
+4.3. Ablation Study                                                       guided temporal activation bit-width allocation across dif-
+Rank Budget of SVD-L. We study the impact of the SVD-L                                                             fusion timesteps, adapting precision to temporal sensitivity.
+rank budget in H-SVD under W4A6. In all experiments,                                                        This temporal scheduling consistently brings further gains
+the SVD-G is fixed to rank 32, and only the SVD-L is var-                                                          over H-SVD and VaSMP, achieving the best overall perfor-
+ied. As shown in Table 2, increasing the rank budget from                                                    mance. Visual comparisons in Fig. 8 further demonstrate
+4 to 8 yields the largest performance gain, while further                                                                  that VaTMP better preserves fine-grained textures and lo-
+increasing to 16 or 32 brings marginal or even negative im-                                                                 cal structures under the same W4A4 budget. The resulting
+provements. Meanwhile, both FLOPs and parameter counts                                         VaTMP scheduling pattern is visualized in Fig. 9.
+increase monotonically with the rank budget, indicating a
+clear quality–efficiency trade-off. Therefore, we set the rank     4.4. Practical Runtime and Memory
+budget of SVD-L to 8 in all subsequent experiments.      We profile runtime and memory under W4A4 on a single
+                                                RTX-4090 48GB GPU with batch size 16. As shown in Ta-
+VaSMP. We evaluate VaSMP under the W4A6 setting on Re-
+                                                                ble 5, Q-DiT4SR reduces peak memory from 15085.99 MiB
+alSR, with results summarized in Table 3. Starting from the
+                                                                to 3974.64 MiB and achieves ∼4.5× end-to-end speedup.
+baseline, incorporating H-SVD yields consistent improve-
+                                                Compared with SVDQuant, Q-DiT4SR uses slightly more
+ments across all metrics. A naive mixed-precision baseline
+                                               memory due to the additional H-SVD branch, but maintains
+(MP), which allocates weight bit-widths by minimizing a
+                                                      comparable acceleration with better reconstruction quality.
+global end-to-end MSE objective, provides only limited
+gains and may even degrade certain metrics, suggesting that    Table 6 further breaks down the runtime. While the theoreti-
+a purely global criterion fails to capture inter-layer sensi-    cal operation reduction is 6.14×, the measured end-to-end
+
+                                                8
+
+  Q-DiT4SR: Exploration of Detail-Preserving Diffusion Transformer Quantization for Real-World Image Super-Resolution
+
+      Table 6. Runtime breakdown of FP and Q-DiT4SR.                     Table 8. Calibration robustness of VaTMP.
+
+  Component              FP (ms)  Q-DiT4SR (ms)  Speedup ↑          Calibration Set  MUSIQ ↑  MANIQA ↑  CLIPIQA ↑  LIQE ↑
+  Quantized linear layers       1580.91       175.88        8.99×         RealSR           66.36       0.4367       0.4956      3.179
+  Nonlinear / unquantized ops   1518.39       510.62        2.97×          DrealSR          66.24       0.4301       0.4963      3.296
+  Total                       3099.30       686.50        4.51×        DIV2K           65.92       0.4228       0.4942      3.035
+
+                                                                     Table 9. Artifact analysis on local regions under W4A4.
+       Table 7. Generalization to DreamClear on RealSR.
+                                                                 Method         ROI-PSNR ↑  Edge MAE ↓   Color MAE ↓
+    Precision  LPIPS ↓  MUSIQ ↑  MANIQA ↑  CLIPIQA ↑  LIQE ↑
+   FP         0.3249     57.77       0.4267       0.4695      3.082             Baseline             19.6684        0.2757        3.7694
+                                                       H-SVD              19.8906        0.2739        3.5504
+  W4A6      0.3691     62.94       0.5060       0.5272      3.472
+                                                       H-SVD + VaSMP     19.7209        0.2678        3.8786
+  W4A4      0.3752     56.33       0.4005       0.4308      2.715
+                                                              Q-DiT4SR           20.9590        0.2235        3.2286
+
+speedup is 4.51×, mainly because nonlinear and unquan-   one 64 × 64 region with thin structures, repetitive patterns,
+tized components become the dominant bottleneck after    or high-contrast details from each image. We report ROI-
+linear layers are quantized. The H-SVD branch introduces   PSNR for local fidelity, Edge MAE for gradient-domain
+only about 3% additional latency. Specifically, the global     distortion, and Color MAE for chromatic deviation. As
+low-rank branch (SVD-G) is executed in parallel with the    shown in Table 9, H-SVD improves local fidelity and color
+main quantized branch, following the branch-parallel execu-    consistency, while VaSMP further reduces edge distortion;
+tion strategy used in Nunchaku (Li et al., 2024). The local     the full Q-DiT4SR with VaTMP achieves the best results on
+block-wise rank-1 branch (SVD-L) is implemented with      all three metrics. These observations suggest that W4A4 arti-
+an efficient Triton kernel (Chen et al., 2021b;a; Dao et al.,     facts mainly arise from two error sources in quantized linear
+2022), inspired by the structured computation pattern of     layers: weight approximation error and timestep-dependent
+Monarch matrices, which avoids materializing dense local     activation quantization error. H-SVD and VaSMP reduce
+reconstruction matrices. As a result, H-SVD preserves local    the former through better weight reconstruction and cross-
+details while incurring only minimal runtime overhead.        layer bit allocation, while VaTMP mitigates the latter by
+                                                            assigning higher activation precision to sensitive timesteps.
+4.5. Generalization and Calibration Robustness
+To examine backbone generalization, we further evaluate    Despite these improvements, Q-DiT4SR may still produce
+Q-DiT4SR on DreamClear (Ai et al., 2024), another DiT-     artifacts on extremely thin, repetitive, or high-contrast tex-
+based Real-ISR architecture. We directly apply the same     tures under W4A4, where small chromatic or structural
+quantization framework without backbone-specific modi-    errors can be visually amplified. Moreover, our current im-
+fication. As shown in Table 7, Q-DiT4SR achieves com-    plementation does not use native arbitrary-precision kernels
+petitive performance under W4A6 and remains reasonably    such as W3A3 or W5A5; VaSMP and VaTMP are instead
+robust under W4A4, suggesting that H-SVD and variance-   mapped to standard low-bit linear computations. Thus, the
+aware mixed precision are not restricted to DiT4SR. We     practical speedup should be interpreted together with exist-
+interpret the W4A6 improvements over FP cautiously: mod-    ing kernel support, and integrating our precision schedules
+erate quantization may act as a mild perceptual regularizer    with native arbitrary-precision kernels remains future work.
+by suppressing unstable high-frequency details, while also
+exposing the limitation of existing no-reference IQA metrics    5. Conclusion
+for quantized generative restoration.                We propose Q-DiT4SR, the first post-training quantization
+                                                 (PTQ) framework tailored for efficient deployment of Dif-
+We also examine VaTMP calibration robustness. While
+                                                            fusion Transformers (DiTs) in Real-World Image Super-
+the main experiments use 32 LR images from RealSR,
+                                                          Resolution (Real-ISR). To preserve fine-grained structures
+we replace them with 32 images from DrealSR and
+                                                        under low-bit precision, we propose H-SVD, a hierarchical
+DIV2K (Agustsson & Timofte, 2017), and evaluate on Re-
+                                                       weight reconstruction strategy that integrates a global low-
+alSR under W4A4. As shown in Table 8, the performance
+                                                          rank branch with a local rank-1 branch under a matched pa-
+remains stable across calibration domains, indicating that
+                                                           rameter budget. We further introduce variance-aware spatio-
+VaTMP mainly relies on general timestep-wise activation
+                                                        temporal mixed precision, where VaSMP allocates weight
+variance patterns rather than dataset-specific statistics.
+                                                              bit-widths across layers in a data-free manner, and VaTMP
+4.6. Artifact Analysis and Limitations                     schedules activation precision across diffusion timesteps.
+We further analyze W4A4 artifacts, such as color shifts,    Extensive experiments on multiple real-world benchmarks
+broken edges, and unstable textures, which can be amplified    demonstrate that Q-DiT4SR achieves SOTA performance
+across diffusion timesteps in quantized generative restora-    under both W4A6 and W4A4 settings. We hope this work
+tion. To quantify such local degradation, we conduct an ROI    will facilitate efficient deployment of DiT backbones in
+study on 32 randomly selected RealSR images by cropping    resource-constrained Real-ISR applications.
+
+
+                                                9
+
+  Q-DiT4SR: Exploration of Detail-Preserving Diffusion Transformer Quantization for Real-World Image Super-Resolution
+
+Acknowledgments                                 Cheng, K., Yu, L., Tu, Z., He, X., Chen, L., Guo, Y., Zhu,
+                                                        M., Wang, N., Gao, X., and Hu, J. Effective diffusion
+This work is supported by the National Natural Science                                                             transformer architecture for image super-resolution. In
+Foundation of China (62501386, 625B1024), CCF-Tencent                                                      AAAI, 2025. 1
+Rhino-Bird Open Research Fund, and CAAI-Tencent Rhino-
+Bird Open Research Fund. This work is also sponsored by    Dao, T., Chen, B., Sohoni, N. S., Desai, A., Poli, M., Grogan,
+Al Hundred Schools Program and is carried out using the         J., Liu, A., Rao, A., Rudra, A., and R´e, C. Monarch:
+Ascend AI technology stack.                                  Expressive structured matrices for efficient and accurate
+                                                                       training. In ICML, 2022. 9
+Impact Statement
+                                                  Dong, C., Loy, C. C., He, K., and Tang, X. Learning a
+This paper presents work whose goal is to advance the field      deep convolutional network for image super-resolution.
+of Machine Learning. There are many potential societal       In ECCV, 2014. 1, 2
+consequences of our work, none which we feel must be
+specifically highlighted here.                           Dong, Z., Yao, Z., Gholami, A., Mahoney, M. W., and
+                                                                Keutzer, K. Hawq: Hessian aware quantization of neural
+                                                          networks with mixed-precision. In ICCV, 2019. 3References
+
+Agustsson, E. and Timofte, R.  Ntire 2017 challenge on    Dong, Z., Yao, Z., Arfeen, D., Gholami, A., Mahoney,
+   single image super-resolution: Dataset and study.  In     M. W., and Keutzer, K. Hawq-v2: Hessian aware trace-
+  CVPRW, 2017. 9                                       weighted quantization of neural networks. In NeurIPS,
+                                                           2020. 3
+Ai, Y., Zhou, X., Huang, H., Han, X., Chen, Z., You, Q., and
+  Yang, H. Dreamclear: High-capacity real-world image    Duan, Z.-P., Zhang, J., Jin, X., Zhang, Z., Xiong, Z., Zou, D.,
+   restoration with privacy-safe dataset curation. NeurIPS,      Ren, J. S., Guo, C., and Li, C. Dit4sr: Taming diffusion
+  2024. 1, 2, 6, 9                                            transformer for real-world image super-resolution.  In
+                                                    ICCV, 2025. 1, 2, 6
+Ashkboos,  S., Mohtashami, A., Croci, M. L., Li, B.,
+  Cameron, P., Jaggi, M., Alistarh, D., Hoefler, T., and     Esser, S. K., McKinstry, J. L., Bablani, D., Appuswamy, R.,
+  Hensman, J. Quarot: Outlier-free 4-bit inference in ro-     and Modha, D. S. Learned step size quantization. arXiv
+   tated llms. In NeurIPS, 2024. 3, 6                             preprint arXiv:1902.08153, 2019. 2
+
+Cai, J., Zeng, H., Yong, H., Cao, Z., and Zhang, L. To-    Feng, W., Qin, H., Yang, C., An, Z., Huang, L., Diao,
+  ward real-world single image super-resolution: A new       B., Wang, F., Tao, R., Xu, Y., and Magno, M. Mpq-
+  benchmark and a new model. In ICCV, 2019. 6            dm: Mixed precision quantization for extremely low bit
+                                                                  diffusion models. In AAAI, 2025a. 3
+Chen, B., Dao, T., Liang, K., Yang, J., Song, Z., Rudra, A.,
+  and R´e, C. Pixelated butterfly: Simple and efficient sparse    Feng, W., Yang, C., Qin, H., Li, Y., Li, X., An, Z., Huang,
+   training for neural network models. In ICLR, 2021a. 9         L., Diao, B., Zhuang, F., Magno, M., et al. Mpq-dmv2:
+                                                               Flexible residual mixed precision quantization for low-
+Chen, B., Dao, T., Winsor, E., Song, Z., Rudra, A., and R´e,       bit diffusion models with temporal distillation.  arXiv
+  C. Scatterbrain: Unifying sparse and low-rank attention.      preprint arXiv:2507.04290, 2025b. 3
+  In NeurIPS, 2021b. 9
+                                                     He, K., Zhang, X., Ren, S., and Sun, J. Deep residual
+Chen, L., Meng, Y., Tang, C., Ma, X., Jiang, J., Wang, X.,       learning for image recognition. In CVPR, 2016. 2
+  Wang, Z., and Zhu, W.  Q-dit: Accurate post-training
+  quantization for diffusion transformers. In CVPR, 2025.   He, Y., Liu, L., Liu, J., Wu, W., Zhou, H., and Zhuang, B.
+   1, 2, 7                                                     Ptqd: Accurate post-training quantization for diffusion
+                                                           models. arXiv preprint arXiv:2305.10657, 2023. 1, 2
+Chen, X., Wang, X., Zhou, J., Qiao, Y., and Dong, C. Acti-
+  vating more pixels in image super-resolution transformer.   He, Y., Liu, J., Wu, W., Zhou, H., and Zhuang, B.  Ef-
+  In CVPR, 2023a. 2                                           ficientdm:  Efficient quantization-aware fine-tuning of
+                                                                low-bit diffusion models. In ICLR, 2024. 7
+Chen, Z., Zhang, Y., Gu, J., Kong, L., Yang, X., and Yu, F.
+  Dual aggregation transformer for image super-resolution.   Ho, J., Jain, A., and Abbeel, P. Denoising diffusion proba-
+  In ICCV, 2023b. 2                                                    bilistic models. In NeurIPS, 2020. 1
+
+                                                10
+
+  Q-DiT4SR: Exploration of Detail-Preserving Diffusion Transformer Quantization for Real-World Image Super-Resolution
+
+Hubara, I., Nahshan, Y., Hanani, Y., Banner, R., and Soudry,    Liu, W. and Zhang, S. Q. Hq-dit: Efficient diffusion trans-
+  D. Accurate post training quantization with small calibra-      former with fp4 hybrid quantization.  arXiv preprint
+   tion sets. In ICML, 2021. 1                                arXiv:2405.19751, 2024. 3
+
+Ke, J., Wang, Q., Wang, Y., Milanfar, P., and Yang, F. Musiq:    Liu, Z., Lin, Y., Cao, Y., Hu, H., Wei, Y., Zhang, Z., Lin,
+  Multi-scale image quality transformer. In ICCV, 2021. 6        S., and Guo, B. Swin transformer: Hierarchical vision
+                                                              transformer using shifted windows. In ICCV, 2021. 1
+Kim, J., Kwon Lee, J., and Mu Lee, K. Deeply-recursive
+  convolutional network for image super-resolution.  In    Liu, Z., Zhao, C., Fedorov, I., Soran, B., Choudhary, D., Kr-
+  CVPR, 2016a. 2                                             ishnamoorthi, R., Chandra, V., Tian, Y., and Blankevoort,
+                                                                    T. Spinquant: Llm quantization with learned rotations. InKim, J., Lee, J. K., and Lee, K. M. Accurate image super-
+                                                      ICLR, 2025b. 3  resolution using very deep convolutional networks. In
+  CVPR, 2016b. 1, 2                                                         Nagel, M., Baalen, M. v., Blankevoort, T., and Welling, M.
+                                                              Data-free quantization through weight equalization andKolb, C., M¨uller, C. L., Bischl, B., and R¨ugamer, D. Smooth-
+                                                                 bias correction. In ICCV, 2019. 1  ing the edges: Smooth optimization for sparse regular-
+   ization using hadamard overparametrization. In arXiv                                                            Peebles, W. and Xie, S.  Scalable diffusion models with
+  preprint arXiv:2307.03571, 2023. 3                                                                transformers. In ICCV, 2023. 1
+Lee, S., Woo, S.-t., Jin, J.-g., Lee, C., and Park, E. Amq:
+                                                          Qin, H., Zhang, Y., Ding, Y., Liu, X., Danelljan, M., Yu, F.,
+  Enabling automl for mixed-precision weight-only quanti-
+                                                                         et al. Quantsr: accurate low-bit quantization for efficient
+  zation of large language models. In EMNLP, 2025. 3
+                                                      image super-resolution. In NeurIPS, 2023. 2
+Li, M., Lin, Y., Zhang, Z., Cai, T., Li, X., Guo, J., Xie, E.,
+                                                 Rombach, R., Blattmann, A., Lorenz, D., Esser, P., and  Meng, C., Zhu, J.-Y., and Han, S. Svdquant: Absorbing
+                                                Ommer, B. High-resolution image synthesis with latent   outliers by low-rank components for 4-bit diffusion mod-
+                                                                  diffusion models. In CVPR, 2022. 1, 2   els. arXiv preprint arXiv:2411.05007, 2024. 1, 2, 3, 6,
+  9                                                      Shang, Y., Yuan, Z., Xie, B., Wu, B., and Yan, Y.  Post-
+                                                                     training quantization on diffusion models. In CVPR, 2023.Li, X., Liu, Y., Lian, L., Yang, H., Dong, Z., Kang, D.,
+                                                    1  Zhang, S., and Keutzer, K.  Q-diffusion: Quantizing
+   diffusion models. In ICCV, 2023a. 1, 2, 7                                                         So, J., Lee, J., Ahn, D., Kim, H., and Park, E. Temporal
+Li, Y., Gong, R., Tan, X., Yang, Y., Hu, P., Zhang, Q., Yu,     dynamic quantization for diffusion models.  NeurIPS,
+   F., Wang, W., and Gu, S. Brecq: Pushing the limit of      2023. 1, 2
+   post-training quantization by block reconstruction. arXiv
+                                                       Song, Y., Sohl-Dickstein, J., Kingma, D. P., Kumar, A., Er-
+  preprint arXiv:2102.05426, 2021. 1, 3
+                                                    mon, S., and Poole, B. Score-based generative modeling
+Li, Y., Xu, S., Cao, X., Sun, X., and Zhang, B. Q-dm: An      through stochastic differential equations. In ICLR, 2021.
+   efficient low-bit quantized diffusion model. In NeurIPS,     1
+  2023b. 2
+                                                       Sun, Y., Liu, R., Bai, H., Bao, H., Zhao, K., Li, Y., Hu,
+Liang, J., Cao, J., Sun, G., Zhang, K., Van Gool, L., and         J., Yu, X., Hou, L., Yuan, C., et al. Flatquant: Flatness
+  Timofte, R. Swinir: Image restoration using swin trans-      matters for llm quantization. In ICML, 2025. 7
+  former. In ICCV, 2021. 1, 2
+                                                       Tseng, A., Chee, J., Sun, Q., Kuleshov, V., and De Sa,
+Lim, B., Son, S., Kim, H., Nah, S., and Mu Lee, K. En-      C. Quip#: Even better llm quantization with hadamard
+  hanced deep residual networks for single image super-      incoherence and lattice codebooks. In ICML, 2024. 3
+   resolution. In CVPRW, 2017. 1, 2
+                                                 Wang, H., Shang, Y., Yuan, Z., Wu, J., Yan, J., and Yan, Y.
+Lin, X., He, J., Chen, Z., Lyu, Z., Dai, B., Yu, F., Qiao, Y.,      Quest: Low-bit diffusion model quantization via efficient
+  Ouyang, W., and Dong, C. Diffbir: Toward blind image       selective finetuning. In ICCV, 2025. 7
+   restoration with generative diffusion prior.  In ECCV,
+  2024. 1, 2                                       Wang, J., Chan, K. C., and Loy, C. C. Exploring clip for
+                                                                assessing the look and feel of images. In AAAI, 2023. 6
+Liu, K., Yang, K., Chen, Z., Li, Z., Guo, Y., Li, W., Kong,
+   L., and Zhang, Y. Bimacosr: Binary one-step diffusion   Wang, J., Yue, Z., Zhou, S., Chan, K. C., and Loy, C. C.
+  model leveraging flexible matrix compression for real       Exploiting diffusion prior for real-world image super-
+   super-resolution. In ICML, 2025a. 3                            resolution. IJCV, 2024. 1, 2
+
+                                                11
+
+  Q-DiT4SR: Exploration of Detail-Preserving Diffusion Transformer Quantization for Real-World Image Super-Resolution
+
+Wang, X., Yu, K., Wu, S., Gu, J., Liu, Y., Dong, C., Qiao, Y.,    Zhang, Y., Tian, Y., Kong, Y., Zhong, B., and Fu, Y. Resid-
+  and Change Loy, C. Esrgan: Enhanced super-resolution       ual dense network for image super-resolution. In CVPR,
+  generative adversarial networks. In ECCVW, 2018. 1, 2       2018c. 1, 2
+
+Wang, X., Xie, L., Dong, C., and Shan, Y. Real-esrgan:    Zhao, J., Derakhshan, A., Hyman, J. K., Dong, J., Jyothi,
+  Training real-world blind super-resolution with pure syn-      S. A., and Harris, I. Coopq: Cooperative game inspired
+   thetic data. In ICCV, 2021. 1, 2                             layerwise mixed precision quantization for llms. arXiv
+                                                                 preprint arXiv:2509.15455, 2025. 3
+Wei, P., Xie, Z., Lu, H., Zhan, Z., Ye, Q., Zuo, W., and Lin,
+  L. Component divide-and-conquer for real-world image    Zhao, T., Ning, X., Fang, T., Liu, E., Huang, G., Lin,
+   super-resolution. In ECCV, 2020. 6                             Z., Yan, S., Dai, G., and Wang, Y. Mixdq: Memory-
+                                                                       efficient few-step text-to-image diffusion models with
+Wu, J., Wang, H., Shang, Y., Shah, M., and Yan, Y. Ptq4dit:                                                             metric-decoupled mixed precision quantization. In ECCV,
+   Post-training quantization for diffusion transformers. In                                                          2024. 3
+  NeurIPS, 2024a. 1, 2, 7
+                                                     Zheng, X., Liu, X., Bian, Y., Ma, X., Zhang, Y., Wang,
+Wu, R., Sun, L., Ma, Z., and Zhang, L. One-step effective
+                                                                                       J., Guo, J., and Qin, H.  Bidm: Pushing the limit of
+   diffusion network for real-world image super-resolution.
+                                                                quantization for diffusion models. In NeurIPS, 2024. 2
+  NeurIPS, 2024b. 2
+                                                     Zheng, X., Liu, X., Qin, H., Ma, X., Zhang, M., Hao, H.,
+Wu, R., Yang, T., Sun, L., Zhang, Z., Li, S., and Zhang,
+                                                  Wang, J., Zhao, Z., Guo, J., and Magno, M. Binarydm:
+  L.  Seesr: Towards semantics-aware real-world image
+                                                          Accurate weight binarization for efficient diffusion mod-
+   super-resolution. In CVPR, 2024c. 1, 2, 6
+                                                                             els. In ICLR, 2025. 2
+Yang, K., Zhang, X., Qin, H., Lin, Y., Yang, K., Yan, X.,
+                                                     Zhou, S., Wu, Y., Ni, Z., Zhou, X., Wen, H., and Zou, Y.
+  and Zhang, Y. Robuq: Pushing dits to w1. 58a2 via robust
+                                                              Dorefa-net: Training low bitwidth convolutional neural
+   activation quantization. arXiv preprint arXiv:2509.23582,
+                                                        networks with low bitwidth gradients.  arXiv preprint
+  2025. 1, 2, 3
+                                                           arXiv:1606.06160, 2016. 2
+Yang, S., Wu, T., Shi, S., Lao, S., Gong, Y., Cao, M., Wang,
+                                                       Zhu, L., Li, J., Qin, H., Li, W., Zhang, Y., Guo, Y., and Yang,
+   J., and Yang, Y.  Maniqa: Multi-dimension attention
+                                                     X. Passionsr: Post-training quantization with adaptive
+  network for no-reference image quality assessment. In
+                                                                  scale in one-step diffusion based image super-resolution.
+  CVPR, 2022. 6
+                                                               In CVPR, 2025. 2, 7
+Yao, Z., Dong, Z., Zheng, Z., Gholami, A., Yu, J., Tan,
+   E., Wang, L., Huang, Q., Wang, Y., Mahoney, M., et al.
+  Hawq-v3: Dyadic neural network quantization. In ICML,
+  2021. 3
+
+Zamir, S. W., Arora, A., Khan, S., Hayat, M., Khan, F. S.,
+  and Yang, M.-H. Restormer: Efficient transformer for
+  high-resolution image restoration. In CVPR, 2022. 1
+
+Zhang, K., Zuo, W., and Zhang, L. Learning a single con-
+  volutional super-resolution network for multiple degrada-
+   tions. In CVPR, 2018a. 2
+
+Zhang, K., Liang, J., Van Gool, L., and Timofte, R. Design-
+  ing a practical degradation model for deep blind image
+   super-resolution. In ICCV, 2021. 1
+
+Zhang, R., Isola, P., Efros, A. A., Shechtman, E., and Wang,
+  O. The unreasonable effectiveness of deep features as a
+  perceptual metric. In CVPR, 2018b. 6
+
+Zhang, W., Zhai, G., Wei, Y., Yang, X., and Ma, K. Blind
+  image quality assessment via vision-language correspon-
+  dence: A multitask learning perspective. In CVPR, 2023.
+  6
+
+                                                12

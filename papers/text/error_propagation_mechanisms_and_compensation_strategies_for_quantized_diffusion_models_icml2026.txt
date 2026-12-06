@@ -1,0 +1,1113 @@
+ Error Propagation Mechanisms and Compensation Strategies for Quantized
+                              Diffusion Models
+
+
+
+    Songwei Liu 1 * Chao Zeng 1 * Chenqian Yan 1 Xurui Peng 1 Xing Wang 1 Fangmin Chen 1 Xing Mei 1
+
+
+                 Abstract                              hibit superior stability, free from the common pitfalls of
+                                                   model collapse and posterior collapse, which ensures more
+     Diffusion models have transformed image syn-                                                                   reliable and diverse output generation. Although diffusion
+     thesis by establishing unprecedented quality and                                                    models demonstrate remarkable capabilities in generating
+     creativity benchmarks. Nevertheless, their large-                                                                   high-fidelity and diverse images, their substantial computa-
+     scale deployment faces challenges due to compu-                                                                  tional and memory overhead hinders widespread adoption.
+     tationally intensive iterative denoising processes.                                                        This complexity primarily stems from two factors:  first,
+    Although post-training quantization (PTQ) pro-                                                             the reliance on complex deep neural networks (DNNs) for
+     vides an effective pathway for accelerating sam-                                                           noise estimation; second, the requirement for an iterative
+     pling, the iterative nature of diffusion models                                                              progressive denoising process to maintain synthesis quality,
+     causes stepwise quantization errors to accumulate                                                    which may involve up to 1,000 iterative steps, substantially
+     progressively during generation, inevitably com-                                                              increasing computational demands.
+    promising output fidelity. To address this chal-
+     lenge, we develop a theoretical framework that       To address the substantial computational demands of noise
+     mathematically formulates error propagation in         estimation in diffusion models, researchers employ quanti-
+     Diffusion Models (DMs), deriving per-step quan-         zation techniques to accelerate inference across all denois-
+     tization error propagation equations and estab-        ing steps. Depending on whether they require fine-tuning,
+     lishing the first closed-form solution for cumu-         quantization methods can be categorized into Quantization-
+     lative error.  Building on this theoretical foun-       Aware Training (QAT) (Wu et al., 2020) and PTQ (Cai et al.,
+     dation, we propose a timestep-aware cumulative         2020). QAT necessitates retraining neural networks with
+     error compensation scheme.  Extensive experi-        simulated quantization and hyperparameter optimization,
+    ments on multiple image datasets demonstrate that        which introduces significant computational overhead and
+    our compensation strategy effectively mitigates        deployment complexity, making it unsuitable for compute-
+     error propagation, significantly enhancing exist-         intensive diffusion model training. In contrast, PTQ directly
+     ing PTQ methods. Specifically, it achieves a 1.2         derives quantization correction coefficients through calibra-
+   PSNR improvement over SVDQuant on SDXL         tion data statistics, thus avoiding the high-cost retraining
+   W4A4, while incurring only an additional < 0.5%         process inherent to diffusion models. Although PTQ has
+     time overhead.                                      been widely studied in traditional vision tasks such as image
+                                                                   classification and object detection (Bhalgat et al., 2020), it
+                                                             faces many different challenges in diffusion models. The
+1. Introduction                                              architectural characteristics and training strategies of diffu-
+                                                            sion models inherently lead to the widespread presence of
+DMs (Podell et al., 2023; Chen et al., 2024) have established     outliers in weight distributions, while activation values ex-
+themselves as highly effective deep generative frameworks     hibit step-wise distributional variations across time steps (Li
+across diverse domains, including image synthesis (Ho et al.,     et al., 2023a). These properties pose significant challenges
+2020), video creation (Yang et al., 2024) and image transla-    for quantization by inducing substantial step-wise error. Fur-
+tion (Sasaki et al., 2021) etc. Compared with conventional    thermore, the iterative denoising mechanism amplifies error
+SOTA generative adversarial networks (GANs), DMs ex-    accumulation across successive steps, where quantization
+                                                                  errors progressively accumulate during the sampling trajec-
+  *Equal  contribution   1ByteDance  Inc.   Correspondence
+                                                                     tory, ultimately degrading generation fidelity. Recent ad-to:   Fangmin Chen <cfangmin@gmail.com>,  Xing Mei
+<xing.mei@bytedance.com>.                              vancements in PTQ (Wu et al., 2024; Li et al., 2023a; Zhao
+                                                                     et al., 2024b) have predominantly focused on minimizing
+Proceedings of the 43 rd International Conference on Machine    quantization errors at individual denoising steps. However,
+Learning, Seoul, South Korea. PMLR 306, 2026. Copyright 2026    these approaches systematically neglect the critical analy-
+by the author(s).
+
+
+                                                1
+
+              Error Propagation Mechanisms and Compensation Strategies for Quantized Diffusion Models
+
+sis of error propagation dynamics throughout the iterative     that minimize per-step quantization errors. Additionally,
+sampling trajectory. Consequently, current solutions (Li   TCEC originates from rigorous theoretical derivation, and
+et al., 2024b) remain constrained to 4-bit quantization of    while its derivation process uses DDIM as an example, it
+both weights and activations while maintaining acceptable     is equally applicable to other solvers such as DPM++ (Lu
+quality degradation, as cumulative errors across sequential     et al., 2022).
+denoising stages fundamentally limit lower-bit quantization
+viability.                                                        2. Related Work
+Contrarily, our work focuses on the quantization error
+                                                                    2.1. Diffusion Model
+propagation problem in diffusion models and proposes the
+first timestep-aware cumulative error compensation scheme,    Diffusion models are a family of probabilistic generative
+called TCEC. First, we construct an error propagation equa-   models that progressively destruct real data by injecting
+tion by taking the DDIM (Song et al., 2020) as a paradig-    noise, then learn to reverse this process for generation, rep-
+matic case, presenting the field’s inaugural closed-form so-    resented notably by denosing diffusion probabilistic models
+lution for cumulative error. However, direct computation of   (DDPMs) (Ho et al., 2020). DDPM is composed of two
+cumulative errors proves computationally infeasible. Subse-   Markov chains of T steps. One is the forward process,
+quently, through the implementation of timestep-sensitive    which incrementally adds Gaussian noises into real sample
+online rapid estimation for per-step quantization error, we    x0 ∈q(x0), In this process, a sequence of latent variables
+achieve a notable simplification of the computational com-    x1:T = [x1, x2, ..., xT ] are generated in order and the last
+plexity inherent in cumulative error modeling. Finally, as    one xT will approximately follow a standard Gaussian:
+shown in Figure 1, we incorporate a cumulative error correc-
+tion term in each generation step, dynamically mitigating           q(xt | xt−1) = N(xt; p 1 −βtxt−1, βtI)      (1)
+errors induced by quantization. In summary, our contribu-
+                                                    where βt is the variance schedule that controls the strengthtions are:
+                                                            of the Gaussian noise in each step. The reverse process
+                                                    removes noise from a sample from the Gaussian noise in-
+   • We experimentally demonstrate that cumulative er-
+                                                          put xT ∼N(0, I) to gradually generate high-fidelity im-
+     ror is the primary cause of poor performance in low-
+                                                             ages. However, since the real reverse conditional distri-
+     precision DMs, thus presenting TCEC in response. Un-
+                                                           bution q(xt−1|xt) is unavailable, diffusion models sample
+     like conventional PTQ methods, TCEC directly com-
+                                                    from a learned conditional distribution:
+     putes cumulative errors and integrates correction terms
+     during the iterative sampling process to align the out-        pθ(xt−1 | xt) = N (xt−1; µθ(xt, t), Σθ(xt, t))   (2)
+     puts of quantized models with their floating-point coun-
+      terparts.                                        where p(xT ) ∼N(xT ; 0, I), with µθ(xt, t) denotes the
+                                                            noise estimation model, and Σθ(xt, t) denotes the variance
+   • To accurately compute cumulative errors, we present                                                                for sampling which can be fixed to constants (Luo, 2022).
+     a theoretical framework encompassing three key com-                                                The denoising process, constrained by the Markov chain,
+     ponents: per-step quantization error, cumulative error,                                                              requires a huge number of iterative time steps in DDPM.
+    and error propagation. For the first time in the field,                                      DDIM generalizes the diffusion process to non-Markovian
+   we derive a closed-form solution for cumulative error.                                                               processes, simulating the diffusion process with fewer steps.
+    Through rational approximations, we substantially sim-                                                                                 It has replaced DDPM as the mainstream inference strat-
+     plify its computational complexity, enabling low-cost                                                              egy. Our work focuses on accelerating the inference of the
+    and rapid correction of cumulative errors.                                                            noise estimation model in DDIM, with a training-free PTQ
+                                                              process.
+   • Extensive experiments across various diffusion models
+     demonstrate our method’s effectiveness. TCEC-W4A4
+                                                                    2.2. Post-Training Quantization     reduces the memory footprint by 3.5× compared to the
+    FP16 model and accelerates inference by 3× versus   The noise estimation models such as UNET (Podell et al.,
+   NF4 weight-only quantization, with engineering per-    2023) or Transformer (Chen et al., 2024; Yang et al., 2024;
+    formance comparable to SVDQuant (Li et al., 2024b).   Zheng et al., 2024) exhibit high computational complexity,
+    Across all precision levels, it achieves superior image    rendering the sampling of diffusion models computationally
+      fidelity and diversity—for example, an sDCI PSNR↑of    expensive. PTQ transforms the weights and activations of
+     21.9 (vs. 20.7) and an MJHQ FID↓of 18.1 (vs. 20.6).    the full-precision model into a low-bit format, enabling the
+                                                        model’s inference process to utilize the integer matrix mul-
+Notably, TCEC maintains orthogonality to existing state-of-    tiplication units on the target hardware platform and accel-
+the-art PTQ algorithms (Li et al., 2024b; Zhao et al., 2024a)    erating the computational process (Jacob et al., 2018). Prior
+
+
+                                                2
+
+              Error Propagation Mechanisms and Compensation Strategies for Quantized Diffusion Models
+
+
+
+
+
+Figure 1. Visualization of Error Propagation and Correction in Quantized Diffusion Models. The gray path represents the iterative
+denoising process of the full-precision model µ, while the brown-red path represents that of the quantized model ˜µ. Affected by cumulative
+errors δt, its output gradually deviates from µ. The green path represents the denoising process after online correction of cumulative
+errors, with outputs better aligned with the full-precision model.
+
+
+studies, such as PTQD (He et al., 2023) and Q-DM (Li et al.,    recognized the issue of error propagation and attempted
+2023b), have explored the application of quantization tech-    to propose solutions, their efforts are focused on ”single-
+niques for diffusion models. Q-Diffusion (Li et al., 2023a)    step error source suppression” (e.g., TAC decomposes in-
+and PTQ4DM (Shang et al., 2023) first achieved 8-bit quan-    put/noise errors, while QNCD targets noise in the embed-
+tization in text-to-image generation tasks. Subsequent re-    ding layer). These works neither elucidate the relationship
+search refined these methodologies through strategies such    between single-step errors and cumulative errors nor vali-
+as sensitivity analysis (Yang et al., 2023) and timestep-    date the model performance beyond small academic datasets
+aware quantization (Huang et al., 2024a; Wang et al., 2023).    such as CIFAR10.
+Among these works, MixDQ (Zhao et al., 2024b) intro-
+                                                         Unlike prior studies, our method TCEC focuses on the error
+duces metric-decoupled sensitivity analysis and develops
+                                                         propagation problem in quantized diffusion models. We
+an integer programming-based method to derive optimal
+                                                          develop a theoretical framework that, through rigorous anal-
+mixed-precision configurations. Qua2SeDiMo (Mills et al.,
+                                                                     ysis, first models the relationship between per-step quanti-
+2025) enables high-quality mixed-precision quantization
+                                                             zation errors and cumulative errors, derives a closed-form
+decisions for a wide range of diffusion models, from foun-
+                                                               solution for cumulative errors, and then provides strategies
+dational U-Nets to state-of-the-art Transformers, extending
+                                                                to dynamically mitigate error accumulation during each
+the quantization lower bounds for image generation tasks to
+                                                           denoising step.
+W4A8. SVDQuant (Li et al., 2024b) enhances quantization
+performance by integrating fine-grained quantization with
+singular value decomposition (SVD)-based weight decom-    3. Method
+position, achieving W4A4 quantization while maintaining
+                                                            In this section, we first formally formulate the error prop-
+acceptable quality degradation. Meanwhile, ViDiT-Q (Zhao
+                                                           agation dynamics in quantized diffusion models and de-
+et al., 2024a) further explores quantization for video genera-
+                                                         velop a preliminary analytical solution. Next, we establish
+tion tasks (Yang et al., 2024; Zheng et al., 2024), achieving
+                                                              theoretically-grounded approximations to reduce the compu-
+W8A8 and W4A8 with negligible degradation in visual
+                                                                   tational complexity associated with cumulative error track-
+quality and metrics. These works minimize per-step errors
+                                                                    ing. Finally, we propose a timestep-aware online estimation
+through more precise quantization approximations at the
+                                                    framework for per-step quantization errors, culminating in
+layer level, yet overlook the error propagation in the diffu-
+                                                             the TCEC mechanism - an efficient solution for real-time
+sion process. Particularly in video generation tasks, which
+                                                          cumulative error mitigation.
+require a greater number of inference steps, the issue of
+error propagation becomes exacerbated, and accumulated
+                                                                    3.1. Error Propagation Mechanismserrors across sequential denoising stages fundamentally con-
+strain the feasibility of lower-bit quantization. Although   The iterative denoising process of diffusion models cor-
+several studies (Chu et al., 2024; Yao et al., 2024) have    responds to the discrete approximation of the probability
+
+
+                                                3
+
+              Error Propagation Mechanisms and Compensation Strategies for Quantized Diffusion Models
+
+
+
+
+
+Figure 2. Qualitative visual results comparison. Prompt1: An alien octopus floats through a portal reading a newspaper. Prompt2: A
+middle-aged woman of Asian descent, her dark hair streaked with silver, appears fractured and splintered, intricately embedded within a
+sea of broken porcelain. The porcelain glistens with splatter paint patterns in a harmonious blend of glossy and matte blues, greens,
+oranges, and reds, capturing her dance in a surreal juxtaposition of movement and stillness. Her skin tone, a light hue like the porcelain,
+adds an almost mystical quality to her form.
+
+
+flow ordinary differential equation(PF-ODE), the noise at     as:
+each time step t ∈[T, ..., 1] is computed from xt by a          √αt−1full-precision              noise                   estimation                                            weights                         model µθ whose                                                        are      ˜xt−1 =  √αt  ˜xtfixed at all steps.              Based                    on DDIM-solver,                             we can                                                   calculate
+the sample xt−1 at time t −1 as follows:                     pαt−1(1 −αt) !
+                                     + p1 −αt−1 −     √αt          ˜µθ(˜xt, t)       √αt−1
+ xt−1 =  √αt  xt                                                                                                      (5)
+            pαt−1(1 −αt) !             Based on Eq. 4 and the definition of cumulative error, Eq. 5
+     + p1 −αt−1 −     √αt        µθ(xt, t)     can be reformulated as:
+                                                          (3)                √αt−1
+                                                       xt−1 + δt−1 =  √αt  (xt + δt)
+where αt is a constant related to the noise schedule βt and
+                                        p αt−1(1 −αt)   (6)the specific relationship is                           αt = 1−βt. Since βt ∈(0, 1),                      αt−1                                         + p1 −αt−1 −αt is monotonically decreasing with respect to t. We denote                                √αt
+the quantized version of the noise estimation model as ˜µθ.                              · µθ(xt + δt, t) + εt
+When the input remains unchanged, it is formulated by:
+                                                      Applying the first-order Taylor expansion, µθ(xt + δt, t) is
+                    ˜µθ(˜xt, t) = µθ(˜xt, t) + εt              (4)    approximated as µθ(xt, t)+Jxtδt. Substituting it into Eq. 6,
+                                            we can obtain the error propagation equation that relates the
+where εt means per-step quantization error which is intro-    per-step quantization error to the cumulative error:
+duced due to model quantization and only relies on the
+module at iteration t and is independent of the others. The                     δt−1 = Atδt + Btεt                 (7)
+amount of error accumulated by continuously running the
+                                                                    √αt−1                                                                 √1 −αt−1 −first T −t + 1 denoising steps is called the cumulative     in which At =  √αt I + Bt ∗Jxt, Bt =
+error δt, then the input including cumulative error can be  √                                                              αt−1(1−αt)
+expressed as ˜xt = xt + δt. Consequently, referring to Eq. 3,       √αt     and Jxt = ∇xtµθ(xt, t) is the Jacobian ma-
+the iterative process of the quantized model can be expressed     trix of the denoising model µθ. Given that δT = 0, when
+
+                                                4
+
+              Error Propagation Mechanisms and Compensation Strategies for Quantized Diffusion Models
+
+we recursively expand Eq. 7 from T to t, the cumulative   How to determine the value of the parameter m? Based
+error δt can be derived as:                             on our discussion in Sec. 3.1, the cumulative error at step
+                                                                      t −1 is related to the cumulative error δt from steps                  T k−1  
+                 δt = X                    Y A−1j Bkεk             (8)    [T,By .substituting. . , t+1] andthethecorrectionper-step quantizationterm ∆t intoerrorEq. 7,εt weat stephave:t.                         j=t                  k=t
+
+With this equation, we obtain a closed-form solution for the
+cumulative error corresponding to step t. By directly adding
+                                                            δt−1 = Atδt + Btεt + ∆ta correction term of ∆t = −δt to Eq. 3, the error introduced  d
+by quantization can be rectified. However, there are two                                                                                  min(t+m,T )                (12)                                                                     1issues in directly calculating Eq. 8: Issue 1—the existence       = Atδt −   X   √αk−1Bkεk                                                           √αt−1
+of superimposed continuous multiplication and addition and                             k=t+1
+the second derivative of the matrix makes the computational
+complexity unacceptable, and Issue 2—there is no explicit    where δt−1 is the corrected cumulative error and it should                    d
+analytical solution for the per-step quantization error.          exhibits a strictly smaller upper bound in norm compared to
+                                                             δt−1, signifying a more refined and accurate error represen-
+3.2. Simplify Computational Complexity                      tation. Based on this, we can solve for the reasonable value
+                                                            of m. Under mild regularity conditions, there exists σ > 0
+In this section, we tackle Issue 1 via reasonable approxi-                                                          independent of the timestep k, such that the per-step quanti-
+mation, thus simplifying the computational complexity of                                                                zation error satisfies ∥εk∥≤σ, ∀k. Based on this condition,
+∆t.
+                                           we can deduce from ∥bδ0∥≤σ PTt=1 Qt−1k=1 ρk ∥Bt∥≤
+Approximation 1 For a well-trained diffusion model, it is                                                        ∥δ0∥that m = 1. We provide a complete proof to this theo-
+insensitive to local changes in the input, which implies that                                                  rem in Appendix B and an empirical study demonstration in
+we can ignore the Jacobian term: Jxt ≈0. See Appendix A                                                  Appendix C. This implies that the cumulative error at any
+for details.                                                           timestep is only related to the per-step quantization errors
+Consequently, the inverse of the propagation matrix Aj can    of the two immediately preceding steps. Thus, the final
+                            √αj                       cumulative error correction term can be reformulated as:
+be approximately represented as √αj−1 I. By expanding the
+product terms in Eq. 8 and reducing the intermediate terms,                             min(t+1,T )
+                                                                   1the final result can be expressed as:                          ∆t ≈−   X   √αk−1Bkεk     (13)                                                          √αt−1k−1       k−1                                                                    k=t            √αj     √αt  √αt+1     √αk−1
+Y A−1j = Y     =             ·            · · · =            √αj−1   √αt−1  √αt      √αt−1
+j=t        j=t                                                   3.3. Timestep-Aware Compensation
+                                                          (9)
+Plugging Eq. 9 into Eq. 8, we have:                          In this section, we address Issue 2 to derive the defini-
+
+                    T                    √αk−1                             tive form of the correction terms. By visualizing and an-
+          ∆t = − X         Bkεk          (10)    alyzing the noise estimation of the full-precision model                     √αt−1                             (µθ(˜xt, t)), the noise estimation of the quantized model                    k=t
+                                                                            (˜µθ(˜xt, t)), and the output distortion (εt) across different
+Although the solution form has been greatly simplified, there
+                                                        time steps in Appendix E, two critical empirical obser-
+are still difficulties, such as high computational complexity
+                                                             vations emerge:Timestep-Dependent Error Character-
+from time step T to t. To further speed up computation, we
+                                                            istics—the per-step quantization error εt exhibits significant
+introduce an additional approximation, whose rationality
+                                                               variations across timesteps, with distinct spatial and mag-
+will be rigorously proven later.
+                                                            nitude patterns at different stages of the denoising process.
+Approximation 2 The correction term only takes into ac-   Output-Correlated Error Propagation—a strong statisti-
+count the subsequent m steps. Since the denoising process     cal correlation exists between εt and the quantized model’s
+unfolds in reverse, proceeding from T to 0, at the t−th step,    outputs ˜µθ(˜xt, t), particularly in high-frequency regions.
+only the quantization noises at steps t + m, t + m −1,· · · ,
+                                                     These findings motivate our core proposition: The per-step
+t+1 are factored in. We refer to this as the temporal locality
+                                                              quantization error εt can be partially reconstructed by adap-approximation.
+                                                                     tively scaling the quantized noise estimates ˜µθ(˜xt, t) with
+Therefore, we can effectively reformulate Eq. 10 as:           channel-specific coefficients. Formally, we define the per-
+                       min(t+m,T )                           step quantization error as:
+                1      ∆t ≈−   X   √αk−1Bkεk     (11)             √αt−1                          k=t                                                    εt = Kt ⊙˜µθ(˜xt, t)               (14)
+
+                                                5
+
+              Error Propagation Mechanisms and Compensation Strategies for Quantized Diffusion Models
+
+where Kt ∈RC denotes a timestep-conditioned channel-    model, one can achieve a rapid estimation of the cumulative
+wise scaling matrix, and ⊙represents element-wise multi-    error at the current step (t). This estimation stems from strict
+plication. We now focus on finding a loss function L, by     theoretical derivations, with the extra cost entailing minimal
+minimizing which, we can efficiently reconstruct µθ(˜xt, t),    computations and caching the output of step (t + 1), which
+∀t ∈[0, T]. We adopt the Mean Squared Error (MSE) as the    usually involves feature maps in a compact latent space.
+loss function and introduce regularization terms to prevent
+overfitting :                                                        4. Experiments
+
+           T  C  H W
+ L(K) = X X X X [(1 −Kt,i)˜µt,i,j,k −µt,i,j,k]2       4.1. Implementation Details
+           t=1 i=1 j=1 k=1                              Quantization Scheme. SVDQuant (Li et al., 2024b) in-
+               T  C                                     troduces an additional low-rank branch that can mitigate
+      + λ1 X X K2t,i                                  quantization challenges in both weights and activations, es-
+               t=1 i=1                                       tablishing itself as a new benchmark for PTQ algorithms.
+                                                     (15)                                                            In this study, we build our quantization strategy upon it by
+where T is the total denoising timesteps, C is the number                                                               integrating cumulative error correction mechanisms. This
+of noise estimation channels, H × W represents the spatial                                                        approach ensures that performance comparisons remain un-
+dimensions of feature maps and λ1 restricts the magnitude                                                              affected by operator-level quantization configurations. In
+of these coefficients. The loss function L(K) is strictly                                                               the 8-bit configuration, our approach employs per-token dy-
+convex with respect to K, when λ1 > 0. To derive the                                                   namic quantization for activations and per-channel weight
+optimal scaling coefficients, set the first derivative to zero:                                                                 quantization, complemented by a low-rank auxiliary branch
+         H W                                     with a rank of 16. For the 4-bit configuration, we apply
+  ∂L
+    = −2 X X (1 −Kt,i)˜µt,i,j,k −µt,i,j,k  ˜µt,i,j,k     per-group symmetric quantization to both activations and
+ ∂Kt,i            j=1 k=1                                       weights, using a low-rank branch with rank 32 and setting
+                                                             the group size to 64. All nonlinear activation and normal-     + 2λ1Kt,i = 0
+                                                                ization layers are not quantized, meanwhile the inputs of                                                     (16)
+                                                                 linear layers in adaptive normalization are kept in 16 bits.
+                                                To comprehensively evaluate the effectiveness of TCEC,
+Rearranging the terms, we obtain:
+                                           we conducted comparative experiments with recent SOTA
+     PHj=1 PWk=1  ˜µ2t,i,j,k −µt,i,j,k˜µt,i,j,k             quantization algorithms across diverse generation tasks.
+   Kt,i =                                           (17)   Image Generation Evaluation. We benchmark TCEC us-
+         PHj=1 PWk=1 ˜µ2t,i,j,k + λ1                                                            ing SDXL (Podell et al., 2023), SDXL-Turbo (Podell et al.,
+To prevent division by zero and ensure a stable and efficient    2023) and PixArt models (Chen et al., 2023; 2024) includ-
+reconstruction of quantization errors while maintaining the-    ing both the UNet and DiT backbones. SDXL-Turbo uses
+oretical rigor, we add γ = 10−8 to the denominator.           the default configuration of 4 inference steps, while SDXL
+                                                   employs the DDIM sampler with 50 steps. Since PixArt
+Based on the provided calibration data, We can cache the                                                                     utilizes the DPM++ solver, we adapted TCEC to this ad-
+noise prediction outputs of the full-precision model and the                                                     vanced high-order solver to demonstrate its compatibility
+quantized model, and then compute K ∈RT ×C offline,                                                            across different solvers. The detailed validation process is
+which is directly used for quantization errors reconstruction                                                            presented in Appendix D. To precompute the channel-wise
+during inference. Different values of λ1 correspond to dif-    scaling matrices K and λ1 mentioned in section 3.3, we ran-
+ferent values of K. We offer two methods, grid search and                                                 domly sampled 1,024 prompts from COCO dataset (Chen
+empirical rule, to determine the optimal value and compare                                                                       et al., 2015) as the calibration dataset. Appendix I provides
+their advantages and disadvantages. According to the ex-                                                        a detailed explanation of the selection and size of the cal-
+periments in Appendix F, the latter is adopted, that means                                                                ibration dataset. To evaluate the generalization capability
+                  mean(˜µ2)
+λ1 = 0.01 ×   var(µ)  .  Substituting Eq. 14 into Eq. 13,    of TCEC, we sample 5K prompts from the MJHQ-30K (Li
+we obtain the final form of the closed-form solution for     et al., 2024a) and the summarized Densely Captioned Im-
+cumulative error:                                        ages(sDCI) (Urbanek et al., 2024) for benchmarking.
+
+                  min(t+1,T )                            Video Generation Evaluation. We apply TCEC to Open-           1 ∆t ≈−   X   √αk−1BkKk˜µθ(˜xk, k)  (18)   SORA (Zheng et al., 2024), the videos are generated with        √αt−1
+                   k=t                                   100-steps DDIM with CFG scale of 4.0. We evaluate the
+                                                         quantized model on VBench (Huang et al., 2024b) to pro-
+Eq. 18 indicates that relying on the outputs of the two imme-    vide comprehensive results. Following prior research (Ren
+diately preceding steps (t + 1, t)) of the quantized diffusion
+
+
+                                                6
+
+              Error Propagation Mechanisms and Compensation Strategies for Quantized Diffusion Models
+
+Table 1. Quantization Performance Comparison of Different Models. SDXL and SDXL-Turbo generate at 5122 resolution, while PixArt
+achieves 10242. Evaluation metrics include FID (distribution distance) (Parmar et al., 2024), IR (human preference) (Xu et al., 2023),
+LPIPS (perceptual similarity) (Zhang et al., 2018), and PSNR (numerical fidelity against 16-bit references) (Li et al., 2024b).
+
+                                        MJHQ                        sDCI
+    Model      Precision       Method            Quality          Similarity          Quality          Similarity
+                                         FID↓   IR↑   LPIPS↓  PSNR↑  FID↓   IR↑   LPIPS↓  PSNR↑
+
+                FP16                  -            16.6   0.729        -            -      22.5   0.573        -            -
+            W8A8        TensorRT        20.2   0.591    0.247     22.0     25.4   0.453    0.265     21.7
+            W8A8      SVDQuant       16.6   0.718    0.119     26.4     22.4   0.574    0.129     25.9
+   SDXL
+            W8A8   SVDQuant + TCEC   16.0   0.728    0.092     27.3     22.0   0.580    0.103     26.7
+            W4A4      SVDQuant       20.6   0.601    0.288     21.0     26.3   0.477    0.307     20.7
+            W4A4   SVDQuant + TCEC   18.1   0.652    0.249     21.9     23.4   0.513    0.259     21.9
+                FP16                  -            24.3   0.845        -            -      24.7   0.705        -            -
+            W8A8       MixDQ         24.1   0.834    0.147     21.7     25.0   0.690    0.157     21.6
+            W8A8      SVDQuant       24.3   0.845    0.100     24.0     24.8   0.701    0.110     23.7
+            W8A8   SVDQuant + TCEC   24.5   0.849    0.083     24.9     23.9   0.720    0.098     24.5
+  SDXL-Turbo
+            W4A8       MixDQ         27.7   0.708    0.402     15.7     25.9   0.610    0.415     15.7
+            W4A4       MixDQ        353    -2.26    0.685     11.0    373    -2.28    0.686     11.3
+            W4A4      SVDQuant       24.6   0.816    0.262     18.1     26.0   0.671    0.272     18.0
+            W4A4   SVDQuant + TCEC   23.9   0.833    0.230     19.0     25.1   0.691    0.232     19.3
+                FP16                  -            16.6   0.944        -            -      24.8   0.966        -            -
+            W8A8        ViDiT-Q        15.7   0.944    0.137     22.5     23.5   0.974    0.163     20.4
+            W8A8      SVDQuant       16.3   0.955    0.109     23.7     24.2   0.969    0.129     21.8
+   PixArt-P    W8A8   SVDQuant + TCEC   16.2   0.964    0.098     24.5     23.4   0.952    0.118     22.6
+            W4A4        ViDiT-Q        412    -2.27    0.854     6.44    425    -2.28    0.838     6.70
+            W4A4      SVDQuant       19.2   0.878    0.323     17.6     25.9   0.918    0.352     16.5
+            W4A4   SVDQuant + TCEC   18.1   0.903    0.285     18.3     25.3   0.934    0.304     16.9
+
+
+
+et al., 2024), we evaluate video quality from three distinct    highlights the greater difficulty of quantizing models with
+dimensions using eight carefully selected metrics. Aesthetic    a small number of inference steps. Our W4A4 model sur-
+Quality and Imaging Quality focus on assessing the quality    passes SVDQuant by 0.017 and 0.02 in MJHQ IR and sDCI
+of individual frames, independent of temporal factors. Sub-   IR metrics, respectively, suggesting a stronger alignment
+ject Consistency, Background Consistency, Motion Smooth-    with human preferences. The larger performance gains of
+ness, and Dynamic Degree measure cross-frame temporal   TCEC on SDXL compared to SDXL-Turbo highlight the
+coherence and dynamics. Finally, Scene Consistency and     critical role of cumulative error correction in longer infer-
+Overall Consistency gauge the alignment of the video with    ence sequences, and we provide a complete exploration
+the user-provided text prompt. We collected 128 samples    of the minimal inference steps required for high-speed in-
+from WebVid (Nan et al., 2024) as the calibration dataset to    ference in Appendix G. For DiT-based model, on PixArt-
+calculate K and λ1.                          P, our W4A4 model significantly surpasses SVDQuant’s
+                                     W4A4 results across all metrics. Leveraging the DPM++
+4.2. Main Results                                               solver, PixArt-P demonstrates TCEC’s robustness across
+                                                                    different solver configurations. As shown in Figure 2, when
+Image Generation Evaluation. As shown in Table 1, we                                                    compared with ViDiT-Q W4A4 and SVDQuant W4A4, the
+conduct extensive experiments at two quantization preci-                                         TECE W4A4 method demonstrates less quality degradation
+sions: W8A8 and W4A4. We observe that, across all pre-                                                    and smaller changes in image content. More visual results
+cision levels, TCEC achieves better image fidelity and di-                                                       can be found in Appendix K.
+versity, and it even matches the 16-bit results under W8A8
+quantization. For UNet-based models, on SDXL, our W4A4    Video Generation Evaluation. As shown in Table 2, our
+model substantially outperforms SVDQuant W4A4, the cur-    evaluation compares SOTA PTQ methods under both W8A8
+rent SOTA 4-bit approach, achieving an sDCI PSNR of    and W4A8 configurations.  In Imaging Quality, TCEC
+21.9. This even surpasses TensorRT’s W8A8 result of 21.7,    achieves 65.56 (W8A8) and 64.97 (W4A8), surpassing
+demonstrating robust performance under lower-bit quantiza-   ViDiT-Q by +2.08 and +3.90 absolute points respectively. It
+tion. On SDXL-Turbo, MixDQ W4A4 exhibits abnormal    demonstrates significant advantages in frame-wise quality
+FID and IR metrics, indicating quantization failure. This    metrics that evaluate static visual fidelity independent of
+
+
+                                                7
+
+              Error Propagation Mechanisms and Compensation Strategies for Quantized Diffusion Models
+
+           Table 2. Performance of PTQ Algorithms for OpenSora on Vbench eval Benchmark in the W4A8 configuration.
+
+                     Bit-width  Imaging   Aesthetic   Motion   Dynamic    BG.     Subject    Scene    Overall
+     Method
+               W/A     Quality    Quality   Smooth.   Degree    Consist.   Consist.   Consist.   Consist.
+
+             -            16/16      63.68      57.12      96.28      56.94      96.13     90.28     39.61     26.21
+
+     Q-Diffusion         8/8       60.38      55.15      94.44      68.05      94.17     87.74     36.62     25.66
+      Q-DiT           8/8       60.35      55.80      93.64      68.05      94.70     86.94     32.34     26.09
+    PTQ4DiT          8/8       56.88      55.53      95.89      63.88      96.02     91.26     34.52     25.32
+   SmoothQuant        8/8       62.22      55.90      95.96      68.05      94.17     87.71     36.66     25.66
+       Quarot           8/8       60.14      53.21      94.98      66.21      95.03     85.35     35.65     25.43
+     ViDiT-Q          8/8       63.48      56.95      96.14      61.11      95.84     90.24     38.22     26.06
+  ViDiT-Q + TCEC      8/8       65.56      57.12      96.27      61.09      96.23     91.34     39.58     26.20
+
+      Q-DiT           4/8       23.30      29.61      97.89      4.166      97.02     91.51      0.00      4.985
+    PTQ4DiT          4/8       37.97      31.15      92.56      9.722      98.18     93.59     3.561     11.46
+   SmoothQuant        4/8       46.98      44.38      94.59      21.67      94.36     82.79     26.41     18.25
+       Quarot           4/8       44.25      43.78      92.57      66.21      94.25     84.55     28.43     18.43
+     ViDiT-Q          4/8       61.07      55.37      95.69      58.33      95.23     88.72     36.19     25.94
+  ViDiT-Q + TCEC      4/8       64.97      56.90      96.01      59.42      97.01     90.05     37.20     26.20
+
+
+         Table 3. Inference overhead comparison with TCEC. Quantization: video models use W8A8, Flux-dev uses W4A4.
+
+                                                                  Quantized Inference (s)
+                    Model                 Type       FP16 (s)
+                                                                  w/o TCEC   w/ TCEC
+
+             Opensora1.2 (51 frames, 480P)    Video (W8A8)     44.56      26.211      26.316
+           CogVideoX (48 frames, 480P)    Video (W8A8)     78.48       49.67       49.894
+            Wan2.1-1.3B (81 frames, 480P)    Video (W8A8)      199       118.45      119.029
+
+                  Flux-dev 1.0 (T = 30)      Img2Vid (W4A4)    26.14       9.947       9.996
+
+
+
+temporal factors. TCEC achieves 96.27 motion smooth-    provided in Appendix H. Consequently, on a 12B model,
+ness at 8-bit and 96.01 at 4-bit quantization, outperforming   TCEC-W4A4 achieves a 3.5× reduction in memory foot-
+ViDiT-Q by 0.13 and 0.32 respectively. This validates the     print compared to the FP16 baseline and delivers a 3× in-
+effectiveness of our temporal-channel decoupled compen-    ference speedup over NF4 weight-only quantization on a
+sation strategy in handling error accumulation across de-    laptop-class RTX 4090, while maintaining engineering effi-
+noising steps. The scene consistency metric reaches 39.58    ciency comparable to SVDQuant and significantly outper-
+(8-bit) and 37.20 (4-bit), establishing 1.36 and 1.01 improve-    forming other PTQ methods.
+ments over baselines, which confirms stable long-sequence
+generation through temporal error propagation modeling.                                                        5. Conclusion
+In addition, Table 9 in the Appendix reports a comparison
+between TCEC and QNCD, demonstrating the effectiveness    In this paper, we propose TCEC, a novel cumulative error
+of TCEC in cumulative error correction.                       correction strategy for quantized diffusion models. It devel-
+                                                        ops a theoretical framework to effectively model the correla-
+Hardware Resource Savings. TCEC builds its quantiza-
+                                                                  tion between single-step quantization errors and cumulative
+tion strategy upon ViDiT-Q and SVDQuant by incorporating
+                                                                    errors, constructs error propagation equations for multiple
+cumulative error correction mechanisms. Since TCEC does
+                                                                 solvers, and for the first time provides a closed-form solu-
+not aim to optimize engineering-level performance, we fully
+                                                                 tion for cumulative errors. Through timestep-aware online
+reuse the original ViDiT-Q and SVDQuant inference engine,
+                                                              estimation of single-step quantization errors, TCEC enables
+to ensure a fair comparison. As shown in Table 3, rows
+                                                             low-cost and rapid correction of cumulative errors, with end-
+1–3 adopt ViDiT-Q quantization with the TCEC overlay,
+                                                          to-end latency degradation ≤0.5%. Experimental results
+whereas row 4 applies SVDQuant quantization with the
+                                                show that TCEC achieves the SOTA quantization perfor-
+same TCEC overlay. Experimental results indicate that the
+                                                mance under the W4A4 configuration while maintaining
+additional end-to-end (E2E) latency overhead introduced
+                                                            orthogonality to existing PTQ algorithms that minimize
+by TCEC is less than 0.5%. More detailed analyses are
+                                                               per-step quantization errors.
+
+
+                                                8
+
+              Error Propagation Mechanisms and Compensation Strategies for Quantized Diffusion Models
+
+Impact Statement                                  Huang, Z., He, Y., Yu, J., Zhang, F., Si, C., Jiang, Y., Zhang,
+                                                                          Y., Wu, T., Jin, Q., Chanpaisit, N., et al. Vbench: Compre-
+This paper aims to advance research on model compression                                                              hensive benchmark suite for video generative models. In
+in the field of generative models. Our work does not involve                                                          Proceedings of the IEEE/CVF Conference on Computer
+any personally identifiable information nor does it conduct                                                                 Vision and Pattern Recognition, pp. 21807–21818, 2024b.
+experiments that may raise privacy or security concerns.
+                                                             Jacob, B., Kligys, S., Chen, B., Zhu, M., Tang, M., Howard,
+References                                                  A., Adam, H., and Kalenichenko, D.  Quantization
+                                                      and training of neural networks for efficient integer-
+Bhalgat, Y., Lee, J., Nagel, M., Blankevoort, T., and Kwak,                                                               arithmetic-only inference. In Proceedings of the IEEE
+  N. Lsq+: Improving low-bit quantization through learn-                                                           conference on computer vision and pattern recognition,
+   able offsets and better initialization. In Proceedings of the                                                               pp. 2704–2713, 2018.
+  IEEE/CVF conference on computer vision and pattern
+  recognition workshops, pp. 696–697, 2020.                  Li, D., Kamko, A., Akhgari, E., Sabet, A., Xu, L., and
+                                                           Doshi, S.  Playground v2. 5: Three insights towards
+Cai, Y., Yao, Z., Dong, Z., Gholami, A., Mahoney, M. W.,      enhancing aesthetic quality in text-to-image generation.
+  and Keutzer, K. Zeroq: A novel zero shot quantization      arXiv preprint arXiv:2402.17245, 2024a.
+  framework. In Proceedings of the IEEE/CVF conference
+  on computer vision and pattern recognition, pp. 13169–    Li, M., Lin, Y., Zhang, Z., Cai, T., Li, X., Guo, J., Xie, E.,
+  13178, 2020.                                      Meng, C., Zhu, J.-Y., and Han, S. Svdqunat: Absorb-
+                                                             ing outliers by low-rank components for 4-bit diffusion
+Chen, J., Yu, J., Ge, C., Yao, L., Xie, E., Wu, Y., Wang, Z.,      models. arXiv preprint arXiv:2411.05007, 2024b.
+  Kwok, J., Luo, P., Lu, H., et al. Pixart-α: Fast training
+  of diffusion transformer for photorealistic text-to-image     Li, X., Liu, Y., Lian, L., Yang, H., Dong, Z., Kang, D.,
+   synthesis. arXiv preprint arXiv:2310.00426, 2023.           Zhang, S., and Keutzer, K. Q-diffusion: Quantizing dif-
+                                                                fusion models. In Proceedings of the IEEE/CVF Interna-
+Chen, J., Ge, C., Xie, E., Wu, Y., Yao, L., Ren, X., Wang,       tional Conference on Computer Vision, pp. 17535–17545,
+   Z., Luo, P., Lu, H., and Li, Z. Pixart-σ: Weak-to-strong      2023a.
+   training of diffusion transformer for 4k text-to-image
+                                                                 Li, Y., Xu, S., Cao, X., Sun, X., and Zhang, B. Q-dm: An   generation. In European Conference on Computer Vision,
+                                                                         efficient low-bit quantized diffusion model. Advances in  pp. 74–91. Springer, 2024.
+                                                              neural information processing systems, 36:76680–76691,
+Chen, X., Fang, H., Lin, T.-Y., Vedantam, R., Gupta, S.,      2023b.
+   Doll´ar, P., and Zitnick, C. L. Microsoft coco captions:
+                                                       Lu, C., Zhou, Y., Bao, F., Chen, J., Li, C., and Zhu, J.  Data collection and evaluation server.  arXiv preprint
+                                                          Dpm-solver: A fast ode solver for diffusion probabilistic  arXiv:1504.00325, 2015.
+                                                     model sampling in around 10 steps. Advances in Neural
+                                                             Information Processing Systems, 35:5775–5787, 2022.Chu, H., Wu, W., Zang, C., and Yuan, K. Qncd: Quantiza-
+   tion noise correction for diffusion models. In Proceedings
+                                                        Luo, C. Understanding diffusion models: A unified perspec-
+   of the 32nd ACM International Conference on Multime-
+                                                                             tive. arXiv preprint arXiv:2208.11970, 2022.
+   dia, pp. 10995–11003, 2024.
+
+                                                               Mills, K. G., Salameh, M., Chen, R., Hassanpour, N., Lu,
+He, Y., Liu, L., Liu, J., Wu, W., Zhou, H., and Zhuang, B.                                                          W., and Niu, D. Qua2sedimo: Quantifiable quantization
+  Ptqd: Accurate post-training quantization for diffusion                                                                     sensitivity of diffusion models.  In Proceedings of the
+  models. arXiv preprint arXiv:2305.10657, 2023.                                                AAAI Conference on Artificial Intelligence, volume 39,
+                                                               pp. 6153–6163, 2025.
+Ho, J., Jain, A., and Abbeel, P. Denoising diffusion proba-
+   bilistic models. Advances in neural information process-   Nan, K., Xie, R., Zhou, P., Fan, T., Yang, Z., Chen, Z.,
+  ing systems, 33:6840–6851, 2020.                              Li, X., Yang, J., and Tai, Y. Openvid-1m: A large-scale
+                                                               high-quality dataset for text-to-video generation. arXiv
+Huang, Y., Gong, R., Liu, J., Chen, T., and Liu, X. Tfmq-dm:       preprint arXiv:2407.02371, 2024.
+  Temporal feature maintenance quantization for diffusion
+  models. In Proceedings of the IEEE/CVF Conference    Parmar, G., Park, T., Narasimhan, S., and Zhu, J.-Y. One-
+  on Computer Vision and Pattern Recognition, pp. 7362–       step image translation with text-to-image models. arXiv
+  7371, 2024a.                                                  preprint arXiv:2403.12036, 2024.
+
+                                                9
+
+              Error Propagation Mechanisms and Compensation Strategies for Quantized Diffusion Models
+
+Podell, D., English, Z., Lacey, K., Blattmann, A., Dockhorn,    Zhang, R., Isola, P., Efros, A. A., Shechtman, E., and Wang,
+   T., M¨uller, J., Penna, J., and Rombach, R.  Sdxl: Im-     O. The unreasonable effectiveness of deep features as a
+  proving latent diffusion models for high-resolution image       perceptual metric. In Proceedings of the IEEE conference
+   synthesis. arXiv preprint arXiv:2307.01952, 2023.          on computer vision and pattern recognition, pp. 586–595,
+                                                          2018.
+Ren, W., Yang, H., Zhang, G., Wei, C., Du, X., Huang,
+  W., and Chen, W.  Consisti2v: Enhancing visual con-   Zhao, T., Fang, T., Huang, H., Liu, E., Wan, R., Soedar-
+  sistency for image-to-video generation. arXiv preprint       madji, W., Li, S., Lin, Z., Dai, G., Yan, S., et al. Vidit-
+  arXiv:2402.04324, 2024.                                       q: Efficient and accurate quantization of diffusion trans-
+                                                          formers for image and video generation. arXiv preprintSasaki, H., Willcocks, C. G., and Breckon, T. P. Unit-ddpm:
+                                                           arXiv:2406.02540, 2024a.  Unpaired image translation with denoising diffusion prob-
+   abilistic models. arXiv preprint arXiv:2104.05358, 2021.                                                      Zhao, T., Ning, X., Fang, T., Liu, E., Huang, G., Lin,
+                                                                      Z., Yan, S., Dai, G., and Wang, Y. Mixdq: Memory-Shang, Y., Yuan, Z., Xie, B., Wu, B., and Yan, Y.  Post-
+                                                                       efficient few-step text-to-image diffusion models with   training quantization on diffusion models. In Proceedings
+   of the IEEE/CVF conference on computer vision and      metric-decoupled mixed precision quantization. In Eu-
+                                                       ropean Conference on Computer Vision, pp. 285–302.  pattern recognition, pp. 1972–1981, 2023.
+                                                                 Springer, 2024b.
+Song, J., Meng, C., and Ermon, S. Denoising diffusion
+   implicit models. arXiv preprint arXiv:2010.02502, 2020.   Zheng, Z., Peng, X., Yang, T., Shen, C., Li, S., Liu, H.,
+                                                       Zhou, Y., Li, T., and You, Y. Open-sora: Democratiz-
+Urbanek, J., Bordes, F., Astolfi, P., Williamson, M., Sharma,                                                             ing efficient video production for all.  arXiv preprint
+   V., and Romero-Soriano, A. A picture is worth more than                                                           arXiv:2412.20404, 2024.
+  77 text tokens: Evaluating clip-style models on dense
+  captions. In Proceedings of the IEEE/CVF Conference
+  on Computer Vision and Pattern Recognition, pp. 26700–
+  26709, 2024.
+
+Wang, C., Wang, Z., Xu, X., Tang, Y., Zhou, J., and Lu, J.
+  Towards accurate post-training quantization for diffusion
+  models. arXiv preprint arXiv:2305.18723, 2023.
+
+Wu, D., Tang, Q., Zhao, Y., Zhang, M., Fu, Y., and Zhang,
+  D. Easyquant: Post-training quantization via scale opti-
+  mization. arXiv preprint arXiv:2006.16669, 2020.
+
+Wu,  J., Wang, H., Shang, Y., Shah, M., and Yan, Y.
+  Ptq4dit: Post-training quantization for diffusion trans-
+  formers. arXiv preprint arXiv:2405.16005, 2024.
+
+Xu, J., Liu, X., Wu, Y., Tong, Y., Li, Q., Ding, M., Tang,
+   J., and Dong, Y. Imagereward: Learning and evaluat-
+  ing human preferences for text-to-image generation. Ad-
+  vances in Neural Information Processing Systems, 36:
+  15903–15935, 2023.
+
+Yang, Y., Dai, X., Wang, J., Zhang, P., and Zhang, H. Effi-
+   cient quantization strategies for latent diffusion models.
+  arXiv preprint arXiv:2312.05431, 2023.
+
+Yang, Z., Teng, J., Zheng, W., Ding, M., Huang, S., Xu,
+   J., Yang, Y., Hong, W., Zhang, X., Feng, G., et al.
+  Cogvideox: Text-to-video diffusion models with an ex-
+   pert transformer. arXiv preprint arXiv:2408.06072, 2024.
+
+Yao, Y., Tian, F., Chen, J., Lin, H., Dai, G., Liu, Y., and
+  Wang, J. Timestep-aware correction for quantized dif-
+  fusion models. In European Conference on Computer
+  Vision, pp. 215–232. Springer, 2024.
+
+                                                10
+
+              Error Propagation Mechanisms and Compensation Strategies for Quantized Diffusion Models
+
+A. Explanation of Approximation 1
+
+In Approximation 1, we approximate Jxt ≈0. However, we clarify that this approximation does not ‘deny the existence of
+the Jacobian’. Rather, based on magnitude analysis of error propagation and the inherent properties of diffusion models, we
+argue that its contribution to cumulative error is negligible compared to the dominant terms. This makes the approximation
+a theoretically grounded and empirically supported simplification. The details are as follows: 1.Core rationale of the
+approximation: a magnitude-first simplification. In the error propagation equation (Eq. 7), the propagation matrix
+      √αt−1
+At =  √αt I + Bt · Jxt is composed of two components:
+
+                    √αt−1
+   • Dominant term  √αt I : This term arises from the diffusion noise-scheduling mechanism (where αt is tied to
+     the noise variance βt). Its magnitude consistently falls in the 0.9–1.0 range, making it the primary driver of error
+     propagation, typically contributing over 95% of the total effect.
+
+   • Secondary term Bt · Jxt: Here, Bt is an αt-dependent coefficient with magnitude ≤0.05. Meanwhile, for a well-
+     trained diffusion model optimized via “denoising score matching,” the noise estimator µθ satisfies a Lipschitz continuity
+     condition with constant L < 0.3, implying ∥Jxt∥≤L. Consequently, the magnitude of Bt · Jxt is at most 1/100–1/10
+     of the dominant term. Its influence on the distribution of accumulated error is therefore minimal.
+
+
+2. Support from both theoretical insights and empirical evidence. From a theoretical standpoint, the intermediate states
+xt in diffusion models are well known to approximate a standard Gaussian distribution at most timesteps due to strong noise
+injection. This heavy smoothing of the input space forces the model to focus primarily on global noise evolution rather than
+local perturbations, which naturally suppresses the influence of the Jacobian term Jxt. From an empirical standpoint, as
+show in Table 4 we measure the ratio between the secondary term and the dominant term across different timesteps using
+SDXL under W4A4 quantization. Even in low-noise regimes (e.g., timestep t = 40), the secondary term contributes only
+0.45% relative to the dominant term—well within the threshold of being safely negligible in magnitude.
+
+                         Table 4. Statistics of dominant and secondary terms at different SDXL timesteps.
+
+               time step (SDXL, T=50)  Dominant term    Jxt   Bt · Jxt   Secondary / Dominant
+
+               10 (High-noise stage)        0.982       0.021   0.00105        0.107%
+              25 (Intermediate stage)        0.951       0.037   0.00185        0.194%
+               40 (Low-noise stage)        0.915       0.083   0.00415        0.454%
+
+
+3. Necessity of the simplification. If the Jacobian term were retained, computing the full error propagation would require
+matrix inversion and higher-order derivatives, causing the computational complexity to surge from O(T) to O(T ·C2·H·W),
+which is infeasible for real-time online compensation. In contrast, the simplified formulation preserves the accuracy of
+accumulated-error estimation (with deviation ¡ 1%), while remaining practical for deployment in real systems.
+
+B. Derivation of Error Accumulation Steps
+
+In this section, we derive the reasonable value of the Error Accumulation Steps m by starting from the principle that the
+correction term should reduce the norm upper bound of the cumulative error.
+
+As described in Sec. 3.2, the cumulative error with the correction term added can be expressed as:
+
+
+                                                       min(t+m,T )
+                                             1                                 δt−1 = Atδt −   X   √αk−1Bkεk                                (19)          d                                      √αt−1
+                                                     k=t+1
+
+where δt−1 is the corrected cumulative error and it should exhibits a strictly smaller upper bound in norm compared to δt−1,  d
+signifying a more refined and accurate error representation.
+
+Under mild regularity conditions, there exists σ > 0 independent of the timestep k, such that the per-step quantization
+error satisfies ∥εk∥≤σ, ∀k. Analyze the upper bound of the norm of the error-propagation coefficient matrix. The original
+
+                                                11
+
+              Error Propagation Mechanisms and Compensation Strategies for Quantized Diffusion Models
+
+propagation coefficient is:
+                                       √αt−1
+                                At =  √αt  I + Bt ∗Jxt                                          (20)
+
+For a model that has converged during training, there exists a constant L such that ∀t,∥Jt∥≤L. Then we have:
+                                         √αt−1
+                                            |At| ≤  √αt + |Bt|L                                           (21)
+
+                                       √αt−1
+Based on the above-known conditions, since  √αt  and ∥Bt∥L are constants, there exists ρt such that:
+
+                                                  |At| ≤ρt                                                  (22)
+
+Substitute it into the original error-propagation equation and solve for the upper bound of its norm. We can know that the
+following equation holds:
+                                                        min(t+m,T )
+                                             1                                                   |δt−1| ≤ρt|δt| +   X   √αk−1|Bk|σ                              (23)          d                                      √αt−1
+                                                      k=t+1
+
+Define the corrected noise residue term as:
+
+                                                  min(t+m,T )
+                                        1                                          ηt =   X   √αk−1|Bk|σ                                    (24)                                  √αt−1
+                                                 k=t+1
+
+Then the upper bound of the error recursion can be expressed as:
+
+                                                                         |δt−1| ≤ρt|δt| + ηt                                             (25)              d
+
+Next, we need to go from the time step t = T to t = 0, and it is obvious that δT = 0. At this time, we can get:                               c
+
+                                                T    t−1  !
+                                                                       |bδ0| ≤ X Y ρk   ηt                                           (26)
+                                                   t=1  k=1
+
+After substituting the noise residue term, we can obtain the upper bound of the norm of the error-propagation equation with
+the correction term added:
+                                     T    t−1  !        min(t+m,T )                                                1                                                |  ≤σ X Y ρk    X   √αk−1|Bk|                            (27)                                              bδ0|               √αt−1                                       t=1  k=1             k=t+1
+
+Since αt is monotonically decreasing and k ≥t + 1, this means:
+                              √αk−1                           ≤1 ⇒√αk−1 ≤√αt−1                                      (28)                                √αt−1
+
+Then
+                                       min(t+m,T )               min(t+m,T )
+                              1             X                                  √αk−1∥Bk∥≤                         √αt−1         X   ∥Bk∥                             (29)
+                                      k=t+1                   k=t+1
+
+Therefore, bδ0 satisfies the following relationship
+
+                                           T    t−1  ! min(t+m,T )
+                                                          |bδ0| ≤σ X Y ρk  X   ∥Bk∥                                   (30)
+                                             t=1  k=1       k=t+1
+
+
+The uncorrected error-propagation equation is
+
+                                              δt−1 = Atδt + Btεt                                             (31)
+
+                                                12
+
+              Error Propagation Mechanisms and Compensation Strategies for Quantized Diffusion Models
+
+By recursive expansion, we can calculate that the upper bound of its norm is
+
+                                                T    t−1  !
+                                                    |δ0| ≤σ X Y ρk  |Bt|                                         (32)
+                                                   t=1  k=1
+
+Combining Eq. 30 and Eq. 32, for bδ0 < δ0 to hold, it can be achieved by satisfying the following relationship
+
+                                       min(t+m,T )               min(t+m,T )
+                              1             X                                  √αk−1∥Bk∥≤                         √αt−1         X   ∥Bk∥                             (33)
+                                      k=t+1                   k=t+1
+
+Ultimately, the following formula needs to hold
+
+                                            min(t+m,T )
+              X   ∥Bk∥≤∥Bt∥                                          (34)
+
+                                           k=t+1
+
+Obviously, the value of m should be 1. This implies that at time step t, only the quantization errors at steps t + 1 and t need
+to be considered.
+
+C. Empirical Study of Error Accumulation Steps
+
+Starting from the proposed mathematical model, we derive the original form of the correction term Eq. 10, so we can
+                           √αt
+get the recursive formula∆t = √αt−1 ∆t−1 −Btεt. Then, based on the constraint that ”the error upper bound decreases
+after adding the correction term”, we present the actual approximate solution Eq. 13, the he recursive formula is ∆t ≈
+ √αt
+√αt−1 Bt+1εt+1 −Btεt. Appendix B presents the complete derivation process.  It is important to emphasize that the
+aforementioned transformation involves no errors when m = T −t; in essence, it is merely a formal transformation designed
+to facilitate subsequent analysis. On this basis, we conducted rigorous mathematical derivation and proof for the selection
+of m, with the explicit objective of ”reducing the error upper bound after introducing the correction term δt”. Eventually, the
+optimal solution m = 1 was obtained. This implies that at any time step, the cumulative error of the model is only related to
+the step-wise quantization errors of the immediately preceding two time steps—a finding that constitutes one of the core
+contributions of this study.
+
+As show in Table 5, we further supplement the actual test data based on the SDXL and PixArt-σ models with backbones
+quantized using SVDQuant. It is observed that the performance of iterative solving based on Eq. 10 is significantly inferior
+to that of two-step approximate solving based on Eq. 13.
+
+                              Table 5. Quantization Performance Comparison of Different Models.
+
+                      Model      Method     FID↓   IR↑   LPIPS↓  PSNR↑
+
+                                  FP16       16.60   0.729        -            -
+                              SVDQuant     16.6   0.718    0.119     26.4
+                  SDXL
+                         TCEC (Eq. 10)   16.5   0.710    0.121     26.1
+                         TCEC (Eq. 13)   16.0   0.728    0.092     27.3
+
+                                  FP16        16.6   0.944        -            -
+                              SVDQuant     16.3   0.955    0.109     23.7
+                         PixArt-σ
+                         TCEC (Eq. 10)   16.5   0.932    0.112     23.3
+                         TCEC (Eq. 13)   16.2   0.964    0.098     24.5
+
+
+D. Compatibility with Different Solvers.
+
+In this section, we extend TCEC to other solvers to demonstrate its generality, such as the most commonly used high-order
+solver DPM++ (Lu et al., 2022). The iterative update for DPM-Solver++ (2nd-order variant) is given by:
+
+                              ∆t
+                         xt−1 = xt +     [fθ(xt, t) + fθ(xt + ∆t · fθ(xt, t), t −∆t)]                         (35)
+                                    2
+
+                                                13
+
+              Error Propagation Mechanisms and Compensation Strategies for Quantized Diffusion Models
+
+where fθ(x, t) = −   1   µθ(xt, t) represents the noise prediction network. Let ˜fθ = fθ + εt denote the quantized                 √1−αt
+prediction, where εt is the per-step quantization error. The perturbed update becomes:
+
+                                               ˜xt−1 = xt−1 + δt−1 = Φ(˜xt, ˜fθ)                                       (36)
+
+Expanding to second-order Taylor series:
+
+                          ∂Φ      ∂Φ        1 ∂2Φ
+                              δt−1 =       δt +        εt  +       δ2t +O(δ3t )                            (37)
+                                   ∂xt         ∂ft        2 ∂x2t
+                                                      Linear| {zTerm}     Quantization| {z }Error    Nonlinear|  {z Term}
+
+Neglecting higher-order terms, define propagation matrices:
+
+                          ∂Φ      ∆t
+                        At =   = I +    (Jft + Jft−∆t · (I + ∆tJft))                              (38)
+                                  ∂xt       2
+
+                               ∂Φ   ∆t
+                               Bt =   =     [I + (I + ∆tJft)]                                      (39)
+                                           ∂ft    2
+where Jft = ∇xfθ(xt, t) is the Jacobian matrix. Then, we can obtain the error propagation equation that relates the per-step
+quantization error to the cumulative error:
+                                              δt−1 = Atδt + Btεt                                             (40)
+
+DPM has an error-propagation equation structurally similar to that of DDIM, with only differences in propagation coefficients.
+This demonstrates the generality of our theoretical framework.
+
+The error propagation incorporates temporal dependencies:
+
+                                  t+m         t+m k−1  
+                                  δt−1 = Y Akδt+m + X Y Aj                                         (41)                                   Bkεk
+                                         k=t           k=t   j=t
+
+with window size m = 2 for 2nd-order DPM-Solver++. Implement truncated SVD for computational efficiency:
+
+                                            Jft ≈UtΣtVTt   (rank ≤r)                                        (42)
+
+Yielding approximated propagation:
+
+                         ∆t
+                 At ≈I +    UtΣtVtT + Ut−∆tΣt−∆tVTt−∆t · (I + ∆tUtΣtVTt )                     (43)
+                             2
+
+The error correction term becomes:
+                                                         t+2
+                                     ∆DPM++t   = − X γkBkεk                                          (44)
+                                                       k=t
+
+with temporal weights:
+                                                                k                                    √αk−1   
+                                   γk = √αt−1  · exp −λ X ||Jfj||F                                    (45)                                                               j=t
+
+
+E. Timestep-Aware Quantization Error
+
+As illustrated in the Figure 3, we compare the generation results of the full-precision model (FP16) and the quantized model
+(W4A8) across different denoising steps. Three key empirical observations emerge:
+
+
+   • Cumulative evolution of errors: At early steps (e.g., Step 1), the discrepancy between FP16 and W4A8 is relatively
+     small, but the error gradually accumulates as denoising proceeds (Step 0.75 →0.5 →0.25), exhibiting distinct spatial
+     structures. This corroborates our finding of Timestep-Dependent Error Characteristics, indicating that quantization
+     error is not uniformly distributed but evolves dynamically over timesteps.
+
+                                                14
+
+              Error Propagation Mechanisms and Compensation Strategies for Quantized Diffusion Models
+
+
+
+
+
+Figure 3. Flux visualization of quantization errors during denoising. We compare the full-precision model (FP16) and the quantized
+model (W4A8) under the prompt “hummingbird flying near a flower. 4k ultra realistic ray tracing dynamic lighting” with hyperparameters
+num timesteps=4 and guidance scale=3.5. The figure illustrates three key phenomena: (1) quantization errors accumulate as
+denoising progresses (Step 1 →0.75 →0.5 →0.25), exhibiting distinct spatial structures; (2) the errors are strongly correlated with
+the model outputs, particularly along object boundaries and textured regions; and (3) high-frequency components such as feather edges
+and flower petals amplify the discrepancies, highlighting the timestep-dependent and output-correlated nature of error propagation in
+quantized diffusion models.
+
+
+
+   • Tight correlation with outputs: Both the visualized difference maps and channel-wise error slices reveal that the error
+     patterns are highly aligned with the generated structures (e.g., feather edges of the bird, textures of the petals). This
+     suggests that quantization errors are not random noise but are strongly coupled with the model outputs, particularly in
+     regions rich in details. This observation is consistent with Output-Correlated Error Propagation, where errors propagate
+     in tandem with the content being generated.
+
+
+
+   • Amplification in high-frequency regions: The difference visualizations further show that quantization errors are most
+     prominent in high-frequency regions such as object boundaries and fine textures. This demonstrates that the statistical
+     correlation of errors with outputs is concentrated on high-frequency components, which are critical for perceptual
+      quality.
+
+F. Ablation experiment of regularization term λ1
+
+As shown in Eq. 15, the parameter λ1 serves to restrict the magnitude of the error correction coefficient, functioning as
+a regularization term. Moreover, to ensure that L(K) is a strictly convex function with respect to K, it is imperative that
+λ1 > 0. We determined the calculation strategy for the λ1 value through practical comparative experiments. As shown in the
+                                                                                                                                        mean(˜µ2)
+Table 6, the grid search strategy does not exhibit any performance advantage over the empirical rule λ1 = 0.01 ×   var(µ)   ,
+and it has two drawbacks: (1) The grid search strategy requires setting a value range and the number of grid search steps,
+which incurs significant tuning costs for different models. (2) The grid search strategy needs to repeatedly calculate Eq. 17
+multiple times, whereas the empirical rule only requires a single calculation. Therefore, we ultimately adopted the empirical
+rule to determine the value of λ1. Essentially, the empirical rule is a formula-based fitting based on experimental data.
+
+                                                15
+
+              Error Propagation Mechanisms and Compensation Strategies for Quantized Diffusion Models
+
+                             Table 6. Ablation experiment on the selection of regularization term λ1
+
+                    Model        Method        FID↓   IR↑   LPIPS↓  PSNR↑
+
+                          SVDQuant (W8A8)    16.6   0.718    0.119     26.4
+                SDXL   TCEC (grid search)    16.2   0.723    0.090     27.1
+                      TCEC (empirical rule)   16.0   0.728    0.092     27.3
+
+
+G. The impact of inference steps on TCEC performance
+
+Table 1 presents the performance improvements on SDXL-Turbo (4-step), showing that TCEC is likewise applicable to
+high-speed generative models. However, it is important to note that the gains on SDXL-Turbo are smaller than those on
+SDXL (50-step). The core reason is that the primary value of TCEC lies in mitigating the accumulation of quantization
+errors during iterative inference, and thus its performance gains scale directly with the amount of accumulated error. The
+relatively modest improvements on SDXL-Turbo (4-step) stem from the fact that the small number of steps prevents errors
+from forming substantial accumulation. Therefore, taking SDXL-Turbo as the baseline, we further conducted additional
+experiments to investigate the minimal effective number of steps for TCEC.
+
+               Table 7. Comparison of SVDQuant and SVDQuant+TCEC across models and steps on MJHQ dataset.
+
+               Model      Step       Method      FID↓  PSNR↑  FID ↓  PSNR ↑  Avg
+
+                                SVDQuant       16.6     26.4         -           -          -
+            SDXL      50
+                            SVDQuant+TCEC   16.0     27.3      0.6       0.9      1.5
+
+                                SVDQuant       24.3     24.0         -           -          -
+             SDXL-Turbo    4
+                            SVDQuant+TCEC   24.5     24.9      -0.2      0.9      0.7
+
+                                SVDQuant       25.8     18.6         -           -          -
+             SDXL-Turbo    3
+                            SVDQuant+TCEC   25.6     18.9      0.2       0.3      0.5
+
+                                SVDQuant       27.7     17.1         -           -          -
+             SDXL-Turbo    2
+                            SVDQuant+TCEC   27.7     17.3      0        0.2      0.2
+
+
+As shown in Table 7, when the number of iterative steps is ≥3, TCEC produces meaningful improvements (with gains ≥0.5
+on key metrics). When the number of steps is < 3, the improvements are constrained by the limited amount of accumulated
+error and are typically < 0.2 (within the range of experimental noise).
+
+H. Inference Overhead of TCEC
+
+TCEC improves performance by performing error correction on the output of the quantized model, and it is completely
+orthogonal to the backbone quantization algorithm. As shown in Eq. 14, the computation of single-step quantization error
+involves no complex operations and is accomplished solely through a non-linear mapping: εt = Kt ⊙˜µθ(˜xt, t), where Kt
+denotes a timestep-conditioned channel-wise scaling matrix, and ⊙represents element-wise multiplication. Consequently,
+the additional theoretical computational complexity introduced at each step is NC2HW, which is negligible compared
+to that of the DIT/Unet-Backbone. Practical test data on the Nvidia A800-40G platform show in Table 3 that the extra
+end-to-end latency incurred is less than 0.5%, with specific test data provided in the table below.
+
+I. Calibration Dataset Ablation
+
+To further verify the impact of the calibration dataset on TCEC performance, we provide an explanation from both theoretical
+and experimental perspectives.
+
+
+   • Rationale for selecting the calibration dataset: The size of the calibration set is chosen based on a trade-off between
+    performance and efficiency. As show in Table 8, using SVDQuant-W8A8 as the base quantization algorithm, with
+   COCO as the calibration set and MJHQ as the evaluation set, the results shown in the table indicate that when the
+     calibration set contains fewer than 1024 samples, increasing the number of samples leads to significant performance
+
+                                                16
+
+              Error Propagation Mechanisms and Compensation Strategies for Quantized Diffusion Models
+
+    improvements. However, when the calibration set exceeds 1024 samples and reaches 2048, performance gains plateau.
+     Excessive calibration samples provide no additional benefit and instead prolong the calibration process. Therefore, we
+     select 1024 samples as the standard calibration set size in image generation task.
+
+   • TCEC is insensitive to the domain of the calibration dataset: The input to TCEC’s error-calibration module is the
+     output of the DIT model, which has already undergone the following processing pipeline: 3D-VAE preprocessing →
+   3D-VAE Encoder inference →DiT inference. The 3D-VAE preprocessing standardizes the input-output distribution,
+    and the subsequent VAE Encoder and DIT inference further reinforce this effect. As a result, the output distributions
+     of the DIT model converge across different datasets, making the error-correction coefficients largely insensitive to
+     the choice of calibration data. In Table 2, OpenSora uses WebVid as the calibration set and VBench—a dataset with
+    markedly different scenes—for evaluation. Despite the domain shift, TCEC consistently improves performance (e.g.,
+    +2.08 on W8A8 Imaging Quality and +3.90 on W4A4), providing direct evidence of its robustness to distributional
+     differences.
+
+
+                   Table 8. Performance comparison of SDXL with SVDQuant and TCEC at different data sizes.
+
+                         Method       Data Size  FID↓  PSNR↑  FID ↓  PSNR↑  Avg
+
+                       SVDQuant              -       16.6     26.4         -           -          -
+           SDXL                   SVDQuant+TCEC    2048     16.0     27.4      0.6      1.0     1.6
+                   SVDQuant+TCEC    1024     16.0     27.3      0.6      0.9     1.5
+                   SVDQuant+TCEC     512      16.2     26.8      0.4      0.4     0.8
+                   SVDQuant+TCEC     256      16.4     26.7      0.2      0.3     0.5
+
+
+
+J. Additional comparison with QNCD
+
+Since TAC (Yao et al., 2024) has not yet released its code, while QNCD (Chu et al., 2024) has made its code and full
+experimental details publicly available. We have added comparisons between TCEC and QNCD in our revision, strictly
+aligning our setup with Table 1 of the QNCD paper.
+
+For 4-bit weight quantization, we adopt BRECQ and AdaRound to preserve model performance. For each experiment, we
+report the widely used Fr´echet Inception Distance (FID) and sFID, and we additionally provide Inception Score (IS) to
+ensure consistency with previously reported results. All quantization outcomes are obtained on CIFAR-10 (32×32) using a
+DDIM sampling configuration with 50,000 generated sample:
+
+
+                           Table 9. Comparison of TCEC with the error compensation method QNCD.
+
+                                             DDIM(steps=100)      DDIM(steps=250)
+                 Method     Bitwidth (W/A)
+                                               IS↑   FID↓   sFID↓    IS↑   FID↓   sFID↓
+
+                 Q-Diffusion         4/8         9.41   4.92    5.13    9.64    4.37    4.59
+            QNCD           4/8         9.53   4.85    5.06    9.78    4.43    4.51
+             TCEC           4/8         9.65   4.79    4.91    9.92    4.40    4.45
+
+                 Q-Diffusion         4/6         7.53   39.07   43.36    7.81   34.65   37.29
+            QNCD           4/6         8.86   12.26   14.83    9.01   11.09   13.46
+             TCEC           4/6         9.25   10.76   12.25   10.11   9.67    11.75
+
+
+The experimental results show that TCEC, which performs cumulative error correction based on theoretically derived
+error-propagation equations, has a clear advantage over methods that only perform single-step error correction. Under
+the W4A8, DDIM-100 setting, TCEC improves IS by 0.12 and reduces FID by 0.06 compared with QNCD. Under the
+lower-activation-bitwidth W4A6 configuration, this advantage becomes even more pronounced: IS improves by 0.39 and
+FID decreases by 1.50. This is primarily because lower-bit activation quantization leads to significantly amplified cumulative
+errors, whereas TCEC’s cumulative-error-correction mechanism effectively mitigates this issue.
+
+                                                17
+
+              Error Propagation Mechanisms and Compensation Strategies for Quantized Diffusion Models
+
+K. Visual Quality Results.
+
+
+       FP16       GGUF W4     ViDiT-Q W4A4  SVDQuant W4A4 TCEC W4A4
+
+
+
+
+
+Figure 4. Qualitative visual results comparison. Prompt1: Luffy from ONEPIECE, handsome face, fantasy. Prompt2: The image features
+a woman wearing a red shirt with an icon. She appears to be posing for the camera, and her outfit includes a pair of jeans. The woman
+seems to be in a good mood, as she is smiling. The background of the image is blurry, focusing more on the woman and her attire.
+Prompt3: Bright scene, aerial view, ancient city, fantasy, gorgeous light, mirror reflection, high detail, wide angle lens.
+
+
+L. Human Evaluation
+
+Table 10. GSB human evaluation results on CogVideoX text-to-video generation. Positive values indicate that TCEC is preferred over the
+corresponding baseline.
+
+                              Metric       TCEC vs BF16  TCEC vs ViDiT-Q
+
+                            Overall video quality       0.25%           8.72%
+                       Prompt response fidelity      -0.42%           6.88%
+                           Motion quality          -1.67%           8.04%
+                            Frame/visual quality        -1.13%           6.16%
+
+
+We apply W4A8 quantization to CogVideoX and construct a text-to-video (T2V) evaluation benchmark with 240 prompts
+covering both Chinese and English. The evaluation is conducted by professionally trained visual assessment experts from
+our team following the GSB protocol, where each sample is scored by one evaluator and further calibrated by another
+evaluator to ensure consistency. As shown in Table 10, TCEC achieves comparable human preference scores to the BF16
+baseline, with only minor differences across prompt response fidelity, motion quality, and frame-level visual quality, while
+slightly improving overall video quality by 0.25%. In comparison with ViDiT-Q, TCEC consistently obtains higher GSB
+scores across all evaluated dimensions, with gains of 8.72% in overall video quality, 6.88% in prompt response fidelity,
+8.04% in motion quality, and 6.16% in frame/visual quality. These results indicate that TCEC preserves the perceptual
+quality of the BF16 model while providing clear improvements over the existing quantized baseline.
+
+
+                                                18
