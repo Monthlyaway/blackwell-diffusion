@@ -1,0 +1,1310 @@
+  GPTAQ: Efficient Finetuning-Free Quantization for Asymmetric Calibration
+
+
+                  Yuhang Li 1 Ruokai Yin 1 Donghyun Lee 1 Shiting Xiao 1 Priyadarshini Panda 1
+
+
+                          Abstract                                                                            min ||ŵX − wX||2
+                                                                                                 X
+     We introduce GPTAQ, a novel finetuning-free                                 Quantized               Calibrating          Unquantized
+     quantization method for compressing large-scale                                              (a) Symmetric Calibration
+     transformer architectures. Unlike the previous                                              X̃
+                                                                                Unquantized             Unquantized           Unquantized
+     GPTQ method, which independently calibrates
+                                                                                                              min ||ŵX − wX̃||2
+     each layer, we always match the quantized layer’s                                           X
+                                                                                 Quantized               Calibrating          Unquantized
+     output to the exact output in the full-precision                                  Layer 1                 Layer 2             Layer 3
+     model, resulting in a scheme that we call asym-                                             (b) Asymmetric Calibration
+     metric calibration. Such a scheme can effectively
+     reduce the quantization error accumulated in pre-                   Figure 1. Calibration pipeline in the symmetric way (GPTQ) and
+     vious layers. We analyze this problem using opti-                   the asymmetric way (GPTAQ).
+     mal brain compression to derive a close-formed                      significant deployment challenges across all computing plat-
+     solution. The new solution explicitly minimizes                     forms, from servers to edge devices. Moreover, transformers
+     the quantization error as well as the accumulated                   enable multi-modal architectures, which combine multiple
+     asymmetry error. Furthermore, we utilize vari-                      transformer architectures and make it challenging to operate
+     ous techniques to parallelize the solution calcu-                   under resource-constrained environments.
+     lation, including channel parallelization, neuron
+     decomposition, and Cholesky reformulation for                       Quantization (Gholami et al., 2022) has emerged as a
+     matrix fusion. As a result, GPTAQ is easy to                        promising approach to address these challenges by reducing
+     implement, simply using 20 more lines of code                       the precision of weights and activations, thereby accelerat-
+     than GPTQ but improving its performance under                       ing both memory access and computation. However, current
+     low-bit quantization. Remarkably, on a single                       state-of-the-art quantization methods often rely on model
+     GPU, we quantize a 405B language transformer                        fine-tuning. These approaches (Shao et al., 2023; Liu et al.,
+     as well as EVA-02—the rank first vision trans-                      2024) update parameters through gradient descent, a process
+     former that achieves 90% pretraining Imagenet                       that becomes increasingly challenging with model size. For
+     accuracy. Code is available at Github.                              instance, Malinovskii et al. (2024) requires 8 A100 GPUs
+                                                                         running for 8 days to fine-tune a 70B parameter language
+                                                                         model. This computational burden becomes particularly
+1. Introduction                                                          problematic given the numerous possible quantization con-
+                                                                         figurations, including bit formats, symmetry choices, etc.,
+The emergence of transformer architectures (Vaswani, 2017)               making fine-tuning-based quantization less efficient.
+has led to unprecedented scaling in model sizes and com-
+                                                                         This work focuses on finetuning-free quantization—an ap-
+putational demands in both vision and language domains.
+                                                                         proach that circumvents gradient-based optimization in fa-
+In computer vision, models like ViT-G/14 (Zhai et al.,
+                                                                         vor of forward-pass calibration computation. Several meth-
+2022) encompass 2 billion parameters and require 2860
+                                                                         ods have emerged in recent literature (Lin et al., 2023;
+GFLOPs—700 times that of ResNet-50—for processing a
+                                                                         Dettmers et al., 2022; Nagel et al., 2019; Liu et al., 2021).
+single image. Language models have scaled even further,
+                                                                         Among these approaches, GPTQ (Frantar et al., 2022)1 has
+with architectures like LLaMA-3-405B (Meta, 2024) reach-
+                                                                         distinguished itself through a particularly effective com-
+ing hundreds of billions of parameters. This scale poses
+                                                                         bination of speed and accuracy, leading to its widespread
+   1                                                                     adoption across the machine learning community, with over
+     Department of Electrical Engineering, Yale University. Corre-
+spondence to: Yuhang Li <yuhang.li@yale.edu>.                            5,321 quantized transformers now available on the Hugging-
+Proceedings of the 42 nd International Conference on Machine                1
+                                                                             While the authors used the name “OPTQ” in the final camera-
+Learning, Vancouver, Canada. PMLR 267, 2025. Copyright 2025              ready paper, we use “GPTQ” throughout this work as it has become
+by the author(s).                                                        the more widely recognized name in the broader community.
+
+                                                                     1
+                                                           GPTAQ
+
+face Hub (Huggingface, 2025). The method’s broad API                 and thus does not require backpropagation. Both our method
+support and straightforward implementation have made it              and GPTQ can be combined with above mentioned methods.
+the de facto standard for quantizing emerging transformer
+                                                                     Finetuning-based Quantization. Fintuning-based quan-
+architectures, enabling rapid deployment.
+                                                                     tization costs more computation resources to compute for-
+In this work, we identify a crucial problem in GPTQ, which           ward and backward propagation. Full network finetun-
+we call symmetric calibration. The symmetric calibration             ing (Malinovskii et al., 2024; Liu et al., 2024; Dettmers
+problem arises from the fact that each layer optimizes the           et al., 2023; Wang et al., 2023) can achieve good perfor-
+objective of ||ŵX − wX||2F where the input X is coming              mance but they are restricted to smaller models. Local fine-
+from the previous quantized layer’s output. This input poses         tuning approaches can alleviate this problem (Nagel et al.,
+a deviation from the original model’s input activation X̃, as        2020; Hubara et al., 2020; Li et al., 2021; Wei et al., 2022a;
+shown in Fig. 1. Our objective involves the input activation         Shao et al., 2023; Tseng et al., 2024), nevertheless, the time
+from the full precision model, which we call asymmetric              and resources needed are still a lot more than finetuning-free
+calibration: In this work, we tackle asymmetric calibration          approaches.
+by proposing GPTAQ, where A stands for input activation
+                                                                     Optimal Brain Surgeon (OBS). It was originally applied
+asymmetry. Our contribution includes:
+                                                                     to small networks with hundreds of weights (LeCun et al.,
+1. We analyze the asymmetric calibration and show that the           1989; Hassibi et al., 1993). Efforts have been made to re-
+   optimal update to weights needs to account for quantiza-          duce the estimation complexity of Hessian on larger models,
+   tion error, inverse Hessian, as well as input deviation.          like Fisher approximation (Singh & Alistarh, 2020), K-FAC
+2. We propose to execute the asymmetric calibration via              approximation (Dong et al., 2017). Our approach extends
+   several modifications, including efficiently parallelizing        the Optimal Brain Compression (Frantar & Alistarh, 2022)
+   all output channels and decomposing the residual error            which uses Gram layer input as the Hessian matrix to per-
+   into each channel dimension to leverage efficiency.               form layer-wise quantization. The key difference is the in-
+3. Using the above method, our proposed GPTAQ only re-               troduction of a correction term in the input for ground truth
+   quires 20 lines of more code than GPTQ and improve its            target, leading to an asymmetric calibration framework.
+   performance on both vision and language transformers.
+   GPTAQ effectively quantizes extremely large transform-            3. Background
+   ers, including LLaMA3.1-405B and EVA-02.
+                                                                     3.1. Notations
+2. Related Work                                                      We adopt row-vector notation throughout this paper. Vectors
+                                                                     and matrices are denoted by bold lowercase and uppercase
+Finetuning-Free Quantization. Finetuning-free quantiza-
+                                                                     letters respectively. For instance, a linear operation between
+tion gathers particular interest as it can immediately export
+                                                                     a weight vector and input activations is expressed as: y =
+quantized checkpoints given the massiveness of pre-trained
+                                                                     wX where w ∈ R1×n represents a row of weights (output
+large models. A classic finetuning-free approach is to cor-
+                                                                     channel) and X ∈ Rn×k denotes the input activation matrix,
+rect the distribution using bias and scales, (Banner et al.,
+                                                                     with n being the number of input neurons. Quantization
+2019; Lin et al., 2023; Nagel et al., 2019). Moreover, Lin
+                                                                     is represented as ŵ = quant(w). For indexing, we use
+et al. (2023); Xiao et al. (2023); Wei et al. (2022b; 2023)
+                                                                     subscripts to denote specific elements or subsets of vectors
+have proposed to reduce the outlier problem in language
+                                                                     and matrices. Notably, negative indices indicate the removal
+transformers. Other approaches involve architecture modifi-
+                                                                     of a neuron (corresponding to a row in X). For example,
+cations like channel splitting and merging (Zhao et al., 2019;
+                                                                     X−1 ∈ R(n−1)×k represents the input activation matrix
+Liu et al., 2023a). Recently, incoherence processing (Chee
+                                                                     with its first input neuron removed.
+et al., 2023) has been proposed to transform the weight
+distribution into a more quantization-friendly one. Tseng
+et al. (2024) adopts Hadamard transforms to improve trans-           3.2. OBQ & GPTQ
+form efficiency and Ashkboos et al. (2024) further extends           Converting floating-point model parameters W ∈ Rm×n
+it with an online operation to transform activations. Hetero-        from FP16 to integer representations Ŵ demands a calibra-
+geneous treatment, e.g., Dettmers et al. (2022); Huang et al.        tion process to preserve model behavior. This calibration
+(2024a;b), allocates more quantization spaces (higher preci-         is formalized in the Optimal Brain Quantization (OBQ)
+sion) for salient entries, which, however, requires complex          framework, which GPTQ implements efficiently for large
+hardware design.                                                     models. At its core, OBQ calibration process minimizes the
+The precursor of our method, GPTQ (Frantar et al., 2022)             difference between the original and quantized layer outputs:
+optimizes the weight elements using closed-form solutions
+                                                                       min ||(w + ∆w)X − wX||2F , s.t. ∆w = ŵ − w. (1)
+                                                                        ∆w
+
+                                                                 2
+                                                                                                       GPTAQ
+
+               (a) GPTQ                                          (b) GPTAQ                                       where the activation MAE loss across transformer blocks
+                                                                                                                 continues to increase during GPTQ quantization, and thus
+                                              0.8                                                0.8             reveals a fundamental bias in symmetric calibration. To
+                                              0.7                                                0.7
+                                              0.6                                                0.6             address this challenge comprehensively, our work advances
+
+
+
+
+                                                                                                  MAE Loss
+                                              0.5                                                0.5
+                                             0.4
+                                             0.3
+                                                                                                0.4
+                                                                                                0.3
+                                                                                                                 two primary contributions: first, a rigorous theoretical frame-
+                                             0.2                                                0.2              work that optimally handles asymmetric calibration, and
+                                             0.1                                                0.1
+                                             0.0                                                0.0
+  0                                     30          0                                      30                    second, an efficient GPU implementation strategy that crys-
+  Ch 1k                              25             Ch 1k                               25
+    ann 2k                        20 x                ann 2k                         20 x                        tallizes these insights into the GPTAQ framework. We also
+        el I                    15 Inde                   el I                     15 Inde
+             nd 3k            10 ck                            nd 3k             10 ck
+               ex           5 Blo                                ex            5 Blo                             show the MAE loss surfaces using GPTAQ in Fig. 2(b).
+                   4k   0                                            4k    0
+                                                       e − X|)
+Figure 2. Visualization of input activation MAE loss (|X
+when calibrating LLaMA3-8B using GPTQ and GPTAQ.                                                                 4.1. Optimal Framework
+                                                                                                                 We now develop a solution to the asymmetric calibration
+Using OBS framework (Hassibi et al., 1993), OBQ solves                                                           problem defined in Eq. (4). Let us first consider opti-
+this optimization problem iteratively. For each weight q, it                                                     mization for a single output channel (one row of weights).
+computes the optimal quantized value and corresponding                                                           We introduce r to represent the output activation residuals
+adjustment:                                                                                                      wXe − wX, allowing us to reformulate the objective as:
+
+              (ŵq − wq )2            (ŵq − wq )                                                                         min ||∆wX − r||2F , s.t. ∆w = ŵ − w.             (5)
+q = arg min         −1      , ∆w =                · (H−1
+                                                      q,: ).
+                                                                                                                          ∆w
+         q        Hqq                    H−1
+                                           qq
+                                                         (2)                                                     Our optimization strategy proceeds iteratively by:
+where H−1 = (XX⊤ )−1 represents the inverse Hessian                                                              1. Selecting a weight wq for quantization,
+matrix. After quantizing each weight, the inverse Hessian                                                        2. Computing the optimal weight updates ∆w to minimize
+matrix is updated efficiently using Gaussian Elimination to                                                         the loss function.
+exclude the quantized entry:
+                                                                                                                 For the q-th weight quantization, we introduce the constraint
+                                                                         H−1   −1 
+                                                                           :,q Hq,:                              ∆we⊤ q + wq − ŵq = 0, where eq represents a unit vector
+       H−1         ⊤ −1
+        −q = (X−q X−q ) =                                   H   −1
+                                                                     −                            (3)            with all elements set to 0 except for a 1 in the q-th position.
+                                                                            H−1
+                                                                             qq
+                                                                                                                 This leads to a nested optimization problem:
+While OBQ provides a closed-form solution, its computa-
+                                                                                                                 min min{||∆wX − r||2F } s.t. ∆we⊤
+                                                                                                                      
+tional cost becomes prohibitive for billion-parameter trans-                                                                                             q + wq − ŵq = 0 .
+                                                                                                                  q     ∆w
+former models. GPTQ (Frantar et al., 2022) addresses this                                                                                                              (6)
+limitation by enhancing parallelization and improving nu-                                                        To solve this constrained optimization problem, we formu-
+merical stability through Cholesky Reformuation, making                                                          late its Lagrangian:
+the approach practical and robust for models with hundreds
+of billions of parameters.                                                                                             L = ||∆wX − r||2F + λ(∆we⊤
+                                                                                                                                                q + wq − ŵq ).             (7)
+
+                                                                                                                 The optimal solutions are obtained by taking derivatives of
+4. GPTAQ Methodology                                                                                             the Lagrangian:
+We contend that a key limitation of GPTQ and the original                                                                  
+                                                                                                                               ∂L
+OBQ lies in their symmetric treatment of input activations,
+                                                                                                                           
+                                                                                                                                   = 2∆wH − 2rX⊤ + λeq
+                                                                                                                              ∂∆w                               ,        (8)
+that fails to account for how quantized layers progressively
+                                                                                                                            ∂L = ∆we⊤ + w − ŵ
+                                                                                                                           
+transform the activation patterns. This oversight, which be-                                                                  ∂λ          q      q     q
+comes particularly acute as quantization proceeds through
+deeper layers, motivates our introduction of an asymmetric                                                       and setting these derivatives to zero, which yields the opti-
+calibration framework designed to preserve the character-                                                        mal weight update ∆w:
+istics of the floating-point model’s layer inputs X̃. The                                                                         (ŵq − wq )               ⊤ −1
+optimization objective becomes:                                                                                           ∆w =                · (H−1
+                                                                                                                                                  q,: ) + rX H−q ,          (9)
+                                                                                                                                     H−1
+                                                                                                                                       qq
+                     e 2 , s.t. ∆w = ŵ − w, (4)
+  min ||(w + ∆w)X − wX||
+      ∆w
+                        F                                                                                        with the corresponding loss function:
+
+                             e − X) can come from both                                                                     (ŵq − wq )2
+In practice the difference (X                                                                                         Lq =               + rr⊤ − rX⊤ H−1
+                                                                                                                                                      −q Xr
+                                                                                                                                                            ⊤
+activation quantization and weight quantization in previous                                                                     H−1
+                                                                                                                                  qq
+                                                                                                                                                                           (10)
+layers. This deviation accumulates systematically through                                                                    (ŵq − wq ) ⊤ −1
+                                                                                                                          −2            rX H:,q ,
+the network’s depth—a phenomenon we show in Fig. 2(a),                                                                          H−1
+                                                                                                                                  qq
+
+
+                                                                                                             3
+                                                           GPTAQ
+
+where H−1 −q , according to Eq. (3), represents the inverse                        W:,q                       ∆Xq,:                    X⊤
+                                                                                                                                        :,q:                  H−1
+                                                                                                                                                               −q:
+Hessian matrix after applying Gaussian elimination to zero
+out the q-th row and column. The complete derivation is
+                                                                                             ×                           ×                          ×
+provided in Appendix A.1. The optimal framework pro-
+ceeds iteratively by first computing q = arg minq Lq , then            m                          1                          k                      n
+quantizing the q-th weight to ŵq , and finally updating the               1                              k                      n                      n
+                                                                                       Matrix Fusion                                 Cholesky Reformulation
+remaining full-precision weights by ∆w. This process con-                                 Pq,:                           L(q+1):,(q+1): L⊤
+tinues until all weight elements are quantized.                                                                                          (q+1):,(q+1):
+
+
+However, this direct implementation faces significant effi-                                                                                     ×
+ciency challenges when applied to large transformer models,
+that stem not only from the computational cost of evaluating                   n                                         n
+                                                                                                                             n
+                                                                                                                                                n
+                                                                                                                                                    n
+                                                                                   n
+Lq for each weight, but also from the way different optimal                        ∆XX   ⊤                    L                        MU                        L⊤
+q orderings across output channels prevent effective GPU
+parallelization. The computational burden is particularly
+                                                                                             ×                               ⊙                          ×
+severe as the process involves multiple n × n matrix multi-
+plications for every single weight, becoming prohibitively            n                       n                              n                          n
+                                                                           n                          n                          n                           n
+expensive for large foundation models. Furthermore, each
+                                                                                   Unselected                 0-valued               1-valued               Real-valued
+weight update necessitates re-estimation of the residual out-
+put r. To address these limitations, we propose four opti-           Figure 3. Computing paradigm of the second term for residual
+                                                                     output error in q = 2 iteration. The inverse Hessian matrix is fac-
+mization steps that achieve efficiency comparable to GPTQ,
+                                                                     torized by Cholesky Decomposition, furthermore, ∆Xq,: X⊤ H−1   −q:
+which we detail in the following section.                            is fused to the q-th row of matrix P, which can be computed in
+                                                                     parallel. Dimensions are in the bottom left corner of each matrix.
+4.2. Efficient Solution
+Step 1, Arbitrary orders of handling q. The massive                  These challenges should be addressed to achieve practical
+parameter space of large-scale foundation models suggests            efficiency for large-scale models.
+an important optimization: we can process weights in an
+arbitrary order rather than strictly following the optimal se-       Step 2, Efficient Residual Decomposition. Another cru-
+quence of Lq . When quantizing individual weight elements,           cial efficiency consideration in our algorithm is the repeated
+the extensive weight space provides sufficient flexibility           computation of residuals R. Although the term RX⊤ H−1      −q
+to compensate for quantization errors. This insight is sup-          effectively reduces the gap between quantized and full-
+ported by empirical evidence from GPTQ (Frantar et al.,              precision model outputs, the residual output R needs to
+2022), which demonstrates that following the optimal de-             be re-estimated at each new iteration. Denoting the residual
+scending order of Lq offers only marginal improvements               error in input activation ∆X = X̃ − X, the update formula
+over arbitrary ordering.                                             is given by
+
+Processing weights in an arbitrary order yields an additional                                 Rnew = R−q − ∆W∆X−q ,                                                   (12)
+practical advantage: it enables parallel processing of all
+                                                                     which incurs a substantial computational cost, with com-
+rows, efficiently utilizing GPU computational capabilities.
+                                                                     plexity O(mnk), where k is the product of token length and
+We therefore adopt GPTQ’s order of processing columns,
+                                                                     number of calibration samples. The dependence on k poses
+which is sequentially from the first column to the last. For
+                                                                     a particular challenge for large foundation models, where
+each q = 1, 2, 3, . . . , n, we compute the weight updates
+                                                                     k typically exceeds m and n by a factor of 10 ∼ 50 (for
+∆W across all rows simultaneously using:
+                                                                     example on LLaMA2-7B the k is 128 × 2048, which is 64×
+            (Ŵ:,q − W:,q )               ⊤ −1                       greater than n(4096)), leading to prohibitive processing
+   ∆W =                     · (H−1
+                                q,: ) + RX H−q ,         (11)
+                 H−1
+                   qq                                                times.
+where R = WX̃ − WX represents the output residuals                   We propose an alternative approach that eliminates the need
+across all rows (output channels). This formulation allows           to recalculate residual outputs R. Our key insight is that
+us to maintain a single copy of H−1
+                                  −q as it remains constant
+                                                                     residuals can be decomposed into n individual components
+across all rows for a given q.                                       from different neurons:
+                                                                                                                             n
+While this approach enables parallel processing of rows,                                                                     X
+                                                                                             R = W∆X =                               W:,q ∆Xq,: ,                     (13)
+two significant computational challenges remain: the need
+                                                                                                                             q=1
+to estimate new residuals R at each iteration, and the com-
+putational burden of the matrix multiplication RX⊤ H−1   −q .        This decomposition enables a single estimation of R before
+
+                                                                 4
+                                                              GPTAQ
+
+layer calibration. Hence, at q-th iteration, with the first q − 1       Algorithm 1 GPTAQ quantization for one layer
+columns quantized, we focus on quantizing the q-th column                 Input: FP weight W, calibration input X, FP input X̃,
+while minimizing its associated residual error component:                 and Block size B
+            min ||∆W:,q: Xq:,: − W:,q ∆Xq,: ||2F                          H ← XX⊤ , ∆XX⊤ ← (X̃ − X)X⊤
+           ∆W:,q:                                                         L = Inverse   Cholesky(H
+                                                            (14)                                  + λ1 I)
+           s.t. ∆W:,q e⊤
+                       q + W:,q − Ŵ:,q = 0,                              P ← (∆XX⊤ L) ⊙ MU L⊤
+Similarly, the optimal weight update for the q-th iteration               Q ← 0m×n , E ← 0m×B
+becomes:                                                                  for i = 0, B, 2B, . . . do
+                                                                            for j = i, i + 1, . . . , i + B − 1 do
+          (Ŵ:,q − W:,q )                               −1                      Q:,j ← quant(W:,j )
+∆W:,q: =                  ·(H̃−1                  ⊤
+                               q,: )+W:,q ∆Xq,: X:,q: H̃−q .
+               H̃−1
+                 qq                                                             E:,j−i ← (W:,j − Q:,j )/Ljj
+                                                       (15)                     W:,j:(i+B) ← W:,j:(i+B) − E:,j−i L⊤j,j:(i+B)
+where H̃−1 = H−1
+               −(q−1): is the inverse Hessian matrix elimi-
+                                                                                            + W:,j Pj,j:(i+B)
+nated by (q−1) iterations, therefore H̃−1      −1
+                                        −q = H−q: . Notably,                 end for
+the first term in Eq. (15) is the same with GPTQ, while the                  W:,(i+B): ← W:,(i+B): − E · L⊤
+                                                                                                          i:(i+B),(i+B):
+second term is accounted for minimizing the residual error
+                                                                                            + W:,i:(i+B) Pi:(i+B),(i+B):
+in q-th neuron and does not need re-estimation of residual
+                                                                          end for
+error since W:,q is already updated by previous ∆W. Fig. 3
+gives an example of the second term when q = 2.
+Furthermore, the residual decomposition yields significant              full matrix ∆XX⊤ ∈ Rn×n . The key challenge becomes
+computational advantages because we reduce the complex-                 efficiently utilizing the structure of Lq+1:,q+1: L⊤
+                                                                                                                           q+1:,q+1: to
+ity of the second term by a factor of n, due to the fact that           enable parallel processing of each row in P on GPUs. The
+               −1                                                       lower-triangular structure of Lq+1:,q+1: presents an oppor-
+∆Xq,: X⊤ :,q: H−q: ∈ R
+                        1×(n−q)
+                                 is a row vector and W:,q is a
+column vector, requiring only O(mn) complexity to com-                  tunity for computational optimization through vectorization,
+pute the second term. We further optimize our algorithm by              as formalized in the following theorem:
+                           −1
+noting that ∆Xq,: X⊤ :,q: H−q: is independent to the update of          Theorem 4.2. The matrix P is equal to
+weights, thus we can compute each row in advance and store                                                  
+it in a matrix P, such that the second term can be efficiently                     P = (∆XX⊤ L) ⊙ MU L⊤ ,                         (17)
+computed by W:,q Pq,: in q-th iteration.
+                                                                        where MU ∈ 0, 1n×n is a strictly upper-triangular masking
+Step 3, Cholesky Reformulation. The final challenge
+                                                                        matrix with ones above the diagonal and ⊙ denotes element-
+lies in computing P efficiently while maintaining numer-
+                                                                        wise multiplication.
+ical stability. These requirements arise from the need to
+perform Gaussian Elimination on the inverse Hessian n                   Proof is provided in Appendix A.3. With the above formula,
+times and compute matrix multiplications. As model size                 we can compute P in one line code (See Fig. 3 bottom).
+increases, repeated Gaussian Elimination operations accu-               Furthermore, the proposed method integrates seamlessly
+mulate numerical errors. We address this numerical insta-               with GPTQ’s existing implementation, as it also utilizes
+bility through Cholesky decomposition of the inverse Hes-               the Cholesky factor L for computing diagonal values and
+sian: H−1 = LL⊤ , where L represents the lower-triangular               the q-th row vector H̃−1
+                                                                                              q,: . Our implementation extends the
+Cholesky factor. This enables efficient and stable computa-             original GPTQ framework with minimal modifications.
+tion of H−1−q: through the following lemma:
+                                                                        Step 4, Lazy-Batch Updates. With matrix P computed in
+Lemma 4.1. Given the Cholesky factor L for the full in-
+                                                                        advance, we can easily obtain the second term. Moreover,
+verse Hessian matrix H−1 , the inverse Hessian H−1      −q: =
+                                                                        just like GPTQ, the quantization results for column q are
+(X−q: X⊤ −q: )
+              −1
+                  is equivalent to Lq+1:,q+1: L⊤
+                                               q+1:,q+1: .              only affected by updates performed on this very column,
+The proof is provided in Appendix A.2. This formulation                 and so updates to later columns are irrelevant at this point in
+offers better numerical stability compared to Gaussian Elim-            the process. Thus we can lazily batch both terms to achieve
+ination, requiring only matrix slicing and multiplication to            better GPU utilization. Concretely, given a block of columns
+obtain H−1                                                              Q, we first update the columns in the block with a sliced P
+          −q: . Consequently, we can reformulate Pq,: as:
+                                                                        and L, and then update the remaining weights outside the
+          Pq,: = ∆Xq,: X⊤ Lq+1:,q+1: L⊤
+                                      q+1:,q+1: .           (16)        block with
+                              −1     ⊤ −1
+Here, we use X⊤ since X⊤:,q: H−q: = X H−q: . To opti-
+                                                                                       (Ŵ:,Q − W:,Q ) ⊤
+                                                                          ∆W:,Q: =                    LQ,Q: + W:,Q PQ,Q: (18)
+mize the computation of P, we begin by computing the                                        L⊤QQ
+
+
+                                                                    5
+                                                                   GPTAQ
+
+
+Table 1. Quantization results of vision transformer (left) and language transformer (right). For vision models, we report ImageNet accuracy
+(↑) and for language models, we report Wikitext2 perplexity (↓). * denotes our implementation.
+ Precision      Method         FT-Free    DeiT-S    DeiT-B     Method           FT-Free   L3-8B     L3-70B    L2-7B    L2-13B    L2-70B
+ FP16           Pretrained        -        79.8      81.3      Pretrained          -       6.14      2.85      5.47     4.88      3.32
+                PTQ4ViT          ✓         34.1      64.4      OmniQuant           ✗         -         -       14.3     12.3      41.1
+                APQ-ViT          ✓         43.6      67.5      QLLM                ✗         -         -       11.8     9.09      7.00
+                PD-Quant          ✗        64.9      60.1      DuQuant             ✗       8.06        -       6.08     5.33      3.76
+ W4A4
+                RepQ-ViT         ✓         69.0      75.6      QuaRot             ✓        9.91      46.6      7.98     5.93      4.03
+                GPTQ             ✓         71.9      77.7      QuaRot+GPTQ        ✓        7.80      9.44      6.00     5.30      3.71
+                GPTAQ            ✓         72.8      78.4      QuaRot+ GPTAQ      ✓        7.37      6.93      5.86     5.17      3.69
+                RepQ-ViT*        ✓         0.23      0.30      QuaRot             ✓       6.0e5      3.9e4    7.7e3     5.6e3     1.5e3
+ W2A4           GPTQ             ✓         38.4      61.0      QuaRot+GPTQ        ✓        102        444      32.6     15.5      6.68
+                GPTAQ            ✓         46.8      62.2      QuaRot+GPTAQ       ✓        17.9      39.1      11.2     8.57      5.64
+
+
+
+Comparing GPTQ with GPTAQ. Together, we summa-                           finetuneing-free approaches. On vision transformers, we use
+rized our algorithm in Algorithm 1. The primary additions to             act order, an option in GPTQ that sorts the columns based
+GPTQ are highlighted in blue. The remaining implementa-                  on Hessian diagonal magnitude, which we found useful to
+tion follows the standard GPTQ procedure, for example, the               improve the performance. The dampening ratio was set to
+Hessian diagonal is dampened by 1% of the average values                 10% for improved generalization. We test with W2A4 and
+for better numerical stability. It is worthwhile to note that            W4A4 quantization.
+our method is not a simple extension of GPTQ. The second
+                                                                         We provide the results in Table 1 left part, from which we
+term accounting for residual output error is as important as
+                                                                         observe that GPTQ and our GPTAQ outperform the existing
+the quantization error in the first term, as we will show in ex-
+                                                                         quantization regime due to explicit optimization of weights
+periments (subsubsection 5.5.1). Our optimization through
+                                                                         accounting for quantization error minimization. Further-
+neuron decomposition and Cholesky Reformulation ensures
+                                                                         more, our proposed method outperforms GPTQ baseline by
+both terms can be handled under a unified framework.
+                                                                         1% on 4-bit DeiT-S and 0.7% on 4-bit Deit-B model. On
+                                                                         W2A4, we run the existing baseline RepQ-ViT which has
+5. Experiments                                                           the best accuracy in W4A4, however, this method fails at
+                                                                         this precision (0.23% accuracy for DeiT-S). GPTQ obtains
+5.1. Setup
+                                                                         38.4% accuracy on DeiT-S and our method further improves
+We implement GPTAQ using Hugging Face (Wolf, 2019) on                    it to 46.8%.
+top of the PyTorch framework (Paszke et al., 2019). Unless
+specifically mentioned, we always use per-channel asym-                  5.3. Results on Language Transformer
+metric quantization for weights and per-token asymmetric
+quantization for input activations. The input activation has a           We also verify our experiments on large language trans-
+clipping ratio of 0.9 as suggested in Ashkboos et al. (2024)             former architectures, including LLaMA2 and LLaMA3.
+and the weight clipping range is searched by minimizing                  We perform quantization in W4A4 and W2A4 scenarios
+mean squared error (Frantar et al., 2022). We select 128                 as we did on the vision transformer. The language trans-
+input samples as calibration dataset, see detailed source in             former is more challenging due to the existence of out-
+each model type section. For GPTQ implementation, we                     liers. Therefore, we apply the incoherence processing with
+first quantize weights and then quantize activation following            QuaRot (Ashkboos et al., 2024), which is a finetuning-free
+prior work (Ashkboos et al., 2024; Liu et al., 2024), while              transformation, to RTN, GPTQ and GPTAQ. We addition-
+our GPTAQ quantizes activations in the first place and mini-             ally compare several finetuning-based approaches including
+mizes layer output residual error in weight quantization2 .              OmniQuant (Shao et al., 2023), QLLM (Liu et al., 2023a),
+                                                                         DuQuant (Lin et al., 2024). Following standard setups, we
+                                                                         select 128 2048-token training sequences from the Wiki-
+5.2. Results on Vision Transformer
+                                                                         text2 training set as calibration dataset.
+We conduct our experiments on DeiT-S/B models (Tou-
+                                                                         Perplexity Evaluation. We first compare the perplexity
+vron et al., 2021). We select 128 samples from ImageNet
+                                                                         performance in Table 1 right part. We note that on LLaMA2
+training dataset as calibration data. The compared base-
+                                                                         models, GPTQ on a rotated model can achieve better per-
+lines are PTQ4ViT (Liu et al., 2021), APQ-ViT (Ding et al.,
+                                                                         formance than other existing methods. Our GPTAQ further
+2022), PD-Quant (Liu et al., 2023b), RepQ-ViT (Li et al.,
+                                                                         improves the perplexity performance. On LLaMA2-7B,
+2023), and GPTQ (Frantar et al., 2022). Most of then are
+                                                                         our method improves the perplexity from 6.0 to 5.85. For
+   2
+       A detailed study of quantization order is in Sec. 5.5.2 .         LLaMA3 models, quantization becomes more challenging.
+
+                                                                     6
+                                                            GPTAQ
+
+
+Table 2. 4-bit quantization results of LLaMA2/3 Models. We report GPU hours to run quantization (including processing time with
+rotation, which is not modified by our method), Wikitext2 perplexity and zero-shot reasoning tasks performance.
+ Model     Method              FT-Free   GPU Hours    Wiki2(↓)    PiQA    Arc E   Arc C   HellaSwag   Winogrande   BoolQ   Avg(↑)
+           FP16                  ✓            -        6.44        80.7    77.7    53.7      79.1        73.2       81.1    74.3
+           QuaRot+GPTQ           ✓         0+0.2       7.80        75.0    70.5    43.5      73.9        66.3       73.2    67.1
+ L3-8B     QuaRot+GPTAQ          ✓         0+0.3       7.36        78.2    72.7    44.8      75.4        69.1       77.5    69.6
+           SpinQuant+GPTQ         ✗       4.0+0.2      7.26        78.4    74.6    46.8      76.0        69.7       73.4    69.8
+           SpinQuant+GPTAQ        ✗       4.0+0.3      7.19        78.7    75.9    48.4      76.1        70.6       78.2    71.3
+           FP16                  ✓            -        3.32        84.4    85.9    64.3      84.9        80.7       85.1    80.4
+           QuaRot+GPTQ           ✓        0.1+1.8      9.44        74.6    65.0    38.7      64.2        62.7       69.3    62.4
+ L3-70B    QuaRot+GPTAQ          ✓        0.1+2.7      6.94        78.2    73.2    49.0      72.6        68.3       73.3    69.1
+           SpinQuant+GPTQ         ✗        28+1.8      6.14        79.8    76.6    54.3      78.8        73.5       80.7    73.9
+           SpinQuant+GPTAQ        ✗        28+2.7      5.00        82.1    81.4    58.2      82.5        76.8       85.1    77.7
+           FP16                  ✓            -        5.47        79.0    74.6    46.5      76.0        68.9       77.7    70.5
+           OmniQuant              ✗          2.1       14.6        65.9    43.9    30.8      53.5        55.1        -      49.9
+           QLLM                   ✗          1.1       11.8        67.7    44.4    30.9      58.5        56.6        -      51.6
+ L2-7B     DuQuant                ✗          2.1       6.08        75.7    50.0    37.5      69.7        63.9       69.2    61.0
+           QuaRot+GPTQ           ✓         0+0.2       6.00        77.2    70.4    42.6      73.0        65.7       74.5    67.2
+           QuaRot+GPTAQ          ✓         0+0.3       5.85        77.3    70.6    43.7      73.6        67.6       75.8    68.1
+           SpinQuant+GPTQ         ✗       3.3+0.2      5.90        76.7    70.2    43.3      73.1        65.2       73.7    67.1
+           SpinQuant+GPTAQ        ✗       3.3+0.3      5.85        77.3    71.9    43.8      72.9        68.0       74.3    68.0
+           FP16                  ✓            -        4.88        80.5    77.5    49.2      79.4        72.4       80.6    73.3
+           OmniQuant              ✗          3.2       12.3        69.8    47.2    33.8      59.3        55.5        -      53.1
+           QLLM                   ✗          1.7       9.09        70.5    48.5    34.4      62.8        55.4        -      54.3
+ L2-13B    DuQuant                ✗          3.2       5.33        77.3    56.2    42.2      73.7        65.4       63.4    63.8
+           QuaRot+GPTQ           ✓         0+0.4       5.30        78.1    74.2    46.4      76.5        70.4       78.3    70.6
+           QuaRot+GPTAQ          ✓         0+0.5       5.17        78.7    74.8    47.4      77.5        70.1       78.8    71.2
+           SpinQuant+GPTQ         ✗       4.0+0.4      5.20        78.2    75.3    47.3      76.9        67.7       77.1    70.7
+           SpinQuant+GPTAQ        ✗       4.0+0.5      5.19        78.9    75.6    48.8      77.3        71.0       77.7    71.5
+           FP16                  ✓            -        3.32        82.7    81.0    57.3      83.8        78.0       83.8    77.8
+           OmniQuant              ✗          15        41.1        53.0    31.2    23.9      33.9        52.0        -      38.8
+           QLLM                   ✗          9.3       7.00        74.3    50.6    37.2      71.6        59.4        -      58.6
+ L2-70B    DuQuant                ✗          15        3.76        79.8    59.8    46.8      79.4        74.1       73.1    68.8
+           QuaRot+GPTQ           ✓        0.1+1.8      3.71        81.6    79.7    55.6      81.8        76.6       81.5    76.1
+           QuaRot+GPTAQ          ✓        0.1+2.7      3.69        82.4    79.0    55.9      82.1        76.8       82.3    76.4
+           SpinQuant+GPTQ         ✗        28+1.8      3.68        82.0    79.0    55.6      82.3        76.5       82.6    76.3
+           SpinQuant+GPTAQ        ✗        28+2.7      3.67        82.0    79.3    55.4      82.4        76.4       82.7    76.4
+
+
+
+For example, GPTQ in 4-bit quantization increased the per-            quired to run the algorithm. Although in practice, Spin-
+plexity of LLaMA3-70B to 9.44, while our method reduced               Quants runs on 8 A100 GPUs. The results are shown in
+this to 6.93. To the best of our knowledge, we are the first to       Table 2. With QuaRot, GPTQ has 7.2% and 18% gap with
+validate the W2A4 perplexity results in language transform-           the full precision 8B and 70B models, respectively. GP-
+ers. In this case, the quantized model easily crashed without         TAQ can effectively reduce these gaps to 4.7% and 11%.
+a delicate calibration, for example, applying QuaRot and              Notably, QuaRot+GPTAQ can achieve similar average ac-
+RTN consistently yields > 1000 perplexity, significantly              curacy with SpinQuant+GPTQ, an approach that takes sig-
+deteriorating the model performance. Applying GPTQ can                nificantly more time than finetuning-free quantization. For
+recover the model but still degrades the full-precision perfor-       example, on LLaMA2-7B, QuaRot+GPTAQ achieves 5.85
+mance by a large margin. Remarkably, our method obtains               perplexity and 68.1% average accuracy, which is even 0.05
+great improvement over GPTQ, reducing the perplexity of               lower and 1% higher than the SpinQuant+GPTQ.
+GPTQ by 20%∼90%.
+                                                                      Since SpinQuant primarily focuses on activation quanti-
+Zero-Shot Accuracy Evaluation. We evaluate the quan-                  zation and our method can incorporate this part into our
+tized model’s zero-shot performance on six downstream                 asymmetric calibration, we further test SpinQuant+GPTAQ
+tasks: PiQA (Bisk et al., 2020), ARC easy / chal-                     using the official checkpoints. GPTAQ can improve the per-
+lenged (Clark et al., 2018), Hellaswag (Zellers et al., 2019),        formance of SpinQuant as well. For instance, on LLaMA3-
+Winogrande (Sakaguchi et al., 2021), and BoolQ (Clark                 70B, our method improves the average accuracy from 73.9%
+et al., 2019). In addition to QuaRot, we take the learned rota-       to 77.7% (3.8% improvement).
+tion matrices from SpinQuant (Liu et al., 2024), a finetuning-
+                                                                      Results on Weight-Only Quantization. Given that the
+based approach, to combine it with our GPTAQ. To ensure
+                                                                      original GPTQ method mainly focuses on the weight-only
+a comprehensive comparison in effectiveness and efficiency,
+                                                                      quantization, we also evaluate our method under this case.
+we additionally report the GPU Hours (on one A100) re-
+                                                                      To make a fair comparison, we use the original paper’s
+
+
+                                                                  7
+                                                              GPTAQ
+
+
+Table 3. 3-bit per-group weight symmetric quantization results of LLaMA2/3 Models. We report perplexity on Wikitext2 and C4 and the
+reasoning accuracy on 8 datasets. We use 128 examples from the C4 datasets (Raffel et al., 2020) to calibrate the model.
+   Model               Method Wiki2(↓) C4(↓) PiQA Arc E Arc C HS WG BoolQ OBQA SiQA Avg(↑)
+                       FP16        7.21      11.39     81.2      79.3  55.0   79.2 73.7         84.1       43.2     32.9  66.1
+                       AWQ         10.47     16.77     76.7      71.1  46.3   72.5 70.3         80.9       39.8     32.9  61.3
+   L3-8B-Instruct
+                       GPTQ        9.04      14.01     78.1      72.0  48.0   74.0 72.5         81.4       41.6     32.8  62.5
+                       GPTAQ       8.86      13.84     78.7      77.2  50.6   74.9 71.6         83.2       41.6     32.9  63.8
+                       FP16        5.47       7.26     79.1      74.5  46.3   76.0 69.0         77.7       44.2     32.9  62.5
+                       AWQ         6.75       8.98     76.4      67.2  42.1   71.8 67.6         69.1       40.6     33.8  58.6
+   L2-7B
+                       GPTQ        6.88      14.02     76.6      65.0  38.5   67.5 67.6         72.4       41.2     33.5  57.8
+                       GPTAQ       6.59       8.39     78.0      68.6  42.2   72.9 65.7         72.2       40.2     33.1  59.1
+                       FP16        4.88       6.72     80.5      77.5  49.2   79.4 72.2         80.6       45.2     33.2  64.7
+                       AWQ         5.49       7.57     78.6      74.4  43.1   76.2 71.9         77.7       44.4     32.8  62.4
+   L2-13B
+                       GPTQ        5.42       7.36     79.7      75.0  47.3   75.6 71.4         79.6       43.8     32.9  63.1
+                       GPTAQ       5.41       7.33     79.6      76.1  48.5   76.3 72.0         81.8       43.2     33.1  63.8
+
+
+
+     Table 4. Quantization results of huge transformers.                    Table 5. Ablation study of ∆W on LLaMA3-8B.
+ Precision Method         FT-Free EVA-02 L3.1-405B                   Precision   Method    ∆W                      Wiki2(↓)   Avg(↑)
+ FP16        Pretrained       -       90.05 (↑)    1.44 (↓)                      RTN       0                        9.91       65.5
+             RTN             ✓          85.72        17.4            W4A4        GPTQ      E:,q L⊤
+                                                                                                 q,:                7.80       67.1
+ W4A4        GPTQ            ✓          86.48        5.82                        GPTAQ′    W:,q Pq,:                7.97       69.0
+             GPTAQ           ✓          88.30        3.48                        GPTAQ     E:,q L⊤
+                                                                                                 q,: + W:,q Pq,:    7.36       69.6
+
+
+
+primary settings: 3-bit per-group weight quantization. We           5.5. Ablation Study
+use a symmetric format (no zero point), and the group size
+                                                                    5.5.1. W EIGHT U PDATE
+is set to 128. We turn on act order operation that sorts
+the Hessian based on its diagonal values. Additionally, we          The proposed algorithm comprises two different terms
+test another weight-only quantization algorithm, AWQ (Lin           E:,q L⊤ q,: and W:,q Pq,: for ∆W, which can be viewed as
+et al., 2023), for its layer-wise optimization. As shown in         minimizing the quantization error from current layer, and
+Table 3, GPTAQ is able to achieve the best performance              minimizing the quantization error from the previous layer,
+among these layer-wise FT-free quantization algorithms.             respectively. Therefore, we test the performance of apply-
+Remarkably, for the LLaMA3-8B-Instruct, we have 63.8%               ing these two terms individually and observe how they con-
+average accuracy, which is 2.4% higher than AWQ and 1.3%            tribute to the final performance. We conduct experiments
+higher than GPTQ.                                                   on W4A4 LLaMA3-8B with QuaRot transformations. The
+                                                                    results are demonstrated in Table 5. Note that if we do not
+5.4. Results on Huge Transformers                                   empower any update to weights, the method will reduce
+                                                                    to RTN; and GPTQ is the case where we only apply the
+To demonstrate the scalability of our method, we further
+                                                                    first term. Interestingly, we can find that solely applying the
+test two huge transformers architectures, (1) EVA-02 (Fang
+                                                                    first term or second term can increase the quantization per-
+et al., 2024), the Rank 1st architecture in Pytorch Image
+                                                                    formance compared to RTN. While applying the first term
+Models benchmark that achieves 90.05% ImageNet top-
+                                                                    (GPTQ) obtains a better perplexity score, the average accu-
+1 accuracy, and (2) LLaMA3.1-405B that achieves 1.44
+                                                                    racy when applying the second term individually is much
+Wikitext2 perplexity. We perform GPTQ and GPTAQ on a
+                                                                    better, resulting in 2% higher performance. Combining both
+single A100 GPU to quantize these two models into 4-bit
+                                                                    terms, which is our GPTAQ, the quantization performance
+weights and activations. The results are shown in Table 4.
+                                                                    can be further improved. This result suggests that quantiza-
+For EVA-02, the RTN and GPTQ method degrades the full
+                                                                    tion errors accumulated in previous layers should be taken
+precision accuracy by 4.3% and 3.5% respectively. Our
+                                                                    into account during calibration.
+GPTAQ, notably, reduces this gap to 1.7%, which is half of
+the GPTQ algorithm. For LLaMA3.1-405B, which contains
+                                                                    5.5.2. ACTIVATION Q UANTIZATION O RDER
+126 transformer blocks with an intermediate size of 8096,
+the RTN significantly degrades its perplexity performance to        Conventionally, for GPTQ activation quantization is added
+17.4. Our GPTAQ achieves 4.32 perplexity. Compared to the           after weight quantization is done as did in QuaRot (Ashk-
+GPTQ algorithm, our method effectively reduces perplexity           boos et al., 2024) and SpinQuant (Liu et al., 2024). For
+by 2.3, demonstrating the scalability of our method.                our GPTAQ, the activation quantization, however, is added
+
+                                                                8
+                                                                                      GPTAQ
+
+                  Table 6. Comparison of activation/weight quantization pipeline. All weights and activations are quantized into 4-bit.
+          Model      Method              Q Order Wiki2(↓) PiQA Arc E Arc C HellaSwag Winogrande BoolQ Avg(↑)
+                     FP16                     -         6.44       80.7     77.7      53.7       79.1            73.2         81.1      74.3
+                     QuaRot+GPTQ          W→A           7.80       75.0     70.5      43.5       73.9            66.3         73.2      67.1
+             L3-8B QuaRot + GPTAQ         W→A           7.68       78.2     73.8      45.8       74.3            68.4         74.6      69.2
+                     QuaRot+GPTQ          A→W           7.78       76.3     72.3      45.3       73.8            67.7         75.8      68.6
+                     QuaRot + GPTAQ       A→W           7.36       78.2     72.7      44.8       75.4            69.1         77.5      69.6
+                     FP16                     -         5.47       79.0     74.6      46.5       76.0            68.9         77.7      70.5
+                     QuaRot+GPTQ          W→A           6.00       77.2     70.4      42.6       73.0            65.7         74.5      67.2
+             L2-7B QuaRot + GPTAQ         W→A           5.95       77.3     70.6      42.5       73.7            66.5         75.5      67.7
+                     QuaRot+GPTQ          A→W           6.00       76.7     72.0      42.4       73.1            65.8         75.1      67.5
+                     QuaRot + GPTAQ       A→W           5.85       77.3     70.6      43.7       73.6            67.6         75.8      68.1
+
+                                            (a) Computing P                                 cedure in Algorithm 1. We assume that ∆XX⊤ and L are
+                     1,024                                               Un arallel         obtained previously, and test the latency on one A100 GPU
+                                                                         Parallel
+#Neurons (n)
+
+
+
+
+                     2,048
+                                                                                            with PyTorch 2.4.1-cu12.4. In Fig. 4(a), we first compare
+                                                                                            the latency to compute P. Thanks to the highly optimized
+                     4,096
+                                                                                            CUDA kernel, our parallel implementation takes less than
+                     8,192
+                                                                                            1ms to finish, which is > 104 faster than the unparalleled
+                    16,384                                                                  implementation despite using the same number of opera-
+                             10−4   10−3      10−2      10−1       100          101         tions. Fig. 4(b) compares the speed of running GPTQ and
+                                           (b) Computing ∆W                                 GPTAQ, from which we observe that GPTAQ incurs less
+                     1,024                                                  GPTQ            than 10% more latency when weight dimension is smaller
+Dimension (n × n)
+
+
+
+
+                                                                            GPTAQ           than 4096. In these cases, the latency bottleneck is the
+                     2,048
+                                                                                            quantization operation rather than computing ∆W. When
+                     4,096
+                                                                                            dimension further expands, the bottleneck switches to com-
+                     8,192                                                                  puting ∆W, and our GPTAQ increases the latency by a
+                    16,384                                                                  slight margin (30∼40% latency).
+                         0          1            2             3           4
+                                                La#ency (s)
+Figure 4. Latency visualization of our algorithm under various n.                           Conclusion
+                                                                                            In this paper, we introduce GPTAQ, an efficient finetuning-
+                                                                                            free quantization to reduce the accumulated asymmetry error
+before weight quantization so that ∆X can capture this in-                                  in quantization. Building upon the OBQ framework, our
+formation. We now demonstrate the cases where activation                                    method introduces 4 steps that effectively parallelize and
+quantization is added before GPTQ or after GPTAQ.                                           accelerate the computation of optimal weight update. As a
+                                                                                            result, GPTAQ is easy to implement and can adapt to the
+We conduct experiments on 4-bit LLaMA3-8B and
+                                                                                            previous GPTQ framework with minimum effort. Through
+LLaMA2-7B. The results are shown in Table 6. From the ta-
+                                                                                            both qualitative and quantitative verification, GPTAQ can ef-
+ble, we can conclude that (1) For GPTQ calibration whether
+                                                                                            fectively reduce the asymmetry to improve the quantization
+the activation quantization is enabled or not has no impact
+                                                                                            performance without involving finetuning.
+on the perplexity results. (2) However, activation quanti-
+zation may help GPTQ achieve higher downstream task
+accuracy. (3) For GPTAQ, enabling activation quantization                                   Impact Statement
+can further aid the performance as it considers more infor-
+                                                                                            This paper presents work whose goal is to advance the field
+mation in input activation error. (4) Even if we disable the
+                                                                                            of model compression. There are many potential societal
+activation quantization, GPTAQ still outperforms GPTQ
+                                                                                            consequences of our work, none which we feel must be
+regardless of quantization order.
+                                                                                            specifically highlighted here.
+5.6. Algorithm Efficiency
+                                                                                            Acknowledgment
+We analyze the speed of running GPTAQ. (Memory anal-
+ysis is presented in Appendix C). First, we compare the                                     This work was supported in part by CoCoSys, a JUMP2.0
+latency of calculating P using unparalleled implementation                                  center sponsored by DARPA and SRC, the National Sci-
+(Eq. (16)) and paralleled implementation (Eq. (17)) under                                   ence Foundation (CAREER Award, Grant #2312366, Grant
+various size of n. Second, we compare the latency of GPTQ                                   #2318152), and the DoE MMICC center SEA-CROGS
+and GPTAQ on a layer with n × n dimension, using the pro-                                   (Award #DE-SC0023198).
+
+                                                                                        9
+                                                             GPTAQ
+
+References                                                              Frantar, E., Ashkboos, S., Hoefler, T., and Alistarh, D. Gptq:
+                                                                          Accurate post-training quantization for generative pre-
+Ashkboos, S., Mohtashami, A., Croci, M. L., Li, B., Jaggi,
+                                                                          trained transformers. arXiv preprint arXiv:2210.17323,
+  M., Alistarh, D., Hoefler, T., and Hensman, J. Quarot:
+                                                                          2022.
+  Outlier-free 4-bit inference in rotated llms. arXiv preprint
+  arXiv:2404.00456, 2024.                                               Gholami, A., Kim, S., Dong, Z., Yao, Z., Mahoney, M. W.,
+                                                                          and Keutzer, K. A survey of quantization methods for effi-
+Banner, R., Nahshan, Y., and Soudry, D. Post training
+                                                                          cient neural network inference. In Low-Power Computer
+  4-bit quantization of convolutional networks for rapid-
+                                                                         Vision, pp. 291–326. Chapman and Hall/CRC, 2022.
+  deployment. Advances in Neural Information Processing
+  Systems, 32, 2019.                                                    Hassibi, B., Stork, D. G., and Wolff, G. J. Optimal brain
+                                                                          surgeon and general network pruning. In IEEE interna-
+Bisk, Y., Zellers, R., Gao, J., Choi, Y., et al. Piqa: Reasoning          tional conference on neural networks, pp. 293–299. IEEE,
+  about physical commonsense in natural language. In Pro-                1993.
+  ceedings of the AAAI conference on artificial intelligence,
+  volume 34, pp. 7432–7439, 2020.                                       Huang, W., Liu, Y., Qin, H., Li, Y., Zhang, S., Liu,
+                                                                         X., Magno, M., and Qi, X. Billm: Pushing the limit
+Chee, J., Cai, Y., Kuleshov, V., and De Sa, C. Quip: 2-bit                of post-training quantization for llms. arXiv preprint
+  quantization of large language models with guarantees.                  arXiv:2402.04291, 2024a.
+  arXiv preprint arXiv:2307.13304, 2023.
+                                                                        Huang, W., Qin, H., Liu, Y., Li, Y., Liu, X., Benini, L.,
+Clark, C., Lee, K., Chang, M.-W., Kwiatkowski, T., Collins,               Magno, M., and Qi, X. Slim-llm: Salience-driven mixed-
+  M., and Toutanova, K. Boolq: Exploring the surprising                   precision quantization for large language models. arXiv
+  difficulty of natural yes/no questions. arXiv preprint                  preprint arXiv:2405.14917, 2024b.
+  arXiv:1905.10044, 2019.
+                                                                        Hubara, I., Nahshan, Y., Hanani, Y., Banner, R., and Soudry,
+Clark, P., Cowhey, I., Etzioni, O., Khot, T., Sabharwal, A.,              D. Improving post training neural quantization: Layer-
+  Schoenick, C., and Tafjord, O. Think you have solved                    wise calibration and integer programming. arXiv preprint
+  question answering? try arc, the ai2 reasoning challenge.               arXiv:2006.10518, 2020.
+  arXiv preprint arXiv:1803.05457, 2018.
+                                                                        Huggingface. Huggingface models, 2025. URL https:
+Dettmers, T., Lewis, M., Belkada, Y., and Zettlemoyer, L.                //huggingface.co/models?search=gptq.
+  Llm. int8 (): 8-bit matrix multiplication for transformers
+  at scale. arXiv preprint arXiv:2208.07339, 2022.                      LeCun, Y., Denker, J., and Solla, S. Optimal brain damage.
+                                                                          Advances in neural information processing systems, 2,
+Dettmers, T., Pagnoni, A., Holtzman, A., and Zettlemoyer,                 1989.
+  L. Qlora: Efficient finetuning of quantized llms. arXiv
+  preprint arXiv:2305.14314, 2023.                                      Li, Y., Gong, R., Tan, X., Yang, Y., Hu, P., Zhang, Q., Yu,
+                                                                          F., Wang, W., and Gu, S. Brecq: Pushing the limit of
+Ding, Y., Qin, H., Yan, Q., Chai, Z., Liu, J., Wei, X., and               post-training quantization by block reconstruction. arXiv
+  Liu, X. Towards accurate post-training quantization for                 preprint arXiv:2102.05426, 2021.
+  vision transformer. In Proceedings of the 30th ACM
+  international conference on multimedia, pp. 5380–5388,                Li, Z., Xiao, J., Yang, L., and Gu, Q. Repq-vit: Scale repa-
+  2022.                                                                   rameterization for post-training quantization of vision
+                                                                          transformers. In Proceedings of the IEEE/CVF Interna-
+Dong, X., Chen, S., and Pan, S. Learning to prune deep                    tional Conference on Computer Vision, pp. 17227–17236,
+  neural networks via layer-wise optimal brain surgeon.                   2023.
+ Advances in neural information processing systems, 30,
+  2017.                                                                 Lin, H., Xu, H., Wu, Y., Cui, J., Zhang, Y., Mou, L., Song,
+                                                                          L., Sun, Z., and Wei, Y. Duquant: Distributing outliers
+Fang, Y., Sun, Q., Wang, X., Huang, T., Wang, X., and                     via dual transformation makes stronger quantized llms.
+  Cao, Y. Eva-02: A visual representation for neon genesis.               In The Thirty-eighth Annual Conference on Neural Infor-
+  Image and Vision Computing, 149:105171, 2024.                           mation Processing Systems, 2024.
+
+Frantar, E. and Alistarh, D. Optimal brain compression:                 Lin, J., Tang, J., Tang, H., Yang, S., Dang, X., and
+  A framework for accurate post-training quantization and                 Han, S. Awq: Activation-aware weight quantization
+  pruning. Advances in Neural Information Processing                      for llm compression and acceleration. arXiv preprint
+  Systems, 35:4475–4488, 2022.                                            arXiv:2306.00978, 2023.
+
+                                                                   10
+                                                           GPTAQ
+
+Liu, J., Gong, R., Wei, X., Dong, Z., Cai, J., and Zhuang,           Shao, W., Chen, M., Zhang, Z., Xu, P., Zhao, L., Li, Z.,
+  B. Qllm: Accurate and efficient low-bitwidth quan-                   Zhang, K., Gao, P., Qiao, Y., and Luo, P. Omniquant:
+  tization for large language models. arXiv preprint                   Omnidirectionally calibrated quantization for large lan-
+  arXiv:2310.08041, 2023a.                                             guage models. arXiv preprint arXiv:2308.13137, 2023.
+Liu, J., Niu, L., Yuan, Z., Yang, D., Wang, X., and Liu, W.          Singh, S. P. and Alistarh, D. Woodfisher: Efficient second-
+  Pd-quant: Post-training quantization based on prediction             order approximation for neural network compression. Ad-
+  difference metric. In Proceedings of the IEEE/CVF Con-               vances in Neural Information Processing Systems, 33:
+  ference on Computer Vision and Pattern Recognition, pp.              18098–18109, 2020.
+  24427–24437, 2023b.
+                                                                     Touvron, H., Cord, M., Douze, M., Massa, F., Sablayrolles,
+Liu, Z., Wang, Y., Han, K., Zhang, W., Ma, S., and Gao,                A., and Jégou, H. Training data-efficient image transform-
+  W. Post-training quantization for vision transformer. Ad-            ers & distillation through attention. In International con-
+  vances in Neural Information Processing Systems, 34:                 ference on machine learning, pp. 10347–10357. PMLR,
+  28092–28103, 2021.                                                   2021.
+Liu, Z., Zhao, C., Fedorov, I., Soran, B., Choudhary, D., Kr-        Tseng, A., Chee, J., Sun, Q., Kuleshov, V., and De Sa,
+  ishnamoorthi, R., Chandra, V., Tian, Y., and Blankevoort,            C. Quip#: Even better llm quantization with hadamard
+  T. Spinquant–llm quantization with learned rotations.                incoherence and lattice codebooks. arXiv preprint
+  arXiv preprint arXiv:2405.16406, 2024.                               arXiv:2402.04396, 2024.
+Malinovskii, V., Mazur, D., Ilin, I., Kuznedelev, D.,                Vaswani, A. Attention is all you need. Advances in Neural
+ Burlachenko, K., Yi, K., Alistarh, D., and Richtarik, P.              Information Processing Systems, 2017.
+ Pv-tuning: Beyond straight-through estimation for ex-
+ treme llm compression. arXiv preprint arXiv:2405.14852,             Wang, H., Ma, S., Dong, L., Huang, S., Wang, H., Ma, L.,
+ 2024.                                                                Yang, F., Wang, R., Wu, Y., and Wei, F. Bitnet: Scaling 1-
+                                                                      bit transformers for large language models. arXiv preprint
+Meta. Introducing llama 3.1: Our most capable models to               arXiv:2310.11453, 2023.
+ date, 2024. URL https://ai.meta.com/blog/
+ meta-llama-3-1/.                                                    Wei, X., Gong, R., Li, Y., Liu, X., and Yu, F. Qdrop: Ran-
+                                                                      domly dropping quantization for extremely low-bit post-
+Nagel, M., Baalen, M. v., Blankevoort, T., and Welling,               training quantization. arXiv preprint arXiv:2203.05740,
+  M. Data-free quantization through weight equalization               2022a.
+  and bias correction. In Proceedings of the IEEE/CVF
+  International Conference on Computer Vision, pp. 1325–             Wei, X., Zhang, Y., Zhang, X., Gong, R., Zhang, S., Zhang,
+ 1334, 2019.                                                          Q., Yu, F., and Liu, X. Outlier suppression: Pushing the
+                                                                      limit of low-bit transformer language models. Advances
+Nagel, M., Amjad, R. A., Van Baalen, M., Louizos, C.,                 in Neural Information Processing Systems, 35:17402–
+  and Blankevoort, T. Up or down? adaptive rounding for               17414, 2022b.
+  post-training quantization. In International Conference
+  on Machine Learning, pp. 7197–7206. PMLR, 2020.                    Wei, X., Zhang, Y., Li, Y., Zhang, X., Gong, R., Guo, J., and
+                                                                      Liu, X. Outlier suppression+: Accurate quantization of
+Paszke, A., Gross, S., Massa, F., Lerer, A., Bradbury, J.,            large language models by equivalent and optimal shifting
+  Chanan, G., Killeen, T., Lin, Z., Gimelshein, N., Antiga,           and scaling. arXiv preprint arXiv:2304.09145, 2023.
+  L., et al. Pytorch: An imperative style, high-performance
+  deep learning library. Advances in neural information              Wolf, T.   Huggingface’s transformers: State-of-the-
+  processing systems, 32, 2019.                                       art natural language processing.    arXiv preprint
+                                                                      arXiv:1910.03771, 2019.
+Raffel, C., Shazeer, N., Roberts, A., Lee, K., Narang, S.,
+  Matena, M., Zhou, Y., Li, W., and Liu, P. J. Exploring             Xiao, G., Lin, J., Seznec, M., Wu, H., Demouth, J., and Han,
+  the limits of transfer learning with a unified text-to-text          S. Smoothquant: Accurate and efficient post-training
+  transformer. The Journal of Machine Learning Research,               quantization for large language models. In International
+  21(1):5485–5551, 2020.                                               Conference on Machine Learning, pp. 38087–38099.
+                                                                       PMLR, 2023.
+Sakaguchi, K., Bras, R. L., Bhagavatula, C., and Choi, Y.
+  Winogrande: An adversarial winograd schema challenge               Zellers, R., Holtzman, A., Bisk, Y., Farhadi, A., and Choi,
+  at scale. Communications of the ACM, 64(9):99–106,                   Y. Hellaswag: Can a machine really finish your sentence?
+  2021.                                                                arXiv preprint arXiv:1905.07830, 2019.
+
+                                                                11
+                                                          GPTAQ
+
+Zhai, X., Kolesnikov, A., Houlsby, N., and Beyer, L. Scaling
+  vision transformers. In Proceedings of the IEEE/CVF
+  conference on computer vision and pattern recognition,
+  pp. 12104–12113, 2022.
+Zhao, R., Hu, Y., Dotzel, J., De Sa, C., and Zhang, Z. Im-
+  proving neural network quantization without retraining
+  using outlier channel splitting. In International confer-
+  ence on machine learning, pp. 7543–7552. PMLR, 2019.
+
+
+
+
+                                                               12
+                                                         GPTAQ
+
+A. Theoretical Derivation
+A.1. Optimal Framework
+We provide a detailed derivation of the optimal framework. To compute the local minima of the Lagrangian form, we set the
+partial derivatives to zeros:
+           ∂L
+       
+       
+                = 2∆wH − 2rX⊤ + λeq = 0
+         ∂∆w                                                                                                        (19)
+        ∂L = ∆we⊤ + w − ŵ = 0
+       
+                         q     q      q
+            ∂λ
+Solving the first equation, we have
+                  λ
+      ∆wH = − eq + rX⊤ .                                                                                            (20)
+                  2
+Right multiplying the inverse Hessian on both sides, we get
+                λ
+      ∆w = − eq H−1 + rX⊤ H−1                                                                                      (21a)
+                 2
+                λ −1
+           = − Hq,: + rX⊤ H−1                                                                                      (21b)
+                 2
+Substituting the equation into the second equation of Eq. (A.1), we have
+       λ                                      λ
+     − H−1      ⊤
+           q,: eq + rX H
+                        ⊤ −1 ⊤
+                             eq + wq − ŵq = − H−1 + rX⊤ H−1
+                                                          :,q + wq − ŵq = 0                                       (22a)
+       2                                      2 qq
+where we can easily compute λ as
+                                      !
+               wq − ŵq   rX⊤ H−1 :,q
+     λ=2                +                                                                                           (23)
+                 H−1
+                  qq        H−1qq
+
+Now substituting the above equation into Eq. (21b), we can compute ∆w as
+            λ
+      ∆w = − H−1  + rX⊤ H−1                                                                                        (24a)
+            2 q,:
+            wq − ŵq     −1
+                                 rX⊤ H−1     −1
+                                       :,q Hq,:
+         =−          · (Hq,: ) −                + rX⊤ H−1                                                          (24b)
+              H−1
+               qq                     H−1
+                                       qq
+                                                           !
+            wq − ŵq     −1         ⊤     −1
+                                                H−1     −1
+                                                 :,q Hq,:
+         =−          · (Hq,: ) + rX    H −                                                                         (24c)
+              H−1
+               qq                                H−1 qq
+
+                wq − ŵq               ⊤ −1
+           =−            · (H−1
+                             q,: ) + rX H−q                                                                        (24d)
+                 H−1
+                   qq
+
+
+The Lq is derived by replacing the optimal ∆w into the loss function ||∆wX − r||2F , given by
+                                 (ŵq − wq )
+      Lq = ||rX⊤ H−1
+                  −q X − r +                 · (H−1      2
+                                                 q,: )X||F .                                                        (25)
+                                    H−1
+                                      qq
+
+Expanding this function, we obtain
+                                                              (ŵq − wq )2
+      Lq = rX⊤ H−1   ⊤ −1   ⊤    ⊤     ⊤ −1   ⊤
+                −q XX H−q Xr + rr − 2rX H−q Xr +                               · H−1      ⊤ −1
+                                                                                   q,: XX H:,q                     (26a)
+                                                                 (H−1qq )
+                                                                          2
+
+            (ŵq − wq )                         (ŵq − wq )
+                        · rX⊤ H−1    ⊤ −1
+                                                             · rX⊤ H−1
+                                                                            
+         +2      −1            −q XX H:,q − 2         −1                 :,q                                       (26b)
+               Hqq                                 Hqq
+                                                          (ŵq − wq )2
+         = rX⊤ H−1       −1  ⊤     ⊤      ⊤ −1
+                  −q HH−q Xr + rr − 2rX H−q Xr +
+                                                     ⊤
+                                                                          · H−1        −1
+                                                                               q,: HH:,q                           (26c)
+                                                            (H−1qq )
+                                                                     2
+
+            (ŵq − wq )                     (ŵq − wq )
+                        · rX⊤ H−1    −1
+                                                         · rX⊤ H−1
+                                                                       
+         +2      −1            −q HH:,q − 2       −1                :,q                                            (26d)
+               Hqq                             Hqq
+
+                                                              13
+                                                          GPTAQ
+
+We start by simplifying H−1
+                         −q H:
+                                          !
+                              H−1   −1
+                               :,q Hq,:
+      H−1
+       −q H =      H −1
+                          −                   H                                                                        (27a)
+                                H−1
+                                 qq
+                                      !
+                        H−1   −1
+                         :,q Hq,:
+              =I−                    H                                                                                 (27b)
+                          H−1
+                           qq
+                                              !
+                        H−1 e⊤
+                             q eq H
+                                   −1
+              =I−                         H                                                                            (27c)
+                               H−1
+                                qq
+
+                        1
+              =I−          H−1 e⊤
+                                q eq                                                                                   (27d)
+                       H−1
+                        qq
+
+Substitute this function back into Eq. (26d), we get
+                                                                                   (ŵq − wq )2
+                                         
+                            1                  −1                    ⊤ −1
+      Lq = rX⊤ I − −1 H−1 e⊤         q eq   H  −q  Xr ⊤
+                                                        + rr ⊤
+                                                               − 2rX  H −q Xr ⊤
+                                                                                +                 · H−1     −1
+                                                                                                      q,: HH:,q        (28a)
+                          Hqq                                                         (H−1
+                                                                                        qq )
+                                                                                             2
+                                                          
+              (ŵq − wq )        ⊤          1      −1 ⊤        −1     (ŵq − wq )
+                                                                                  · rX⊤ H−1
+                                                                                               
+          +2         −1    ·  rX     I −    −1  H    e q q H:,q − 2
+                                                        e                  −1               :,q                        (28b)
+                  Hqq                     Hqq                            Hqq
+                  1                    −1                     ⊤ −1         (ŵq − wq )2
+          = − −1 rX⊤ H−1 e⊤                   ⊤       ⊤
+                                q eq H−q Xr + rr − rX H−q Xr +
+                                                                      ⊤
+                                                                                        · H−1
+                                                                                            q,: HH:,q
+                                                                                                     −1
+                                                                                                                       (28c)
+                Hqq                                                          (H−1
+                                                                                qq )2
+
+              (ŵq − wq ) ⊤ −1 ⊤
+          −2               rX H eq eq H−1    :,q ,                                                                     (28d)
+                 (H−1
+                    qq )
+                        2
+
+
+We note that the eq H−1                                                 −1
+                     −q = 0 is a all-zero vector since the q-th row of H−q is eliminated. Therefore, the first term in
+                                                               (ŵq −wq )
+Eq. (28d) is omitted. For last term, we can rewrite it to −2      H−1
+                                                                          rX⊤ H−1             −1     −1
+                                                                               :,q due to eq H:,q = Hqq .
+                                                                    qq
+
+
+We further simplify H−1    −1
+                     q,: HH:,q by
+
+      H−1    −1
+       q,: HH:,q = eq H
+                        −1
+                           HH−1 e⊤
+                                 q                                                                                     (29a)
+                   = eq H−1 e⊤
+                             q                                                                                         (29b)
+                   = H−1
+                       qq                                                                                              (29c)
+To this end, we can simplify the Lq to
+             (ŵq − wq )2                        (ŵq − wq ) ⊤ −1
+      Lq =         −1     + rr⊤ − rX⊤ H−1   ⊤
+                                       −q Xr − 2            rX H:,q                                                     (30)
+                 Hqq                                H−1
+                                                      qq
+
+
+A.2. Proof of Lemma 4.1
+Proof. Without loss of generality, we first prove the case of H−1         ⊤ −1
+                                                               −1 = (X−1 X−1 ) = L2:,2: L⊤
+                                                                                         2:,2: . When performing the
+                              −1               −1       ⊤
+Cholesky decomposition on H , we have H = LL where L is a lower-triangular matrix. Thus, we can rewrite the
+Cholesky factor as
+                        
+            L11      0
+      L=                                                                                                        (31)
+            L2:,1 L2:,2:
+Now, substitute the H−1 = LL⊤ with above equation, we have
+               −1
+                       H−1                      L11 L⊤           L211                        L11 L⊤
+                                                                                                             
+       −1       H11      1,2:     L11    0             2:,1                                        2:,1
+     H =          −1    −1     =                       ⊤     =                                                          (32)
+                H2:,1 H2:,2:     L2:,1 L2:,2:    0 L2:,2:      L11 L2:,1             L2:,1 L2:,1 + L2:,2: L⊤
+                                                                                            ⊤
+                                                                                                           2:,2:
+
+We can thus construct a linear system from the above equation, given by
+      −1
+        H = L211
+      11
+     
+        H−1
+          2:,1 = L11 L2:,1                                                                                              (33)
+     
+      −1
+        H2:,2: = L2:,1 L⊤               ⊤
+                         2:,1 + L2:,2: L2:,2:
+
+
+                                                               14
+                                                                GPTAQ
+
+It is straightforward to solve the equations and obtain
+                  q
+        
+        
+          L11  =     H−111
+        
+                         1
+        
+        
+                              H−1
+        
+        L2:,1 = q
+        
+                               2:,1
+                           −1                                                                                                     (34)
+                        H11
+        
+        
+        
+                              −1      1       1
+           L2:,2: L⊤                               H−1    −1
+        
+                   2:,2: = H2:,2: − q               2:,1 H1,2:
+        
+        
+                                          q
+                                        −1      −1
+        
+                                     H11     H11
+        
+
+Recall that H−1       1   −1    −1                                                                            −1
+             1:,1: − H−1 H1:,1 H1,1: performs the Gaussian Elimination on the first row/column, which is the H−1 . The third
+                      11
+equation in Eq. (A.2) is essentially the H−1                                                        −1           ⊤
+                                          −1 with the first row/column removed. Therefore, we have H−1 = L2:,2: L2:,2: .
+The lemma can be derived by recursively removing the first row/column in the current inverse Hessian to get H−1−q: =
+Lq+1:,q+1: L⊤
+            q+1:,q+1: .
+
+A.3. Proof of Theorem 4.2
+Proof. We start with computing each row of P. Recall that this formula is given by
+
+      Pi,: = ∆Xi,: X⊤ Li+1:,i+1: L⊤
+                                  i+1:,i+1:                                                                                       (35)
+
+For matrix L⊤
+            i+1:,i+1: , the j-th column has non-zero values only if j > i. therefore, elements in P can be written as
+             
+                X j
+                        Oi,a L⊤     if i < j
+             
+             
+                               a,j
+     Pi,j = a=i+1                                                                                                                 (36)
+             
+             
+               0                    if i ≥ j
+             
+
+where Oi,a = (∆Xi:, X⊤ Li+1:,i+1: )a is the element from the product of the first three terms. We again note that Li+1:,i+1:
+has non-zero values in a-th column only if a > i. Thus, the matrix O is computed as
+               n                         n
+                X                        X
+                              ⊤
+                    (∆Xi,: X )b Lb,a =       (∆XX⊤ )i,b Lb,a if i < a
+              
+              
+      Oi,a = b=a                         b=a                                                                           (37)
+              
+              
+                0                                               if i ≥ a
+
+Hence, O can be derived by masking out the lower-triangular area of ∆XX⊤ L, as
+
+      O = (∆XX⊤ L) ⊙ MU .                                                                                                         (38)
+
+The fact that O has zeros values on the lower-triangular area makes it possible to directly multiply O and L⊤ to get P,
+given by
+                    j
+                    X                    i
+                                         X                  j
+                                                            X                      n
+                                                                                   X                   j
+                                                                                                       X
+      (OL⊤ )i,j =          Oi,a L⊤
+                                 a,j =         0 × L⊤
+                                                    a,j +           Oi,a L⊤
+                                                                          a,j +           Oi,a × 0 =           Oi,a L⊤
+                                                                                                                     a,j = Pi,j   (39)
+                    a=1                  a=1                a=i+1                 a=j+1                a=i+1
+                             
+Thus, we have P = (∆XX L) ⊙ MU L⊤ .
+                      ⊤
+
+
+
+
+B. Additional Experiments
+B.1. Weight-only Quantization with Rotation
+We tested our method for weight-only quantization on LLaMA2 and LLaMA3 models. The weight is quantized to 2/3/4
+bits in per-channel asymmetric format. The compared baseline includes AWQ (Lin et al., 2023), OmniQuant (Shao et al.,
+
+                                                                     15
+                                                            GPTAQ
+
+Algorithm 2 GPTAQ quantization for entire transformer model
+  Input: Full-Precision Model, which contains b blocks, two model input X and X̃, AQ=True/False.
+  for i = 1, 2, 3, . . . , b-th block do
+    Move block[i] to GPU memory                                                     # Only 1 block is loaded into GPU
+    Disable activation quantization, if any
+    X̃ ← block[i](X̃), store FP input for each layer                                     # update FP block input data
+    if AQ is True then
+        Enable activation quantization, if any                     # Enable activation quantization during calibration
+    end if
+    for j = i, 2, . . . , l-th layer do
+         = block[i](X), store input for j-th layer         # Compute H and ∆XX⊤ and delete FP input for this layer
+        Perform GPTAQ algorithm for j-th layer
+        Quantize j-th layer’s weight
+    end for
+    X ← block[i](X)                                                                # update quantized block input data
+    Move block[i] to CPU memory
+  end for
+
+
+2023), QuaRot (Ashkboos et al., 2024), and QuaRot+GPTQ (Frantar et al., 2022). As demonstrated in the following table,
+QuaRot+GPTAQ is able to enhance the performance of weight-only quantization, too. This result demonstrates that even
+weight-only quantization will introduce residual output error in the quantized model. In W2A16 cases, this will significantly
+impact the GPTQ performance and our method can reduce the perplexity by ∼50%.
+
+                  Table 7. Weight quantization results of language transformer. We report Wikitext2 perplexity.
+                  Precision Method                 FT-Free L3-8B L3-70B L2-7B L2-13B L2-70B
+                  FP16         Pretrained              ✓        6.14      2.85     5.47      4.88       3.32
+                               AWQ                     ✓        6.57      3.59     5.82      5.07       3.49
+                               OmniQuant               ✗          -         -      5.74      5.02       3.47
+                  W4A16        QuaRot                  ✓        7.72      16.7     6.76      5.48       3.66
+                               QuaRot+GPTQ             ✓        6.54      3.55     5.60      5.00       3.41
+                               QuaRot+GPTAQ            ✓        6.46      3.35     5.54      4.96       3.40
+                               AWQ                     ✓        11.8      12.3     14.2      6.32       4.22
+                               OmniQuant               ✗          -         -      6.58      5.58       3.92
+                  W3A16        QuaRot                  ✓        39.7       138      146      48.9       5.25
+                               QuaRot+GPTQ             ✓        7.59      5.37     6.08      5.37       3.72
+                               QuaRot+GPTAQ            ✓        7.25      4.70     5.86      5.20       3.66
+                               AWQ                     ✓        4.1e5     8.6e4    2.9e6    6.2e3      3.9e3
+                               OmniQuant               ✗          -         -      37.4      17.2       7.81
+                  W2A16        QuaRot                  ✓        4.0e4     4.7e4    9.7e3    5.2e3      1.2e3
+                               QuaRot+GPTQ             ✓        23.2      18.5     20.7      10.9       5.60
+                               QuaRot+GPTAQ            ✓        13.4      10.7     9.02      7.72       5.18
+
+
+C. Memory Analysis
+We additionally analyze the GPU memory required to perform our algorithm (Algorithm 1). We focus our analysis on two
+key components in our method: X̃ and P. We first make the observation that X̃ is only involved in the computation of
+∆XX⊤ . Thus, the memory required for storing X̃ is temporary and can be safely released as soon as ∆XX⊤ is computed.
+P, on the other hand, needs to be kept in the GPU memory during the iterative quantization updates.
+Though X̃ only requires temporary GPU memory, due to the inherent large dimensionality of k, materializing X̃ for the
+entire model can potentially cause the GPU to suffer from high peak memory usage. We thus utilize a GPU-friendly strategy
+to manipulate the temporary storage of X̃. As shown in Algorithm 2, for each block that awaits calibration, only the X̃ that
+associates with the block will be materialized in the GPU memory. Assuming the block consists of l layers, the temporary
+memory required by X̃ is bounded by the complexity of O(nkl). As an example, on LLaMA2-7B, our profiling results
+show that X̃ only temporarily induces ∼ 12GB memory space. Note that since the complexity solely depends on the block
+size, our storage strategy for X̃ is scalable with the growing model size. In practice, we can further offload these data to
+
+                                                               16
+                                                         GPTAQ
+
+CPU memory and only load them to GPU when needed, which we empirically find brings negligible overhead to the overall
+latency but further improves the GPU memory efficiency.
+As for P, thanks to the relatively smaller dimensionality of m, n, the memory storage requirement is very small. In Table 8,
+we detail the dimensionality of different matrices that are kept in GPU memory during the iterative updates (left part) and
+the one for each local update round within the column blocks. For concrete reference, Table 9 provides the runtime GPU
+memory requirements for calibrating individual layers within a block of LLaMA2-7B.
+We would like to strengthen and clarify the fact that throughout the entire quantization process, only one single copy of
+the model block exists inside the GPU memory. The X̃ that contains the FP information of the block is first calculated by
+forwarding the input through the unquantized block and stored in the CPU memory. Then the same model block inside the
+GPU memory is quantized and calibrated by our proposed algorithm. As shown in Algorithm 2, the extra memory storage
+required by our method is solely brought by X̃ and P which we have analyzed above.
+
+                                  Table 8. Dimensions of matrices used in GPTQ/GPTAQ.
+            Method      W        L        Q       E        P       W:,Q      LQ,Q   Q:,Q      E:,Q     PQ,Q
+            GPTQ       m×n      n×n m×n m×n 0×0 m×B B×B m×B                                   m×B      0×0
+            GPTAQ      m×n      n×n m×n m×n n×n m×B B×B m×B                                   m×B      B×B
+
+
+
+              Table 9. Memory needed to perform calibration on LLaMA2-7B. B = 128 follows the standard setup.
+    Layer        q proj         k proj         v proj           o proj      up proj        gate proj        down proj
+    m×n       4096 × 4096 4096 × 4096 4096 × 4096 4096 × 4096 11008 × 4096 11008 × 4096 4096 × 11008
+    GPTQ        0.13GB         0.13GB         0.13GB           0.13GB      0.29GB           0.29GB            0.48GB
+    GPTAQ       0.16GB         0.16GB         0.16GB           0.16GB      0.32GB           0.32GB            0.70GB
+
+
+
+
+                                                            17
+

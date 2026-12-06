@@ -1,0 +1,809 @@
+                                                  LoRaQ: Optimized Low Rank Approximation for 4-bit Quantization
+
+
+                                                Yann Bouquet 1 2 Alireza Khodamoradi 1 Sophie Yáng Shen 1 Kristof Denolf 1 Mathieu Salzmann 2
+
+
+                                                                     Abstract                                    Recent works effectively reduce quantization errors using
+                                                                                                                 channel-wise scaling and low-rank approximations (Xiao
+                                              Post-training quantization (PTQ) is essential                      et al., 2023; Li et al., 2025). These methods posit that
+                                              for deploying large diffusion transformers on                      maintaining critical weight information at higher precision
+arXiv:2604.18117v1 [cs.LG] 20 Apr 2026
+
+
+
+
+                                              resource-constrained hardware, but aggressive                      (typically 16-bit) is essential for preserving performance.
+                                              4-bit quantization significantly degrades genera-                  However, we demonstrate that this high-precision require-
+                                              tive performance. Low-rank approximation meth-                     ment is unnecessary. By ignoring modern hardware capa-
+                                              ods have emerged as a promising solution by                        bilities for sub-16 bit mixed-precision, existing approaches
+                                              appending auxiliary linear branches to restore                     miss the potential of fully quantized pipelines that yield
+                                              performance. However, current state-of-the-art                     superior results.
+                                              approaches assume these branches must retain
+                                              high precision (W16A16) and rely on heavy, data-                   Furthermore, existing methods rely on costly, data-
+                                              dependent calibration for initialization. We chal-                 dependent calibration. This imposes significant overhead,
+                                              lenge both limitations with LoRaQ (Low-Rank                        limiting the quantization of large models on constrained
+                                              Approximated Quantization), a simple, data-free                    resources. We argue that quantization methods should not
+                                              calibration approach that optimizes quantization                   only enable deployment on smaller hardware but also be
+                                              error compensation. By overcoming the need for                     accessible on such hardware. Our proposed data-free opti-
+                                              high-precision branches, LoRaQ enables the first                   mization framework aligns with this philosophy, offering
+                                              fully sub-16 bit pipeline, allowing the low-rank                   a lightweight alternative that minimizes quantization error
+                                              branch itself to be quantized. We demonstrate                      directly through the low-rank branch.
+                                              that, at equal memory overhead, LoRaQ outper-                      Our contributions are threefold. First, we introduce a novel
+                                              forms the state-of-the-art methods in their native                 optimization for the low-rank branch that is lightweight
+                                              implementations on PixArt-Σ and SANA. We also                      and data-free, enabling efficient model calibration with op-
+                                              analyze mixed-precision configurations, showing                    timized performance. Second, we achieve the first fully
+                                              that setups such as W8A8, W6A6, and W4A8 for                       quantized linear layer operating entirely in sub-16 bit preci-
+                                              the low-rank branch, alongside a W4 main layer,                    sion, utilizing mixed-precision strategies and micro-scaling
+                                              yield superior results while maintaining a fully                   formats for both weights and activations to surpass current
+                                              quantized architecture compatible with modern                      state-of-the-art quality. Third, we release an open-source
+                                              mixed-precision hardware.                                          PTQ library for transformer blocks to address the limitations
+                                                                                                                 of current tools, which lack support for diverse quantization
+                                                                                                                 schemes and multi-GPU calibration.
+                                         1. Introduction
+                                                                                                                 We contextualize our approach within the landscape of dif-
+                                         The growth of large-scale diffusion transformers (Black-                fusion quantization before introducing the Low Rank Ap-
+                                         Forest-Labs, 2024; Esser et al., 2024) demands efficient                proximated Quantization (LoRaQ) framework. Illustrated
+                                         inference strategies. Quantization reduces computational                in Figure 1, our method decomposes linear layers into a
+                                         and memory costs, enabling deployment across diverse hard-              low-rank and a residual branch. Our optimization strategy
+                                         ware. However, aggressive quantization often degrades gen-              focuses on the low-rank matrices, which uniquely determine
+                                         erative fidelity due to the sensitivity of these architectures          the residual weights and facilitate the quantization of the
+                                         to perturbations during their iterative denoising process.              low-rank branch itself. In the experiments section, we show
+                                            1
+                                                                                                                 on different datasets and models that LoRaQ outperforms
+                                              Research and Advancement Development Team, Advanced                the state-of-the-art SVDQuant that relies on full-precision
+                                         Micro Devices, Inc, USA 2 Computer Vision Laboratory, Ecole
+                                         Polytechnique Fédérale de Lausanne, Lausanne, Switzerland. Cor-       branches across multiple metrics. We also analyze various
+                                         respondence to: Yann Bouquet <yann.bouquet@epfl.ch>.                    mixed-precision configurations of our method, considering
+                                                                                                                 the support for such operations in modern hardware.
+                                         Preprint. April 21, 2026.
+
+                                                                                                             1
+                              LoRaQ: Optimized Low Rank Approximation for 4-bit Quantization
+
+                                                                       timestep, and channel dimensions. Early quantization ef-
+                                                                       forts struggled with systematic activation outliers which con-
+                                                                       tributed to a degradation of accuracy (Dettmers et al., 2022;
+                                                                       Wei et al., 2023). A notable breakthrough was achieved by
+                                                                       Xiao et al. (2023), enabling efficient 8-bit weight quantiza-
+                                                       +               tion (W8) and 8-bit activation quantization (A8) through
+                                                                       the transfer of quantization difficulty from activations to
+                                                                       weights using per-channel scaling transformations. Em-
+                                                                       ploying these techniques for diffusion models has evolved
+                                                                       from 8-bit methods like PTQ4DM (Shang et al., 2023) to
+                                                                       more advanced strategies to employ sub-8-bit data types
+                                                                       for the weights such as timestep-aware calibration (Li et al.,
+                          Data Type 1                                  2023), sample-wise dynamic activation quantization (Chen
+                          Data Type 2
+                                                                       et al., 2024c), salient channels (Wu et al., 2024), sensitivity-
+                                                                       aware quantization (Yang et al., 2023), timestep-conditioned
+                                                                       methods (He et al., 2023); (Huang et al., 2024), as well as
+Figure 1. Overview of the LoRaQ pipeline. A linear layer’s             extensions to both image (Tang et al., 2024; Zhao et al.,
+weight matrix W is decomposed into two parallel branches. The          2024) and video models (Zhao et al., 2025).
+residual branch contains the quantized residual matrix P = W −
+Q2 (LΩ)Q2 (ΩT R), quantized with operator Q1 . The low-rank            Aggressive 4-bit quantization (W4A4) requires new strate-
+branch contains the matrices L and R, which are rotated by Ω and       gies to overcome outlier sensitivity. Ashkboos et al. (2025);
+quantized using operator Q2 . We show that inserting Ω between L       Liu et al. (2025); Tseng et al. (2024) introduce the use of
+and R minimizes quantization error. The rotation matrix is fused       rotation matrices to handle outliers of the activations. Zhang
+with the low-rank matrices and adds no overhead at inference.
+                                                                       et al. (2025) achieved micro-scaling FP4 attention for infer-
+                                                                       ence. Li et al. (2025) consolidated outliers from activations
+                                                                       to weights via smoothing, then decomposed updated weights
+2. Related Work                                                        using SVD into high-precision low-rank and 4-bit quantized
+Diffusion models have rapidly advanced and transformed                 residual branches, with fused kernels eliminating memory
+text-to-image synthesis (Sohl-Dickstein et al., 2015; Ho               access overhead for practical W4A4 deployment on GPUs.
+et al., 2020). They generate high-quality samples via an               Our method improves offline quantization through data-free
+iterative denoising process starting from Gaussian noise.              optimization that can be seamlessly integrated into exist-
+Recently, the core architecture shifted from U-Net (Ron-               ing quantization approach such as (Xiao et al., 2023) and
+neberger et al., 2015) to transformer-based backbones                  Liu et al. (2025). Unlike Li et al. (2025)’s approach of
+known as DiTs, as pioneered by Peebles & Xie (2023) and                maintaining a full-precision low-rank branch, we propose a
+Bao et al. (2023). Enabled by the scalability of the trans-            quantized low-rank branch to reduce data movement over-
+former backbone (Vaswani et al., 2017), this shift opened              head, eliminating custom kernel requirements and enabling
+new opportunities for higher image quality. Key advances               flexible mixed-precision weight matrices. In addition, we
+include MM-DiT (Esser et al., 2024) and the FLUX.1 suite               show that the combination of higher ranks with narrower
+of models (Black-Forest-Labs, 2024) for efficient scaling              data formats improves the model’s performance.
+and high-resolution image synthesis; and PixArt-α (Chen
+et al., 2024b) and PixArt-Σ (Chen et al., 2024a), which
+target training strategies and architecture efficiency.
+                                                                       3. Method
+The significant potential of DiTs has motivated the deploy-            3.1. Quantization Error and Upper Bound
+ment of these models on many resource-constrained devices.             Following the formulation of Li et al. (2025), we examine
+However, DiTs require substantial computation to achieve               a linear transformation with input matrix X ∈ Rm×d and
+high image quality (Xie et al., 2025; Li et al., 2025), which          weight matrix W ∈ Rd×n , where m, n, and d correspond
+makes deployment challenging, particularly with efficient              to the dimensions of input, output and hidden features, re-
+narrow data types. We focus on overcoming this barrier                 spectively. We can express the quantization error as
+to enable low-precision inference on resource-constrained
+devices while preserving image generation quality. Quan-
+tizing DiTs presents several new challenges. Modern GPUs’                       E(X, W ) = ∥XW − Q(X)Q(W )∥F ,                     (1)
+development enables mixed precision operations, calling
+for both weight and activation quantization. This is compli-           where ∥·∥F represents the Frobenius norm and Q is a quanti-
+cated by substantial data variation across token, condition,           zation operator. The quantization error admits the following
+
+                                                                   2
+                             LoRaQ: Optimized Low Rank Approximation for 4-bit Quantization
+
+upper bound:                                                          definition, it means that applying the quantization function
+                                                                      twice is equivalent to applying it once: we define the im-
+        E(X, W ) ≤ ∥X − Q(X)∥F ∥W ∥F                                  age of Q as I, then Q(X) = X, ∀X ∈ I. According to
+                                                           (2)
+                    + ∥Q(X)∥F ∥W − Q(W )∥F .                          Equation 3, the equality implies that (W + LR) ∈ I. Thus,
+                                                                      Q(W + LR) = W + LR. Using this property, it is suf-
+See Appendix B.1 for the proof. This reveals that the                 ficient to find a low-rank perturbation matrix D = LR in
+quantization error is constrained by the quantization dis-            order to approximate the quantization error as a low-rank
+crepancies in the original matrices ∥W − Q(W )∥F and                  matrix.
+∥X − Q(X)∥F . Our method focuses on reducing ∥W −                     Thus, we propose to solve the optimization problem
+Q(W )∥F in a more aggressive way than state-of-the-art
+methods (Xiao et al., 2023; Li et al., 2025) and is therefore
+                                                                       L∗ , R∗ = arg min∥Q(W + LR) − W − LR∥F
+                                                                                        L,R
+meant to be implemented along existing smoothing methods                                                                        (4)
+                                                                                ∝ arg min L(Q(W + LR) − W , LR) ,
+that focus on reducing ∥X − Q(X)∥F .                                                    L,R
+
+                                                                      where L is the Mean Squared Error loss.
+3.2. Absorbing the Quantization Error
+                                                                      Indeed, using this approximation of D, we can now compute
+Following the emerging paradigm of incorporating full-                a gradient of our loss function with respect to L and R as
+precision low-rank branches into quantized linear layers              detailed in Appendix B.2.
+to mitigate quantization error (Li et al., 2025), we propose a
+novel approach that directly approximates the quantization            This allows us to iteratively update the low-rank matrices
+error using a low-rank matrix that can be quantized. We               L and R using gradient descent, effectively absorbing the
+argue that this strategy is more effective than approximating         quantization error into a low-rank structure that can be effi-
+the weight matrix itself with a low-rank decomposition, as            ciently handled during inference with a fixed rank defined.
+our method provides explicit quantization error compen-               This rank can be chosen based on the desired trade-off
+sation, which adapts to the quantization operator and the             between computational efficiency and quantization error
+chosen data format. Intuitively, the quantization function            correction, allowing for flexible deployment and further
+introduces structure in the error space that previous methods         improvements.
+fail to exploit.                                                      We initialize L and R using the Singular Value Decompo-
+Specifically, we seek to find a new point in the input space          sition (SVD) of W . This allows us to find the matrix of a
+of the quantization function that shapes the quantization             predefined rank ρ, M = L0 R0 , L0 ∈ Rd×ρ , R0 ∈ Rρ×n
+error to a low-rank matrix such that the quantization error           such that M = minB /rank(B)=ρ ∥W − B∥F . As Li et al.
+can be expressed as                                                   (2025), we found it to be a good initialization for our opti-
+                                                                      mization algorithm, where L = −L0 and R = R0 .
+          Ŵ − W = Q(W + D) − W = LR                       (3)
+                                                                      3.3. Quantizing Higher-rank Matrices
+where Ŵ is the quantized version of the new point in the
+                                                                      Considering the data formats available in hardware architec-
+input space. D ∈ Rd×n is a perturbation matrix, L ∈ Rd×ρ
+                                                                      tures (Microsoft et al., 2023; Li et al., 2025; Zhang et al.,
+and R ∈ Rρ×n for a fixed ρ ≪ d, n. The key insight is
+                                                                      2025), we can define a budget β as the maximum allow-
+that by strategically shifting the original weight matrix W
+                                                                      able memory and computation resources for the low-rank
+with D, we can obtain a quantization error that exhibits
+                                                                      branch in our approximation. β is defined by the number
+inherent low-rank structure, thereby enabling efficient error
+                                                                      of bits we require per channel for the low-rank branch. For
+approximation.
+                                                                      example, SVDQuant uses a float16 low-rank branch with
+We can express the search of the new point as a gradient              ρ = 32 for its 4-bit quantization, thus allocating a budget of
+descent optimization problem where we minimize the differ-            β = 16 bits/value × 32 values/channel = 512 bits/channel
+ence between the quantized version of the perturbed weight            for the low-rank branch.
+matrix Ŵ and the original weight matrix W , subject to the
+                                                                      In our case, optimizing a low-rank matrix to find a solution
+constraint that the error is low-rank. However, considering
+                                                                      easily leads to a local minimum. However, the higher the
+that the derivative of the quantization function is zero almost
+                                                                      rank of the matrix, the better the lower local minimum we
+everywhere, we cannot directly compute the gradient of the
+                                                                      find. To respect a budget β and leverage the benefits of
+quantization function with respect to the perturbation matrix
+                                                                      higher rank representations, we also suggest quantizing the
+D.
+                                                                      low-rank branch. We find that the accuracy gains from
+Instead, we can reformulate the problem by considering                using a higher rank outweigh the loss from quantizing the
+the quantization function as an idempotent operator. By               low-rank matrices.
+
+                                                                  3
+                              LoRaQ: Optimized Low Rank Approximation for 4-bit Quantization
+
+Table 1. Quantitative quality comparisons across different models. Following SVDQuant, we use SINT4 to ensure a fair comparison with
+methods that consider the data format as part of the method.
+
+                                                                        MJHQ                                     sDCI
+    Model      Format Precision (W-A)     Method         Quality                 Similarity         Quality             Similarity
+                                                     FID (↓) IR (↑) LPIPS (↓) PSNR( ↑) FID (↓) IR (↑) LPIPS (↓) PSNR (↑)
+                FP16        16-16            –         16.6     0.944        –                –   24.8   0.966      –                –
+
+  PixArt-Σ                                VIDIT-Q      412      -2.27      0.854         6.44     425    -2.28     0.838        6.70
+  (20 Steps)   SINT4          4-4        SVDQuant      19.2     0.878      0.323         17.6     25.9   0.918     0.352        16.5
+                                           Ours        16.9     0.898      0.309         17.6     24.1   0.919     0.346        16.2
+                BF16        16-16            –         16.2     1.10         –                –   22.4   1.07       –                –
+ SANA-1.6B
+  (20 Steps)                               RTN         20.5     0.894      0.339         15.3     28.6   0.807     0.371        13.8
+               SINT4          4-4        SVDQuant      19.3     0.935      0.220         17.8     28.1   0.846     0.242        16.2
+                                           Ours        16.1     1.09       0.182         19.2     21.8   1.06      0.208        17.4
+
+
+
+Recalling the method description in Figure 1, we now con-               4. Experiments
+sider two quantization functions Q1 for the residual branch
+and Q2 for the low-rank branch to be represented in n < 16              4.1. Setups
+bits/value such that                                                    Models We quantize SANA (Xie et al., 2025) with 1.6
+                                                                        billion parameters and PixArt-Σ (Chen et al., 2024b) with
+   Q1 (W + Q2 (L)Q2 (R)) − W ≈ Q2 (L)Q2 (R) ,                 (5)       0.6 billion parameters.
+                  ′                 ′
+where L ∈ Rd×ρ and R ∈ Rρ ×n with ρ′ = floor( nβ ).                     Datasets Following previous work (Li et al., 2025), we
+                                                                        benchmark our quantization methods on the MJHQ-30K
+While this quantization leads to the intrinsic degradation of           and sDCI (Li et al., 2024; Urbanek et al., 2024) datasets.
+the low-rank branch, we will show that it does provide sig-             We generate 5000 samples for each dataset.
+nificant improvements in approximating W in the quantized
+space thanks to the increased rank of the branch.                       Data Formats We benchmark against baselines using
+                                                                        SINT4 and also evaluate on OCP Microscaling (MX) For-
+Rotation aware method To maximize the performance of                    mats (Microsoft et al., 2023), detailed in Appendix A.3.
+the method, inspired by Liu et al. (2025) and their Cayley              Our method flexibly combines rank and bit-width for the
+SDG method, we mitigate the quantization error induced                  low-rank branch, using various MX types (MXFP8e4,
+by Q2 without any memory or computation overhead by                     MXFP6e2, MXFP4e2, MXINT8, MXINT4) without mixing
+using a rotation-aware optimization method. We define and               INT and FP formats within a layer. MX formats leverage
+                                     ′  ′
+optimize a rotation matrix Ω ∈ Rρ ×ρ for each low-rank                  efficient power-of-two scaling and are supported by mod-
+branch and attempt to solve the following equation, knowing             ern hardware like the AMD MI350/355 (Advanced Micro
+the optimal low-rank matrices L∗ and R∗ :                               Devices, 2025), enabling native mixed-precision operations
+                                                                        for which our method is designed. We use the TensorCast li-
+ Ω∗ = min(∥Q2 (L∗ Ω) − L∗ Ω∥F + ∥Q2 (ΩT R∗ ) − ΩT R∗ ∥F ) .
+        Ω                                                               brary (Dellinger & Khodamoradi, 2025) for all quantization
+                                                              (6)       procedures.
+Thus, we define the following loss function:                            Baselines We evaluate against Round-to-Nearest (RTN) for
+                                                                        SANA and VIDIT-Q (Zhao et al., 2025) for PixArt-Σ. Ad-
+  LΩ = L(Q2 (L∗ Ω), L∗ Ω) + L(Q2 (ΩT R∗ ), ΩT R∗ ) .                    ditionally, we benchmark the state-of-the-art SVDQuant (Li
+                                                   (7)                  et al., 2025) on both models to ensure a comprehensive
+                                                                        comparison.
+3.4. Quantizing Activations                                             Metrics Following existing benchmarks, we evaluate per-
+State-of-the-art methods consider an aggressive 4-bit quan-             formance on two criteria. To measure similarity to the 16-bit
+tization of the inputs of the linear layer in each transformer          baseline, we use Learned Perceptual Image Patch Similarity
+block of the quantized model. As a consequence, a direct                (LPIPS) (Zhang et al., 2018) and Peak Signal-to-Noise Ra-
+quantization of the activations is not possible without a sig-          tio (PSNR). To assess overall visual quality, we use Frechet
+nificant drop in accuracy. Following Li et al. (2025); Liu              Inception Distance (FID) (Heusel et al., 2018), Image Re-
+et al. (2025), we adopt activation smoothing as a technique             ward (IR) (Xu et al., 2023), and Kernel Inception Distance
+complementary to ours for activation quantization.                      (KID) (Bińkowski et al., 2021).
+
+                                                                    4
+                               LoRaQ: Optimized Low Rank Approximation for 4-bit Quantization
+
+Table 2. Quantitative quality comparisons on PixArt-Σ. Using the MXINT4 format as the 4-bit precision, we show that LoRaQ outperforms
+our 4-bit baseline with power-of-two scale, showing that our method is data format agnostic and that our library can easily experiment on
+other data formats.
+
+                                                                  MJHQ                                         sDCI
+   Format     Precision (W-A)      Method           Quality               Similarity            Quality               Similarity
+                                                FID (↓) IR (↑) LPIPS (↓) PSNR(↑) FID (↓) IR (↑) LPIPS (↓) PSNR (↑)
+    FP16            16-16             —          16.6     0.944         —           —         24.8     0.966       —            —
+                                  SVDQuant       18.9     0.738        0.424       15.9       26.1     0.902     0.435         14.7
+  MXINT4             4-4
+                                    Ours         15.4     0.901        0.339       16.8       23.7     0.943     0.374         15.6
+
+Experimental Organization We first compare our calibra-                 images against the ground-truth dataset, our method is gener-
+tion method for weight quantization to SVDQuant’s in a                  ally much closer to the full-precision models. This suggests
+W4A4 setting using the same data formats. As these results              that our quantization method’s performance is not strictly
+consider the activations for the low-rank branches at full pre-         bounded by the image quality of the full-precision model.
+cision, we then analyze various sub-16-bit mixed-precision              We also observe better performance with the Image Reward
+configurations with our method, leveraging its flexibility              (IR) metric. Regarding image similarity (PSNR, LPIPS),
+to quantize low-rank matrices. We begin by analyzing the                our results are closer to SVDQuant, which can be explained
+trade-off between rank and bit-width within a fixed memory              by the constraints we imposed for a fair comparison: using a
+budget for the low-rank matrices, while keeping activations             single sub-16-bit data format and maintaining an equivalent
+at 8-bit precision. Subsequently, we configure both the acti-           memory footprint for the low-rank overhead. An exception
+vations and the low-rank branch to be quantized to the same             is noted for PixArt-Σ on the sDCI dataset, where our PSNR
+sub-16-bit data format and analyze performance with re-                 is slightly lower than SVDQuant’s. We attribute this to mi-
+spect to the rank, as this allows for larger low-rank matrices          nor local differences arising from our dataset-free weight
+without increasing latency. Finally, we analyze the influence           quantization, which, however, does not negatively impact
+of the rotation matrix we insert in the low-rank branch for             overall image quality and, as suggested by the FID score,
+quantizing the low-rank matrices with minimal error.                    may even improve it.
+                                                                        Finally, the significant performance improvement of Lo-
+4.2. Main Results                                                       RaQ on SANA can be explained by architectural differ-
+4.2.1. Q UANTITATIVE R ESULTS                                           ences. SANA features larger weight matrices, for which
+                                                                        SVDQuant’s fixed rank of 32 is too limiting to capture suf-
+We report the results in Table 1 and Table 2, which show                ficient information for a small residual error. In contrast,
+that at equivalent data format and dataset, our method out-             LoRaQ’s higher effective rank of 128, achieved at an equiva-
+performs the baseline methods. We detail the configurations             lent memory footprint, allows it to capture more dimensions,
+of SVDQuant and LoRaQ in Appendix A.1. LoRaQ relies                     leading to a more accurate representation.
+on the same smoothing calibration (Xiao et al., 2023) as
+SVDQuant, but improves the quantization of the weights,                 4.2.2. V ISUAL Q UALITY
+which explains this consistent improvement following our
+observations from Equation 2. Additionally, SVDQuant                    We provide some examples for the configurations of
+uses an unsigned data type for the quantization of the in-              SVDQuant and LoRaQ used in Section 4.2.1. We respec-
+puts of a linear layer if a non-linear activation like ReLU             tively show in Figure 2 and Figure 3 some visual represen-
+precedes it. If any input of that layer has a negative lower-           tations of the results from Table 1 and Table 2. Consistently,
+bound, the inputs are shifted to a positive range before                we observe that our method helps reduce the visual dif-
+quantization to use the unsigned data type. For fair com-               ference between the image generated by the full-precision
+parison, in Table 1, we reproduced the quantization scheme              model and the quantized model. Our method is able to gen-
+in Li et al. (2025), but ignored this method in any other               erate images that are more detailed and closer to the original
+experiment. Thus, the increase in performance by LoRaQ is               than SVDQuant, which is consistent with the quantitative
+more important in Table 2 as no activation shifting is used             results we report in Section 4.2.1. Additional visual results
+for MX formats.                                                         are provided in Appendix C.
+
+When interpreting these results, we distinguish between
+image quality and image similarity. For image quality met-
+rics like FID, which compares the distribution of generated
+
+                                                                   5
+                             LoRaQ: Optimized Low Rank Approximation for 4-bit Quantization
+
+
+Figure 2. Comparison of images generated by PixArt-Σ in different configurations: Full precision model (FP16), SVDQuant with SINT4
+residual branch quantization, and LoRaQ with SINT4 residual branch and low-rank matrices quantization.
+            FP16             SVDQuant               Ours                 FP16            SVDQuant               Ours
+
+
+
+
+Figure 3. Comparison of images generated by PixArt-Σ in different configurations: Full precision model (FP16), SVDQuant with
+MXINT4 residual branch quantization, and LoRaQ with MXINT4 residual branch and low-rank matrices quantization.
+            FP16             SVDQuant               Ours                 FP16            SVDQuant               Ours
+
+
+
+
+4.3. Mixed Precision Analysis                                       setup, we adjust the low-rank branch’s rank and bit width so
+                                                                    that the effective bit budget (bits per value × rank) matches
+Motivated by the growing hardware support for mixed-
+                                                                    the SVDQuant baseline, guaranteeing relevance to appli-
+precision kernels (Advanced Micro Devices, 2025), we an-
+                                                                    cations. The bit budget succinctly quantifies the memory
+alyze various MX format configurations to evaluate their
+                                                                    overhead introduced by the low-rank branch.
+impact on model performance.
+                                                                    Table 3 demonstrates that, beyond the absolute results, how
+4.3.1. R ANK VS . B IT-W IDTH T RADE - OFF AT A F IXED              different rank/bit width trade-offs impact model perfor-
+       M EMORY B UDGET                                              mance, measured using various metrics. Using integer data
+                                                                    formats, the larger number of mantissa bits in MXINT8 with
+We fix the activations of the low-rank branch to 8-bit preci-       a rank of 64 is the better choice for both MJHQ and sDCI.
+sion to analyze the impact of rank and bit-width trade-offs         For mini-float numbers, higher ranks (86 and 128) work
+under a constant activation quantization setting. The de-           better for MJHQ, while sDCI metrics do not indicate a clear
+tailed configuration for each experiment is provided in Ap-         winner combination; instead, they suggest that the highest
+pendix A.2. This ensures a consistent comparison across             rank (128) can compete in image quality metric, IR, and
+all setups and highlights the robustness of LoRaQ under             the 6- and 8-bit mini-floats utilize their ranks better when
+practical mixed-precision constraints.                              measured for similarity metrics.
+We also report additional LoRaQ configurations to demon-            While some variability in performance exists across specific
+strate robustness across a wider range of settings. For each        rank/bit width pairs, the results show that, starting from
+
+                                                                6
+                                   LoRaQ: Optimized Low Rank Approximation for 4-bit Quantization
+
+Table 3. Mixed Precision Analysis : Evaluating the influence of the trade-off rank/precision with a fixed memory budget for the low-rank
+branch. The activation is at a 8-bit precision on both low-rank and residual branches.
+
+                                                                    MJHQ                                            sDCI
+  Format         Format
+                              Rank                        Quality                Similarity               Quality                Similarity
+ (Residual) (Low Rank Branch)
+                                        FID (↓) KID (10−3 ) (↓) IR (↑) LPIPS (↓) PSNR( ↑) FID (↓) KID (10−3 ) (↓) IR (↑) LPIPS (↓) PSNR (↑)
+                  FP16            32       16.8             1.86     0.934   0.349       16.4   22.1        4.06      0.962   0.390      14.9
+                 MXFP8e4          64       16.3             1.53     0.927   0.316       17.1   22.5        4.34      0.980   0.349      15.8
+ MXFP4e2
+                 MXFP6e2          86       16.4             1.62     0.961   0.313       17.2   22.4        4.20      0.985   0.349      15.8
+                 MXFP4e2          128      16.1             1.52     0.963   0.322       17.0   22.7        4.36      0.994   0.362      15.5
+                 MXINT8            64      16.4             1.66     0.935   0.275       18.0   23.5        4.88      0.952   0.305      16.7
+  MXINT4
+                 MXINT4           128      16.3             1.60     0.920   0.292       17.7   23.9        5.03      0.948   0.325      16.3
+
+
+the SVDQuant configuration (rank=32 at 16 bits per value),                       similarity. More importantly, it demonstrates the robust-
+LoRaQ can achieve an equivalent memory footprint with                            ness of our method across a range of ranks, showcasing that
+alternative rank/bit width pairs. In other words, LoRaQ                          high performance can be achieved without maximizing rank.
+maintains better performance across configurations in a sub-                     This flexibility opens up significant opportunities for hard-
+16-bit low-rank branch quantization, allowing practitioners                      ware co-design, allowing practitioners to tune the rank for
+to select a rank/bit width pairing that matches a target ac-                     optimal latency on accelerators that support full sub-16-bit
+celerator or latency constraint without sacrificing model                        data format operations.
+quality, especially the performance of the low-rank branch
+                                                                                 We provide visual examples for this experiment in Ap-
+of LoRaQ.
+                                                                                 pendix C.
+We provide visual examples for this experiment in Ap-
+pendix C.                                                                        4.4. Ablation Study
+
+Table 4. Evaluating the effect of rank in LoRaQ with a fixed
+                                                                                 The key components of our LoRaQ pipeline, as shown in
+MXFP4e2 residual branch. We evaluate PixArt-Σ on 5k samples                      Figure 1, are calibrating the low-rank branch and inserting
+from MJHQ dataset.                                                               an optimized rotation matrix between the low-rank factors to
+                                                                                 minimize quantization error. To validate the impact of these
+                                  Quality                  Similarity
+ Low Rank Branch                                                                 components, we conduct an ablation study. In Table 5, we
+  and Activations Rank FID (↓) KID (10−3 ) (↓) IR (↑) LPIPS (↓) PSNR (↑)
+                                                                                 compare our full method against these ablated versions. Our
+                  32    16.6        1.64          0.912     0.365    16.6
+                  64    16.3        1.51          0.948     0.320    17.1        low-rank branch is initialized via SVD decomposition and
+    MXFP8e4
+                  96    16.1        1.41          0.966     0.311    17.2        then optimized. We study the effect of optimized low-rank
+                  128   16.2        1.47          0.956     0.292    17.7
+                                                                                 (as indicated in the Optimized LR column). We also study
+                  32    16.8        1.82          0.889     0.374    16.5
+    MXFP6e2
+                  64    16.2        1.57          0.924     0.315    17.4        the impact of learned rotations by removing them (as indi-
+                  96    16.3        1.56          0.926     0.321    17.5
+                  128   15.9        1.46          0.956     0.286    18.0        cated in the Rotations column). The results demonstrate that
+                                                                                 removing the rotation, as defined in Equation 6, consistently
+                                                                                 increases the quantization error. Our results also confirm
+4.3.2. P ERFORMANCE S CALING WITH R ANK AT A                                     that an optimized low-rank branch reduces the quantization
+       F IXED P RECISION                                                         error. This shows that the calibrated low-rank and optimized
+                                                                                 rotation are critical elements for achieving high precision in
+With detailed configurations provided in Appendix A.2, this                      the quantized low-rank branch without incurring additional
+experiment emphasizes a key feature of our method: quan-                         computational cost or memory overhead.
+tizing activations in the same data format as the low-rank
+branch. This unified sub-16-bit precision for both activa-                       4.5. Method Efficiency
+tions and weights allows us to explore higher ranks without
+any 16-bit operation. We analyze how increasing the rank                         This work is designed to leverage emerging hardware (Ad-
+impacts performance when both the low-rank weights and                           vanced Micro Devices, 2025) that supports mixed-precision
+activations share the same quantization format.                                  operations and OCP Microscaling (MX) formats (Microsoft
+                                                                                 et al., 2023). The efficiency improvements of LoRaQ are
+Analyzing the results in Table 4, we observe that increasing                     theoretically well-founded. In this section, we explain the
+the rank does not always lead to a linear increase in image                      efficiency of our method, which is useful for future hard-
+quality metrics, although image similarity metrics do tend to                    ware implementations that natively support the MXFP data
+improve more consistently with rank. This again highlights                       formats.
+the distinction between perceptual quality and numerical
+
+                                                                             7
+                                         LoRaQ: Optimized Low Rank Approximation for 4-bit Quantization
+
+Table 5. Evaluating the influence of the optimized rotation regu-                             eliminates the need for full-precision data movement dur-
+larization between the low rank matrices in LoRaQ. We evaluate
+PixArt-Σ on 3k samples from MKHQ dataset
+                                                                                              ing inference, while retaining strong error correction capa-
+                                                                                              bilities. By design, LoRaQ leverages emerging hardware
+Format (Low Rank Branch) Rank Optimized LR Rotations KID (10−3 ) (↓) LPIPS (↓) PSNR (↑)       support for mixed-precision matrix multiplication with sub-
+                                   ✓          ✓           1.42        0.316      17.1
+                                   ✓          ✗           1.55        0.321      17.0         16-bit data formats, providing a flexible mixed-precision
+      MXFP8e4            64
+                                   ✗          ✓           1.83        0.356      16.1
+                                   ✗          ✗           1.91        0.362      16.2         solution. Our method finds optimized low-rank matrices
+                                   ✓          ✓           1.29        0.305      17.4         that are themselves quantized, allowing for fine-grained
+                                   ✓          ✗           1.34        0.308      17.2
+      MXFP6e2            96
+                                   ✗          ✓           1.85        0.355      16.3         adjustments to the 4-bit weight matrices. To isolate the
+                                   ✗          ✗           1.91        0.358      16.3
+                                   ✓          ✓           1.34        0.318      17.1
+                                                                                              benefits of our approach and ensure a fair comparison with
+      MXFP4e2           128
+                                   ✓
+                                   ✗
+                                              ✗
+                                              ✓
+                                                          1.41
+                                                          1.57
+                                                                      0.326
+                                                                      0.342
+                                                                                 16.9
+                                                                                 16.6
+                                                                                              prior work, we adopted the same smoothing calibration
+                                   ✗          ✗           1.61        0.338      16.7         strategy as SVDQuant. A key advantage of LoRaQ is its
+                                                                                              model-agnostic nature, which removes the need for a cal-
+                                                                                              ibration dataset to determine the low-rank matrices. This
+Previous work used 16-bit activations that must be moved                                      simplifies the quantization process significantly, in contrast
+between layers. In LoRaQ, by quantizing the low-rank                                          to state-of-the-art methods that often rely on complex and
+branch and activations, we have reduced the activations’ data                                 resource-intensive calibration procedures.
+movement bandwidth to 8-, 6-, or 4-bit MX data formats.                                       Our experimental results demonstrate that LoRaQ consis-
+We now explain the effect of this change on the storage for                                   tently improves image quality for 4-bit quantized models
+LoRaQ ’s low-rank matrices, L and R. In SVDQuant, the                                         across various datasets and architectures. While using the
+low-rank branch includes two weight tensors, K × R and                                        same SINT4 and MXINT4 data formats as baseline mod-
+R × N , while in LoRaQ, it includes two low-rank tensors                                      els, our method not only enhances the image quality from
+K ×R′ and R′ ×N . Our study results in Table 4 show that a                                    4-bit configurations but also preserves the visual fidelity
+range of R′ could be selected in a co-design scenario, while                                  of the original 16-bit models. Beyond direct comparisons,
+respecting the bit budget. For example, if MXFP8 is used                                      we investigate the modularity and stability of LoRaQ under
+for the low-rank branch, R′ = 2R provides similar weight                                      various configurations. We explore the impact of quantizing
+storage compared to R for an FP16 low-rank branch. The                                        activations in both the low-rank and residual branches to
+designer can also consider the published specifications for                                   sub-16-bit precision, a critical step for achieving latency
+the MX data types (Advanced Micro Devices, 2025), which                                       improvements on future hardware. Our findings show that
+indicate 4x FLOPS for MXFP4 vs. FP16 and 2x FLOPS for                                         with 8-bit activations, LoRaQ exhibits robustness to rank
+MXFP8 vs. FP16.                                                                               and bit-width trade-offs under fixed memory constraints,
+We have also simplified the quantization process by reduc-                                    highlighting its practical flexibility. Furthermore, we assess
+ing the number of SVD decompositions. In LoRaQ, the                                           the method’s limitations with respect to activation precision,
+low-rank branch calibration requires only one SVD decom-                                      demonstrating that it maintains high image quality and simi-
+position for initialization. While in SVDQuant, an SVD                                        larity with activations quantized down to 6-bit data type for
+decomposition is necessary at every calibration iteration.                                    both branches.
+With 100s of calibration iterations, this is a two orders of                                  Building on these promising results, future work will focus
+magnitude reduction in the cost of calculating SVD decom-                                     on several key research directions. A primary objective is to
+position.                                                                                     develop fused kernels that leverage LoRaQ’s heterogeneous
+                                                                                              compute patterns on specialized hardware such as GPUs and
+5. Conclusion and Future Work                                                                 NPUs, which is essential for realizing end-to-end latency
+                                                                                              improvements. Another priority is to quantize the low-rank
+This work tackles post-training 4-bit quantization for large                                  activations to further reduce computational overhead, build-
+diffusion-based transformers, where aggressive precision                                      ing on our initial findings that full-precision activations are
+reduction can severely degrade generative quality. Prior ap-                                  not a strict requirement.
+proaches enhance robustness through outlier smoothing or
+rotations, while recent low-rank error-compensation meth-                                     Further research will explore adaptive rank and bit-width
+ods introduce auxiliary full-precision branches. While ef-                                    scheduling, more sophisticated rotation strategies, and
+fective, these methods still require full-precision data move-                                calibration-free workflows to continue pushing the bound-
+ment, incur latency overheads, and necessitate complex                                        aries of the quality-efficiency trade-off and accelerate the
+calibration, which can be resource-intensive.                                                 deployment of quantized models.
+
+We introduce LoRaQ, a novel post-training quantization
+method that optimizes quantization error by integrating
+quantized low-rank adaptation branches. This approach
+
+                                                                                          8
+                             LoRaQ: Optimized Low Rank Approximation for 4-bit Quantization
+
+References                                                              Scaling rectified flow transformers for high-resolution
+                                                                        image synthesis. In Proceedings of the 41st International
+Advanced Micro Devices. Amd instinct cdna 4 instruc-
+                                                                        Conference on Machine Learning, ICML’24. JMLR.org,
+  tion set architecture. Technical report, Advanced Micro
+                                                                        2024.
+  Devices, August 2025.
+                                                                      He, Y., Liu, L., Liu, J., Wu, W., Zhou, H., and Zhuang,
+Ashkboos, S., Mohtashami, A., Croci, M. L., Li, B.,                     B. PTQD: Accurate post-training quantization for dif-
+  Cameron, P., Jaggi, M., Alistarh, D., Hoefler, T., and                fusion models. In Thirty-seventh Conference on Neural
+  Hensman, J. Quarot: outlier-free 4-bit inference in ro-               Information Processing Systems, 2023. URL https:
+  tated llms. In Proceedings of the 38th International Con-            //openreview.net/forum?id=Y3g1PV5R9l.
+  ference on Neural Information Processing Systems, NIPS
+ ’24, Red Hook, NY, USA, 2025. Curran Associates Inc.                 Heusel, M., Ramsauer, H., Unterthiner, T., Nessler, B., and
+  ISBN 9798331314385.                                                   Hochreiter, S. Gans trained by a two time-scale update
+                                                                        rule converge to a local nash equilibrium, 2018. URL
+Bao, F., Nie, S., Xue, K., Cao, Y., Li, C., Su, H., and Zhu, J.         https://arxiv.org/abs/1706.08500.
+  All are worth words: A vit backbone for diffusion mod-
+  els, 2023. URL https://arxiv.org/abs/2209.                          Ho, J., Jain, A., and Abbeel, P. Denoising diffusion proba-
+  12152.                                                                bilistic models. In Proceedings of the 34th International
+                                                                       Conference on Neural Information Processing Systems,
+Bińkowski, M., Sutherland, D. J., Arbel, M., and Gretton,              NIPS ’20, Red Hook, NY, USA, 2020. Curran Associates
+  A. Demystifying mmd gans, 2021. URL https://                          Inc. ISBN 9781713829546.
+  arxiv.org/abs/1801.01401.
+                                                                      Huang, H., Chen, J., Guo, J., Zhan, R., and Wang, Y.
+Black-Forest-Labs. Flux.1, 2024.          URL https://                 Tcaq-dm: Timestep-channel adaptive quantization for
+  blackforestlabs.ai/.                                                  diffusion models, 2024. URL https://arxiv.org/
+                                                                        abs/2412.16700.
+Chen, J., Ge, C., Xie, E., Wu, Y., Yao, L., Ren, X., Wang, Z.,
+  Luo, P., Lu, H., and Li, Z. Pixart-sigma: Weak-to-strong            Kingma, D. P. and Ba, J. Adam: A method for stochastic
+  training of diffusion transformer for 4k text-to-image gen-           optimization. arXiv preprint arXiv:1412.6980, 2014.
+  eration. In Computer Vision – ECCV 2024: 18th Euro-                 Li, D., Kamko, A., Akhgari, E., Sabet, A., Xu, L., and Doshi,
+  pean Conference, Milan, Italy, September 29–October 4,                 S. Playground v2.5: Three insights towards enhancing
+  2024, Proceedings, Part XXXII, pp. 74–91, Berlin, Heidel-              aesthetic quality in text-to-image generation, 2024.
+  berg, 2024a. Springer-Verlag. ISBN 978-3-031-73410-6.
+  doi: 10.1007/978-3-031-73411-3 5. URL https://                      Li, M., Lin, Y., Zhang, Z., Cai, T., Guo, J., Li, X., Xie,
+  doi.org/10.1007/978-3-031-73411-3_5.                                  E., Meng, C., Zhu, J.-Y., and Han, S. SVDQuant: Ab-
+                                                                        sorbing outliers by low-rank component for 4-bit diffu-
+Chen, J., Jincheng, Y., Chongjian, G., Yao, L., Xie, E.,                sion models. In The Thirteenth International Confer-
+  Wang, Z., Kwok, J., Luo, P., Lu, H., and Li, Z. Pixart-               ence on Learning Representations, 2025. URL https:
+  alpha: Fast training of diffusion transformer for photore-            //openreview.net/forum?id=vWR3KuiQur.
+  alistic text-to-image synthesis. In ICLR, 2024b.
+                                                                      Li, X., Liu, Y., Lian, L., Yang, H., Dong, Z., Kang, D.,
+Chen, L., Meng, Y., Tang, C., Ma, X., Jiang, J., Wang, X.,              Zhang, S., and Keutzer, K. Q-diffusion: Quantizing
+  Wang, Z., and Zhu, W. Q-dit: Accurate post-training                   diffusion models. In Proceedings of the IEEE/CVF In-
+  quantization for diffusion transformers, 2024c. URL                   ternational Conference on Computer Vision (ICCV), pp.
+  https://arxiv.org/abs/2406.17343.                                     17535–17545, October 2023.
+
+Dellinger, E. and Khodamoradi, A. Tensorcast: A                       Liu, Z., Zhao, C., Fedorov, I., Soran, B., Choudhary, D., Kr-
+  casting/quantization library for pytorch. https://                    ishnamoorthi, R., Chandra, V., Tian, Y., and Blankevoort,
+  github.com/ROCm/tensorcast, 2025.                                     T. Spinquant: LLM quantization with learned rotations.
+                                                                        In The Thirteenth International Conference on Learning
+Dettmers, T., Lewis, M., Belkada, Y., and Zettlemoyer, L.               Representations, 2025. URL https://openreview.
+  Llm.int8(): 8-bit matrix multiplication for transformers              net/forum?id=ogO6DGE6FZ.
+  at scale, 2022. URL https://arxiv.org/abs/
+  2208.07339.                                                         Microsoft, AMD, Arm, Intel, Meta, NVIDIA, and
+                                                                       Qualcomm. Open compute project • ocp microscaling
+Esser, P., Kulal, S., Blattmann, A., Entezari, R., Müller,            formats (mx) specification, 2023.  URL https:
+  J., Saini, H., Levi, Y., Lorenz, D., Sauer, A., Boesel, F.,          //www.opencompute.org/documents/
+  Podell, D., Dockhorn, T., English, Z., and Rombach, R.               ocp-microscaling-formats-mx-v1-0-spec-final-pdf.
+
+                                                                  9
+                            LoRaQ: Optimized Low Rank Approximation for 4-bit Quantization
+
+Peebles, W. and Xie, S. Scalable diffusion models with                 cc/paper_files/paper/2017/file/
+  transformers. In Proceedings of the IEEE/CVF interna-                3f5ee243547dee91fbd053c1c4a845aa-Paper.
+  tional conference on computer vision, pp. 4195–4205,                 pdf.
+  2023.
+                                                                     Wei, X., Zhang, Y., Zhang, X., Gong, R., Zhang, S., Zhang,
+Ronneberger, O., Fischer, P., and Brox, T. U-net: Convolu-            Q., Yu, F., and Liu, X. Outlier suppression: Pushing the
+  tional networks for biomedical image segmentation. In               limit of low-bit transformer language models, 2023. URL
+  Navab, N., Hornegger, J., Wells, W. M., and Frangi, A. F.           https://arxiv.org/abs/2209.13325.
+  (eds.), Medical Image Computing and Computer-Assisted
+  Intervention – MICCAI 2015, pp. 234–241, Cham, 2015.               Wu, J., Wang, H., Shang, Y., Shah, M., and Yan, Y. Ptq4dit:
+  Springer International Publishing. ISBN 978-3-319-                  Post-training quantization for diffusion transformers. In
+  24574-4.                                                            NeurIPS, 2024.
+
+Shang, Y., Yuan, Z., Xie, B., Wu, B., and Yan, Y. Post-              Xiao, G., Lin, J., Seznec, M., Wu, H., Demouth, J., and Han,
+  training quantization on diffusion models. In CVPR,                  S. SmoothQuant: Accurate and efficient post-training
+  2023.                                                                quantization for large language models. In Proceedings of
+                                                                       the 40th International Conference on Machine Learning,
+Sohl-Dickstein, J., Weiss, E., Maheswaranathan, N., and                2023.
+  Ganguli, S. Deep unsupervised learning using nonequi-
+  librium thermodynamics. In Bach, F. and Blei, D. (eds.),           Xie, E., Chen, J., Chen, J., Cai, H., Tang, H., Lin, Y., Zhang,
+  Proceedings of the 32nd International Conference on Ma-              Z., Li, M., Zhu, L., Lu, Y., and Han, S. SANA: Efficient
+  chine Learning, volume 37 of Proceedings of Machine                  high-resolution text-to-image synthesis with linear diffu-
+  Learning Research, pp. 2256–2265, Lille, France, 07–                 sion transformers. In The Thirteenth International Confer-
+  09 Jul 2015. PMLR. URL https://proceedings.                          ence on Learning Representations, 2025. URL https:
+  mlr.press/v37/sohl-dickstein15.html.                                 //openreview.net/forum?id=N8Oj1XhtYZ.
+Tang, S., Wang, X., Chen, H., Guan, C., Wu, Z., Tang,                Xu, J., Liu, X., Wu, Y., Tong, Y., Li, Q., Ding, M., Tang,
+  Y., and Zhu, W. Post-training quantization with pro-                J., and Dong, Y. Imagereward: learning and evaluating
+  gressive calibration and activation relaxing for text-               human preferences for text-to-image generation. In Pro-
+  to-image diffusion models. In Computer Vision –                      ceedings of the 37th International Conference on Neural
+  ECCV 2024: 18th European Conference, Milan, Italy,                  Information Processing Systems, pp. 15903–15935, 2023.
+  September 29–October 4, 2024, Proceedings, Part
+  LVI, pp. 404–420, Berlin, Heidelberg, 2024. Springer-              Yang, Y., Dai, X., Wang, J., Zhang, P., and Zhang, H. Ef-
+  Verlag. ISBN 978-3-031-72991-1. doi: 10.1007/                        ficient quantization strategies for latent diffusion mod-
+  978-3-031-72992-8 23. URL https://doi.org/                           els, 2023. URL https://arxiv.org/abs/2312.
+  10.1007/978-3-031-72992-8_23.                                        05431.
+
+Tseng, A., Chee, J., Sun, Q., Kuleshov, V., and De Sa,               Zhang, J., Huang, H., Zhang, P., wei, J., Zhu, J., and Chen, J.
+  C. Quip#: even better llm quantization with hadamard                 Sageattention2: Efficient attention with thorough outlier
+  incoherence and lattice codebooks. In Proceedings of                 smoothing and per-thread INT4 quantization. In Forty-
+  the 41st International Conference on Machine Learning,               second International Conference on Machine Learning,
+  ICML’24. JMLR.org, 2024.                                             2025.
+Urbanek, J., Bordes, F., Astolfi, P., Williamson, M., Sharma,        Zhang, R., Isola, P., Efros, A. A., Shechtman, E., and Wang,
+  V., and Romero-Soriano, A. A picture is worth more than              O. The unreasonable effectiveness of deep features as a
+  77 text tokens: Evaluating clip-style models on dense                perceptual metric. In CVPR, 2018.
+  captions. In Proceedings of the IEEE/CVF Conference
+  on Computer Vision and Pattern Recognition, pp. 26700–             Zhao, T., Ning, X., Fang, T., Liu, E., Huang, G., Lin,
+  26709, 2024.                                                         Z., Yan, S., Dai, G., and Wang, Y. Mixdq: Memory-
+                                                                       efficient few-step text-to-image diffusion models with
+Vaswani, A., Shazeer, N., Parmar, N., Uszkoreit, J., Jones,            metric-decoupled mixed precision quantization, 2024.
+  L., Gomez, A. N., Kaiser, L. u., and Polosukhin, I.                  URL https://arxiv.org/abs/2405.17873.
+  Attention is all you need. In Guyon, I., Luxburg, U. V.,
+  Bengio, S., Wallach, H., Fergus, R., Vishwanathan, S.,             Zhao, T., Fang, T., Huang, H., Wan, R., Soedarmadji, W.,
+  and Garnett, R. (eds.), Advances in Neural Information               Liu, E., Li, S., Lin, Z., Dai, G., Yan, S., Yang, H.,
+  Processing Systems, volume 30. Curran Associates, Inc.,              Ning, X., and Wang, Y. Vidit-q: Efficient and accu-
+  2017. URL https://proceedings.neurips.                               rate quantization of diffusion transformers for image and
+
+                                                                10
+                         LoRaQ: Optimized Low Rank Approximation for 4-bit Quantization
+
+video generation. In The Thirteenth International Confer-
+ence on Learning Representations, 2025. URL https:
+//openreview.net/forum?id=E1N1oxd63b.
+
+
+
+
+                                                            11
+                            LoRaQ: Optimized Low Rank Approximation for 4-bit Quantization
+
+A. Details: Experiments Configurations
+A.1. Main Results Configurations
+Quantization Considering Section 4.2, the activations forwarded to the low-rank branch are kept at FP16 (full-precision).
+The activations forwarded to the residual branch and the residual weights are quantized to a 4-bit data format. SVDQuant
+keeps the low-rank branch at full-precision for a rank of 32. LoRaQ quantizes the low-rank branch using the same 4-bit data
+format used for the residual branch, with a rank of 128.
+
+Smoothing Calibration Following Li et al. (2025), the smoothing calibration, done prior to any other calibration technique,
+finds a per-channel vector γ ∈ Rb where ∀i ∈ [0, d[ :
+                                                          maxj (|Xj,i |)α
+                                                   γi =
+                                                          maxj (|Wi,j |)β
+where α and β are migration strengths (Xiao et al., 2023). The best migration strengths are decided for each layer to
+minimize the output mean squared error of a predefined module that the quantized layer affects. The SVD with a rank of 32
+is used at FP16 precision to quantize the weights of the layer. The evaluation is done on a calibration dataset.
+
+Optimization LoRaQ optimizes Equation 4 with Adam (Kingma & Ba, 2014) using a learning rate of 10−4 . The
+optimization 1000 steps per weight. The rotations in Equation 7 are optimized with a learning rate of 5 · 10−1 and 500 steps
+per weight.
+
+A.2. Mixed Precision Analysis and Ablation Study
+Quantization For Section 4.3 and Section 4.4, we consider a fully quantized pipeline. In Section 4.3.1 and Section 4.4,
+the activations forwarded to both branches, low-rank and residual, are quantized to an 8-bit MX data format in. In
+Section 4.3.2 the activations are quantized to the same data format as the low-rank branch. The residual weights are
+quantized and fixed to a 4-bit MX data format. Our analysis then considers different configurations for the low-rank matrices.
+
+Smoothing Calibration As Appendix A.1 we adopt the smoothing calibration prior to LoRaQ. Section 4.3.1 applies
+LoRaQ with different configuration using the same smoothing scales computes with a low-rank approximation of rank 32.
+Section 4.3.2 increases the rank for a fixed data format applied to the low-rank matrices. We thus increase the rank used
+during the smoothing calibration proportionnaly to the rank of the low-rank matrices optimized by LoRaQ.
+
+Optimization We optimize Equation 4 with Adam using a learning rate of 10−3 for FP formats and 10−4 for INT format.
+The optimization 1000 steps per weight. The rotations in Equation 7 are computed with a learning rate of 10−1 and 500
+steps per weight.
+
+A.3. Blockwise Formats
+In this section, we provide additional details on the block-wise formats used in our experiments. Block-wise formats are
+essential for efficiently representing and processing the quantized weights in our model. We explore various block sizes and
+their impact on performance and memory usage.
+
+SINT4 is defined by Li et al. (2025) and we use it for comparison between SVDQuant and LoRaQ. The matrices are
+quantized by block of 64 values with a FP16 scale per block. The rounding applied on scaled values is round-to-nearest
+(RTN).
+
+MX Formats quantize matrices by block of 32 values with a 8-bit power-of-two scale (8-bit exponent, 0 bit mantissa, or
+e8m0) (Microsoft et al., 2023). Different formats are used for each scaled and rounded (by RTN) values :
+
+  • MXFP8e4 quantizes to a signed e4m3 format;
+  • MXFP6e2 quantizes to a signed e2m3 format;
+  • MXFP4e2 quantizes to a signed e2m1 format;
+
+                                                             12
+                             LoRaQ: Optimized Low Rank Approximation for 4-bit Quantization
+
+MXINT4 and MXINT8 respectively quantize to a signed int4 and int8 format.
+
+B. Proofs
+B.1. Error Upper Bound
+Using the sub-multiplicativity of the Frobenius norm we show Equation 2:
+
+
+                            E(X, W ) =∥XW − Q(X)Q(W )∥F
+                                        =∥XW − Q(X)W + Q(X)W − Q(X)Q(W )∥F
+                                        =∥(X − Q(X))W + Q(X)(W − Q(W ))∥F
+                                        ≤∥(X − Q(X))W ∥F + ∥Q(X)(W − Q(W ))∥F
+                                        ≤∥X − Q(X)∥F ∥W ∥F + ∥Q(X)∥F ∥W − Q(W )∥F .
+
+B.2. Derivatives
+In this section, we show that the derivatives exist despite quantization operators to be non differentiable. Since the derivative
+of the rounding function, Q, is zero almost everywhere:
+
+
+                                                                      2
+                     ∇LR L = ∇LR ∥Q(W + LR) − W − LR∥F
+                             = 2 · ∇LR (Q(W + LR) − W − LR)T · (Q(W + LR) − W − LR)                                           (8)
+                             = −2(Q(W + LR) − W − LR)
+
+Consequently,
+
+                                   ∇L L = ∇LR L · (∇L LR)
+                                         = (−2(Q(W + LR) − W − LR)) · (∇L LR)                                                 (9)
+                                                                                   T
+                                         = −2(Q(W + LR) − W − LR) · R
+
+Similarly,
+                                       ∇R L = −2LT · (Q(W + LR) − W − LR)                                                   (10)
+
+C. Additional Visual Results
+
+
+
+
+                                                               13
+                             LoRaQ: Optimized Low Rank Approximation for 4-bit Quantization
+
+
+
+Figure 4. Comparison of images generated by PixArt-Σ across different quantization configurations (Section 4.2). Columns show the
+full-precision model (FP16) against SVDQuant and LoRaQ using both SINT4 and MXINT4 quantization.
+                                    SVDQuant                LoRaQ                SVDQuant                 LoRaQ
+                FP16
+                                      (sint4)               (sint4)               (mxint4)               (mxint4)
+
+
+
+
+                                                               14
+                               LoRaQ: Optimized Low Rank Approximation for 4-bit Quantization
+
+
+
+Figure 5. Visual results for different mixed-precision configurations of LoRaQ on PixArt-Σ, corresponding to Table 3. All configurations
+use MXFP4e2 for residual weights and MXFP8e4 for activations. We vary the rank and data format of the low-rank branch.
+                                       Rank: 32               Rank: 64               Rank: 86               Rank: 128
+             Full Precision
+                                        (FP16)               (MXFP8e4)              (MXFP6e2)              (MXFP4e2)
+
+
+
+
+                                                                  15
+                               LoRaQ: Optimized Low Rank Approximation for 4-bit Quantization
+
+
+
+Figure 6. Visual results for different mixed-precision configurations of LoRaQ on PixArt-Σ, corresponding to Table 3. All configurations
+use MXINT4 for residual weights and MXINT8 for activations. We vary the rank and data format of the low-rank branch.
+                                                              Rank: 64               Rank: 128
+                                    Full Precision
+                                                             (MXINT8)                (MXINT4)
+
+
+
+
+                                                                  16
+                               LoRaQ: Optimized Low Rank Approximation for 4-bit Quantization
+
+
+
+Figure 7. Visual comparison of LoRaQ on PixArt-Σ, illustrating the impact of rank on generation quality. These results correspond to the
+quantitative analysis in Table 4. In all configurations, the residual branch is quantized to MXFP4e2, while the low-rank branch and its
+activations are quantized to MXFP8e4.
+             Full Precision            Rank: 32               Rank: 64                Rank: 96               Rank: 128
+
+
+
+
+                                                                  17
+                               LoRaQ: Optimized Low Rank Approximation for 4-bit Quantization
+
+
+
+Figure 8. Visual comparison of LoRaQ on PixArt-Σ, illustrating the impact of rank on generation quality. These results correspond to the
+quantitative analysis in Table 4. In all configurations, the residual branch is quantized to MXFP4e2, while the low-rank branch and its
+activations are quantized to MXFP6e2.
+             Full Precision            Rank: 32               Rank: 64                Rank: 96               Rank: 128
+
+
+
+
+                                                                  18
+
