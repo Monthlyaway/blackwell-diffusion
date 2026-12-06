@@ -2,7 +2,9 @@
 
 在 RTX 5090 上测试附件末尾的七个方向：误差感知低秩、量化误差回归补偿、E4M3 block scale 搜索、激活 outer scale、通道分组、二维平衡舍入、ImageReward 配置搜索。研究依据和证据边界见 `notes/research_reading.md` 与 `notes/RESEARCH_PLAN.md`。
 
-**研究进行中，三模型均已完成 search128 确认，13组最终配置已冻结，独立MJHQ5000评测正在执行。最终质量结果尚未完成。**
+**研究进行中：三模型均已完成 search128 确认，13组最终配置已冻结。SANA四组独立MJHQ5000评测及正式报告已完成，FLUX/PixArt仍在执行。**
+
+SANA 独立测试没有建立 I3 相对 SVD 的可靠整体优势：FID 点估计从16.00712降到15.88724，但 ImageReward 差为−0.00361，配对95%区间[−0.01061,+0.00315]；CLIP及相对BF16的LPIPS/PSNR朝较差方向变化。三种原生NVFP4配置均约加速1.35倍，Torch峰值分配显存下降约38%–39%。详细结果、成本范围和实际图片检查见[SANA独立5000解释](notes/SANA_TEST5000_RESULT.md)及[正式报告与主图](results/reports/final5000/report.md)。下表仍是用于选择的128图结果，不能替代独立测试。
 
 | 模型 | 128图I7选择 | ImageReward | SVD对照 | 最佳新方法相对SVD的差异及未校正95%区间 |
 | --- | --- | ---: | ---: | --- |
