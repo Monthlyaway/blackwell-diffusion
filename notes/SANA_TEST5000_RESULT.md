@@ -27,6 +27,14 @@ I3 的 FID 比 SVD 低约 0.11987，比 BF16 低约 0.04552。这是当前固定
 
 三种 NVFP4 的 ImageReward 相对 BF16 均下降：SVD −0.012550 [−0.019285,−0.005776]，I3 −0.016160 [−0.023416,−0.008834]，smoothed r0 −0.014713 [−0.022026,−0.007441]。上述均为单项、未做多重比较校正的配对区间；不能表述为所有质量指标都显著下降。
 
+## 十类题材的描述性检查
+
+完成整体评测后，按 MJHQ 已有十个类别查看 I3−SVD 的逐图差值，全部 5000 张均纳入，未据此重新选择配置。[类别图与数值](../results/reports/sana_test5000_categories/categories.png)、[完整 CSV](../results/reports/sana_test5000_categories/categories.csv)、[可复查记录](../results/reports/sana_test5000_categories/categories.json)。各类别的加权贡献精确还原总体差值。
+
+ImageReward 的类别均值有三类上升、七类下降，抵消后总体为 −0.003610。LPIPS 增大、PSNR 降低的方向则覆盖全部十类，说明相对 BF16 的平均保真度下降并非只集中于一个类别。logo 类的 ImageReward 上升而 CLIP 下降，指标分歧也出现在类别内部。
+
+这些是事后描述性均值，没有类别级显著性检验，不能据方向宣称每类都有可靠效应或特定机制。没有计算类别 FID；整体 FID 也不能分解为类别 FID 的加权均值。
+
 ## 成本与机制边界
 
 单图独立测量采用 warmup3＋repeats10，三组 NVFP4 相对 BF16 加速约 **1.350–1.355×**，Torch peak allocated 下降约 **38.4%–39.0%**。计时包含缓存文本 embedding 读取/传输、去噪、VAE、PIL 转换，不含文本编码、模型加载或 PNG 保存；allocated 不是整卡峰值显存。三种 NVFP4 的毫秒级差异及重叠的十次测速范围不足以建立彼此的速度优劣。
