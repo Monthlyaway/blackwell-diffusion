@@ -148,4 +148,3 @@ Slot：C校准，T等价变换/分组，Q数值编码与scale，R低秩/残差�
 | [TRACE: Rollout-Guided Quantization-Aware Training for FP4 Reinforcement Learning of MoE Language Models](../papers/pdf/trace_rollout_guided_quantization_aware_training_for_fp4_reinforcement_learning_of_moe_language_mode_2610_07767.pdf) | out-of-scope | 超分/图/分子或语言训练推理任务；不进入当前图像DiT生成比较 |
 | [VLAQuantBench: Closed-Loop Evaluation of Post-Training Quantization for Vision-Language-Action Models](../papers/pdf/vlaquantbench_closed_loop_evaluation_of_post_training_quantization_for_vision_language_action_models_2609_25376.pdf) | out-of-scope | 机器人/VLA/策略或世界模型任务；不同pipeline和终指标，不进入图像生成比较 |
 | [When One Step Is Enough: An Empirical Study of Euler Integration in Flow-Matching Policies](../papers/pdf/when_one_step_is_enough_an_empirical_study_of_euler_integration_in_flow_matching_policies_2610_30735.pdf) | out-of-scope | 机器人/VLA/策略或世界模型任务；不同pipeline和终指标，不进入图像生成比较 |
-
