@@ -83,11 +83,11 @@ Slot可重叠；它描述可修改变量，不是把每篇论文强制归到唯�
 
 | Slot / 可修改变量 | 主要论文与尝试 | 我们的位置与尚未做的部分 |
 | --- | --- | --- |
-| **C 校准分布**：prompt、timestep、token/调用边界、权重 | PTQ4DiT的时间显著性；Temporal Feature Matters；Gradient-Aligned/Beyond Uniformity的样本权重；CacheQuant的缓存态校准 | I2已从窄样本拟合转向混合校准；未验证特定时间权重/合成轨迹优于当前校准 |
+| **C 校准分布**：prompt、timestep、token/调用边界、权重 | PTQ4DiT的时间显著性；Temporal Feature Matters；Gradient-Aligned/Beyond Uniformity的样本权重；CacheQuant的缓存态校准；追加GPTAQ/Qronos浮点与量化双输入 | I2已从窄样本拟合转向混合校准，但目前只构造本层Xq；未验证真实student传播或特定时间权重的收益 |
 | **T 等价变换/分组**：smoothing、旋转、排序 | DiTAS、ViDiT-Q、VETA-DiT；DiRotQ的PCA分解；KroQuant的Kronecker变换；PermuQuant/OCG的不同排序 | full39 smoothing已有；I5三种排序+joint交换。未做可学习旋转、OCG companion规则 |
 | **Q 可表示数值**：code、scale、granularity、舍入 | MR-GPTQ；Q-DiT动态activation；SegQuant；Sage3 attention的两级scale；RobuQ/TerDiT训练后极低位宽 | I2 codes、I3合法E4M3 scale、I4 outer、I6空间协调。NVFP4固定block16限制改组宽度 |
 | **R 误差补偿结构**：低秩、残差通道、保护子空间 | SVDQuant；DiRotQ；KroQuant+LoRaQ；ARCQuant；FourTune stabilizer | I1改低秩目标，I2让离线weight吸收activation误差；未增在线残差通道/训练LoRA |
-| **O 优化目标**：weight/layer/block/rollout/task | GPTQ/BRECQ；AccuQuant短rollout；Sampling-Aware方向监督；频率/梯度metaweight；DilateQuant/FourTune QAT | I1–I3主要仍是局部重构；I6是明确的tile误差目标；I7是候选选择，未做reward训练 |
+| **O 优化目标**：weight/layer/block/rollout/task | GPTQ/BRECQ；追加GPTAQ/Qronos非对称重构与离散求解；AccuQuant短rollout；Sampling-Aware方向监督；频率/梯度metaweight；DilateQuant/FourTune QAT | I1–I3主要仍是局部重构；I2通用目标已有直接近邻；I6是明确的tile误差目标；I7是候选选择，未做reward训练 |
 | **B 资源预算**：位宽、保留层/通道、rank、训练量 | MixDQ/ViDiT-Q指标解耦；Q-DiT/Qua²SeDiMo搜索；DiRotQ高精度比例 | I1的FF模块限制属于预算/作用位置选择；还没有同物理rank的完整质量—成本曲线 |
 | **S 采样轨迹**：预测校正、scheduler、步数/cache | DNS、Q-Sched、TCEC；TR-DQ attention sharing；CacheQuant、Q&C | 当前冻结步数/solver未改；这是一条新的路线，不能写成已实现I7 |
 | **H 系统执行**：pack、fusion、kernel、memory/offload | Nunchaku/SVDQuant、QuTLASS/MR-GPTQ、SageAttention1–3、OCG/ARC融合 | 已有真实NVFP4路径和独立测速。attention优化与linear算法应先分别控制，再测组合 |
@@ -99,7 +99,7 @@ Slot可重叠；它描述可修改变量，不是把每篇论文强制归到唯�
 | 项目 | 实际做到什么 | 与最近工作重叠 / 不同 | 当前证据与尚需核实 |
 | --- | --- | --- | --- |
 | **I1 误差感知低秩** | activation/error/trace-normalized combined二阶矩；大维>2048用256块近似；全网失败后限制FF输出27/28层 | SVDQuant已有低秩与交替分解；DiRotQ保护PCA子空间；LoRaQ优化权重空间低秩补偿及低秩内部旋转，KroQuant再加结构变换。我们改加权低秩目标，不是PCA旋转或重排奇异向量 | PixArt FF组合成为I7选择赢家但区间跨零；SANA/FLUX全网combined未赢。须同smoothing、同物理rank比较；[LoRaQ补读](LORAQ_FOLLOWUP.md)已核实其r32高精度/r128低比特预算及activation条件 |
-| **I2 离线权重补偿** | 连续ridge崩溃→混合校准/正则/回退→固定scale/低秩枚举15个合法E2M1值；277/280层替换 | GPTQ已有权重误差反馈；ARC在线计算activation残差并扩维；我们用实际Xq离线补偿，不加在线branch。差别本身尚非已证贡献 | new96 LPIPS/PSNR有正信号，IR无明确优势。两个validation views共享heldout prompts，不能当两套独立验证；需强GPTQ及独立最终结果 |
+| **I2 离线权重补偿** | 连续ridge崩溃→混合校准/正则/回退→固定scale/低秩枚举15个合法E2M1值；277/280层替换 | **追加GPTAQ/Qronos已直接研究量化输入对浮点输出的离线非对称重构，无新增在线branch**；当前差别是固定NVFP4/低秩结构下的全合法码坐标求解与正则，尚非已证贡献。ARC则为在线残差扩维 | new96 LPIPS/PSNR有正信号，IR无明确优势。两个validation views共享heldout prompts；下一轮需格式/预算匹配GPTAQ/Qronos控制，以及独立最终结果；本层Xq不能称完整student轨迹 |
 | **I3 合法scale搜索** | E4M3候选乘子2/3、.8、1、1.25、1.5；按完整输出残差坐标更新；weight/output目标与global phase均试过 | MR-GPTQ已有FP4 scale/grid MSE优化；我们固定低秩，用实际Xq的输出目标。有限网格/遍数不等于全局最优 | SANA最终5000不支持整体优势；FLUX251/304组局部MSE改善仍未赢。不能把“首次搜scale”作为新颖性 |
 | **I4 outer scale** | tensor/token/group4/16/64、textKV限定；保留调用边界与输出复原 | Q-DiT动态量化、Sage3两级scale相关；后者对象是attention P，不证明linear outer=unit存在同样问题 | 九层probe未见overflow，textK去零但MSE变化小；group4探索约3.3646s，SVD1.4845s。先证实可观损失来源，再考虑融合 |
 | **I5 通道分组** | RMS、峰值时间分桶、主方向排序；joint-output交换与精确保留父状态v2，207/280层回退 | PermuQuant与RMS/二阶矩排序高度重叠；OCG用一个outlier配15个小RMS companions，机制不同；GPTQ act-order排回后不改变实际分组 | 当前IR均未超SVD，未融合约1.85s。不是完整时序聚类或outlier事件共现；负结果不能排除未实现OCG规则 |
@@ -186,7 +186,7 @@ I3−SVD：IR **−.003610**，配对95%区间[−.010613,+.003152]；CLIP **−
 
 | 优先级 / 核心问题 | 有信息量的最小实验 | 进入下一步或停止的依据 |
 | --- | --- | --- |
-| **1：I2受约束补偿能否稳定改善，并向最终任务目标靠近？** | 先用PixArt完整冻结结果判断保真信号是否保持。保持smoothing/r32/scales/native不变，对SVD、full-Hessian GPTQ、原I2及至多两种新目标做新数据选择：更广调用/时间覆盖；一步与短两步rollout末端重构（先做小规模可行性）。最多3个新候选，先分开改校准分布与目标 | 原I2若独立失效，先解释局部—最终差异再扩模型；若保持，则增加一个模型复验。新目标必须在独立确认中改善预定主指标且不破坏护栏；不能只追训练MSE。至少给GPTQ同校准样本/搜索预算 |
+| **1：I2受约束补偿能否稳定改善，并向最终任务目标靠近？** | 先用PixArt完整冻结结果判断保真信号是否保持。固定实际smoothing/r32/scales/native产物，先补格式匹配GPTAQ/Qronos直接近邻，与SVD、GPTQ、原I2同数据/预算比较；再依据诊断选择至多两种覆盖/短rollout改动，先分开改校准分布、目标与求解器 | 原I2若独立失效，先解释局部—最终差异再扩模型；若保持，则检验相对直接近邻的具体增量，再跨模型复验。新目标必须在独立确认中改善预定主指标且不破坏护栏；不能只追训练MSE或把已有非对称重构原则重新命名 |
 | **2：I1的作用模块是否比全网替换更可靠？** | 若FF组合最终有信号，以“相同物理rank、相同smoothing、只改低秩目标”为第一对照；至多FF/全网两个范围。之后才考虑r16/r32成本点，避免把逻辑r8当另一物理成本点；依据已补读LoRaQ区分rank/支路精度/优化目标，并与DiRotQ预算对齐 | 若优势只来自更多高精度资源或在独立数据上消失，不写普适误差子空间故事；可限定某模型/FF模块，但需稳定复验与可解释适用条件 |
 | **3：少量采样参数能否改善量化后的最终目标？** | 先在新校准集诊断预测偏差/方差和时间变化，再选一种低维方案（预测仿射校正或Q-Sched式少参数系数），至多4个预定义候选；保持步数不变，给BF16与SVD相同搜索预算；不直接叠加DNS随机噪声 | 若FP同样受益，应称通用采样调优或研究交互，不能全归NVFP4补偿。接受保真度与偏好分离，但需预先规定主张/护栏；离线生成搜索成本必须计入 |
 | **暂缓泛搜：I3/I4/I5/I6** | I3先比较weight-MSE/MR式scale目标与实际Xq目标为何排序不同，不再扩大无目标网格。I4先统计真实E4M3饱和/归零与输出影响；I5仅在固定低秩/scale下对照PermuQuant或OCG规则；I6先检验量化误差频谱与最终差异是否相关 | 只有诊断显示可观且可修正的损失、并出现独立生成信号，才投资在线融合/更大搜索。现有负结果是减少盲试的依据，不是证明整个slot不可能 |
@@ -220,3 +220,13 @@ I3−SVD：IR **−.003610**，配对95%区间[−.010613,+.003152]；CLIP **−
 另完成[LoRaQ链接源码的四分支核查](LORAQ_SOURCE_REVIEW.md)：TensorCast有通用虚拟量化与部分Triton代码，但未发现论文低秩/学习旋转方法的完整模型实现或端到端测量；LoRaQ专属README为空。后续如需比较，按论文重实现、固定实际native格式与预算，不能把通用库的格式支持视为论文方法已完成部署。
 
 [既有校准覆盖审计](CALIBRATION_COVERAGE_FOLLOWUP.md)给C/O两个slot补了具体证据：三个代表层中，部分图像SVD训练token只来自四个prompt/step组合，I2 mixed同时增加跨调用覆盖和token行数；文本层混合存在重复位置。后续以同覆盖、同预算的SVD/GPTQ/I2区分数据与目标的贡献；这些结构事实本身不证明生成结果的因果机制。
+
+### I2直接目标近邻：GPTAQ与Qronos（14:34追加）
+
+[GPTAQ补读](GPTAQ_FOLLOWUP.md)与[Qronos补读](QRONOS_FOLLOWUP.md)固定正式会议PDF，分别查看12页和10页。它们位于C/O/Q：浮点目标与量化输入的非对称重构、离线离散求解；不新增在线补偿branch。**“让weight抵消activation误差”本身已有直接研究，普通GPTQ不足以代表最近控制。** 当前I2是该方向在固定NVFP4低秩残差结构上的具体实现，是否还有可发表增量需实测，不先验肯定或否定。
+
+两篇也具体示范了如何组织有限改动的论文：GPTAQ隔离更新项和W/A执行顺序，Qronos固定变换及grid比较舍入、强调困难低位收益，同时提供算法/内存解释和离线成本。它们均非所有metrics胜出。GPTAQ表6 Llama3-8B同A→W顺序下GPTQ/GPTAQ均分68.6/69.6，比主表不同顺序的67.1/69.6差距小；Qronos表3 HIP W4 8B的PPL6.3→6.2却平均准确率72.4→71.0，表4 SmoothRot 1B W4A4KV4两指标都退步。Qronos 13.8×是相对自身低效实现的离线微基准，整模型校准相对GPTQ仍慢8.7%–19.7%。不能把这些数值转换成图像生成增益或原生推理加速。
+
+新增控制要求：固定**实际张量**、校准逐行multiset、选择/回退机会；目标消融与算法比较分开；damping与显式ridge的中心/强度不能仅按同名百分比对齐。区分本层A量化、block内传播及扩散跨步漂移；Qronos主表明确每block重置双路输入。若引入真实student输入，残差目标应减去student低秩支路的实际输出，不能继续默认它与教师低秩项相消。源码证据另行补充，论文未报告之处保持未知。上述调整只约束下一轮，不改变正在执行的13组冻结测试。
+
+[Qronos固定源码核查](QRONOS_SOURCE_REVIEW.md)已完成：实际input quant、双路H/G、固定grid与block边界缓存均可定位，29项源码证据已复核。仓库可先套通用SVDQuant wrapper再做Qronos；不能把“低秩组合”本身当未有前例。源码未发现native NVFP4路径；谱尺度正则和BF16中间写回也需与本地实现区分。

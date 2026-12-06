@@ -6,6 +6,8 @@
 
 2026-12-06 [论文研究地图](notes/PAPER_RESEARCH_MAP.md)已完成：清点154份PDF、定向精读34篇，按pipeline定位I1–I7并核查主图比较条件。当前完整冻结测试结束后，将结合文献发现和全部实测结果继续迭代，形成有充分证据支持的论文贡献。13组评测是阶段里程碑；完整范围与下一轮优先级见[目标延续记录](notes/GOAL_CONTINUATION.md)。另已核实[自定义控制与论文K/V保护范围的差别](notes/BASELINE_SCOPE_PAPER_ALIGNMENT.md)，将在新一轮补齐对应控制。
 
+追加查新：[GPTAQ](notes/GPTAQ_FOLLOWUP.md)与[Qronos](notes/QRONOS_FOLLOWUP.md)是I2非对称重构目标的直接近邻。下一轮需同格式/预算控制，区分校准覆盖、目标、求解器与真实student输入；两篇的指标取舍和离线成本也已纳入地图。追加阅读不回填原库统计，当前冻结实验不变。
+
 SANA 独立测试没有建立 I3 相对 SVD 的可靠整体优势：FID 点估计从16.00712降到15.88724，但 ImageReward 差为−0.00361，配对95%区间[−0.01061,+0.00315]；CLIP及相对BF16的LPIPS/PSNR朝较差方向变化。三种原生NVFP4配置均约加速1.35倍，Torch峰值分配显存下降约38%–39%。详细结果、成本范围和实际图片检查见[SANA独立5000解释](notes/SANA_TEST5000_RESULT.md)及[正式报告与主图](results/reports/final5000/report.md)。下表仍是用于选择的128图结果，不能替代独立测试。
 
 | 模型 | 128图I7选择 | ImageReward | SVD对照 | 最佳新方法相对SVD的差异及未校正95%区间 |
