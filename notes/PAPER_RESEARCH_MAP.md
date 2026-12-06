@@ -28,7 +28,7 @@
 | [轨迹与目标证据](paper_map/trajectory_evidence.md) / [JSON](paper_map/trajectory_evidence.json) | 11篇，含DNS/Q-Sched、短轨迹重构、频率/梯度目标及4篇交叉复核 |
 | [本项目只读数值快照](paper_map/local_evidence_snapshot.json) | 已完成SANA final5000、三模型search128与I2保真度，带来源哈希 |
 
-**查新尚有缺口。** Exact Channel Decoupling、Optimizing Quantized…Cross-Timestep Error Correction 没有本地PDF，不引用其未核实结果；KroQuant依赖的 LoRaQ 原论文不在库中，后续需要补读。会议标签/网址沿用本地目录与PDF，本轮没有重新联网核验录用。录用本身也不能证明某个数值增益是发表的因果门槛。
+**原快照的查新缺口与后续补充。** Exact Channel Decoupling、Optimizing Quantized…Cross-Timestep Error Correction 原快照没有本地PDF，不引用其未核实结果；LoRaQ当时也不在库中。2026-12-06主代理随后补读了[LoRaQ固定版本与主表](LORAQ_FOLLOWUP.md)，另由独立CPU子代理完成[JDUS公开源码核查](JDUS_SOURCE_REVIEW.md)。这两份追加材料不回写原154PDF/34篇阅读统计；JDUS仍未读到论文PDF或主表。会议标签/网址沿用本地目录与PDF，本轮没有重新联网核验录用。录用本身也不能证明某个数值增益是发表的因果门槛。
 
 ## 2. 先看真实 pipeline，再安放论文
 
@@ -98,7 +98,7 @@ Slot可重叠；它描述可修改变量，不是把每篇论文强制归到唯�
 
 | 项目 | 实际做到什么 | 与最近工作重叠 / 不同 | 当前证据与尚需核实 |
 | --- | --- | --- | --- |
-| **I1 误差感知低秩** | activation/error/trace-normalized combined二阶矩；大维>2048用256块近似；全网失败后限制FF输出27/28层 | SVDQuant已有低秩与交替分解；DiRotQ保护PCA子空间；KroQuant/LoRaQ联合优化。我们改加权低秩目标，不是PCA旋转或重排奇异向量 | PixArt FF组合成为I7选择赢家但区间跨零；SANA/FLUX全网combined未赢。须同smoothing、同物理rank比较，并补LoRaQ查新 |
+| **I1 误差感知低秩** | activation/error/trace-normalized combined二阶矩；大维>2048用256块近似；全网失败后限制FF输出27/28层 | SVDQuant已有低秩与交替分解；DiRotQ保护PCA子空间；LoRaQ优化权重空间低秩补偿及低秩内部旋转，KroQuant再加结构变换。我们改加权低秩目标，不是PCA旋转或重排奇异向量 | PixArt FF组合成为I7选择赢家但区间跨零；SANA/FLUX全网combined未赢。须同smoothing、同物理rank比较；[LoRaQ补读](LORAQ_FOLLOWUP.md)已核实其r32高精度/r128低比特预算及activation条件 |
 | **I2 离线权重补偿** | 连续ridge崩溃→混合校准/正则/回退→固定scale/低秩枚举15个合法E2M1值；277/280层替换 | GPTQ已有权重误差反馈；ARC在线计算activation残差并扩维；我们用实际Xq离线补偿，不加在线branch。差别本身尚非已证贡献 | new96 LPIPS/PSNR有正信号，IR无明确优势。两个validation views共享heldout prompts，不能当两套独立验证；需强GPTQ及独立最终结果 |
 | **I3 合法scale搜索** | E4M3候选乘子2/3、.8、1、1.25、1.5；按完整输出残差坐标更新；weight/output目标与global phase均试过 | MR-GPTQ已有FP4 scale/grid MSE优化；我们固定低秩，用实际Xq的输出目标。有限网格/遍数不等于全局最优 | SANA最终5000不支持整体优势；FLUX251/304组局部MSE改善仍未赢。不能把“首次搜scale”作为新颖性 |
 | **I4 outer scale** | tensor/token/group4/16/64、textKV限定；保留调用边界与输出复原 | Q-DiT动态量化、Sage3两级scale相关；后者对象是attention P，不证明linear outer=unit存在同样问题 | 九层probe未见overflow，textK去零但MSE变化小；group4探索约3.3646s，SVD1.4845s。先证实可观损失来源，再考虑融合 |
@@ -187,7 +187,7 @@ I3−SVD：IR **−.003610**，配对95%区间[−.010613,+.003152]；CLIP **−
 | 优先级 / 核心问题 | 有信息量的最小实验 | 进入下一步或停止的依据 |
 | --- | --- | --- |
 | **1：I2受约束补偿能否稳定改善，并向最终任务目标靠近？** | 先用PixArt完整冻结结果判断保真信号是否保持。保持smoothing/r32/scales/native不变，对SVD、full-Hessian GPTQ、原I2及至多两种新目标做新数据选择：更广调用/时间覆盖；一步与短两步rollout末端重构（先做小规模可行性）。最多3个新候选，先分开改校准分布与目标 | 原I2若独立失效，先解释局部—最终差异再扩模型；若保持，则增加一个模型复验。新目标必须在独立确认中改善预定主指标且不破坏护栏；不能只追训练MSE。至少给GPTQ同校准样本/搜索预算 |
-| **2：I1的作用模块是否比全网替换更可靠？** | 若FF组合最终有信号，以“相同物理rank、相同smoothing、只改低秩目标”为第一对照；至多FF/全网两个范围。之后才考虑r16/r32成本点，避免把逻辑r8当另一物理成本点；补读LoRaQ并与DiRotQ预算对齐 | 若优势只来自更多高精度资源或在独立数据上消失，不写普适误差子空间故事；可限定某模型/FF模块，但需稳定复验与可解释适用条件 |
+| **2：I1的作用模块是否比全网替换更可靠？** | 若FF组合最终有信号，以“相同物理rank、相同smoothing、只改低秩目标”为第一对照；至多FF/全网两个范围。之后才考虑r16/r32成本点，避免把逻辑r8当另一物理成本点；依据已补读LoRaQ区分rank/支路精度/优化目标，并与DiRotQ预算对齐 | 若优势只来自更多高精度资源或在独立数据上消失，不写普适误差子空间故事；可限定某模型/FF模块，但需稳定复验与可解释适用条件 |
 | **3：少量采样参数能否改善量化后的最终目标？** | 先在新校准集诊断预测偏差/方差和时间变化，再选一种低维方案（预测仿射校正或Q-Sched式少参数系数），至多4个预定义候选；保持步数不变，给BF16与SVD相同搜索预算；不直接叠加DNS随机噪声 | 若FP同样受益，应称通用采样调优或研究交互，不能全归NVFP4补偿。接受保真度与偏好分离，但需预先规定主张/护栏；离线生成搜索成本必须计入 |
 | **暂缓泛搜：I3/I4/I5/I6** | I3先比较weight-MSE/MR式scale目标与实际Xq目标为何排序不同，不再扩大无目标网格。I4先统计真实E4M3饱和/归零与输出影响；I5仅在固定低秩/scale下对照PermuQuant或OCG规则；I6先检验量化误差频谱与最终差异是否相关 | 只有诊断显示可观且可修正的损失、并出现独立生成信号，才投资在线融合/更大搜索。现有负结果是减少盲试的依据，不是证明整个slot不可能 |
 
@@ -205,3 +205,16 @@ I3−SVD：IR **−.003610**，配对95%区间[−.010613,+.003152]；CLIP **−
 若本地没有足够未使用prompt，应先建立可追踪的新数据来源，不能只换随机种子就声称prompt级独立。复用旧prompt的新seed可作为单独的seed稳健性测试，结论范围必须写清。
 
 进入论文整理的条件是：找到至少一项有明确比较对象、独立复验和实测成本支持的有边界贡献，并完成必要查新与最小消融。当前尚未达到“新算法已可投稿”的证据状态，也不能承诺录用。**用户已扩展当前goal：13组完成后继续research迭代，直到有令人满意、可发论文的证据；13组完成不能自动宣布整个goal完成。** 本文只交接研究判断，不代主代理更改goal状态；原约定见 [GOAL_CONTINUATION.md](GOAL_CONTINUATION.md)。
+
+## 8. 原地图完成后的直接近邻补充
+
+以下材料单列版本、来源及阅读范围，不把新增阅读计入前述原库统计。
+
+| 补充材料 | 在地图中的位置与已核实边界 | 对后续研究的实际影响 |
+| --- | --- | --- |
+| [LoRaQ，arXiv:2604.18117v1](LORAQ_FOLLOWUP.md)；7张PDF页实际查看，含表1–5及配置 | R/O/B：权重空间低秩误差优化、低比特高rank、低秩内部旋转。主表低秩输入FP16，另有两分支A8；MX g32不是NVFP4 g16。表内也有PSNR/FID/IR取舍。无实测端到端效率 | I1需同rank/精度/smoothing对照；I2应隔离实际Xq目标与数据覆盖。名义bits×rank不能当真实等成本，单次SVD不能当总校准成本 |
+| [JDUS公开源码](JDUS_SOURCE_REVIEW.md)，HEAD `eb9a6d4`；独立CPU子代理审查、主代理核对核心变换/采样路径 | C/T/Q/O：跨调用token拼接、正则协方差广义特征分解、percentile平衡/Hadamard、group128均匀INT GPTQ与A Q/DQ；在线稠密float64变换再浮点linear。**PDF和主结果仍缺** | 借鉴有标签的时间/CFG覆盖诊断，与实际Xq补偿分开控制；不复制满矩阵在线变换到nativeNVFP4。源码位宽标签、理论等价性不提供质量/加速证据 |
+
+这两项继续强化“先隔离一个变量”的路线：保护范围、校准覆盖、重构目标、低秩表示与原生执行各自都可能改变结果，不能一次全改后将收益归入某个idea。新增查新没有改变正在执行的13组冻结配置；后续由完整结果决定实验优先级。
+
+另完成[LoRaQ链接源码的四分支核查](LORAQ_SOURCE_REVIEW.md)：TensorCast有通用虚拟量化与部分Triton代码，但未发现论文低秩/学习旋转方法的完整模型实现或端到端测量；LoRaQ专属README为空。后续如需比较，按论文重实现、固定实际native格式与预算，不能把通用库的格式支持视为论文方法已完成部署。
