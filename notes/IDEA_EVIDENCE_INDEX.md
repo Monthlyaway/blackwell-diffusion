@@ -76,6 +76,8 @@
 
 [SANA 独立 benchmark](../results/sana/benchmark_frozen.json)已经完成，warmup3＋repeats10：BF16/SVD/I3/naive 中位秒/图为 1.15003/0.84990/0.85188/0.84877，Torch peak allocated GiB 为 5.30101/3.26724/3.26718/3.23239。它包括缓存 embedding 读取/传输、去噪、VAE、PIL，不含文本编码、加载和 PNG 保存；allocated/reserved 不等于整卡占用。其余模型成本及完整最终质量由现有冻结队列继续完成，不能把当前搜索分数和此 benchmark 拼成已证明的独立质量—延迟前沿。
 
+SANA `naive` 开启 full39 smoothing，数学上无低秩补偿（逻辑 rank0），但当前[原生实现](../src/blackwell_quant/native.py)仍执行补零至物理 rank16 的低秩支路；该测速不是已优化的原生 rank0 成本。主图以 `Smoothed NVFP4 (logical r0)` 标注此控制。
+
 本索引核对了所读三份主文档的本地 Markdown 链接，未发现缺失目标；但复现交付仍有两类边界：
 
 1. `artifacts/calibration/.../composition.json` 等依据存在于当前工作区；链接可读不代表独立克隆仓库即可复现全部大文件。最终归档应保留这些来源/权重指纹与环境信息。

@@ -103,7 +103,7 @@ search128 包含先前32条，不能称为与 screening 完全独立。新96条�
 | PixArt | I4 group4 | 0.93150 | 0.88958 |
 | SANA | I3 output-MSE ★ | 1.17992 | 1.11507 |
 | SANA | BF16 参考 | 1.17704 | 1.11195 |
-| SANA | naive，无低秩控制 | 1.17405 | 1.11581 |
+| SANA | naive，smoothing＋逻辑 rank0 控制 | 1.17405 | 1.11581 |
 | SANA | I1 combined | 1.15234 | 1.11183 |
 | SANA | SVD32 | 1.14791 | 1.09733 |
 | FLUX 12B | 自定义 SVD32 ★ | 0.98939 | 0.96238 |
@@ -127,7 +127,9 @@ FLUX 赢家是自定义 SVD 本身；I3 相对它的 full128 差异 **−0.00913
 | BF16 | 1.150027 | 5.30101 | 7.10938 |
 | SVD32 | 0.849902 | 3.26724 | 5.01172 |
 | I3 output-MSE | 0.851879 | 3.26718 | 5.03516 |
-| naive，无低秩 | 0.848770 | 3.23239 | 4.99219 |
+| naive，smoothing＋逻辑 rank0 | 0.848770 | 3.23239 | 4.99219 |
+
+`naive` 使用 full39 smoothing，数学上没有低秩补偿（逻辑 rank0）；当前原生实现仍将全零低秩支路补齐到物理 rank16 并执行。上述测速反映这一实现，不是已优化的原生 rank0 成本。依据见[方法配置](../scripts/calibrate_layers.py)、[原生实现](../src/blackwell_quant/native.py)与[后端说明](native_backend.md)。
 
 三种量化配置在该测量下均约 0.85 秒/图，BF16 为 1.15 秒/图；I3 未显示超出 SVD 的额外速度收益，结构上也没有新增在线算子。毫秒级差异不能由这 10 次样本推成稳定的速度排序。Torch allocated/reserved 不是整卡显存占用，原始文件另保留 `nvidia-smi` 快照。最终质量仍未知，不能把当前延迟与搜索集质量拼成已确立的独立质量—延迟前沿。FLUX/PixArt 的独立 benchmark 和最终图表仍由运行队列继续完成。
 

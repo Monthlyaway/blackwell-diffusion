@@ -104,9 +104,13 @@ def main():
    '--indices','0','1','2','3','4','5','--selection-policy',str(example_policy),
    '--output',str(output)],cwd=ROOT,check=True)
   examples.append({'model':plan['model'],'image':str(output),'provenance':str(output.with_suffix('.json'))})
+ implementation_notes=[]
+ if any(r['model']=='sana' and r['label']=='naive' for r in records):
+  implementation_notes.append('SANA naive is smoothed NVFP4 with logical rank 0 (full39 smoothing). It has no mathematical low-rank compensation, but the current native implementation pads an all-zero low-rank branch to physical rank 16. Its measured cost reflects this implementation, not an optimized native rank-0 path.')
  report={'scope':'frozen official5000; no test-score configuration selection','plans':plans,'records':records,
          'intervals':'Paired percentile bootstrap95% intervals; individual comparisons, no multiple-comparison adjustment',
          'timing':'Separate quiet-host single-image benchmark; batch throughput is never substituted','figures':figures,
+         'implementation_notes':implementation_notes,
          'qualitative_examples':examples,'example_selection_policy':{'path':str(example_policy),'sha256':sha(example_policy)},
          'summary_figures':[str(a.output/f'quality_latency_summary.{suffix}') for suffix in ['png','pdf']]}
  (a.output/'report.json').write_text(json.dumps(report,indent=2,ensure_ascii=False,allow_nan=False))
@@ -130,6 +134,7 @@ def main():
         '| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |']
  for r in records:
   lines.append(f"| {r['model']} | {r['label']} | {r['image_reward']:.5f} | {r['clip_score']:.4f} | {r['fid']:.4f} | {r['latency_median_seconds']:.4f} | {r['peak_allocated_gib']:.3f} | {r['speedup_vs_bf16']:.3f}× |")
+ if implementation_notes:lines+=['',*implementation_notes]
  lines+=['','Paired comparisons include SVD, the model-specific strong control, and BF16. Intervals are unadjusted individual comparisons; statistical claims must identify the baseline. The CSV also includes CLIP, LPIPS and finite PSNR differences; BF16 self-PSNR is infinite and is excluded from difference intervals.',
          '', '| Model / method | Baseline | Paired ImageReward difference | Unadjusted95% interval |','| --- | --- | ---: | --- |']
  for r in records:

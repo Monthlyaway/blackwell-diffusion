@@ -31,7 +31,7 @@ METHOD_NAMES = {
     "custom_svd_iter_r32": "Custom SVD rank 32",
     "i3_output_mse": "I3 · output error",
     "custom_i3_output_mse": "Custom I3 · output error",
-    "naive": "NVFP4 without low rank",
+    "naive": "Smoothed NVFP4 (logical r0)",
     "official_native_v2": "Official native v2",
     "i7_combined_ff": "I7 · FF combination",
     "svd_iter_r32+gptq": "SVD rank 32 + GPTQ",
