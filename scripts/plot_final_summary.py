@@ -23,7 +23,7 @@ from matplotlib.lines import Line2D
 ROOT = Path(__file__).resolve().parents[1]
 REPORT_SCOPE = "frozen official5000; no test-score configuration selection"
 MODEL_ORDER = ("sana", "flux", "pixart")
-MODEL_NAMES = {"sana": "SANA", "flux": "FLUX.1-dev 12B", "pixart": "PixArt-Σ"}
+MODEL_NAMES = {"sana": "SANA", "flux": "FLUX.1-schnell 12B", "pixart": "PixArt-Σ"}
 METRICS = (("fid", "FID ↓"), ("image_reward", "ImageReward ↑"), ("clip_score", "CLIPScore ↑"))
 METHOD_NAMES = {
     "bf16": "BF16",
