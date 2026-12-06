@@ -12,9 +12,9 @@ The fresh first128/256 pool is artifacts/data/search_confirm256.json; it exclude
 | i3_output_mse | 1.06603 | 1.4922 | +0.00252 [-0.06094, +0.07158] |
 | i4_group4 | 1.05729 | 3.3646 | -0.00621 [-0.07095, +0.05983] |
 
-Still missing measured image scores: i4_group64, i5_magnitude, i5_temporal, i5_correlation, i6_spatial, svd_iter_r16, svd_iter_r8, i2_mixed_selected, i7_static_mse_mix, i7_combined_ff, i7_combined_outputs, i7_ridge_kv.
+Still missing measured image scores: svd_iter_r16, svd_iter_r8, i2_mixed_selected, i7_static_mse_mix, i7_combined_ff, i7_combined_outputs, i7_ridge_kv.
 
-Candidates slower than BF16 in the measured pipeline: i4_group4, i4_group, i4_tensor, i4_token. Keep their quality evidence, but do not describe them as an inference speedup.
+Candidates slower than BF16 in the measured pipeline: i4_group4, i4_group, i4_group64, i4_tensor, i6_spatial, i4_token. Keep their quality evidence, but do not describe them as an inference speedup.
 
 ## flux
 

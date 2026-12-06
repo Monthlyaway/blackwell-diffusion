@@ -1,0 +1,5 @@
+Continuity audit preliminary update (read-only data audit, 2026-12-06):
+- SANA I3 is now scored32: ImageReward 1.374499, vs SVD32 1.299677, naive 1.348746, BF16 1.372319. Paired I3-SVD descriptive CI [+0.01291,+0.15691], I3-naive CI [-0.02824,+0.07779]. Strongest current architecture-specific signal, no held-out claim.
+- PixArt targeted I2 is also scored32: ff_out 1.070143399760127 (now above original I3 1.06603 and SVD 1.06351), text_kv 1.007914712303318. Latest report.md does not yet include these two. FF-out should enter expanded confirmation; textKV not supported.
+- No results/*/selection exists yet. Native objective diagnostic does not show a gross proxy-to-native ranking reversal: I3 improves heldout versus I2 slightly, while I2 wins the allcall view slightly; partition effects are tiny (MSE~6-7e-9), not an explanation for image preference by themselves.
+- Prioritize finite queue completion, then original search128 and test5000. All I1-I6 have actual 32-image native trials; I7 final freeze/evaluation remains unfinished. Do not force slow I4/I6 or failed I5 into all three models merely to claim breadth.
