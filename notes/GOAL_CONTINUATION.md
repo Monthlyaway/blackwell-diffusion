@@ -39,3 +39,5 @@
 当前继续等待唯一冻结GPU队列，完成阶段0后按完整结果进入上述受控研究；不因文献交付完成而结束goal。
 
 数据准备已做静态可用性核查：[下一轮数据边界](NEXT_ROUND_DATA_READINESS.md)。保守排除全部记录/预留manifest后，本地固定MJHQ仍有24,545条词面去重且有压缩包成员的prompt可供后续设计；尚未做语义近重复验证或创建新split。这解决数据来源可用性，不提前启动阶段1，也不把同来源新prompt等同于第二数据集。
+
+另有[既有校准覆盖审计](CALIBRATION_COVERAGE_FOLLOWUP.md)：三个代表层中，PixArt/SANA图像Q的SVD训练来源仅四个prompt/step组合，PixArt I2 mixed则加入全部调用并增加行数；文本K的mixed还存在大量重复位置。这进一步要求下一轮把覆盖/token预算和目标分开控制；不据此断言覆盖导致当前质量结果，当前冻结测试不变。
