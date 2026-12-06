@@ -54,7 +54,7 @@
 ## I5：通道分组与 joint-output 交换
 
 - **假设与实现。** 将更适合共享 16 元素 scale 的 channel 放在一起。magnitude=RMS 排序；temporal=峰值 salience 所在 timestep 分桶后按幅值排序；correlation=标准化 activation 的主方向投影排序（六次 power iteration）。后两者分别不是完整时间轨迹聚类和 outlier 事件共现建模。[排序实现](../src/blackwell_quant/quantizer.py)。
-- **真实迭代。** 在 magnitude 父状态上做有限 joint-output swap，固定 weight outer scale，只用 calibration 选择。[局部搜索](../src/blackwell_quant/permutation.py)、[导出](../scripts/refine_permutation.py)。旧 `i5_joint_output` 的回退重算了父量化器；修正为保存状态精确回退的 `i5_joint_exact_v2`，两版记录均保留。[修复说明](REFINEMENT_REVIEW.md)、[精确回退证据](../results/i5_exact_fallback_verification.json)。
+- **真实迭代。** 在 magnitude 父状态上做有限 joint-output swap，固定 weight outer scale，只用 calibration 选择。[局部搜索](../src/blackwell_quant/permutation.py)、[导出](../scripts/refine_permutation.py)。旧 `i5_joint_output` 的回退重算了父量化器；最终修正为保存状态精确回退的 `i5_joint_exact_v2`，其中 207/280 层精确保留父状态。[修复说明](REFINEMENT_REVIEW.md)、[最终 v2 核验](../results/i5_exact_v2_verification.json)。[中间版本核验](../results/i5_exact_fallback_verification.json)记录 151 次回退，保留作历史证据，不对应最终 v2 图像实验。
 - **结果与成本。** magnitude/temporal/correlation IR 为 0.97830/1.02897/1.03564；修正版 joint 为 1.00668，都未超 SVD。correlation 层 MSE 中位 ratio 0.99635（153/280 改善）只支持有限局部信号。[层统计](../results/pixart_online_layer_summary.json)、[修正版图像指标](../results/pixart/selection/screen32_metadata/i5_joint_exact_v2/metrics.json)。真实原生 GEMM 外有在线排列，探索约 1.85 秒，joint 1.8283 秒；未融合、未进入 test5000、未跨模型，不能将这些负结果推广到尚未实现的 outlier 共现分组。
 
 ## I6：二维空间平衡舍入
@@ -79,6 +79,6 @@
 本索引核对了所读三份主文档的本地 Markdown 链接，未发现缺失目标；但复现交付仍有两类边界：
 
 1. `artifacts/calibration/.../composition.json` 等依据存在于当前工作区；链接可读不代表独立克隆仓库即可复现全部大文件。最终归档应保留这些来源/权重指纹与环境信息。
-2. 本次核对时，若干关键小型证据仍未被 Git 跟踪，包括 `i2_discrete_full_layer_summary.json`、`i5_exact_fallback_verification.json`、`native_objective_diagnostic.json`、`flux_fused_numeric_svd_r32.json`。本次只新增本索引；最终结果归档应一并纳入这些文件，而非仅留下指向本地文件的文字。
+2. 索引初次核对时未被 Git 跟踪的四份小型证据已补入版本归档：`i2_discrete_full_layer_summary.json`、`i5_exact_fallback_verification.json`、`native_objective_diagnostic.json`、`flux_fused_numeric_svd_r32.json`。其中 I5 文件是中间版本；最终图像实验对应已跟踪的 `i5_exact_v2_verification.json`。归档只保存既有结果，没有重新运行校准或改变候选。
 
 本轮最实质的未完成项仍是全部独立 test5000 评分、对应主图的实际查看与最终研究解释；I4/I5/I6 更广变体、I2 跨模型及机制实验是现有证据的边界，不应被写成已做或已排除。
