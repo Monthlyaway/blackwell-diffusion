@@ -4,7 +4,7 @@
 
 ## 已核实的差别
 
-SVDQuant 本地 ICLR 版本附录 D（PDF 第19页）写明：除 FLUX 外，cross-attention 的 key/value projections 保留16位，因为它们在作者测量中占运行时间不到5%。[原 PDF](../papers/pdf/svdquant_absorbing_outliers_by_low_rank_component_for_4_bit_diffusion_models_iclr2025.pdf)。这个不到5%是论文的条件，不是本机实测。
+SVDQuant 本地 ICLR 版本附录 D（PDF 第19页）写明：除 FLUX 外，cross-attention 的 key/value projections 保留16位，因为它们在作者测量中占运行时间不到5%。[原 PDF](../papers/pdf/svdquant_absorbing_outliers_by_low_rank_component_for_4_bit_diffusion_models_iclr2025.pdf)、[主代理实际查看的第19页](paper_map/root/svdquant_p19.png)。这个不到5%是论文的条件，不是本机实测。
 
 当前自定义 PixArt/SANA 的目标集合则包含这些投影：
 
