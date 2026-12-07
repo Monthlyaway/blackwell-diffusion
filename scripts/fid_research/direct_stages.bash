@@ -176,7 +176,12 @@ if [[ -s "$velocity_fd/search-b/completion.json" && -s "$velocity_fid/selection.
     run_stage sana-static-frechet-head-select "$velocity_fd/both_selections.json" \
         "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/sana_public_velocity_fd_fid.py" select
 fi
-if [[ -s "$velocity_fid/selection.json" && -s "$velocity_fd/both_selections.json" ]]; then
+transport=results/reports/second_order_transport_fid_v1
+if [[ -s "$velocity_fd/both_selections.json" && -s "$transport/prospective_protocol.json" ]]; then
+    run_stage sana-transport-three-selectors128 "$transport/prospective_choices.json" \
+        "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=2 "$py" "$dir/second_order_transport_public.py" select
+fi
+if [[ -s "$velocity_fid/selection.json" && -s "$velocity_fd/both_selections.json" && -s "$transport/prospective_choices.json" ]]; then
     run_stage sana-output-head-holdout400 "$velocity_fid/completion.json" \
         "${velocity_env[@]}" "$py" "$dir/sana_public_velocity_fid.py" confirm
 fi
@@ -184,13 +189,17 @@ if [[ -s "$velocity_fid/completion.json" ]]; then
     run_stage sana-output-head-holdout400-verify "$velocity_fid/verified.sha256" \
         verify_native_comparison "$velocity_fid" sana_public_velocity_fid.py 2
 fi
-if [[ -s "$velocity_fd/both_selections.json" ]]; then
+if [[ -s "$velocity_fd/both_selections.json" && -s "$transport/prospective_choices.json" ]]; then
     run_stage sana-static-frechet-head-holdout400 "$velocity_fd/completion.json" \
         "${velocity_env[@]}" "$py" "$dir/sana_public_velocity_fd_fid.py" confirm
 fi
 if [[ -s "$velocity_fd/completion.json" ]]; then
     run_stage sana-static-frechet-head-holdout400-verify "$velocity_fd/verified.sha256" \
         verify_native_comparison "$velocity_fd" sana_public_velocity_fd_fid.py 2
+fi
+if [[ -s "$velocity_fd/verified.sha256" && -s "$transport/prospective_choices.json" ]]; then
+    run_stage sana-transport-three-selectors-holdout400 "$transport/prospective_result.json" \
+        "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=2 "$py" "$dir/second_order_transport_public.py" holdout
 fi
 public_final=results/sana/public_bias_final5000_v1
 if [[ -s "$public_final/decision.json" && -s results/pixart/masked_kv_final5000_v1/completion.json ]]; then
