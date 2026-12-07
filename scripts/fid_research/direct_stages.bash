@@ -978,6 +978,19 @@ if [[ -s results/flux_dev/direct_fid_final5000/completion.json && -s "$dev_poole
         env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_dev_unified_final5000.py" evaluate
 fi
 
+head_step=results/sana/physical_head_step_fid_v1
+head_step_state=implementation.json
+for spec in 'driver smoke smoke.json' 'driver base fit/base/render.json' 'score propose proposal.json' \
+            'driver probe fit/probe/render.json' 'score select selection.json' 'driver confirm confirm/render.json' \
+            'driver clock latency.json' 'score confirm confirmation.json'; do
+    read -r program step output <<< "$spec"
+    if [[ -s "$head_step/$head_step_state" ]]; then
+        run_stage --no-plot "sana-weight-step-$program-$step" "$head_step/$output" \
+            "${schnell_context_env[@]}" PYTHONPATH="$dir:$PYTHONPATH" "$py" "$dir/sana_head_step_$program.py" "$step"
+    fi
+    head_step_state="$output"
+done
+
 # Finish other ready 5,000-image comparisons and the smaller BF16 controls before new searches.
 if [[ -s "$sana_kv/completion.json" && -s results/sana/masked_kv_final5000_v1/implementation.json ]]; then
     run_stage sana-masked-kv-final5000 results/sana/masked_kv_final5000_v1/completion.json \
