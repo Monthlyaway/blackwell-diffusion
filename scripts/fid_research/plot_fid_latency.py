@@ -1418,8 +1418,9 @@ def render(rows, sensitivity, output, timing_only=()):
         sections.append(('fid_kid400',comparison))
     import plot_pixart_lattice as lattice
     import plot_sana_midpoint as midpoint
+    import plot_sana_terminal_blend as blend
     import plot_sana_midpoint_final as midpoint_final
-    for model,protocol in [('pixart',recode.PANEL),('flux_dev',dyadic.PANEL),('pixart',lattice.PANEL),('sana',midpoint.PANEL),('sana',midpoint_final.PANEL)]:
+    for model,protocol in [('pixart',recode.PANEL),('flux_dev',dyadic.PANEL),('pixart',lattice.PANEL),('sana',midpoint.PANEL),('sana',blend.PANEL),('sana',midpoint_final.PANEL)]:
         points=[r for r in rows if (r['model'],r['protocol'])==(model,protocol)]
         if points:
             require(len({(r['count'],r['quality_manifest_sha256'],r['timing_sha256']) for r in points})==1,
@@ -1440,7 +1441,7 @@ def render(rows, sensitivity, output, timing_only=()):
     for section, panels in sections:
         row_height = panel_height(section)
         heading = {"official":"Official MJHQ evaluation", "confirmation":"Held-out MJHQ confirmation",
-                   recode.PANEL:recode.TITLE, dyadic.PANEL:dyadic.TITLE, lattice.PANEL:lattice.TITLE, midpoint.PANEL:midpoint.TITLE, midpoint_final.PANEL:midpoint_final.TITLE,
+                   recode.PANEL:recode.TITLE, dyadic.PANEL:dyadic.TITLE, lattice.PANEL:lattice.TITLE, midpoint.PANEL:midpoint.TITLE, blend.PANEL:blend.TITLE, midpoint_final.PANEL:midpoint_final.TITLE,
                    "sana_large_real256":"SANA · 2,500-reference FID selection · four configurations timed together",
                    "last_step80":"PixArt final-step bias · ordinary full trajectories",
                    "up320_fid":"PixArt step-20 up projection · FID-selected · reused development cohort",
@@ -1473,9 +1474,9 @@ def render(rows, sensitivity, output, timing_only=()):
             subtitle = f"{points[0]['steps']} denoising steps  ·  {points[0]['count']:,} images per method"
             if protocol==sana_cfg400:
                 subtitle += "  ·  matched MJHQ references and a shared four-arm clock"
-            if protocol==midpoint.PANEL:
+            if protocol in (midpoint.PANEL,blend.PANEL):
                 subtitle += "  ·  constant CFG 4.5  ·  shared four-arm clock"
-            if protocol in (recode.PANEL,lattice.PANEL,midpoint.PANEL):
+            if protocol in (recode.PANEL,lattice.PANEL,midpoint.PANEL,blend.PANEL):
                 subtitle += '  ·  vertical bars show 95% prompt-deletion intervals'
             if protocol==midpoint_final.PANEL:
                 subtitle += '  ·  stock images reused  ·  fresh paired timing  ·  vertical bars show 95% prompt-deletion intervals'
@@ -1502,7 +1503,7 @@ def render(rows, sensitivity, output, timing_only=()):
             for r in points:
                 x, f = r["seconds"], r["fid"]
                 color, marker = STYLE[r["style"]]
-                yerr=[[f-r["fid_t95_lo"]],[r["fid_t95_hi"]-f]] if protocol in (sana_head5000,recode.PANEL,lattice.PANEL,midpoint.PANEL,midpoint_final.PANEL) else None
+                yerr=[[f-r["fid_t95_lo"]],[r["fid_t95_hi"]-f]] if protocol in (sana_head5000,recode.PANEL,lattice.PANEL,midpoint.PANEL,blend.PANEL,midpoint_final.PANEL) else None
                 ax.errorbar(x, f, yerr=yerr, xerr=[[x-r["min_seconds"]], [r["max_seconds"]-x]],
                             fmt=marker, ms=11 if marker=="*" else 7.5, color=color, mfc=color,
                             mec="white", mew=.8, capsize=3.4, elinewidth=1.5, zorder=4)
@@ -1524,7 +1525,7 @@ def render(rows, sensitivity, output, timing_only=()):
                 fig.add_artist(plt.Line2D([table_left+.0035], [baseline_y], transform=fig.transFigure, linestyle="None",
                                           marker=marker, markersize=7, color=color))
                 fig.text(table_left+.013, baseline_y, r["label"], size=8.4, va="center")
-                digits = 4 if protocol in (midpoint.PANEL,midpoint_final.PANEL) else 3
+                digits = 4 if protocol in (midpoint.PANEL,blend.PANEL,midpoint_final.PANEL) else 3
                 fig.text(end-.05, baseline_y, f"{r['fid']:.{digits}f}", size=8.4, ha="right", va="center")
                 fig.text(end, baseline_y, f"{r['seconds']:.{digits}f}", size=8.4, ha="right", va="center")
             differences = [s for s in sensitivity if (s["protocol"],s["model"]) == (protocol,model)]
@@ -1535,7 +1536,7 @@ def render(rows, sensitivity, output, timing_only=()):
                 select = next((s for s in differences if s["candidate"] == "radius_adjusted"
                                and s["baseline"] == "query_FID_round1"), select)
             displayed = [select] if select else []
-            if protocol in (recode.PANEL,dyadic.PANEL,lattice.PANEL,midpoint.PANEL,midpoint_final.PANEL):
+            if protocol in (recode.PANEL,dyadic.PANEL,lattice.PANEL,midpoint.PANEL,blend.PANEL,midpoint_final.PANEL):
                 displayed = [s for s in differences if s['primary']]
             if (model,protocol)==('flux_dev','confirmation') and not displayed:
                 displayed = [s for s in differences if (s['candidate'],s['baseline'])==('official','bf16')]
@@ -1576,6 +1577,8 @@ def render(rows, sensitivity, output, timing_only=()):
                     target = 'Hybrid FID choice − released SVD32'
                 elif protocol==midpoint_final.PANEL:
                     target = 'Selected midpoint history − released stock'
+                elif protocol==blend.PANEL:
+                    target = 'NVFP4 terminal blend change − BF16 terminal blend change'
                 elif protocol==midpoint.PANEL:
                     target = 'NVFP4 damping change − BF16 damping change'
                 elif protocol==dyadic.PANEL:
@@ -1621,7 +1624,7 @@ def render(rows, sensitivity, output, timing_only=()):
                 if protocol==joint_panel:
                     line_y=3.49+i*.20
                 rate = f"   ·   speedup {contrast['speedup_vs_control']:.2f}×" if protocol=='pixart_scope_baselines400' else ''
-                digits = 4 if protocol in (recode.PANEL,dyadic.PANEL,lattice.PANEL,midpoint.PANEL,midpoint_final.PANEL) else 2
+                digits = 4 if protocol in (recode.PANEL,dyadic.PANEL,lattice.PANEL,midpoint.PANEL,blend.PANEL,midpoint_final.PANEL) else 2
                 fig.text(left, at(top+line_y), f"{target}  ΔFID {contrast['difference']:+.{digits}f}   ·   paired 95% sensitivity interval [{lo:+.{digits}f}, {hi:+.{digits}f}]{rate}",
                          size=8.4, color="#495b68", va="center")
         y += row_height*math.ceil(len(panels)/2)
@@ -1676,6 +1679,8 @@ def main():
     import plot_sana_cfg_image as cfg_plot
     cfg_report = cfg_plot.collect(sys.modules[__name__],metrics,fresh,paired,pending)
     import plot_sana_midpoint as midpoint
+    import plot_sana_terminal_blend as blend
+    blend_report = blend.collect(sys.modules[__name__],metrics,fresh,paired,pending)
     midpoint_report = midpoint.collect(sys.modules[__name__],metrics,fresh,paired,pending)
     import plot_sana_official_int4 as int4_plot
     int4_report = int4_plot.collect(sys.modules[__name__],metrics,fresh,paired,pending)
@@ -1768,7 +1773,7 @@ def main():
     metrics.save()
     buf = io.StringIO()
     fields = [k for k in rows[0] if k != "style"]
-    if any(r['protocol'] in (*sana_fused_plot.TITLES,*sana_depth_plot.TITLES,sana_null_plot.PANEL,sana_joint_plot.PANEL,sana_public_plot.PANEL,sana_scope_plot.PANEL,cfg_plot.PANEL,midpoint.PANEL,midpoint_final.PANEL,int4_plot.PANEL,'pixart_scope_baselines400',kv_plot.PANEL,trajectory_plot.PANEL,tr_final.PANEL,fd_plot.PANEL,local_secant_plot.PANEL,poll_plot.PANEL,physical_final_plot.PANEL,*line_plot.TITLES,pooled_plot.PIXART,ref_plot.PANEL,*coordinate_plot.TITLES,joint_plot.PANEL,pooled_final_plot.PANEL) for r in rows):
+    if any(r['protocol'] in (*sana_fused_plot.TITLES,*sana_depth_plot.TITLES,sana_null_plot.PANEL,sana_joint_plot.PANEL,sana_public_plot.PANEL,sana_scope_plot.PANEL,cfg_plot.PANEL,midpoint.PANEL,blend.PANEL,midpoint_final.PANEL,int4_plot.PANEL,'pixart_scope_baselines400',kv_plot.PANEL,trajectory_plot.PANEL,tr_final.PANEL,fd_plot.PANEL,local_secant_plot.PANEL,poll_plot.PANEL,physical_final_plot.PANEL,*line_plot.TITLES,pooled_plot.PIXART,ref_plot.PANEL,*coordinate_plot.TITLES,joint_plot.PANEL,pooled_final_plot.PANEL) for r in rows):
         fields.extend(['speedup_vs_bf16','native_projection_count','total_projection_count'])
     fields.extend(k for k in ('feature_path','feature_sha256') if k not in fields and any(k in r for r in rows))
     if dev_physical or (dyadic_report and dyadic_report['status']=='measured'):
@@ -1868,6 +1873,7 @@ def main():
     notes.extend(sana_public_plot.markdown(sys.modules[__name__],sana_public_contrasts))
     notes.extend(cfg_plot.markdown(cfg_report))
     notes.extend(midpoint.markdown(midpoint_report))
+    notes.extend(blend.markdown(blend_report))
     notes.extend(midpoint_final.markdown(midpoint_final_report))
     notes.extend(recode.markdown(recode_report))
     notes.extend(lattice.markdown(lattice_report))
