@@ -1,9 +1,6 @@
 """Publish the gated SANA midpoint comparison on the common 5,000-image cohort."""
-import numpy as np
-
 from pixart_scope_baselines400 import timing_order, validate_timing
-from plot_common_native_final import matrix_sha
-from plot_sana_fused_final import interval
+from plot_sana_retimed_final import comparison
 from plot_sana_head_common import MIDPOINT as PANEL
 from plot_sana_head_final import common_cohort, read_bank, stock_source
 from plot_sana_midpoint import NAMES
@@ -15,7 +12,6 @@ TITLE = 'SANA · FID-selected midpoint history on the common final 5,000'
 PROTOCOL_SHA = 'cf00edafc718b4a9dea4dcadee808c199dfa75875c755134646137c4b8732b12'
 require = source.require
 objhash = source.objhash
-verify = source.midpoint.head.verify_numbers
 
 
 def allocation(plot, root, parent):
@@ -79,53 +75,11 @@ def measured(plot, metrics, root, donor_root, spec, plan, choice):
     require(report['clock_sha256'] == clock_hash != donor['latency_sha256'] and report['median_seconds'] == seconds
             and report['timing_ratio'] == seconds[arm]/seconds['stock'], 'Midpoint comparison needs its own two-arm clock')
 
-    banks, hashes, paths = {}, {}, {}
-    real = None
-    for key, folder, receipts, bank_hashes, generation in [
-        ('stock', donor_root, stock_receipts, donor['feature_sha256'], donor['run']),
-        (arm, root, ordinary['ordered_receipts_sha256'], ordinary['feature_sha256'], run),
-    ]:
-        ref, meta, _ = read_bank(plot, folder, cohort, bank_hashes, 'reference', plan['scorer'], generation, receipts)
-        require(objhash(meta['image_hashes']) == plan['reference_sha256'] and (real is None or np.array_equal(real, ref)),
-                'Different midpoint and released stock reference features')
-        real = ref
-        banks[key], _, paths[key] = read_bank(plot, folder, cohort, bank_hashes, key, plan['scorer'], generation, receipts)
-        hashes[key] = bank_hashes[key]
-    ref_sha = matrix_sha(real)
-    cache_key = '/'.join((PANEL,PROTOCOL_SHA,arm,hashes['stock'],hashes[arm],ref_sha,report['groups_sha256']))
-    if cache_key not in metrics.values:
-        metrics.values[cache_key] = source.estimates(banks, real, labels, dict(selected=arm,baseline='stock'))
-    stats = metrics.values[cache_key]
-    verify(stats, report['statistics'])
-    verify(stats['scores']['stock'], donor['score'])
-    require(abs(stats['scores'][arm]['fid'] - ordinary['scores'][arm]['fid']) < 1e-5, 'Different ordinary midpoint FID')
-    points, absolute = [], {}
-    for role in roles:
-        stock = role == 'stock'
-        value = stats['scores'][role]['fid']
-        se, bounds = interval(value, [v[role]['fid'] for v in stats['deleted_scores']])
-        origin = donor_root/'confirmation.json' if stock else score
-        params = dict(physical=plan['physical']['released'] if stock else physical[role], schedule_physical=physical[role],
-                      transformer=plan['physical']['released'], generation_run=donor['run'] if stock else run, timing_run=run,
-                      history_schedule=role, history_coefficients=spec['schedules'][role],
-                      reference_array_sha256=ref_sha, native_projections=160, total_projections=200,
-                      donor_completion_sha256=donor['stock_completion_sha256'], donor_execution_sha256=donor['run'],
-                      donor_feature_sha256=hashes['stock'], generation_score_source=plot.rel(origin), generation_score_sha256=plot.digest(origin))
-        config = plot.Arm(paths[role], hashes[role], value, dict(median_seconds=seconds[role],samples=raw['samples'][role]),
-                          params, [role], role, 'Stock midpoint' if stock else NAMES[role], 'official' if stock else 'gain')
-        row = plot.development_row('sana',PANEL,config,len(ids),ids,plan['panel']['manifest_sha256'],20,score,clock,selection)
-        points.append(dict(row,fid_t95_lo=bounds[0],fid_t95_hi=bounds[1],fid_delete_se=se,
-                           native_projection_count=160,total_projection_count=200))
-        absolute[role] = dict(fid=value,se=se,approximate_t95=bounds,seconds=seconds[role])
-    delta = stats['contrasts']['selected_minus_baseline']
-    pair = dict(model='sana',protocol=PANEL,contrast=arm+'_minus_stock',candidate=arm,baseline='stock',primary=True,
-                difference=delta['delta'],approximate_t95=delta['approximate_t95'],se=delta['se'],groups=10,
-                group_hash=report['groups_sha256'],source=plot.rel(score),source_sha256=score_hash)
-    evidence = dict(panel=PANEL,status='measured',selected=arm,n=len(ids),new_final_images=len(ids),reused_stock_images=len(ids),
-                    new_timed_calls=choice['new_timed_calls'],absolute=absolute,paired=pair,reference_array_sha256=ref_sha,
-                    clock=plot.rel(clock),clock_sha256=clock_hash,donor_clock=donor['clock'],timing_ratio=report['timing_ratio'],
-                    decision=plot.rel(selection),score=plot.rel(score),score_sha256=score_hash)
-    return evidence, points, pair
+    settings = {role:dict(physical=plan['physical']['released'] if role=='stock' else physical[role],
+                          schedule_physical=physical[role],history_schedule=role,history_coefficients=spec['schedules'][role])
+                for role in roles}
+    return comparison(plot,metrics,root,donor_root,PANEL,arm,plan,cohort,labels,donor,stock_receipts,report,raw,
+                      settings,dict(NAMES,stock='Stock midpoint'),read_bank)
 
 
 def closed_evidence(plot, root, choice):

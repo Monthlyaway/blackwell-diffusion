@@ -223,6 +223,7 @@ def publish(plot, metrics, rows, markers, output, styles, timing_only, paired=()
     import plot_sana_head_common as head
     fused.published_rows(plot,comparable)
     head.published_rows(plot,comparable)
+    blend_closed = head.published_rows(plot,comparable,head.BLEND,paired,metrics)
     midpoint_closed = head.published_rows(plot,comparable,head.MIDPOINT,paired)
     promotions = promoted_sources(plot, comparable)
     proofs = {m:{v for k,v in d["role_features"].items() if k in REQUIRED[m]} for m,d in markers.items()}
@@ -295,7 +296,8 @@ def publish(plot, metrics, rows, markers, output, styles, timing_only, paired=()
             entries.sort(key=lambda r: (r['protocol'] in fused.TITLES, r['protocol']==fused.REBUILT))
         entries.sort(key=lambda r:r['protocol']==BF16_PANEL)
         if model=='sana':
-            entries.sort(key=lambda r:(r['protocol'] in head.SERIES, r['protocol']==head.MIDPOINT))
+            session_order = {name:i for i,name in enumerate(head.SERIES,1)}
+            entries.sort(key=lambda r:session_order.get(r['protocol'],0))
         seen = set()
         sessions = {}
         for r in entries:
@@ -346,6 +348,8 @@ def publish(plot, metrics, rows, markers, output, styles, timing_only, paired=()
     if anchors:
         result["full_bf16_endpoints"] = anchors
     result.update(promoted_sana)
+    if blend_closed:
+        result[head.BLEND] = blend_closed
     if midpoint_closed:
         result[head.MIDPOINT] = midpoint_closed
     if sana_paired:

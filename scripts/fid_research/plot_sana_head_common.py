@@ -10,8 +10,9 @@ from plot_sana_head_final import PANEL
 
 
 MIDPOINT = 'sana_midpoint_history5000'
-SERIES = {PANEL:'head', MIDPOINT:'midpoint'}
-FINALISTS = {PANEL:{'static', 'late'}, MIDPOINT:{'fd', 'mse'}}
+BLEND = 'sana_terminal_blend5000'
+SERIES = {PANEL:'head', MIDPOINT:'midpoint', BLEND:'blend'}
+FINALISTS = {PANEL:{'static', 'late'}, MIDPOINT:{'fd', 'mse'}, BLEND:{'minus_half','quarter','half','one'}}
 
 
 def linked_arms(rows, protocol=PANEL):
@@ -44,7 +45,11 @@ def linked_arms(rows, protocol=PANEL):
     return head
 
 
-def published_rows(plot, rows, protocol=PANEL, paired=None):
+def published_rows(plot, rows, protocol=PANEL, paired=None, metrics=None):
+    if protocol == BLEND:
+        from types import SimpleNamespace
+        from plot_sana_blend_final import published_rows as blend_rows
+        return blend_rows(plot,metrics if metrics is not None else SimpleNamespace(values={}),rows,paired or ())
     midpoint = protocol == MIDPOINT
     folder = 'midpoint_history_final5000_v1' if midpoint else 'public_velocity_final5000_v1'
     root = plot.RESULTS/'sana'/folder
