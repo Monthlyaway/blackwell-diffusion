@@ -201,6 +201,20 @@ if [[ -s "$velocity_fd/verified.sha256" && -s "$transport/prospective_choices.js
     run_stage sana-transport-three-selectors-holdout400 "$transport/prospective_result.json" \
         "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=2 "$py" "$dir/second_order_transport_public.py" holdout
 fi
+official_int4=results/sana/official_int4_comparator_v1
+official_int4_env=(env PYTHONPATH="$dir:$PYTHONPATH" OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2)
+if [[ -s "$official_int4/protocol.json" && -s results/pixart/masked_kv_final5000_v1/completion.json ]]; then
+    run_stage sana-official-int4-smoke "$official_int4/smoke.json" \
+        "${official_int4_env[@]}" "$py" "$dir/sana_official_int4_fid.py" smoke
+fi
+if [[ -s "$official_int4/smoke.json" ]]; then
+    run_stage sana-official-int4-fid400 "$official_int4/completion.json" \
+        "${official_int4_env[@]}" "$py" "$dir/sana_official_int4_fid.py" run
+fi
+if [[ -s "$official_int4/completion.json" ]]; then
+    run_stage sana-official-int4-verify400 "$official_int4/verified.sha256" \
+        "${official_int4_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/sana_official_int4_fid.py" verify
+fi
 public_final=results/sana/public_bias_final5000_v1
 if [[ -s "$public_final/decision.json" && -s results/pixart/masked_kv_final5000_v1/completion.json ]]; then
     run_stage sana-fused-public-final5000 "$public_final/completion.json" \
