@@ -525,6 +525,28 @@ if [[ -s "$lite_result/extraction.json" ]]; then
         "${schnell_context_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/flux_lite_public_comparison.py" evaluate
 fi
 
+lite_shared=results/flux/lite_shared_qkv_fid_v1
+if [[ -s "$lite_shared/implementation.json" && -s "$lite_result/lite/smoke/render.json" ]]; then
+    run_stage --no-plot flux-schnell-shared-qkv-smoke "$lite_shared/smoke.json" \
+        "${schnell_context_env[@]}" "$lite_py" "$dir/flux_lite_qkv_driver.py" smoke
+fi
+if [[ -s "$lite_shared/smoke.json" ]]; then
+    run_stage --no-plot flux-schnell-shared-qkv-train128 "$lite_shared/train/render.json" \
+        "${schnell_context_env[@]}" "$lite_py" "$dir/flux_lite_qkv_driver.py" train
+fi
+if [[ -s "$lite_shared/train/render.json" && -s "$lite_shared/latency.json" ]]; then
+    run_stage --no-plot flux-schnell-shared-qkv-select128 "$lite_shared/selection.json" \
+        "${schnell_context_env[@]}" "$py" "$dir/flux_lite_qkv_score.py" train
+fi
+if [[ -s "$lite_shared/selection.json" && -s "$lite_result/extraction.json" ]]; then
+    if "$py" -c 'import json,sys; sys.exit(json.load(open(sys.argv[1]))["winner"] != "shared")' "$lite_shared/selection.json"; then
+        run_stage --no-plot flux-schnell-shared-qkv-generate256 "$lite_shared/holdout/render.json" \
+            "${schnell_context_env[@]}" "$lite_py" "$dir/flux_lite_qkv_driver.py" holdout
+    fi
+    run_stage --no-plot flux-schnell-shared-qkv-fid256 "$lite_shared/confirmation.json" \
+        "${schnell_context_env[@]}" "$py" "$dir/flux_lite_qkv_score.py" holdout
+fi
+
 if [[ -s "$offset_mjhq/mjhq_selection.json" ]]; then
     run_stage --no-plot sana-terminal-offset-holdout400 "$offset_mjhq/confirmation.json" \
         "${velocity_env[@]}" "$py" "$dir/sana_offset_confirm.py"
