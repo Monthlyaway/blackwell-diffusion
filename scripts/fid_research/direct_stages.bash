@@ -155,6 +155,26 @@ if [[ -s "$kv_forecast/forecast.json" && -s results/pixart/masked_kv_final5000_v
         env CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 \
         PYTHONPATH="$dir:$PYTHONPATH" "$py" "$dir/pixart_kv_forecast5000.py" compare
 fi
+recode_smoke=results/pixart/stored_scale_smoke_v1
+recode_env=(env PYTHONPATH="artifacts/software/triton34:$dir:$PYTHONPATH" OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=2)
+if [[ -s "$recode_smoke/implementation.json" && -s results/pixart/masked_kv_final5000_v1/completion.json ]]; then
+    run_stage pixart-stored-e4m3-scale-hardware-oracle-and-clock "$recode_smoke/completion.json" \
+        "${recode_env[@]}" "$py" "$dir/pixart_stored_scale_smoke.py" gpu
+fi
+lattice_smoke=results/pixart/rank32_lattice_smoke_v1
+lattice_env=(env PYTHONPATH="artifacts/software/triton34:$dir:$PYTHONPATH" OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1)
+if [[ -s "$lattice_smoke/implementation.json" && -s results/pixart/masked_kv_final5000_v1/completion.json ]]; then
+    run_stage pixart-hybrid-native-tile-oracle-and-repeat-a "$lattice_smoke/a.json" \
+        "${lattice_env[@]}" "$py" "$dir/pixart_lattice_smoke.py" a
+fi
+if [[ -s "$lattice_smoke/a.json" ]]; then
+    run_stage pixart-hybrid-native-repeat-b-and-clock "$lattice_smoke/b.json" \
+        "${lattice_env[@]}" "$py" "$dir/pixart_lattice_smoke.py" b
+fi
+if [[ -s "$lattice_smoke/b.json" ]]; then
+    run_stage pixart-hybrid-native-eligibility "$lattice_smoke/completion.json" \
+        "${lattice_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/pixart_lattice_smoke.py" verify
+fi
 velocity_fid=results/sana/public_velocity_fid_v1
 velocity_env=(env PYTHONPATH="$dir:$PYTHONPATH" OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1)
 if [[ -s "$velocity_fid/protocol.json" && -s results/pixart/masked_kv_final5000_v1/completion.json ]]; then
@@ -168,6 +188,24 @@ fi
 if [[ -s "$velocity_fid/search-b/completion.json" ]]; then
     run_stage sana-output-head-fid400-select "$velocity_fid/selection.json" \
         "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/sana_public_velocity_fid.py" select
+fi
+recode_fid=results/pixart/activation_recode_fid_v1
+if [[ -s "$recode_fid/protocol.json" && -s "$recode_smoke/completion.json" && ! -s "$recode_fid/implementation.json" ]] &&
+    "$py" -c 'import json,sys; sys.exit(json.load(open(sys.argv[1]))["advance"] is not True)' "$recode_smoke/completion.json"; then
+    run_stage pixart-stored-scale-bind "$recode_fid/implementation.json" \
+        "${recode_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/pixart_recode_fid.py" bind
+fi
+if [[ -s "$recode_fid/implementation.json" ]]; then
+    run_stage pixart-stored-scale-fid200-first "$recode_fid/search-a/completion.json" \
+        "${recode_env[@]}" "$py" "$dir/pixart_recode_fid.py" search-a
+fi
+if [[ -s "$recode_fid/search-a/completion.json" ]]; then
+    run_stage pixart-stored-scale-fid200-repeat "$recode_fid/search-b/completion.json" \
+        "${recode_env[@]}" "$py" "$dir/pixart_recode_fid.py" search-b
+fi
+if [[ -s "$recode_fid/search-b/completion.json" ]]; then
+    run_stage pixart-stored-scale-fid200-select "$recode_fid/selection.json" \
+        "${recode_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/pixart_recode_fid.py" select
 fi
 velocity_fd=results/sana/public_velocity_fd_fid_v1
 if [[ -s "$velocity_fd/protocol.json" && -s "$velocity_fid/selection.json" ]]; then
@@ -212,6 +250,14 @@ if [[ -s "$velocity_fd/verified.sha256" && -s "$transport/prospective_choices.js
     run_stage sana-transport-three-selectors-holdout400 "$transport/prospective_result.json" \
         "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=2 "$py" "$dir/second_order_transport_public.py" holdout
 fi
+if [[ -s "$recode_fid/selection.json" ]]; then
+    run_stage pixart-stored-scale-fid400 "$recode_fid/completion.json" \
+        "${recode_env[@]}" "$py" "$dir/pixart_recode_fid.py" confirm
+fi
+if [[ -s "$recode_fid/completion.json" ]]; then
+    run_stage pixart-stored-scale-fid400-verify "$recode_fid/verified.json" \
+        "${recode_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/pixart_recode_fid.py" verify
+fi
 official_int4=results/sana/official_int4_comparator_v1
 official_int4_env=(env PYTHONPATH="$dir:$PYTHONPATH" OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2)
 if [[ -s "$official_int4/protocol.json" && -s results/pixart/masked_kv_final5000_v1/completion.json ]]; then
@@ -225,20 +271,6 @@ fi
 if [[ -s "$official_int4/completion.json" ]]; then
     run_stage sana-official-int4-verify400 "$official_int4/verified.sha256" \
         "${official_int4_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/sana_official_int4_fid.py" verify
-fi
-lattice_smoke=results/pixart/rank32_lattice_smoke_v1
-lattice_env=(env PYTHONPATH="artifacts/software/triton34:$dir:$PYTHONPATH" OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1)
-if [[ -s "$lattice_smoke/implementation.json" && -s results/pixart/masked_kv_final5000_v1/completion.json ]]; then
-    run_stage pixart-hybrid-native-tile-oracle-and-repeat-a "$lattice_smoke/a.json" \
-        "${lattice_env[@]}" "$py" "$dir/pixart_lattice_smoke.py" a
-fi
-if [[ -s "$lattice_smoke/a.json" ]]; then
-    run_stage pixart-hybrid-native-repeat-b-and-clock "$lattice_smoke/b.json" \
-        "${lattice_env[@]}" "$py" "$dir/pixart_lattice_smoke.py" b
-fi
-if [[ -s "$lattice_smoke/b.json" ]]; then
-    run_stage pixart-hybrid-native-eligibility "$lattice_smoke/completion.json" \
-        "${lattice_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/pixart_lattice_smoke.py" verify
 fi
 public_final=results/sana/public_bias_final5000_v1
 if [[ -s "$public_final/decision.json" && -s results/pixart/masked_kv_final5000_v1/completion.json ]]; then
