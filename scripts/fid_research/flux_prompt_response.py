@@ -44,7 +44,7 @@ def fit_linear(text, costs):
     return {"weights": weights.tolist(), "intercept": float(y.mean() - mean @ weights)}
 
 
-def predict(text, model):
+def response(text, model):
     x = np.asarray(text, dtype=np.float64)
     w = np.asarray(model["weights"], dtype=np.float64)
     if x.ndim != 2 or x.shape[1:] != w.shape or not np.isfinite(x).all():
@@ -75,23 +75,18 @@ def fit(embeddings, unit_features, challenger_features, real_features, ids):
     for fold in range(4):
         train, valid = rows[labels != fold], rows[labels == fold]
         costs, _, _ = replacement_costs(bank, train, train + n)
-        oof[valid] = predict(x[valid], fit_linear(x[train], costs))
-    choices = {"unit": rows, "challenger": rows + n, "linear": np.where(oof < 0, rows + n, rows)}
+        oof[valid] = response(x[valid], fit_linear(x[train], costs))
+    choices = {"unit": rows, "challenger": rows + n, "adaptive": np.where(oof < 0, rows + n, rows)}
     scores = {name: bank.fid(indices) for name, indices in choices.items()}
     selected = min(scores, key=scores.get)
     all_costs, forward, reverse = replacement_costs(bank, rows, rows + n)
     model = fit_linear(x, all_costs)
     # OOF labels are refitted from their own training rows without using the validation rows' images.
-    return dict(selected=selected, model=model, scores=scores, folds=labels.tolist(),
+    return dict(winner=selected, model=model, oof_scores=scores, folds=labels.tolist(),
                 oof_predicted_cost=oof.tolist(), oof_challenger_count=int((oof < 0).sum()),
                 symmetrized_cost=all_costs.tolist(), forward_delta=forward.tolist(), reverse_delta=reverse.tolist())
 
 
-def mask(text, fit_result, role=None):
-    """Predict routes from pooled text alone. Ties go to the original checkpoint."""
-    role = fit_result["selected"] if role is None else role
-    if role in ("unit", "challenger"):
-        return np.full(len(text), role == "challenger", dtype=bool)
-    if role != "linear":
-        raise ValueError("Unknown native gain policy")
-    return predict(text, fit_result["model"]) < 0
+def predict(model, text):
+    """Select the challenger from its predicted FID cost. Ties retain unit gains."""
+    return response(text, model) < 0

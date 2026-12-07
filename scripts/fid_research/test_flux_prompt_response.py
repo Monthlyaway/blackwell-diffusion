@@ -2,7 +2,7 @@ import unittest
 
 import numpy as np
 
-from flux_prompt_replacement_math import fit, fit_linear, mask, predict, replacement_costs
+from flux_prompt_response import fit, fit_linear, predict, replacement_costs, response
 from sana_budget_fid_math import FixedReference
 from verify_deployment_table import gaussian_fid
 
@@ -38,21 +38,21 @@ class ReplacementFID(unittest.TestCase):
         np.testing.assert_allclose(np.array(modified["oof_predicted_cost"])[valid],
                                    np.array(original["oof_predicted_cost"])[valid], atol=1e-12)
         assigned = np.array(original["oof_predicted_cost"]) < 0
-        self.assertAlmostEqual(original["scores"]["linear"],
+        self.assertAlmostEqual(original["oof_scores"]["adaptive"],
                                gaussian_fid(np.where(assigned[:, None], self.challenger, self.unit), self.real))
-        self.assertEqual(mask(self.text, original).dtype, np.bool_)
+        self.assertEqual(predict(original["model"], self.text).dtype, np.bool_)
 
     def test_no_route_for_identical_images_or_tied_model(self):
         same = fit(self.text, self.unit, self.unit, self.real, self.ids)
-        self.assertEqual(same["selected"], "unit")
-        self.assertFalse(mask(self.text, same).any())
+        self.assertEqual(same["winner"], "unit")
+        self.assertFalse(predict(same["model"], self.text).any())
         zero = fit_linear(self.text, np.zeros(len(self.text)))
-        np.testing.assert_array_equal(predict(self.text, zero), 0)
+        np.testing.assert_array_equal(response(self.text, zero), 0)
 
     def test_equivalent_text_units_and_affine_coordinates(self):
         costs = np.linspace(-.4, .5, len(self.text))
         model = fit_linear(self.text, costs)
         move = self.text * 3 + 8
-        np.testing.assert_allclose(predict(self.text, model), predict(move, fit_linear(move, costs)))
+        np.testing.assert_allclose(response(self.text, model), response(move, fit_linear(move, costs)))
         flat = np.full_like(self.text, 2.)
-        np.testing.assert_allclose(predict(flat, fit_linear(flat, costs)), costs.mean())
+        np.testing.assert_allclose(response(flat, fit_linear(flat, costs)), costs.mean())
