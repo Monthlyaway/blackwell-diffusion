@@ -809,6 +809,55 @@ if [[ -s "$policy_live/extraction.json" ]]; then
         "${schnell_context_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$policy_live_driver" score
 fi
 
+vae_contrast=results/flux/vae_contrast_fid_v1
+vae_images="$dir/flux_vae_contrast_runtime.py"
+vae_features="$dir/flux_vae_contrast.py"
+vae_score="$dir/flux_vae_contrast_score.py"
+if [[ -s "$vae_contrast/cpu_preflight.json" ]]; then
+    run_stage --no-plot flux-vae-contrast-fit "$vae_contrast/fit/native/generated.json" \
+        "${schnell_context_env[@]}" "$py" "$vae_images" fit
+fi
+if [[ -s "$vae_contrast/fit/native/generated.json" ]]; then
+    run_stage --no-plot flux-vae-contrast-fit-features "$vae_contrast/fit/banks.json" \
+        "${schnell_context_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$vae_features" feature-fit
+fi
+if [[ -s "$vae_contrast/fit/banks.json" ]]; then
+    run_stage --no-plot flux-vae-contrast-fit-fid "$vae_contrast/selection.json" \
+        "${schnell_context_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$vae_score" select
+fi
+if [[ -s "$vae_contrast/selection.json" && ! -s "$vae_contrast/completion.json" ]]; then
+    if "$py" -c 'import json,sys; sys.exit(json.load(open(sys.argv[1]))["winner"] != "stock")' "$vae_contrast/selection.json"; then
+        # Recover a stock selection if interrupted between its selection and closure receipts.
+        run_stage --no-plot flux-vae-contrast-close-stock "$vae_contrast/completion.json" \
+            "${schnell_context_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$vae_score" select
+    else
+        vae_previous=selection.json
+        for spec in 'gpu runtime holdout-native holdout/native/generated.json' \
+                    'gpu runtime holdout-bf16 holdout/bf16/generated.json' \
+                    'cpu features feature-holdout holdout/banks.json' \
+                    'cpu score holdout holdout_fid.json' \
+                    'gpu runtime clock-native clock/native/timing.json' \
+                    'gpu runtime clock-bf16 clock/bf16/timing.json' \
+                    'cpu runtime finish completion.json'; do
+            read -r device program step output <<< "$spec"
+            if [[ -s "$vae_contrast/$vae_previous" ]]; then
+                vae_env=("${schnell_context_env[@]}")
+                [[ $device != cpu ]] || vae_env+=(CUDA_VISIBLE_DEVICES='')
+                case $program in
+                    runtime) vae_program=$vae_images ;;
+                    features) vae_program=$vae_features ;;
+                    score) vae_program=$vae_score ;;
+                esac
+                vae_plot=(--no-plot)
+                [[ $step != finish ]] || vae_plot=()
+                run_stage "${vae_plot[@]}" "flux-vae-contrast-$step" "$vae_contrast/$output" \
+                    "${vae_env[@]}" "$py" "$vae_program" "$step"
+            fi
+            vae_previous=$output
+        done
+    fi
+fi
+
 quadrature=results/flux/terminal_quadrature_fid_v1
 quadrature_state=implementation.json
 for spec in 'driver capture geometry.json' 'driver train train/render.json' 'score train selection.json' \
