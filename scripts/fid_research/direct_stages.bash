@@ -99,6 +99,37 @@ if [[ -s "$sana_bias/completion.json" ]]; then
     run_stage sana-public-bias-verify400 "$sana_bias/verified.sha256" \
         verify_native_comparison "$sana_bias" sana_public_bias_fid.py 4
 fi
+sana_exact=results/sana/exact_bias_fid_v1
+sana_exact_env=(env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=2
+                PYTHONPATH="artifacts/software/sana_attention_bias/source:$dir:$PYTHONPATH")
+verify_exact_bias() {
+    local stage=$1 target=$2
+    "${sana_exact_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/sana_exact_bias_fid.py" "$stage" &&
+        sha256sum "$sana_exact/$target.json" > "$sana_exact/$target.verified.sha256.tmp" &&
+        mv "$sana_exact/$target.verified.sha256.tmp" "$sana_exact/$target.verified.sha256"
+}
+if [[ -s "$sana_exact/build.json" && -s "$sana_exact/design.json" ]]; then
+    run_stage sana-exact-bias-bind "$sana_exact/binding.json" \
+        "${sana_exact_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/sana_exact_bias_fid.py" bind
+fi
+if [[ -s "$sana_exact/binding.json" ]]; then
+    run_stage sana-exact-bias-smoke "$sana_exact/smoke.json" \
+        "${sana_exact_env[@]}" "$py" "$dir/sana_exact_bias_fid.py" smoke
+fi
+if [[ -s "$sana_exact/smoke.json" ]]; then
+    run_stage sana-exact-bias-fid80 "$sana_exact/selection.json" \
+        "${sana_exact_env[@]}" "$py" "$dir/sana_exact_bias_fid.py" search
+fi
+if [[ -s "$sana_exact/selection.json" ]]; then
+    run_stage sana-exact-bias-verify80 "$sana_exact/selection.verified.sha256" verify_exact_bias verify-search selection
+fi
+if [[ -s "$sana_exact/selection.verified.sha256" && -s "$sana_public/verified.sha256" ]]; then
+    run_stage sana-exact-bias-fid400 "$sana_exact/completion.json" \
+        "${sana_exact_env[@]}" "$py" "$dir/sana_exact_bias_fid.py" confirm
+fi
+if [[ -s "$sana_exact/completion.json" ]]; then
+    run_stage sana-exact-bias-verify400 "$sana_exact/completion.verified.sha256" verify_exact_bias verify completion
+fi
 if [[ -s results/pixart/masked_kv_final5000_v1/execution.json ]]; then
     run_stage pixart-masked-kv-final5000 results/pixart/masked_kv_final5000_v1/completion.json \
         env OPENBLAS_NUM_THREADS=4 OMP_NUM_THREADS=4 "$py" "$dir/pixart_kv_final5000.py"
