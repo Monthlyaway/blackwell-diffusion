@@ -1416,7 +1416,8 @@ def render(rows, sensitivity, output, timing_only=()):
                 len({(r['count'],r['quality_manifest_sha256'],r['steps'],r['resolution'])
                      for _,points in comparison for r in points})==1, 'Unmatched FID/KID comparison')
         sections.append(('fid_kid400',comparison))
-    for model,protocol in [('pixart',recode.PANEL),('flux_dev',dyadic.PANEL)]:
+    import plot_pixart_lattice as lattice
+    for model,protocol in [('pixart',recode.PANEL),('flux_dev',dyadic.PANEL),('pixart',lattice.PANEL)]:
         points=[r for r in rows if (r['model'],r['protocol'])==(model,protocol)]
         if points:
             require(len({(r['count'],r['quality_manifest_sha256'],r['timing_sha256']) for r in points})==1,
@@ -1437,7 +1438,7 @@ def render(rows, sensitivity, output, timing_only=()):
     for section, panels in sections:
         row_height = panel_height(section)
         heading = {"official":"Official MJHQ evaluation", "confirmation":"Held-out MJHQ confirmation",
-                   recode.PANEL:recode.TITLE, dyadic.PANEL:dyadic.TITLE,
+                   recode.PANEL:recode.TITLE, dyadic.PANEL:dyadic.TITLE, lattice.PANEL:lattice.TITLE,
                    "sana_large_real256":"SANA · 2,500-reference FID selection · four configurations timed together",
                    "last_step80":"PixArt final-step bias · ordinary full trajectories",
                    "up320_fid":"PixArt step-20 up projection · FID-selected · reused development cohort",
@@ -1470,7 +1471,7 @@ def render(rows, sensitivity, output, timing_only=()):
             subtitle = f"{points[0]['steps']} denoising steps  ·  {points[0]['count']:,} images per method"
             if protocol==sana_cfg400:
                 subtitle += "  ·  matched MJHQ references and a shared four-arm clock"
-            if protocol==recode.PANEL:
+            if protocol in (recode.PANEL,lattice.PANEL):
                 subtitle += '  ·  vertical bars show 95% prompt-deletion intervals'
             if protocol==sana_head5000:
                 subtitle += "  ·  common MJHQ references  ·  vertical bars show 95% group-deletion intervals"
@@ -1495,7 +1496,7 @@ def render(rows, sensitivity, output, timing_only=()):
             for r in points:
                 x, f = r["seconds"], r["fid"]
                 color, marker = STYLE[r["style"]]
-                yerr=[[f-r["fid_t95_lo"]],[r["fid_t95_hi"]-f]] if protocol in (sana_head5000,recode.PANEL) else None
+                yerr=[[f-r["fid_t95_lo"]],[r["fid_t95_hi"]-f]] if protocol in (sana_head5000,recode.PANEL,lattice.PANEL) else None
                 ax.errorbar(x, f, yerr=yerr, xerr=[[x-r["min_seconds"]], [r["max_seconds"]-x]],
                             fmt=marker, ms=11 if marker=="*" else 7.5, color=color, mfc=color,
                             mec="white", mew=.8, capsize=3.4, elinewidth=1.5, zorder=4)
@@ -1527,7 +1528,7 @@ def render(rows, sensitivity, output, timing_only=()):
                 select = next((s for s in differences if s["candidate"] == "radius_adjusted"
                                and s["baseline"] == "query_FID_round1"), select)
             displayed = [select] if select else []
-            if protocol in (recode.PANEL,dyadic.PANEL):
+            if protocol in (recode.PANEL,dyadic.PANEL,lattice.PANEL):
                 displayed = [s for s in differences if s['primary']]
             if (model,protocol)==('flux_dev','confirmation') and not displayed:
                 displayed = [s for s in differences if (s['candidate'],s['baseline'])==('official','bf16')]
@@ -1564,6 +1565,8 @@ def render(rows, sensitivity, output, timing_only=()):
                     target = "I3 − SVD"
                 elif protocol==recode.PANEL:
                     target = 'FID choice − ' + ('released encoder' if contrast['contrast']=='selected_minus_wheel' else 'all-site recoding')
+                elif protocol==lattice.PANEL:
+                    target = 'Hybrid FID choice − released SVD32'
                 elif protocol==dyadic.PANEL:
                     target = 'FID choice − fresh official unit'
                 elif protocol==sana_stock_final:
@@ -1607,7 +1610,7 @@ def render(rows, sensitivity, output, timing_only=()):
                 if protocol==joint_panel:
                     line_y=3.49+i*.20
                 rate = f"   ·   speedup {contrast['speedup_vs_control']:.2f}×" if protocol=='pixart_scope_baselines400' else ''
-                digits = 4 if protocol in (recode.PANEL,dyadic.PANEL) else 2
+                digits = 4 if protocol in (recode.PANEL,dyadic.PANEL,lattice.PANEL) else 2
                 fig.text(left, at(top+line_y), f"{target}  ΔFID {contrast['difference']:+.{digits}f}   ·   paired 95% sensitivity interval [{lo:+.{digits}f}, {hi:+.{digits}f}]{rate}",
                          size=8.4, color="#495b68", va="center")
         y += row_height*math.ceil(len(panels)/2)
@@ -1641,6 +1644,8 @@ def main():
     import plot_flux_dev_dyadic as dyadic
     recode_report = recode.collect(sys.modules[__name__],metrics,fresh,paired,pending)
     dyadic_report = dyadic.collect(sys.modules[__name__],metrics,fresh,paired,pending)
+    import plot_pixart_lattice as lattice
+    lattice_report = lattice.collect(sys.modules[__name__],metrics,fresh,paired,pending)
     import plot_flux_terminal400 as flux_terminal_plot
     flux_terminal = flux_terminal_plot.collect(sys.modules[__name__],fresh,paired,pending,rejected)
     import plot_flux_terminal_final5000 as flux_final_plot
@@ -1742,6 +1747,9 @@ def main():
         draw(rows, args.output, STYLE, timing_only=timing_only, paired=paired)
     if head_reports:
         heads.render(head_reports,args.output)
+    if lattice_report:
+        from plot_pixart_lattice_figure import render as render_lattice
+        render_lattice(lattice_report,args.output)
     metrics.save()
     buf = io.StringIO()
     fields = [k for k in rows[0] if k != "style"]
@@ -1751,7 +1759,7 @@ def main():
     if dev_physical or (dyadic_report and dyadic_report['status']=='measured'):
         fields.extend(k for k in ('trial_kind','state_sha256','checkpoint_sha256','reference_array_sha256','feature_array_sha256',
                                   'ordered_reference_images_sha256','encoder_sha256') if k not in fields)
-    if head_final_report is not None or recode_report is not None:
+    if head_final_report is not None or recode_report is not None or lattice_report is not None:
         fields.extend(k for k in ('fid_t95_lo','fid_t95_hi') if k not in fields)
     writer = csv.DictWriter(buf, fieldnames=fields, extrasaction="ignore", lineterminator="\n")
     writer.writeheader()
@@ -1822,7 +1830,7 @@ def main():
         evidence["sana_public_heads"] = head_reports
         evidence["sana_public_heads_reader_sha256"] = digest(Path(heads.__file__))
     for reader, report in ((cfg_plot,cfg_report),(int4_plot,int4_report),(head_final,head_final_report),
-                           (recode,recode_report),(dyadic,dyadic_report)):
+                           (recode,recode_report),(dyadic,dyadic_report),(lattice,lattice_report)):
         if report is not None:
             evidence[reader.PANEL] = report
             evidence[reader.PANEL+"_reader_sha256"] = digest(Path(reader.__file__))
@@ -1844,6 +1852,7 @@ def main():
     notes.extend(sana_public_plot.markdown(sys.modules[__name__],sana_public_contrasts))
     notes.extend(cfg_plot.markdown(cfg_report))
     notes.extend(recode.markdown(recode_report))
+    notes.extend(lattice.markdown(lattice_report))
     notes.extend(dyadic.markdown(dyadic_report))
     notes.extend(int4_plot.markdown(int4_report))
     notes.extend(head_final.markdown(head_final_report))
@@ -2032,6 +2041,7 @@ def main():
         study_names[local_secant_plot.ev.OUT.name] = 'conditional local K/V secant at ordinary FID400'
         study_names['trajectory_gain_finite_difference_v1'] = 'physical FID secant versus full-trajectory STE at ordinary FID400'
         study_names['trajectory_gain_final5000_v1'] = 'conditional FID5000 for the full-trajectory gradient'
+        study_names['rank32_lattice_direct_fid_v1'] = 'rank-down backend and K/V selection on independent FID400'
         study_names['activation_recode_fid_v1'] = 'stored-scale activation encoding on independent FID400'
         study_names['text_ff_dyadic_fid_v1'] = 'compensated text FF2 scales on conditional FID256'
         study_names['trajectory_gain_fid_v1'] = 'full-trajectory and terminal FID-gradient choices at ordinary FID400'
