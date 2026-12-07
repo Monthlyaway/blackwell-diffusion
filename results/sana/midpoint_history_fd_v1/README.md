@@ -59,6 +59,21 @@ $$
 
 历史缩放会改变 BF16 求解器本身。按同一留出教师历史项的平方范数计算，若仅对教师施加 FD 系数，其相对完整教师中点的平均归一化更新 MSE 约为 0.00907。这里测量冻结原生路径上的一步反事实。闭环采样应用后，潜变量、后续速度和历史都会改变，两种精度在最终图像上的 FID 响应需分别评估。
 
+## 与已有方法的关系
+
+Q-Sched 已在冻结量化网络的条件下，用生成图像评分搜索采样器的预条件系数。Sampling-Aware Quantization 已研究高阶求解器中的量化误差传播，并用全精度高阶方向监督低比特模型。本实验具体测量 SANA 原生 NVFP4 重复前向的波动如何进入 DPM-Solver++ 的历史差分项。每个内部时间步只拟合该项的一个系数，训练信号来自同一状态下 32 维更新增量的 Fréchet 距离。部署选择和量化特有的收益还需要完整采样的图像 FID，以及相同调度下的 BF16 对照。[Q-Sched](https://proceedings.mlr.press/v306/frumkin26a.html) · [Sampling-Aware Quantization](https://openaccess.thecvf.com/content/CVPR2026/html/Zeng_Sampling-Aware_Quantization_for_Diffusion_Models_CVPR_2026_paper.html)
+
+从已经加载的 SANA 管线应用一套冻结系数时，可以直接替换采样器。原始 sigma 网格、20 次去噪器调用和 CFG 4.5 沿用本次拟合配置。调度器配置支持保存与重新加载。[部署代码](../../../src/blackwell_quant/research/sana_midpoint.py) · [逐步运算与序列化测试](../../../scripts/fid_research/test_sana_midpoint_scheduler.py)
+
+```python
+import json
+from pathlib import Path
+from blackwell_quant.research.sana_midpoint import SanaDampedMidpointScheduler
+
+fit = json.loads(Path("results/sana/midpoint_history_fd_v1/fit.json").read_text())
+pipe.scheduler = SanaDampedMidpointScheduler.from_scheduler(pipe.scheduler, fit["schedules"]["fd"])
+```
+
 ## CPU 复算
 
 从仓库根目录运行。两份归档分别保留 8 个提示 × 20 步 × 两次实现的逐通道一阶、二阶矩和配对误差矩。第一条命令直接用已发布的矩核对全部搜索系数与留出分量。后两条分析命令从原始本地轨迹重新构造全部 FP32 更新。[拟合矩](fit_moments.npz) · [留出矩](heldout_moments.npz) · [实验驱动](../../../scripts/fid_research/sana_midpoint_history_fd.py)
