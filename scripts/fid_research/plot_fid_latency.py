@@ -1354,6 +1354,7 @@ def merge_sana_display(rows, sensitivity):
 
 def render(rows, sensitivity, output, timing_only=()):
     from plot_sana_scope400 import PANEL as sana_scope400, TITLE as sana_scope_title
+    from plot_sana_public_heads import TITLES as sana_head_titles
     from plot_sana_fused_final import TITLES as sana_fused_titles, PUBLIC as sana_stock_final, REBUILT as sana_rebuilt_final
     from plot_sana_exact_bias import PANEL as sana_exact400, TITLE as sana_exact_title
     from plot_sana_public import PANEL as sana_public400, TITLE as sana_public_title
@@ -1388,7 +1389,7 @@ def render(rows, sensitivity, output, timing_only=()):
                          "axes.spines.right": False, "axes.edgecolor": "#aeb6bd", "text.color": "#192b39",
                          "axes.labelcolor": "#273b4b", "xtick.color": "#465562", "ytick.color": "#465562"})
     sections = []
-    for protocol in ("official", "confirmation", "sana_large_real256", "last_step80", "up320_fid", "up320_kid", "paired_last_step2000", "verification", "sana_radius2000", *sana_kv_titles, *sana_depth_titles, sana_scope400, sana_joint400, sana_public400, sana_exact400, *sana_fused_titles, sana_null400, flux_terminal400, flux_terminal5000, *dev_physical_titles, "fresh_final5000", "pixart_scope_baselines400", *gated_titles, oof_panel, kv_panel, trajectory_panel, secant_panel, local_secant_panel, poll_panel, kv_final_panel, trajectory_final_panel, physical_final_panel, *line_titles, *pooled_titles, ref_panel, *coordinate_titles, joint_panel, dev_pool_final, "unified_native5000"):
+    for protocol in ("official", "confirmation", "sana_large_real256", "last_step80", "up320_fid", "up320_kid", "paired_last_step2000", "verification", "sana_radius2000", *sana_kv_titles, *sana_depth_titles, sana_scope400, sana_joint400, sana_public400, sana_exact400, *sana_head_titles, *sana_fused_titles, sana_null400, flux_terminal400, flux_terminal5000, *dev_physical_titles, "fresh_final5000", "pixart_scope_baselines400", *gated_titles, oof_panel, kv_panel, trajectory_panel, secant_panel, local_secant_panel, poll_panel, kv_final_panel, trajectory_final_panel, physical_final_panel, *line_titles, *pooled_titles, ref_panel, *coordinate_titles, joint_panel, dev_pool_final, "unified_native5000"):
         group = []
         for model in MODEL_NAMES:
             points = [r for r in rows if r["model"] == model and r["protocol"] == protocol]
@@ -1436,7 +1437,7 @@ def render(rows, sensitivity, output, timing_only=()):
                    "unified_native5000":"Native incumbents · common final MJHQ5000",
                    "deployed800":"PixArt-Σ · ordinary deployments on 800 held-out prompts",
                    "pixart_scope_baselines400":"PixArt-Σ · BF16, custom SVD32 and FID/KID fits · common deployment benchmark",
-                   **sana_kv_titles, **sana_depth_titles, **sana_fused_titles, sana_scope400:sana_scope_title, sana_joint400:sana_joint_title, sana_public400:sana_public_title, sana_exact400:sana_exact_title, sana_null400:sana_null_title, flux_terminal400:flux_terminal_title, flux_terminal5000:flux_final_title, **dev_physical_titles, **gated_titles, oof_panel:oof_title, kv_panel:kv_title, kv_final_panel:kv_final_title, trajectory_panel:trajectory_title, trajectory_final_panel:trajectory_final_title, physical_final_panel:physical_final_title, **line_titles, **pooled_titles, ref_panel:ref_title, **coordinate_titles, joint_panel:joint_title, dev_pool_final:dev_pool_final_title, secant_panel:secant_title, local_secant_panel:local_secant_title, poll_panel:poll_title,
+                   **sana_kv_titles, **sana_depth_titles, **sana_fused_titles, **sana_head_titles, sana_scope400:sana_scope_title, sana_joint400:sana_joint_title, sana_public400:sana_public_title, sana_exact400:sana_exact_title, sana_null400:sana_null_title, flux_terminal400:flux_terminal_title, flux_terminal5000:flux_final_title, **dev_physical_titles, **gated_titles, oof_panel:oof_title, kv_panel:kv_title, kv_final_panel:kv_final_title, trajectory_panel:trajectory_title, trajectory_final_panel:trajectory_final_title, physical_final_panel:physical_final_title, **line_titles, **pooled_titles, ref_panel:ref_title, **coordinate_titles, joint_panel:joint_title, dev_pool_final:dev_pool_final_title, secant_panel:secant_title, local_secant_panel:local_secant_title, poll_panel:poll_title,
                    "fid_kid400":"PixArt-Σ · FID and KID training with 2,500 real references · fresh 400-prompt comparison"}[section]
         fig.text(.055, at(y), heading, size=13, weight="bold", va="top")
         fig.add_artist(plt.Line2D([.055, .975], [at(y+.29)]*2, transform=fig.transFigure, color="#b7c1c6", linewidth=.8))
@@ -1507,7 +1508,7 @@ def render(rows, sensitivity, output, timing_only=()):
             displayed = [select] if select else []
             if (model,protocol)==('flux_dev','confirmation') and not displayed:
                 displayed = [s for s in differences if (s['candidate'],s['baseline'])==('official','bf16')]
-            if protocol in (sana_scope400,sana_joint400,sana_null400,sana_public400,sana_exact400,*sana_fused_titles) or protocol in sana_depth_titles or protocol in sana_kv_titles or protocol in gated_titles or protocol in (oof_panel, kv_panel, trajectory_panel, secant_panel, local_secant_panel, poll_panel, kv_final_panel, trajectory_final_panel, physical_final_panel, *line_titles, *pooled_titles, ref_panel, *coordinate_titles, dev_pool_final):
+            if protocol in (sana_scope400,sana_joint400,sana_null400,sana_public400,sana_exact400,*sana_fused_titles,*sana_head_titles) or protocol in sana_depth_titles or protocol in sana_kv_titles or protocol in gated_titles or protocol in (oof_panel, kv_panel, trajectory_panel, secant_panel, local_secant_panel, poll_panel, kv_final_panel, trajectory_final_panel, physical_final_panel, *line_titles, *pooled_titles, ref_panel, *coordinate_titles, dev_pool_final):
                 displayed = [s for s in differences if s['primary']]
             if protocol==joint_panel:
                 displayed = [s for s in differences if s['contrast']=='full_minus_svd32']
@@ -1612,6 +1613,8 @@ def main():
     sana_null_search = sana_null_plot.collect(sys.modules[__name__],fresh,paired,pending)
     import plot_sana_fused_final as sana_fused_plot
     sana_fused_final = sana_fused_plot.collect(sys.modules[__name__],metrics,fresh,paired,pending)
+    import plot_sana_public_heads as heads
+    head_reports = heads.collect(sys.modules[__name__],metrics,fresh,paired,pending)
     import plot_sana_exact_bias as sana_exact_plot
     sana_exact_delta = sana_exact_plot.collect(sys.modules[__name__],fresh,paired)
     import plot_sana_public as sana_public_plot
@@ -1693,6 +1696,8 @@ def main():
             Path(tmp.name).replace(path)
     else:
         draw(rows, args.output, STYLE, timing_only=timing_only, paired=paired)
+    if head_reports:
+        heads.render(head_reports,args.output)
     metrics.save()
     buf = io.StringIO()
     fields = [k for k in rows[0] if k != "style"]
@@ -1767,6 +1772,9 @@ def main():
     evidence["timing_only"] = timing_only
     if dev_bf16_confirmation is not None:
         evidence["dev_bf16_confirmation"] = dev_bf16_confirmation
+    if head_reports:
+        evidence["sana_public_heads"] = head_reports
+        evidence["sana_public_heads_reader_sha256"] = digest(Path(heads.__file__))
     evidence["common_native_final5000"] = dict(sources=common_final, complete=common_ready)
     evidence["pooled_dev_final_reader_sha256"] = digest(Path(pooled_final_plot.__file__))
     if dev_pooled_final is not None:
@@ -1783,6 +1791,9 @@ def main():
              evidence["measurement"], "", evidence["uncertainty"], "",
              "All FID values use 2048-dimensional clean-resized Inception features and matched MJHQ reference images. Absolute FID values depend on image count and prompt distribution. Each panel uses one checkpoint family, resolution, step count and prompt set. SANA smoothed rank 0 retains a zero low-rank branch padded to physical rank 16 in the measured kernel.", ""]
     notes.extend(sana_public_plot.markdown(sys.modules[__name__],sana_public_contrasts))
+    notes.extend(heads.markdown(head_reports))
+    if head_reports:
+        notes.extend(["[Output-head FID and latency figure](sana_public_heads_fid_latency.pdf)", ""])
     notes.extend(sana_exact_plot.markdown(sana_exact_delta))
     notes.extend(sana_fused_plot.markdown(sana_fused_final))
     notes.extend(sana_null_plot.markdown(sana_null_search))
