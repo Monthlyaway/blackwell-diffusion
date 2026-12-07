@@ -43,6 +43,11 @@ if [[ -s results/pixart/masked_kv_final5000_v1/execution.json ]]; then
     run_stage pixart-masked-kv-final5000 results/pixart/masked_kv_final5000_v1/completion.json \
         env OPENBLAS_NUM_THREADS=4 OMP_NUM_THREADS=4 "$py" "$dir/pixart_kv_final5000.py"
 fi
+sana_null=results/sana/null_value_fid_v1
+if [[ -s "$sana_null/fit_receipt.json" && -s "$sana_null/fid_protocol.json" ]]; then
+    run_stage sana-null-value-fid128 "$sana_null/selection.json" \
+        env OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=4 "$py" "$dir/sana_null_value_fid.py" search
+fi
 sana_depth=results/sana/depth_fid_v1
 if [[ -s results/pixart/masked_kv_final5000_v1/completion.json && -s "$sana_depth/initialization.json" ]]; then
     run_stage sana-depth-fid100 "$sana_depth/fit_selection.json" \
@@ -52,7 +57,13 @@ if [[ -s "$sana_depth/fit_selection.json" ]]; then
     run_stage sana-depth-fid160 "$sana_depth/line_selection.json" \
         env PYTHONPATH="artifacts/software/triton34:$PYTHONPATH" OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=4 "$py" "$dir/sana_depth_search.py" line
 fi
-if [[ -s "$sana_depth/line_selection.json" && -s "$sana_depth/confirmation_protocol.json" ]]; then
+# Both optimizers use these confirmation prompts. Freeze both choices before revealing either FID400.
+if [[ -s "$sana_null/selection.json" && -s "$sana_depth/line_selection.json" ]]; then
+    run_stage sana-null-value-fid400 "$sana_null/completion.json" \
+        env OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=4 "$py" "$dir/sana_null_value_fid.py" confirm
+fi
+if [[ -s "$sana_depth/line_selection.json" && -s "$sana_depth/confirmation_protocol.json" &&
+      ( ! -s "$sana_null/fid_protocol.json" || -s "$sana_null/selection.json" ) ]]; then
     run_stage sana-depth-fid400 "$sana_depth/completion.json" \
         env OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=4 "$py" "$dir/sana_depth_confirm.py" run
 fi
