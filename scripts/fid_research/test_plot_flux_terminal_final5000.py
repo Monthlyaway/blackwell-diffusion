@@ -304,6 +304,18 @@ class FinalChart(TestCase):
             shown=[r for r in csv.DictReader(stream) if r['model']=='flux']
         self.assertEqual({r['method'] for r in shown},set(final.ARMS))
         self.assertEqual({r['timing_source'] for r in shown},{plot.rel(clock)})
+        full=f.role(f.results/'flux/bf16 fixture','bf16',5,canonical)
+        full_row=dict(f.row('flux','bf16',full,common.BF16_PANEL),style='bf16',label='BF16')
+        self.assertTrue(common.publish(plot,f.fid,[*rows,*quartet,full_row],markers,f.output,plot.STYLE,[],paired=terms))
+        with (out/'fid_latency_main.csv').open() as stream:
+            shown=[r for r in csv.DictReader(stream) if r['model']=='flux']
+        native=[r for r in shown if r['source_protocol']==reader.PANEL]
+        bf16,=[r for r in shown if r['source_protocol']==common.BF16_PANEL]
+        self.assertEqual({r['method'].split('/')[-1] for r in native},set(final.ARMS))
+        self.assertEqual(len({r['common_timing_session'] for r in native}),1)
+        self.assertNotEqual(native[0]['common_timing_session'],bf16['common_timing_session'])
+        self.assertEqual(float(bf16['fid']),full['fid'])
+        self.assertEqual({r['method'].split('/')[-1] for r in native if r['terminal_minus_method_fid']},set(reader.CONTROLS))
 
 
 if __name__=='__main__':

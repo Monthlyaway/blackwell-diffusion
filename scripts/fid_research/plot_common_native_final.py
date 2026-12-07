@@ -2,6 +2,7 @@
 import hashlib
 import json
 from pathlib import Path
+from statistics import median
 
 import numpy as np
 
@@ -12,7 +13,8 @@ PANEL = "unified_native5000"
 TITLE = "Native incumbents · common final MJHQ5000"
 STEPS = {"sana":20, "flux":4, "flux_dev":50}
 REQUIRED = {"sana":{"svd","i3"}, "flux":{"official","custom_unit"}, "flux_dev":{"official"}}
-STYLES = {"svd":"svd", "custom_unit":"svd", "official":"official", "i3":"local", "selected":"gain"}
+STYLES = {"svd":"svd", "custom_unit":"svd", "official":"official", "i3":"local", "selected":"gain", "bf16":"bf16"}
+BF16_PANEL = "common_bf16_5000"
 PROMOTED = {
     "pixart": ("trajectory_gain_final5000_v1", "pixart_trajectory5000", "full", "svd32", "PixArt 20-step FID gradient"),
     "sana": ("masked_kv_final5000_v1", "sana_masked_kv5000", "selected", "baseline", "SANA text K/V update"),
@@ -78,6 +80,53 @@ def bank(plot, name, sha, ids, *, images=None):
 
 def matrix_sha(x):
     return hashlib.sha256(np.ascontiguousarray(x).view(np.uint8)).hexdigest()
+
+
+def bf16_anchors(plot, cohort, manifest_sha, canonical, canonical_sha, metrics, rows):
+    """Add a verified full-transformer control once per feature bank and timing session."""
+    ids = [r["id"] for r in cohort]
+    proofs = {}
+    for model, steps in {"pixart":20, **STEPS}.items():
+        root = plot.RESULTS/model/"common_bf16_final5000_v1"
+        marker, protocol = root/"completion.json", root/"protocol.json"
+        verified = root/"verified.sha256"
+        if not verified.is_file():
+            continue
+        sha = plot.digest(marker)
+        plot.require(verified.read_text().split() == [sha, plot.rel(marker)], "Changed verified BF16 completion")
+        end = plot.read(marker)
+        plot.require((end["model"],end["method"],end["n"],end["steps"],end["resolution"]) ==
+                     (model,"bf16",5000,steps,1024) and end["n"] == len(ids)
+                     and end["status"] in ("measured","inherited") and end["panel_sha256"] == manifest_sha
+                     and end["protocol_sha256"] == plot.digest(protocol) and end["real_matrix_dtype"] == "float32"
+                     and isinstance(end["timing_session"],str) and end["timing_session"].strip()
+                     and np.isfinite(end["fid"]) and end["fid"] >= 0, "Different full BF16 endpoint")
+        features = bank(plot,end["feature_path"],end["features_sha256"],ids)
+        score = metrics.fid(features, canonical)
+        if end["real_matrix_sha256"] == canonical_sha:
+            plot.require(np.isclose(score,end["fid"],atol=1e-6,rtol=0), "BF16 FID disagrees with canonical reference")
+        clock = plot.ROOT/end["timing_source"]
+        plot.require(plot.digest(clock) == end["timing_sha256"], "Changed BF16 timing source")
+        samples = end["seconds"]
+        plot.require(len(samples)==10 and all(np.isfinite(s) and s>0 for s in samples), "Invalid BF16 ten-call timing")
+        arm = plot.Arm(plot.ROOT/end["feature_path"], features[0], end["fid"],
+                       dict(seconds=samples,median_seconds=median(samples)),
+                       dict(precision="bf16",source_status=end["status"],timing_session=end["timing_session"]),
+                       ["bf16"],"bf16","BF16","bf16")
+        row = plot.development_row(model,BF16_PANEL,arm,len(ids),ids,manifest_sha,steps,marker,clock,protocol)
+        existing = [r for r in rows if (r["model"],r["feature_sha256"],r["timing_sha256"]) ==
+                    (model,row["feature_sha256"],row["timing_sha256"])]
+        if existing:
+            plot.require(all(r["style"]=="bf16" and r["seconds"]==row["seconds"] for r in existing),
+                         "Conflicting inherited BF16 role or latency")
+        else:
+            rows.append(row)
+        proofs[model] = dict(completion=plot.rel(marker),sha256=sha,status=end["status"],
+                             protocol_sha256=end["protocol_sha256"], feature_sha256=features[0],
+                             timing_session=end["timing_session"],timing_sha256=end["timing_sha256"],
+                             source_reference_array_sha256=end["real_matrix_sha256"],source_fid=end["fid"],
+                             common_reference_fid=score)
+    return proofs
 
 
 def collect(plot, metrics, rows):
@@ -163,6 +212,7 @@ def publish(plot, metrics, rows, markers, output, styles, timing_only, paired=()
                      images=jpeg_hashes)
     canonical_sha = matrix_sha(canonical[1])
     comparable = [r for r in rows if r["count"]==5000 and r["quality_manifest_sha256"]==checksum]
+    anchors = bf16_anchors(plot,cohort,checksum,canonical,canonical_sha,metrics,comparable)
     import plot_sana_fused_final as fused
     fused.published_rows(plot,comparable)
     promotions = promoted_sources(plot, comparable)
@@ -189,6 +239,7 @@ def publish(plot, metrics, rows, markers, output, styles, timing_only, paired=()
     dev_paired = []
     for model, priority in STUDIES.items():
         entries = [r for r in chosen if r["model"] == model]
+        bf16 = [r for r in entries if r["style"]=="bf16"]
         if not entries:
             raise ValueError(f"Incomplete common final comparison for {model}")
         if model=='sana':
@@ -203,8 +254,10 @@ def publish(plot, metrics, rows, markers, output, styles, timing_only, paired=()
             pairs=dev.physical_panels(entries,5000)
             if pairs:
                 dev_paired=dev.common_contrasts(plot,metrics,pairs,paired,cohort,canonical[1],canonical_sha,bank)
-                display.extend(pairs)
-                continue
+                if not bf16:
+                    display.extend(pairs)
+                    continue
+                entries = [*pairs,*bf16]
         if model=='flux':
             import plot_flux_terminal_final5000 as terminal
             quartet = [r for r in entries if r['protocol']==terminal.PANEL]
@@ -212,25 +265,30 @@ def publish(plot, metrics, rows, markers, output, styles, timing_only, paired=()
                 canonical_paired = terminal.common_contrasts(plot,metrics,quartet,paired,cohort,canonical[1],
                                                              canonical_sha,bank)
                 # Show all four from the same latency session. Every preceding result is still in sources.
-                display.extend(quartet)
-                continue
+                if not bf16:
+                    display.extend(quartet)
+                    continue
+                entries = [*quartet,*bf16]
         ranks = {k:i for i,k in enumerate(priority)}
         focus = promotions.get(model,{}).get('protocol')
         entries.sort(key=lambda r:(r["protocol"]!=focus,ranks.get(r["protocol"],len(ranks)),r["protocol"],r["method"]))
         if model=='sana':
             # Append new timing sessions after incumbents so earlier clocks retain their labels.
             entries.sort(key=lambda r: (r['protocol'] in fused.TITLES, r['protocol']==fused.REBUILT))
+        entries.sort(key=lambda r:r['protocol']==BF16_PANEL)
         seen = set()
         sessions = {}
         for r in entries:
             item = r["feature_sha256"]
             metadata = {}
-            if model in PROMOTED:
+            if model in PROMOTED or bf16:
                 # The same scored images may have a separate, freshly timed control in each study.
                 clock = (r["timing_source"],r["timing_sha256"])
                 item = (item,clock)
                 tag = sessions.setdefault(clock, f"T{len(sessions)+1}")
                 metadata = dict(common_timing_session=tag,source_protocol=r["protocol"])
+                if model == "flux_dev" and r.get("trial_kind"):
+                    metadata["label"] = r["trial_kind"] + " · " + r["label"]
                 if (model=='sana' and r["protocol"]==focus and r["method"]==promotions[model]["candidate"]
                         and promotions[model]["gains"]==[1.,0.]):
                     metadata["label"]="FID-selected text K"
@@ -262,6 +320,8 @@ def publish(plot, metrics, rows, markers, output, styles, timing_only, paired=()
                 canonical_reference_path=plot.rel(pixart/"ordinary/features/reference.npz"),
                 canonical_reference_archive_sha256=canonical[0],canonical_reference_array_sha256=canonical_sha,
                 native_studies=markers,promoted_selections=promotions,points=sources,timing_only=annotations)
+    if anchors:
+        result["full_bf16_endpoints"] = anchors
     if sana_paired:
         result["sana_fused5000_paired"] = sana_paired
     if dev_paired:

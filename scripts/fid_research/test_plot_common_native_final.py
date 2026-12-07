@@ -135,6 +135,42 @@ class CommonNative(unittest.TestCase):
     def publish(self,rows,markers):
         return common.publish(plot,self.fid,rows,markers,self.output,plot.STYLE,[])
 
+    def test_verified_bf16_anchor_is_scored_once_and_keeps_its_clock(self):
+        rows = []
+        root = self.results/'flux_dev/common_bf16_final5000_v1'
+        path = self.pixart(rows)
+        real = (plot.digest(path),self.arrays[path])
+        proof = self.js(plot.rel(root/'protocol.json'),{"method":"full BF16"})
+        arm = self.role(root,'bf16',2,path)
+        clock = arm['timing_source']
+        end = dict(model='flux_dev',method='bf16',status='measured',steps=50,resolution=1024,n=5000,
+                   panel_sha256=plot.digest(self.manifest),protocol_sha256=plot.digest(proof),fid=arm['fid'],
+                   real_matrix_dtype='float32',real_matrix_sha256=common.matrix_sha(real[1]),
+                   feature_path=arm['feature_path'],features_sha256=arm['feature_sha256'],
+                   timing_source=clock,timing_sha256=arm['timing_sha256'],timing_session='BF16 dedicated',
+                   seconds=[s['seconds'] for s in arm['samples']])
+        marker = self.js(plot.rel(root/'completion.json'),end)
+        def collect():
+            return common.bf16_anchors(plot,plot.read(self.manifest),plot.digest(self.manifest),real,
+                                       common.matrix_sha(real[1]),self.fid,rows)
+        self.assertEqual(collect(),{})
+        def seal():
+            self.file(plot.rel(root/'verified.sha256'),f'{plot.digest(marker)}  {plot.rel(marker)}\n'.encode())
+        seal()
+        self.assertEqual(collect()['flux_dev']['common_reference_fid'],arm['fid'])
+        collect()
+        self.assertEqual([(r['label'],r['timing_source']) for r in rows if r['model']=='flux_dev'],[('BF16',clock)])
+        self.js(plot.rel(marker),dict(end,steps=4))
+        with self.assertRaisesRegex(ValueError,'Changed verified BF16'):
+            collect()
+        seal()
+        with self.assertRaisesRegex(ValueError,'Different full BF16'):
+            collect()
+        self.js(plot.rel(marker),dict(end,fid=end['fid']+1))
+        seal()
+        with self.assertRaisesRegex(ValueError,'BF16 FID disagrees'):
+            collect()
+
     def test_real_bank_validates_order_pixels_and_extractor(self):
         x = np.zeros((3,2048),dtype=np.float32)
         path = self.root/'bank.npz'

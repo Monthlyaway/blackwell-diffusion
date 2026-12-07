@@ -1683,8 +1683,16 @@ def main():
     sensitivity += paired
     render(rows, sensitivity, args.output, timing_only=timing_only)
     from plot_deployment_summary import draw
-    draw(rows, args.output, STYLE, timing_only=timing_only, paired=paired)
     common_ready = common_plot.publish(sys.modules[__name__],metrics,rows,common_final,args.output,STYLE,timing_only,paired=paired)
+    if common_ready:
+        for suffix in ("png","pdf","csv"):
+            path = args.output / f"fid_latency_main.{suffix}"
+            source = args.output / "common_final5000" / path.name
+            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+                tmp.write(source.read_bytes())
+            Path(tmp.name).replace(path)
+    else:
+        draw(rows, args.output, STYLE, timing_only=timing_only, paired=paired)
     metrics.save()
     buf = io.StringIO()
     fields = [k for k in rows[0] if k != "style"]
@@ -1766,8 +1774,11 @@ def main():
     atomic_write_text(args.output/"fid_latency.json", json.dumps(evidence,ensure_ascii=False,indent=2,allow_nan=False)+"\n")
     notes = ["# FID and single-image latency", "", "![FID and latency in ordinary deployment](fid_latency_main.png)", "",
              "[Main figure PDF](fid_latency_main.pdf) · [Main figure data](fid_latency_main.csv)", "",
-             "Each model shows one completed deployment protocol. The panel priorities are fixed in the "
-             "[plotting script](../../../scripts/fid_research/plot_deployment_summary.py).", "",
+             ("All four models use the same 5,000 prompts, seeds and MJHQ reference features. "
+              "[Per-point quality and timing sources](common_final5000/sources.json)" if common_ready else
+              "Each model shows a completed development or final deployment protocol. "
+              "Panel sizes and samplers appear in the figure. "
+              "[Plotting script](../../../scripts/fid_research/plot_deployment_summary.py)"), "",
              "[All experiments](fid_latency.png) · [Full vector figure](fid_latency.pdf) · [All measurement rows](fid_latency.csv) · [Sources and paired sensitivity](fid_latency.json)", "",
              evidence["measurement"], "", evidence["uncertainty"], "",
              "All FID values use 2048-dimensional clean-resized Inception features and matched MJHQ reference images. Absolute FID values depend on image count and prompt distribution. Each panel uses one checkpoint family, resolution, step count and prompt set. SANA smoothed rank 0 retains a zero low-rank branch padded to physical rank 16 in the measured kernel.", ""]
@@ -1783,11 +1794,6 @@ def main():
         notes += ['The mask-aware SANA K/V checkpoint missed its FID400 or latency promotion rule. Its conditional FID5000 study recorded zero final images.', '']
     if any(x.get('model')=='pixart' and x.get('study')=='masked_kv_final5000_v1' for x in rejected):
         notes += ['The mask-aware PixArt K/V winner did not pass its FID800 promotion rule. This final study generated zero images.', '']
-    if common_ready:
-        notes[4:4] = ["All four native model families have measured FID on the same 5,000 prompts. "
-                      "The common-reference figure uses one reference feature matrix for every point. "
-                      "[Figure](common_final5000/fid_latency_main.pdf) · "
-                      "[Scores and sources](common_final5000/sources.json)",""]
     if any(r['protocol']==kv_plot.PANEL for r in fresh):
         notes += ['PixArt selected static native text K/V up-projection gains by matched FID200. The selected native weights, baseline SVD32 and BF16 text K/V control were evaluated on the same 800 fresh paired prompts with a common latency benchmark. Identical physical roles share one point. The BF16 text K/V control retains 224 native projections out of 280.', '']
     if any(r['protocol'] in sana_kv_plot.TITLES for r in fresh):

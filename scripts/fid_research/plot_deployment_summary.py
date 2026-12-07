@@ -133,7 +133,7 @@ def draw(rows, output, styles, timing_only=(), paired=(), common_updates=None):
     for i,model in enumerate(STUDIES):
         panel=panel_rows(rows,model)
         selected.extend(panel)
-        if panel and model=='flux_dev' and panel[0].get('trial_kind'):
+        if panel and model=='flux_dev' and panel[0].get('trial_kind') and panel[0]['protocol']!='unified_native5000':
             draw_dev_pairs(fig,grid[i//2,i%2],panel,styles,paired,paired_columns)
             continue
         inner=grid[i//2,i%2].subgridspec(1,2,width_ratios=[1.05,1],wspace=.09)
@@ -253,6 +253,21 @@ def draw(rows, output, styles, timing_only=(), paired=(), common_updates=None):
                 lab.text(.025,.151-.054*k,
                          f"Δ vs {controls[d['baseline']]}  {d['difference']:+.2f}  [{lo:+.2f}, {hi:+.2f}]",
                          fontsize=6.8,color='#475965',va='center',transform=lab.transAxes)
+        if panel[0]['protocol']=='unified_native5000' and model in ('flux','flux_dev'):
+            for d in paired:
+                if d['model']!=model:
+                    continue
+                source=d['protocol']
+                arm=d['baseline'] if model=='flux' else d['candidate']
+                observed=[r for r in panel if r.get('source_protocol')==source and r['method']==source+'/'+arm]
+                if not observed:
+                    continue
+                r,=observed
+                if r['score_sha256']!=d['source_sha256']:
+                    raise ValueError('Common paired interval uses another measurement')
+                lo,hi=d['approximate_t95']
+                key='terminal_minus_method_fid' if model=='flux' else 'selected_minus_unit_fid'
+                paired_columns[(model,r['protocol'],r['method'])]={key:d['difference'],'paired_t95_lo':lo,'paired_t95_hi':hi}
         for ref in timing_only:
             if ref['model']==model and ref['protocol']==panel[0]['protocol']:
                 lab.text(.11,.045 if compact else .12,f"{ref['label']} timing only · {ref['seconds']:.3f} s",transform=lab.transAxes,

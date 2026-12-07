@@ -4,7 +4,7 @@
 
 [Main figure PDF](fid_latency_main.pdf) · [Main figure data](fid_latency_main.csv)
 
-Each model shows one completed deployment protocol. The panel priorities are fixed in the [plotting script](../../../scripts/fid_research/plot_deployment_summary.py).
+Each model shows a completed development or final deployment protocol. Panel sizes and samplers appear in the figure. [Plotting script](../../../scripts/fid_research/plot_deployment_summary.py)
 
 [All experiments](fid_latency.png) · [Full vector figure](fid_latency.pdf) · [All measurement rows](fid_latency.csv) · [Sources and paired sensitivity](fid_latency.json)
 
