@@ -614,13 +614,28 @@ if [[ -s "$anchored_head/confirm400/quality.json" ]]; then
     run_stage --no-plot sana-anchored-head-confirm400-clocks "$anchored_head/confirm400/clock.json" \
         "${velocity_env[@]}" "$py" "$anchored_confirm_driver" time
 fi
-if [[ -s "$anchored_head/confirm400/clock.json" ]]; then
+head_reference="$anchored_head/reference_reconciliation"
+if [[ -s "$anchored_head/confirm400/clock.json" && ! -s "$head_reference/completion.json" ]]; then
     run_stage --no-plot sana-anchored-head-confirm400-fid "$anchored_head/confirm_completion.json" \
         "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$anchored_confirm_driver" evaluate
 fi
 if [[ -s "$anchored_head/confirm_completion.json" ]]; then
     run_stage --no-plot sana-anchored-head-confirm400-verify "$anchored_head/confirm.verified.sha256" \
         "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$anchored_confirm_driver" verify
+fi
+
+ref_replay="$dir/sana_anchored_reference.py"
+if [[ -s "$anchored_head/confirm400/clock.json" && -s "$head_reference/implementation.json" && ! -s "$anchored_head/confirm_completion.json" ]]; then
+    run_stage --no-plot sana-anchored-reference-feature-replay "$head_reference/extraction.json" \
+        "${velocity_env[@]}" "$py" "$ref_replay" extract
+fi
+if [[ -s "$head_reference/extraction.json" ]]; then
+    run_stage --no-plot sana-anchored-reference-fid400 "$head_reference/completion.json" \
+        "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$ref_replay" evaluate
+fi
+if [[ -s "$head_reference/completion.json" ]]; then
+    run_stage --no-plot sana-anchored-reference-verify400 "$head_reference/verified.sha256" \
+        "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$ref_replay" verify
 fi
 
 paired_physical=results/sana/paired_physical_head400_v1
