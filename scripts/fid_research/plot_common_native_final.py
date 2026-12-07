@@ -223,6 +223,7 @@ def publish(plot, metrics, rows, markers, output, styles, timing_only, paired=()
     import plot_sana_head_common as head
     fused.published_rows(plot,comparable)
     head.published_rows(plot,comparable)
+    midpoint_closed = head.published_rows(plot,comparable,head.MIDPOINT,paired)
     promotions = promoted_sources(plot, comparable)
     proofs = {m:{v for k,v in d["role_features"].items() if k in REQUIRED[m]} for m,d in markers.items()}
     proofs["pixart"] = {pixart_scores["feature_sha256"][pixart_scores["roles"][role]] for role in ("svd32","fid")}
@@ -244,7 +245,7 @@ def publish(plot, metrics, rows, markers, output, styles, timing_only, paired=()
     display = []
     canonical_paired = []
     sana_paired = []
-    head_stats = None
+    promoted_sana = {}
     dev_paired = []
     for model, priority in STUDIES.items():
         entries = [r for r in chosen if r["model"] == model]
@@ -253,13 +254,16 @@ def publish(plot, metrics, rows, markers, output, styles, timing_only, paired=()
             raise ValueError(f"Incomplete common final comparison for {model}")
         if model=='sana':
             sana_paired = fused.common_contrasts(plot,metrics,entries,paired,cohort,canonical[1],canonical_sha,bank)
-            head_stats = head.common_stats(plot,metrics,entries,paired,cohort,canonical[1],canonical_sha,bank)
+            for protocol in head.SERIES:
+                stats = head.common_stats(plot,metrics,entries,paired,cohort,canonical[1],canonical_sha,bank,protocol)
+                if stats:
+                    promoted_sana[protocol] = stats
             for r in entries:
-                if r['protocol']==head.PANEL:
-                    low,high=head_stats['absolute'][r['method']]
+                if r['protocol'] in promoted_sana:
+                    low,high=promoted_sana[r['protocol']]['absolute'][r['method']]
                     r.update(fid_t95_lo=low,fid_t95_hi=high)
                     sources['/'.join([model,r['protocol'],r['method']])].update(fid_t95_lo=low,fid_t95_hi=high)
-                if r['protocol'] in (*fused.TITLES,head.PANEL):
+                if r['protocol'] in (*fused.TITLES,*head.SERIES):
                     source = sources['/'.join([model,r['protocol'],r['method']])]
                     source.update(selection_source=r['selection_source'], selection_sha256=r['selection_sha256'],
                                   parameters=json.loads(r['parameters_json']))
@@ -291,7 +295,7 @@ def publish(plot, metrics, rows, markers, output, styles, timing_only, paired=()
             entries.sort(key=lambda r: (r['protocol'] in fused.TITLES, r['protocol']==fused.REBUILT))
         entries.sort(key=lambda r:r['protocol']==BF16_PANEL)
         if model=='sana':
-            entries.sort(key=lambda r:r['protocol']==head.PANEL)
+            entries.sort(key=lambda r:(r['protocol'] in head.SERIES, r['protocol']==head.MIDPOINT))
         seen = set()
         sessions = {}
         for r in entries:
@@ -331,8 +335,8 @@ def publish(plot, metrics, rows, markers, output, styles, timing_only, paired=()
                                   sha256=observed["timing_sha256"])
         if annotation is not None:
             annotations.append(dict(annotation,source_protocol=annotation["protocol"],protocol=PANEL))
-    head_pair=[head_stats['paired']] if head_stats else []
-    draw(display,target,styles,timing_only=annotations,paired=pixart_pairs+canonical_paired+dev_paired+sana_paired+head_pair,
+    sana_schedule_pairs=[stats['paired'] for stats in promoted_sana.values()]
+    draw(display,target,styles,timing_only=annotations,paired=pixart_pairs+canonical_paired+dev_paired+sana_paired+sana_schedule_pairs,
          common_updates=promotions)
     result=dict(n=len(ids),manifest_sha256=checksum,ordered_ids_sha256=row_hash(ids),
                 canonical_reference_path=plot.rel(pixart/"ordinary/features/reference.npz"),
@@ -341,8 +345,9 @@ def publish(plot, metrics, rows, markers, output, styles, timing_only, paired=()
                 timing_only=annotations)
     if anchors:
         result["full_bf16_endpoints"] = anchors
-    if head_stats:
-        result["sana_velocity_head5000"]=head_stats
+    result.update(promoted_sana)
+    if midpoint_closed:
+        result[head.MIDPOINT] = midpoint_closed
     if sana_paired:
         result["sana_fused5000_paired"] = sana_paired
     if dev_paired:
