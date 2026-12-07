@@ -103,19 +103,6 @@ if [[ -s "$flux_terminal/completion.json" && -s "$flux_terminal_final/implementa
     run_stage flux-terminal-final-gate "$flux_terminal_final/selection.json" \
         env -u MKL_NUM_THREADS CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_terminal_final5000.py" gate
 fi
-if [[ -s "$flux_terminal_final/selection.json" && -s results/flux/unified_native_final5000_v1/completion.json ]]; then
-    run_stage flux-terminal-final5000 "$flux_terminal_final/completion.json" \
-        env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_terminal_final5000.py" run
-fi
-if [[ -s "$flux_terminal_final/completion.json" ]]; then
-    verify_flux_terminal_final() {
-        env -u MKL_NUM_THREADS CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 \
-            "$py" "$dir/flux_terminal_final5000.py" verify &&
-            sha256sum "$flux_terminal_final/completion.json" > "$flux_terminal_final/verified.sha256.tmp" &&
-            mv "$flux_terminal_final/verified.sha256.tmp" "$flux_terminal_final/verified.sha256"
-    }
-    run_stage flux-terminal-final-verify "$flux_terminal_final/verified.sha256" verify_flux_terminal_final
-fi
 dev_steps=results/flux_dev/step8_fid_fidelity_v1
 if [[ -s results/pixart/masked_kv_final5000_v1/completion.json && -s "$dev_steps/implementation.json" ]]; then
     run_stage flux-dev-eight-step-fid "$dev_steps/completion.json" \
@@ -162,6 +149,135 @@ if [[ -s "$dev_floor/completion.json" && -s "$dev_floor_final/implementation.jso
     run_stage flux-dev-text-floor-final-gate "$dev_floor_final/selection.json" \
         "${dev_floor_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/flux_dev_floor_final5000.py" gate
 fi
+dev_v_final=results/flux_dev/v_row_gain_final5000_v1
+if [[ -s "$dev_v/completion.json" && -s "$dev_v_final/implementation.json" ]]; then
+    run_stage flux-dev-v-row-final-gate "$dev_v_final/selection.json" \
+        env -u MKL_NUM_THREADS CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2 \
+            "$py" "$dir/flux_dev_v_row_final5000.py" gate
+fi
+
+# Frozen physical winners and the studies that supply the four-model final panel.
+kv_images=results/pixart/masked_kv_fid_v1
+trajectory=results/pixart/trajectory_gain_fid_v1
+physical_final=results/pixart/trajectory_physical_final5000_v1
+line_final=results/pixart/trajectory_physical_line_final5000_v1
+if [[ -s "$physical_final/selection.json" && -s "$line_final/selection.json" && -s "$kv_images/completion.json" &&
+      -s results/pixart/masked_kv_final5000_v1/protocol.json ]]; then
+    run_stage pixart-masked-kv-final5000 results/pixart/masked_kv_final5000_v1/completion.json \
+        env OPENBLAS_NUM_THREADS=4 OMP_NUM_THREADS=4 "$py" "$dir/pixart_kv_final5000.py"
+fi
+# Wait for an active grid run so full can inherit its three measured controls.
+if [[ -s "$physical_final/selection.json" && -s "$line_final/selection.json" && -s "$trajectory/confirm/completion.json" &&
+      -s results/pixart/trajectory_gain_final5000_v1/protocol.json &&
+      ( ! -s results/pixart/masked_kv_final5000_v1/execution.json || -s results/pixart/masked_kv_final5000_v1/completion.json ) ]]; then
+    run_stage pixart-trajectory-gain-final5000 results/pixart/trajectory_gain_final5000_v1/completion.json \
+        env OPENBLAS_NUM_THREADS=4 "$py" "$dir/pixart_trajectory_final5000.py"
+fi
+if [[ -s "$sana_kv/completion.json" && -s results/sana/masked_kv_final5000_v1/implementation.json ]]; then
+    run_stage sana-masked-kv-final5000 results/sana/masked_kv_final5000_v1/completion.json \
+        env OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=4 "$py" "$dir/sana_masked_kv_final5000.py" run
+fi
+
+dev_pooled=results/flux_dev/pooled_fid_v1
+if [[ -s results/flux_dev/direct_fid_gains_v1/rounds/1.json && -s "$dev_pooled/implementation.json" ]]; then
+    run_stage flux-dev-pooled-screen "$dev_pooled/challenger.json" \
+        env CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=2 "$py" "$dir/flux_dev_pooled_fid.py" screen
+fi
+if [[ -s "$dev_pooled/challenger.json" && -s results/flux_dev/direct_fid_gains_v1/latency.json ]]; then
+    run_stage flux-dev-pooled-fit "$dev_pooled/selection.json" \
+        env OPENBLAS_NUM_THREADS=2 "$py" "$dir/flux_dev_pooled_fid.py" fit
+fi
+if [[ -s "$dev_pooled/selection.json" && -s results/flux_dev/direct_fid_gains_v1/latency.json ]]; then
+    run_stage flux-dev-pooled-confirm "$dev_pooled/completion.json" \
+        env OPENBLAS_NUM_THREADS=2 "$py" "$dir/flux_dev_pooled_fid.py" confirm
+fi
+dev_pooled_final=results/flux_dev/pooled_fid_final5000_v1
+if [[ -s "$dev_pooled_final/protocol.json" && -s "$dev_pooled/completion.json" ]]; then
+    run_stage flux-dev-pooled-final-select "$dev_pooled_final/selection.json" \
+        env -u MKL_NUM_THREADS CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_dev_pooled_final5000.py" select
+fi
+
+schnell_search=results/flux/direct_fid_gains_v1
+schnell_anchors=results/reports/historical5000_fid_sensitivity
+if [[ -s "$schnell_search/rounds/0.json" && -s "$schnell_anchors/flux_custom_svd_iter_r32.json" &&
+      -s "$schnell_anchors/mjhq.json" && -s results/fid_protocol/protocol.json ]]; then
+    run_stage flux-supervisors results/flux/prospective_supervisors_v1/latency.json \
+        env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/compare_flux_supervisors.py"
+fi
+if [[ -s results/flux/prospective_supervisors_v1/latency.json && -s results/flux/radius_supervisor_v1/selection.json &&
+      -s "$schnell_search/selection.json" ]]; then
+    run_stage flux-extended-2000 results/flux/extended_supervisor_holdout/confirmation.json \
+        env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_supervisor_holdout.py"
+fi
+if [[ -s results/flux/extended_supervisor_holdout/confirmation.json ]]; then
+    run_stage flux-final5000 results/flux/extended_final5000/completion.json \
+        env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_final5000.py"
+fi
+
+# A closed optimizer can still supply one absolute final5000 result for its incumbent.
+for control_model in flux sana; do
+    if [[ "$control_model" == sana ]]; then
+        control_parent=results/sana/frozen_supervisor_final5000_v1
+        control_pythonpath="artifacts/software/triton34:$PYTHONPATH"
+    else
+        control_parent=results/flux/extended_final5000
+        control_pythonpath="$PYTHONPATH"
+    fi
+    control_output="results/$control_model/unified_native_final5000_v1"
+    if [[ -s "$control_parent/completion.json" && -s "$control_output/implementation.json" ]]; then
+        run_stage "$control_model-common-final5000" "$control_output/completion.json" \
+            env -u MKL_NUM_THREADS PYTHONPATH="$control_pythonpath" OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 \
+            "$py" "$dir/unified_sana_flux_final5000.py" "$control_model" evaluate
+    fi
+done
+
+sana_stable=results/sana/stable_search400
+sana_radius=results/sana/radius_supervisor_verification2000_v1
+if [[ -s results/sana/direct_fid_v1/selection.json && -s results/sana/deterministic_down_pilot16/design.json &&
+      -s results/sana/deterministic_down_pilot16/layout_validation.json && -s results/fid_protocol/protocol.json ]]; then
+    run_stage sana-supervisors results/sana/stable_search400/latency.json \
+        env PYTHONPATH="artifacts/software/triton34:$PYTHONPATH" OPENBLAS_NUM_THREADS=1 \
+        "$py" "$dir/fit_stable_search.py"
+fi
+# Stable runs first so radius can reuse its arms. Its driver also handles partial or missing donor banks.
+if [[ -s "$sana_radius/protocol.json" && -s "$sana_stable/design.json" && -s results/sana/radius_supervisor_v1/selection.json ]]; then
+    run_stage sana-frozen-supervisors-2000 results/sana/radius_supervisor_verification2000_v1/confirmation.json \
+        env PYTHONPATH="artifacts/software/triton34:$PYTHONPATH" OPENBLAS_NUM_THREADS=1 \
+        "$py" "$dir/sana_radius_holdout.py"
+fi
+if [[ -s results/sana/stable_search400/latency.json && -s results/sana/radius_supervisor_verification2000_v1/confirmation.json ]]; then
+    run_stage sana-final5000 results/sana/frozen_supervisor_final5000_v1/completion.json \
+        env PYTHONPATH="artifacts/software/triton34:$PYTHONPATH" OPENBLAS_NUM_THREADS=1 "$py" "$dir/sana_final5000.py"
+fi
+
+if [[ -s results/flux_dev/direct_fid_gains_v1/latency.json ]]; then
+    run_stage flux-dev-final5000 results/flux_dev/direct_fid_final5000/completion.json \
+        env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_dev_final5000.py"
+fi
+if [[ -s "$dev_pooled_final/selection.json" ]]; then
+    run_stage flux-dev-pooled-final5000 "$dev_pooled_final/completion.json" \
+        env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_dev_pooled_final5000.py" evaluate
+fi
+if [[ -s results/flux_dev/direct_fid_final5000/completion.json && -s "$dev_pooled_final/completion.json" &&
+      -s results/flux_dev/unified_native_final5000_v1/implementation.json ]]; then
+    run_stage flux-dev-common-final5000 results/flux_dev/unified_native_final5000_v1/completion.json \
+        env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_dev_unified_final5000.py" evaluate
+fi
+
+# Extra final candidates use the native controls from their completed common studies.
+if [[ -s "$flux_terminal_final/selection.json" && -s results/flux/unified_native_final5000_v1/completion.json ]]; then
+    run_stage flux-terminal-final5000 "$flux_terminal_final/completion.json" \
+        env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_terminal_final5000.py" run
+fi
+if [[ -s "$flux_terminal_final/completion.json" ]]; then
+    verify_flux_terminal_final() {
+        env -u MKL_NUM_THREADS CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 \
+            "$py" "$dir/flux_terminal_final5000.py" verify &&
+            sha256sum "$flux_terminal_final/completion.json" > "$flux_terminal_final/verified.sha256.tmp" &&
+            mv "$flux_terminal_final/verified.sha256.tmp" "$flux_terminal_final/verified.sha256"
+    }
+    run_stage flux-terminal-final-verify "$flux_terminal_final/verified.sha256" verify_flux_terminal_final
+fi
 if [[ -s "$dev_floor_final/selection.json" && ! -s "$dev_floor_final/completion.json" ]]; then
     if [[ -s results/flux_dev/unified_native_final5000_v1/completion.json ]]; then
         run_stage flux-dev-text-floor-final5000 "$dev_floor_final/completion.json" \
@@ -176,16 +292,11 @@ if [[ -s "$dev_floor_final/completion.json" ]]; then
     run_stage flux-dev-text-floor-final-verify "$dev_floor_final/verified.sha256" \
         verify_dev_floor_output flux_dev_floor_final5000.py "$dev_floor_final"
 fi
-dev_v_final=results/flux_dev/v_row_gain_final5000_v1
-if [[ -s "$dev_v/completion.json" && -s "$dev_v_final/implementation.json" ]]; then
-    run_stage flux-dev-v-row-final-gate "$dev_v_final/selection.json" \
-        env -u MKL_NUM_THREADS CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2 \
-            "$py" "$dir/flux_dev_v_row_final5000.py" gate
-fi
 if [[ -s "$dev_v_final/selection.json" && -s results/flux_dev/unified_native_final5000_v1/completion.json ]]; then
     run_stage flux-dev-v-row-final5000 "$dev_v_final/completion.json" \
         env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2 "$py" "$dir/flux_dev_v_row_final5000.py" run
 fi
+
 run_stage terminal-gradient results/pixart/terminal_gradient_cpu_scorer/selection.json \
     "$py" "$dir/pixart_terminal_cpu_scorer.py"
 run_stage pixart-bias results/pixart/fid_bias_v2/latency.json \
@@ -285,7 +396,6 @@ if [[ -s results/pixart/large_real_fid_kid_confirm400_v1/completion.json && -s r
         env OPENBLAS_NUM_THREADS=2 "$py" "$dir/pixart_scope_baselines400.py"
 fi
 kv_fit=results/pixart/text_kv_fid_v1/calibration
-kv_images=results/pixart/masked_kv_fid_v1
 if [[ -s "$kv_fit/protocol.json" && -s "$kv_images/implementation.json" ]]; then
     run_stage pixart-masked-kv-calibration "$kv_fit/completion.json" \
         env OPENBLAS_NUM_THREADS=2 "$py" "$dir/pixart_text_kv_calibrate.py"
@@ -302,7 +412,6 @@ if [[ -s "$kv_images/completion.json" && -s results/pixart/masked_kv_fid_forecas
     run_stage pixart-masked-kv-forecast800 results/pixart/masked_kv_fid_forecast800/outcome.json \
         "$py" "$dir/pixart_kv_fid_forecast.py" compare
 fi
-trajectory=results/pixart/trajectory_gain_fid_v1
 if [[ -s "$kv_images/completion.json" && -s "$trajectory/implementation.json" ]]; then
     run_stage pixart-trajectory-gain-pilot "$trajectory/pilot/completion.json" \
         env PYTHONPATH="artifacts/software/triton34:$PYTHONPATH" OPENBLAS_NUM_THREADS=2 "$py" "$dir/pixart_trajectory_gain.py" pilot
@@ -408,11 +517,6 @@ run_stage flux-dev-round2-confirm results/flux_dev/direct_fid_gains_v1/latency.j
 if [[ -s results/flux_dev/direct_fid_gains_v1/rounds/1.json && -s results/flux_dev/round2_fid_forecast_v1/dev_forecast.json ]]; then
     run_stage flux-dev-forecast-check results/flux_dev/round2_fid_forecast_v1/dev_outcome.json \
         env CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=1 "$py" "$dir/flux_round2_fid_forecast.py" dev evaluate
-fi
-dev_pooled=results/flux_dev/pooled_fid_v1
-if [[ -s results/flux_dev/direct_fid_gains_v1/rounds/1.json && -s "$dev_pooled/implementation.json" ]]; then
-    run_stage flux-dev-pooled-screen "$dev_pooled/challenger.json" \
-        env CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=2 "$py" "$dir/flux_dev_pooled_fid.py" screen
 fi
 if [[ -s "$trajectory/fit/completion.json" ]]; then
     run_stage pixart-trajectory-gain-search "$trajectory/search/selection.json" \
@@ -536,22 +640,6 @@ if [[ -s "$joint400/protocol.json" && -s "$trajectory/confirm/completion.json" &
     run_stage pixart-joint-ordinary400 "$joint400/completion.json" \
         env PYTHONPATH="artifacts/software/triton34:$PYTHONPATH" OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=2 "$py" "$dir/pixart_joint_ordinary400.py" run
 fi
-physical_final=results/pixart/trajectory_physical_final5000_v1
-line_final=results/pixart/trajectory_physical_line_final5000_v1
-if [[ -s "$physical_final/selection.json" && -s "$line_final/selection.json" && -s "$kv_images/completion.json" &&
-      -s results/pixart/masked_kv_final5000_v1/protocol.json ]]; then
-    run_stage pixart-masked-kv-final5000 results/pixart/masked_kv_final5000_v1/completion.json \
-        env OPENBLAS_NUM_THREADS=4 OMP_NUM_THREADS=4 "$py" "$dir/pixart_kv_final5000.py"
-fi
-if [[ -s "$physical_final/selection.json" && -s "$line_final/selection.json" && -s "$trajectory/confirm/completion.json" &&
-      -s results/pixart/trajectory_gain_final5000_v1/protocol.json ]]; then
-    run_stage pixart-trajectory-gain-final5000 results/pixart/trajectory_gain_final5000_v1/completion.json \
-        env OPENBLAS_NUM_THREADS=4 "$py" "$dir/pixart_trajectory_final5000.py"
-fi
-if [[ -s "$sana_kv/completion.json" && -s results/sana/masked_kv_final5000_v1/implementation.json ]]; then
-    run_stage sana-masked-kv-final5000 results/sana/masked_kv_final5000_v1/completion.json \
-        env OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=4 "$py" "$dir/sana_masked_kv_final5000.py" run
-fi
 if [[ -s "$sana_depth/completion.json" && -s results/sana/masked_kv_final5000_v1/completion.json &&
       -s results/sana/depth_final5000_v1/protocol.json ]]; then
     run_stage sana-depth-final5000 results/sana/depth_final5000_v1/completion.json \
@@ -600,24 +688,10 @@ if [[ -s "$physical_final/implementation.json" && -s "$trajectory/confirm/comple
     run_stage pixart-physical-fid-final-selection "$physical_final/selection.json" \
         env CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=2 "$py" "$dir/pixart_physical_final5000.py" select
 fi
-# Once the frozen PixArt comparisons have run, resume the independent FLUX.1-dev search.
-if [[ -s "$dev_pooled/challenger.json" && -s results/flux_dev/direct_fid_gains_v1/latency.json ]]; then
-    run_stage flux-dev-pooled-fit "$dev_pooled/selection.json" \
-        env OPENBLAS_NUM_THREADS=2 "$py" "$dir/flux_dev_pooled_fid.py" fit
-fi
-if [[ -s "$dev_pooled/selection.json" && -s results/flux_dev/direct_fid_gains_v1/latency.json ]]; then
-    run_stage flux-dev-pooled-confirm "$dev_pooled/completion.json" \
-        env OPENBLAS_NUM_THREADS=2 "$py" "$dir/flux_dev_pooled_fid.py" confirm
-fi
 dev_category=results/flux_dev/category_fid_v1
 if [[ -s "$dev_pooled/selection.json" && -s "$dev_category/choice.json" ]]; then
     run_stage flux-dev-category-FID-replication "$dev_category/outcome.json" \
         env CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=2 "$py" "$dir/flux_dev_category_fid.py" evaluate
-fi
-dev_pooled_final=results/flux_dev/pooled_fid_final5000_v1
-if [[ -s "$dev_pooled_final/protocol.json" && -s "$dev_pooled/completion.json" ]]; then
-    run_stage flux-dev-pooled-final-select "$dev_pooled_final/selection.json" \
-        env -u MKL_NUM_THREADS CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_dev_pooled_final5000.py" select
 fi
 if [[ -s "$physical_final/selection.json" && -s results/pixart/masked_kv_final5000_v1/completion.json &&
       -s results/pixart/trajectory_gain_final5000_v1/completion.json ]]; then
@@ -675,12 +749,6 @@ run_stage flux-schnell results/flux/direct_fid_gains_v1/latency.json \
     --search-count 128 --confirm-count 256 --rounds 2 --output results/flux/direct_fid_gains_v1
 run_stage pixart-verification results/pixart/registered_panels_v1/verification2000/outcome.json \
     "$py" "$dir/promote_pixart.py" verification2000
-run_stage flux-supervisors results/flux/prospective_supervisors_v1/latency.json \
-    "$py" "$dir/compare_flux_supervisors.py"
-if [[ -s results/flux/prospective_supervisors_v1/latency.json && -s results/flux/radius_supervisor_v1/selection.json ]]; then
-    run_stage flux-extended-2000 results/flux/extended_supervisor_holdout/confirmation.json \
-        "$py" "$dir/flux_supervisor_holdout.py"
-fi
 if [[ -s results/flux/extended_supervisor_holdout/confirmation.json && -s results/reports/category_weighted_gain_transfer/selection.json ]]; then
     run_stage category-FID-heldout2000 results/reports/category_weighted_gain_transfer/verification2000.json \
         env CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=1 "$py" "$dir/category_gain_transfer.py" verify2000
@@ -691,33 +759,9 @@ if [[ -s "$packed_out/independent/completion.json" ]]; then
 fi
 run_stage pixart-final results/pixart/registered_panels_v1/final5000/outcome.json \
     "$py" "$dir/promote_pixart.py" final5000
-run_stage sana-supervisors results/sana/stable_search400/latency.json \
-    env PYTHONPATH="artifacts/software/triton34:$PYTHONPATH" OPENBLAS_NUM_THREADS=1 \
-    "$py" "$dir/fit_stable_search.py"
-if [[ -s results/sana/radius_supervisor_verification2000_v1/protocol.json ]]; then
-    run_stage sana-frozen-supervisors-2000 results/sana/radius_supervisor_verification2000_v1/confirmation.json \
-        env PYTHONPATH="artifacts/software/triton34:$PYTHONPATH" OPENBLAS_NUM_THREADS=1 \
-        "$py" "$dir/sana_radius_holdout.py"
-fi
 if [[ -s results/flux_dev/direct_fid_gains_v1/latency.json && -s results/flux_dev/bf16_confirm256_v1/protocol.json ]]; then
     run_stage flux-dev-bf16-confirm256 results/flux_dev/bf16_confirm256_v1/completion.json \
         env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_dev_bf16_256.py" measure
-fi
-if [[ -s results/flux/extended_supervisor_holdout/confirmation.json ]]; then
-    run_stage flux-final5000 results/flux/extended_final5000/completion.json \
-        "$py" "$dir/flux_final5000.py"
-fi
-if [[ -s results/flux_dev/direct_fid_gains_v1/latency.json ]]; then
-    run_stage flux-dev-final5000 results/flux_dev/direct_fid_final5000/completion.json \
-        env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_dev_final5000.py"
-fi
-if [[ -s "$dev_pooled_final/selection.json" ]]; then
-    run_stage flux-dev-pooled-final5000 "$dev_pooled_final/completion.json" \
-        env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_dev_pooled_final5000.py" evaluate
-fi
-if [[ -s results/sana/stable_search400/latency.json && -s results/sana/radius_supervisor_verification2000_v1/confirmation.json ]]; then
-    run_stage sana-final5000 results/sana/frozen_supervisor_final5000_v1/completion.json \
-        env PYTHONPATH="artifacts/software/triton34:$PYTHONPATH" OPENBLAS_NUM_THREADS=1 "$py" "$dir/sana_final5000.py"
 fi
 if [[ -s results/pixart/fullpanel_up_confirm800_v1/completion.json &&
       -s results/pixart/terminal_scale_confirm800_v1/completion.json &&
@@ -725,26 +769,4 @@ if [[ -s results/pixart/fullpanel_up_confirm800_v1/completion.json &&
       -s results/pixart/validated_fid_step_confirm800_v1/completion.json ]]; then
     run_stage pixart-terminal-fid-final5000 results/pixart/terminal_fid_final5000_v1/completion.json \
         env OPENBLAS_NUM_THREADS=4 "$py" "$dir/pixart_final_native_fid.py"
-fi
-
-# A closed optimizer can still supply one absolute final5000 result for its incumbent.
-for control_model in sana flux; do
-    if [[ "$control_model" == sana ]]; then
-        control_parent=results/sana/frozen_supervisor_final5000_v1
-        control_pythonpath="artifacts/software/triton34:$PYTHONPATH"
-    else
-        control_parent=results/flux/extended_final5000
-        control_pythonpath="$PYTHONPATH"
-    fi
-    control_output="results/$control_model/unified_native_final5000_v1"
-    if [[ -s "$control_parent/completion.json" && -s "$control_output/implementation.json" ]]; then
-        run_stage "$control_model-common-final5000" "$control_output/completion.json" \
-            env -u MKL_NUM_THREADS PYTHONPATH="$control_pythonpath" OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 \
-            "$py" "$dir/unified_sana_flux_final5000.py" "$control_model" evaluate
-    fi
-done
-if [[ -s results/flux_dev/direct_fid_final5000/completion.json && -s "$dev_pooled_final/completion.json" &&
-      -s results/flux_dev/unified_native_final5000_v1/implementation.json ]]; then
-    run_stage flux-dev-common-final5000 results/flux_dev/unified_native_final5000_v1/completion.json \
-        env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_dev_unified_final5000.py" evaluate
 fi
