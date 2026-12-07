@@ -39,14 +39,14 @@ if [[ -s "$sana_local/completion.json" && -s results/sana/matched_scope_confirm4
     run_stage sana-objective-scope-joint400 results/sana/joint_objectives_scope400_v1/completion.json \
         env OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=4 "$py" "$dir/sana_joint400.py" measure
 fi
-if [[ -s results/pixart/masked_kv_final5000_v1/execution.json ]]; then
-    run_stage pixart-masked-kv-final5000 results/pixart/masked_kv_final5000_v1/completion.json \
-        env OPENBLAS_NUM_THREADS=4 OMP_NUM_THREADS=4 "$py" "$dir/pixart_kv_final5000.py"
-fi
 sana_null=results/sana/null_value_fid_v1
 if [[ -s "$sana_null/fit_receipt.json" && -s "$sana_null/fid_protocol.json" ]]; then
     run_stage sana-null-value-fid128 "$sana_null/selection.json" \
         env OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=4 "$py" "$dir/sana_null_value_fid.py" search
+fi
+if [[ -s results/pixart/masked_kv_final5000_v1/execution.json ]]; then
+    run_stage pixart-masked-kv-final5000 results/pixart/masked_kv_final5000_v1/completion.json \
+        env OPENBLAS_NUM_THREADS=4 OMP_NUM_THREADS=4 "$py" "$dir/pixart_kv_final5000.py"
 fi
 sana_depth=results/sana/depth_fid_v1
 if [[ -s results/pixart/masked_kv_final5000_v1/completion.json && -s "$sana_depth/initialization.json" ]]; then
