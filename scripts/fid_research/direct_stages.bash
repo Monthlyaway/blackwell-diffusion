@@ -313,6 +313,11 @@ if [[ -s "$midpoint_fid/search-b/completion.json" ]]; then
         "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$midpoint_driver" select
 fi
 if [[ -s "$midpoint_fid/selection.json" ]]; then
+    budget_fid=results/reports/sana_budget_fid_v1
+    if [[ -s "$budget_fid/implementation.json" ]]; then
+        run_stage --no-plot sana-midpoint-equal-budget-crossfit "$budget_fid/midpoint.json" \
+            "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/sana_budget_fid_study.py" midpoint
+    fi
     run_stage --no-plot sana-midpoint-native-bf16-fid400 "$midpoint_fid/completion.json" \
         "${velocity_env[@]}" "$py" "$midpoint_driver" confirm
 fi
