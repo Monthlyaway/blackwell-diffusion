@@ -260,6 +260,13 @@ if [[ -s "$velocity_fd/verified.sha256" && -s "$transport/prospective_choices.js
         "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=2 "$py" "$dir/second_order_transport_public.py" holdout
 fi
 
+midpoint_fid=results/sana/midpoint_history_image_fid_v1
+midpoint_driver="$dir/sana_midpoint_image_fid.py"
+if [[ -s "$midpoint_fid/protocol.json" ]]; then
+    run_stage --no-plot sana-midpoint-native-and-bf16-smoke "$midpoint_fid/smoke.json" \
+        "${velocity_env[@]}" "$py" "$midpoint_driver" smoke
+fi
+
 # These common SANA comparisons reuse the verified release and the frozen development choices.
 public_final=results/sana/public_bias_final5000_v1
 if [[ -s "$public_final/decision.json" && -s results/pixart/masked_kv_final5000_v1/completion.json ]]; then
@@ -293,7 +300,28 @@ if [[ -s "$velocity_head_final/completion.json" ]]; then
     run_stage sana-output-head-final5000-verify "$velocity_head_final/verified.sha256" \
         "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/sana_public_velocity_final5000.py" verify
 fi
-# Complete the required four-family common evaluation before secondary development searches.
+if [[ -s "$midpoint_fid/smoke.json" ]]; then
+    run_stage --no-plot sana-midpoint-fid400-first "$midpoint_fid/search-a/completion.json" \
+        "${velocity_env[@]}" "$py" "$midpoint_driver" search-a
+fi
+if [[ -s "$midpoint_fid/search-a/completion.json" ]]; then
+    run_stage --no-plot sana-midpoint-fid400-repeat "$midpoint_fid/search-b/completion.json" \
+        "${velocity_env[@]}" "$py" "$midpoint_driver" search-b
+fi
+if [[ -s "$midpoint_fid/search-b/completion.json" ]]; then
+    run_stage --no-plot sana-midpoint-fid400-select "$midpoint_fid/selection.json" \
+        "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$midpoint_driver" select
+fi
+if [[ -s "$midpoint_fid/selection.json" ]]; then
+    run_stage --no-plot sana-midpoint-native-bf16-fid400 "$midpoint_fid/completion.json" \
+        "${velocity_env[@]}" "$py" "$midpoint_driver" confirm
+fi
+if [[ -s "$midpoint_fid/completion.json" ]]; then
+    run_stage sana-midpoint-native-bf16-fid400-verify "$midpoint_fid/verified.sha256" \
+        verify_native_comparison "$midpoint_fid" sana_midpoint_image_fid.py 2
+fi
+
+# Complete the remaining four-family common panels before the later development searches.
 dev_pooled=results/flux_dev/pooled_fid_v1
 if [[ -s results/flux_dev/direct_fid_gains_v1/rounds/1.json && -s "$dev_pooled/implementation.json" ]]; then
     run_stage flux-dev-pooled-screen "$dev_pooled/challenger.json" \
