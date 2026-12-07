@@ -646,6 +646,12 @@ if [[ -s "$paired_physical/completion.json" ]]; then
         "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$paired_physical_driver" verify
 fi
 
+head_transfer=results/sana/head_activation_transfer_v1
+if [[ -s "$paired_physical/verified.sha256" && -s "$head_transfer/train.json" ]]; then
+    run_stage --no-plot sana-terminal-head-activation-transfer400 "$head_transfer/fresh.json" \
+        "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/sana_head_activation_transfer.py" fresh
+fi
+
 if [[ -s "$ff_up/smoke.json" ]]; then
     run_stage --no-plot sana-native-ff-up-last-block-fid120 "$ff_up/selection.json" \
         "${velocity_env[@]}" "$py" "$ff_up_driver" train
