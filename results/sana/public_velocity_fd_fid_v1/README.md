@@ -26,6 +26,20 @@
 
 用 `scripts/fid_research/verify_sana_head_fids.py` 分别传入本目录与姊妹实验的 `search-a`、`search-b` 子目录，可以核验四个生成会话的原始运行绑定并从图像特征直接重算表中六个标准 FID。
 
+## 独立确认的图像 FID 与延迟
+
+冻结两项研究的选择后，另取 400 条提示词，在同一个新进程中为每个提示词交错生成三张 1024×1024 图像。两轮搜索的赢家原始头在这批图上仍有最低的 FID。该面板与本次搜索、速度场拟合分离，曾用于此前 SANA depth 的开发。[提示词面板记录](protocol.json) · [确认结果](confirmation.json)
+
+| 静态原生部署 | 留出 FID400 ↓ | 单图中位耗时，秒 | 相对原始头 ΔFID400（近似 95% 区间） |
+| --- | ---: | ---: | ---: |
+| 原始 stock | **104.7048** | 0.5603 | 0 |
+| 速度 MSE 拟合 static | 105.1836 | 0.5607 | +0.4789 [−1.7013, +2.6591] |
+| 速度场 Fréchet 拟合 moment | 105.6689 | 0.5611 | +0.9641 [−0.5330, +2.4612] |
+
+主要比较 moment 减 static 在搜索中的两轮平均为 −0.6905，在独立确认中为 **+0.4852 [−0.9573, +1.9277]**。速度分布上的改善未在这批图像上复现为 FID 改善。区间来自十组类别平衡的配对提示词删除。三种部署在同一张 RTX 5090 上各预热三次、同步计时十次，moment/static 的中位耗时比为 1.0006。先前姊妹实验在这批提示上独立运行了另一遍 stock，得到 104.4974；表中各项差值始终使用当场的 104.7048 作为 stock 对照。[原始 FID 与图像特征哈希](confirm/completion.json) · [完成回执](completion.json) · [姊妹实验的独立 stock 计时](../public_velocity_fid_v1/confirm/latency.json)
+
+在仓库根目录运行 `OPENBLAS_NUM_THREADS=1 .venv/bin/python scripts/fid_research/verify_sana_head_fids.py results/sana/public_velocity_fd_fid_v1/confirm` 可使用保存的特征独立复算表中三个 FID。
+
 ## 顺序执行
 
 从仓库根目录执行。两次搜索以及两个确认阶段各使用独立 GPU 进程。任一确认任务的前置凭据为本目录的 `both_selections.json`。
