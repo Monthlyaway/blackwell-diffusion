@@ -1,0 +1,156 @@
+"""Draw one ordinary-deployment FID / latency panel per model from verified measurement rows."""
+import csv
+import json
+from collections import Counter
+from io import StringIO
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+
+from atomic_metadata import atomic_write_text
+
+# Choose the study by protocol, independent of its measured FID and latency.
+STUDIES = {
+    'pixart': ('pixart_coordinate5000','pixart_reference_choice5000','pixart_line5000','pixart_physical5000','pixart_trajectory5000','pixart_masked_kv5000','fresh_final5000','unified_native5000','pixart_joint400','pixart_coordinate400','pixart_reference_choice400','pixart_pooled400','pixart_line400','pixart_local_secant400','pixart_poll400','pixart_secant400','pixart_trajectory400','pixart_masked_kv800','pixart_scope_baselines400','pixart_fid_kid400_ordinary','shrunk800'),
+    'sana': ('sana_depth5000','sana_masked_kv5000','fresh_final5000','unified_native5000','sana_depth400','sana_joint400','sana_radius2000','verification','sana_scope400','sana_centered_k400','sana_masked_kv400','sana_large_real256'),
+    'flux': ('flux_terminal5000','fresh_final5000','unified_native5000','flux_terminal400','verification','confirmation'),
+    'flux_dev': ('flux_dev_pooled5000','fresh_final5000','unified_native5000','flux_dev_pooled256','confirmation'),
+}
+NAMES = {'pixart':'PixArt-Σ','sana':'SANA-1.6B','flux':'FLUX.1-schnell','flux_dev':'FLUX.1-dev'}
+
+
+def panel_rows(rows, model):
+    for protocol in STUDIES[model]:
+        panel = [r for r in rows if r['model']==model and r['protocol']==protocol]
+        if panel:
+            if protocol in ('flux_terminal400','flux_terminal5000'):
+                count = 5000 if protocol == 'flux_terminal5000' else 400
+                roles = {'unit', 'terminal', 'static', 'official'}
+                if len(panel) < len(roles):
+                    continue
+                if (len(panel) != len(roles) or {r['method'] for r in panel} != roles
+                        or {(r['count'], r['steps'], r['resolution'], r['calls']) for r in panel} != {(count,4,1024,10)}
+                        or len({json.loads(r['parameters_json'])['physical'] for r in panel}) != len(roles)
+                        or len({(r['timing_sha256'], r['selection_sha256'], r['score_sha256']) for r in panel}) != 1):
+                    raise ValueError('Incomplete or mismatched ordinary FLUX terminal deployments')
+            if (model,protocol) == ('flux_dev','flux_dev_pooled256'):
+                from plot_flux_dev_bf16_256 import shared_rows
+                panel=shared_rows(rows,model,protocol,panel)
+            signatures = {(r['count'],r['quality_manifest_sha256'],r['ids_sha256'],r['steps'],r['resolution']) for r in panel}
+            if (len(signatures)!=1 or any(r['calls']<1 or min(r['seconds'],r['fid'])<=0 for r in panel)
+                    or len({r['method'] for r in panel})!=len(panel)):
+                raise ValueError(f'Incompatible deployment results for {model} {protocol}')
+            if protocol=='pixart_physical5000':
+                source=next((r.get('main_prior_full') for r in panel if r.get('main_prior_full')),None)
+                if source:
+                    old=[r for r in rows if r['model']==model and r['protocol']=='pixart_trajectory5000' and
+                         all(r[k]==v for k,v in source.items())]
+                    if len(old)!=1 or (old[0]['count'],old[0]['quality_manifest_sha256'],old[0]['ids_sha256'],
+                                       old[0]['steps'],old[0]['resolution']) not in signatures:
+                        raise ValueError('Mismatched prior full-STE deployment comparator')
+                    panel.append(dict(old[0],label='Full STE (prior timing)'))
+            return panel
+    return []
+
+
+def draw(rows, output, styles, timing_only=(), paired=()):
+    output=Path(output)
+    fig=plt.figure(figsize=(12.4,8.2),facecolor='white')
+    grid=fig.add_gridspec(2,2,left=.075,right=.975,bottom=.10,top=.875,wspace=.27,hspace=.44)
+    selected=[]
+    paired_columns={}
+    for i,model in enumerate(STUDIES):
+        inner=grid[i//2,i%2].subgridspec(1,2,width_ratios=[1.05,1],wspace=.09)
+        ax=fig.add_subplot(inner[0,0])
+        lab=fig.add_subplot(inner[0,1])
+        lab.axis('off')
+        ax.set_title(NAMES[model],loc='left',fontsize=14,fontweight='bold',pad=8)
+        panel=panel_rows(rows,model)
+        selected.extend(panel)
+        if not panel:
+            ax.axis('off')
+            ax.text(.02,.52,'Independent FID pending',transform=ax.transAxes,fontsize=10,color='#52616b')
+            continue
+        count,steps=panel[0]['count'],panel[0]['steps']
+        ax.set_ylabel(f'FID · {count:,} images',fontsize=9)
+        ax.set_xlabel('Median seconds per image',fontsize=9)
+        ax.grid(True,alpha=.21,linewidth=.7)
+        ax.set_axisbelow(True)
+        ax.tick_params(labelsize=8)
+        ax.ticklabel_format(style='plain',useOffset=False)
+        left=min(r['min_seconds'] for r in panel)
+        right=max(r['max_seconds'] for r in panel)
+        xpad=max(.12*(right-left),.003*left)
+        ax.set_xlim(max(0.,left-xpad),right+xpad)
+        ymin=min(r['fid'] for r in panel)
+        ymax=max(r['fid'] for r in panel)
+        ypad=max(.12*(ymax-ymin),.08)
+        ax.set_ylim(ymin-ypad,ymax+ypad)
+        lab.text(.02,.97,f'{steps} steps   ·   {panel[0]["resolution"]} px',transform=lab.transAxes,
+                 va='top',fontsize=9,color='#52616b')
+        compact = panel[0]['protocol']=='pixart_joint400'
+        spacing = .095 if compact else min(.16,.78/max(len(panel),1))
+        occurrences=Counter()
+        for j,r in enumerate(panel):
+            color,mark=styles[r['style']]
+            repetition=occurrences[(color,mark)]
+            occurrences[(color,mark)]+=1
+            if repetition:
+                mark=('^','v','P','X')[(repetition-1)%4]
+            ax.plot([r['min_seconds'],r['max_seconds']],[r['fid']]*2,color=color,alpha=.52,lw=1.25)
+            ax.scatter(r['seconds'],r['fid'],color=color,marker=mark,s=78 if mark=='*' else 50,
+                       edgecolors='white',linewidths=.6,zorder=3)
+            y=(.86 if compact else .81)-j*spacing
+            lab.scatter(.04,y,s=36,marker=mark,color=color,transform=lab.transAxes)
+            label=r['label']
+            metrics=f'{r["fid"]:.3f} FID   ·   {r["seconds"]:.3f} s'
+            if r['protocol']=='sana_joint400':
+                label+=f'  ({r["native_projection_count"]}/{r["total_projection_count"]} NVFP4)'
+                metrics+=f'   ·   {r["speedup_vs_bf16"]:.2f}× BF16'
+            lab.text(.11,y,label,va='center',transform=lab.transAxes,fontsize=7.6 if compact else 8.2)
+            lab.text(.11,y-(.048 if compact else .057),metrics,
+                     va='center',transform=lab.transAxes,fontsize=6.9 if compact else 7.3,color='#54636d')
+        if panel[0]['protocol'] == 'flux_terminal5000':
+            contrasts = [d for d in paired if (d['model'],d['protocol']) == (model,'flux_terminal5000')]
+            controls = {'static':'all-step', 'unit':'custom unit', 'official':'official'}
+            if ({d['baseline'] for d in contrasts} != set(controls) or len(contrasts) != 3
+                    or any(d['candidate']!='terminal' or d['source_sha256']!=panel[0]['score_sha256'] for d in contrasts)):
+                raise ValueError('Missing or mismatched paired final FLUX contrasts')
+            lab.text(.025,.207,'Last-call ΔFID · paired 95% intervals',fontsize=6.9,color='#475965',
+                     va='center',transform=lab.transAxes)
+            for k,d in enumerate(contrasts):
+                lo,hi = d['approximate_t95']
+                paired_columns[(model,d['protocol'],d['baseline'])] = dict(terminal_minus_method_fid=d['difference'],
+                                                                           paired_t95_lo=lo,paired_t95_hi=hi)
+                lab.text(.025,.151-.054*k,
+                         f"Δ vs {controls[d['baseline']]}  {d['difference']:+.2f}  [{lo:+.2f}, {hi:+.2f}]",
+                         fontsize=6.8,color='#475965',va='center',transform=lab.transAxes)
+        for ref in timing_only:
+            if ref['model']==model and ref['protocol']==panel[0]['protocol']:
+                lab.text(.11,.045 if compact else .12,f"{ref['label']} timing only · {ref['seconds']:.3f} s",transform=lab.transAxes,
+                         va='center',fontsize=7.5,color='#475965')
+    fig.text(.075,.958,'Native NVFP4 diffusion on RTX 5090',fontsize=20,fontweight='bold',color='#1b3344')
+    fig.text(.075,.921,'Ordinary deployment  ·  matched MJHQ reference images  ·  batch size 1',
+             fontsize=10.5,color='#475965')
+    fig.text(.075,.028,'Latency includes cached embeddings, denoising and VAE decoding. Horizontal lines span ten timed calls. '
+             'Compare FID within each panel.',fontsize=8.2,color='#475965')
+    for suffix in ('png','pdf'):
+        path=output/f'fid_latency_main.{suffix}'
+        tmp=path.with_suffix('.tmp')
+        fig.savefig(tmp,format=suffix,dpi=170)
+        tmp.replace(path)
+    plt.close(fig)
+    buf=StringIO()
+    columns=['model','protocol','method','label','count','steps','resolution','fid','seconds','min_seconds',
+             'max_seconds','calls','quality_manifest_sha256','score_source','timing_source']
+    if any(r['protocol'] in ('pixart_joint400','sana_joint400','sana_depth400','sana_depth5000') for r in selected):
+        columns.extend(['speedup_vs_bf16','native_projection_count','total_projection_count','parameters_json','feature_path','feature_sha256','timing_sha256'])
+    if any(r['protocol'] in ('flux_terminal400','flux_terminal5000') for r in selected):
+        columns.extend(k for k in ('parameters_json','feature_path','feature_sha256','timing_sha256','selection_source',
+                                   'selection_sha256','score_sha256') if k not in columns)
+    if paired_columns:
+        columns.extend(('terminal_minus_method_fid','paired_t95_lo','paired_t95_hi'))
+    writer=csv.DictWriter(buf,fieldnames=columns,extrasaction='ignore')
+    writer.writeheader()
+    writer.writerows(dict(r,**paired_columns.get((r['model'],r['protocol'],r['method']),{})) for r in selected)
+    atomic_write_text(output/'fid_latency_main.csv',buf.getvalue())

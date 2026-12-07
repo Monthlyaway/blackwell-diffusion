@@ -1,0 +1,189 @@
+"""Expose comparable absolute native FIDs, including incumbents after a closed search."""
+import hashlib
+import json
+from pathlib import Path
+
+import numpy as np
+
+from atomic_metadata import atomic_write_text
+from compare_flux_supervisors import row_hash
+
+PANEL = "unified_native5000"
+TITLE = "Native incumbents · common final MJHQ5000"
+STEPS = {"sana":20, "flux":4, "flux_dev":50}
+REQUIRED = {"sana":{"svd","i3"}, "flux":{"official","custom_unit"}, "flux_dev":{"official"}}
+STYLES = {"svd":"svd", "custom_unit":"svd", "official":"official", "i3":"local", "selected":"gain"}
+
+
+def bank(plot, name, sha, ids, *, images=None):
+    p = plot.ROOT / name
+    if plot.digest(p) != sha:
+        raise ValueError(f"Changed final features {p}")
+    with np.load(p,allow_pickle=False) as f:
+        x = f["features"]
+        if f["ids"].tolist() != ids or x.shape != (len(ids),2048) or x.dtype != np.float32 or not np.isfinite(x).all():
+            raise ValueError(f"Wrong final feature population {p}")
+        if images is not None:
+            meta = json.loads(str(f["provenance"]))
+            if (meta.get("image_hashes") != images or meta.get("mode") != "clean" or meta.get("tf32") is not False
+                    or meta.get("device") != "cuda" or meta.get("batch_size") != 8):
+                raise ValueError(f"Different final reference images or extractor settings {p}")
+    return sha, x
+
+
+def matrix_sha(x):
+    return hashlib.sha256(np.ascontiguousarray(x).view(np.uint8)).hexdigest()
+
+
+def collect(plot, metrics, rows):
+    root = plot.RESULTS / "fid_protocol/unified_native_final5000"
+    design = plot.read(root/"protocol.json")
+    manifest = plot.ROOT / design["files"]["final_manifest"]["path"]
+    checksum = plot.digest(manifest)
+    if checksum != design["files"]["final_manifest"]["sha256"]:
+        raise ValueError("Different common final manifest")
+    cohort = plot.read(manifest)
+    ids = [r["id"] for r in cohort]
+    jpeg_hashes = None
+    markers = {}
+    for model, steps in STEPS.items():
+        folder = plot.RESULTS/model/"unified_native_final5000_v1"
+        marker = folder/"completion.json"
+        if not marker.exists():
+            continue
+        result = plot.read(marker)
+        if model == "flux_dev":
+            from flux_dev_unified_final5000 import verify
+            authenticated = verify()
+        else:
+            from unified_sana_flux_final5000 import verify
+            authenticated = verify(model)
+        if authenticated != result:
+            raise ValueError(f"Changed producer role or source assignment for {model}")
+        roles = result["roles"]
+        if (result["model"] != model or result["n"] != len(ids) or result["n"] != 5000
+                or (result["steps"],result["resolution"]) != (steps,1024)
+                or result["ordered_ids_sha256"] != row_hash(ids) or result["common_manifest_sha256"] != checksum
+                or result["status"] not in ("measured","inherited") or not REQUIRED[model] <= set(roles)):
+            raise ValueError(f"Unmatched final control manifest or weights for {model}")
+        if jpeg_hashes is None:
+            jpeg_hashes = [plot.digest(Path(r["reference_image"])) for r in cohort]
+        reference = bank(plot, result["reference_feature_path"], result["reference_archive_sha256"], ids, images=jpeg_hashes)
+        if matrix_sha(reference[1]) != result["reference_array_sha256"]:
+            raise ValueError("Changed final reference matrix")
+        markers[model] = dict(path=plot.rel(marker),sha256=plot.digest(marker),status=result["status"],
+                              reference_path=result["reference_feature_path"], reference_sha256=reference[0],
+                              reference_array_sha256=result["reference_array_sha256"],
+                              role_features={a:v["feature_sha256"] for a,v in roles.items()})
+        for name, role in roles.items():
+            features = bank(plot,role["feature_path"],role["feature_sha256"],ids)
+            if not np.isclose(metrics.fid(features,reference), role["fid"], rtol=0, atol=1e-6):
+                raise ValueError(f"Published final FID differs for {model}/{name}")
+            timing = plot.ROOT / role["timing_source"]
+            if (plot.digest(timing) != role["timing_sha256"] or len(role["samples"]) != 10
+                    or plot.digest(plot.ROOT/role["source"]["path"]) != role["source"]["sha256"]):
+                raise ValueError("Changed common native score or latency evidence")
+            if result["status"] == "inherited":
+                continue
+            clock=dict(samples=role["samples"],median_seconds=role["median_seconds"])
+            arm=plot.Arm(plot.ROOT/role["feature_path"],features[0],role["fid"],clock,
+                         dict(gains=role["gains"],physical=role["physical"]),[name],
+                         name,role["label"],STYLES.get(name,"other"))
+            row=plot.development_row(model,PANEL,arm,len(ids),ids,checksum,steps,
+                                     plot.ROOT/role["source"]["path"],timing,root/"protocol.json")
+            rows.append(row)
+    return markers
+
+
+def publish(plot, metrics, rows, markers, output, styles, timing_only, paired=()):
+    """Publish the four-panel endpoint only when all families have the same final population."""
+    from plot_deployment_summary import STUDIES, draw
+
+    if set(markers) != set(STEPS):
+        return False
+    pixart = plot.RESULTS/"pixart/masked_kv_final5000_v1"
+    if not (pixart/"completion.json").is_file():
+        return False
+    end = plot.read(pixart/"completion.json")
+    score = pixart/"confirmation.json"
+    if end["status"] != "measured" or end["n"] != 5000 or end["confirmation_sha256"] != plot.digest(score):
+        raise ValueError("Missing mandatory measured PixArt incumbents")
+    manifest = plot.RESULTS/"fid_protocol/final5000.json"
+    checksum = plot.digest(manifest)
+    cohort = plot.read(manifest)
+    ids = [r["id"] for r in cohort]
+    pixart_scores = plot.read(score)
+    jpeg_hashes = [plot.digest(Path(r["reference_image"])) for r in cohort]
+    canonical = bank(plot, pixart/"ordinary/features/reference.npz", pixart_scores["feature_sha256"]["reference"], ids,
+                     images=jpeg_hashes)
+    canonical_sha = matrix_sha(canonical[1])
+    comparable = [r for r in rows if r["count"]==5000 and r["quality_manifest_sha256"]==checksum]
+    proofs = {m:{v for k,v in d["role_features"].items() if k in REQUIRED[m]} for m,d in markers.items()}
+    proofs["pixart"] = {pixart_scores["feature_sha256"][pixart_scores["roles"][role]] for role in ("svd32","fid")}
+    if any(not checks <= {r["feature_sha256"] for r in comparable if r["model"]==model}
+           for model,checks in proofs.items()):
+        raise ValueError("A declared native control is absent from the final table")
+    chosen, sources = [], {}
+    for r in comparable:
+        x = bank(plot,r["feature_path"],r["feature_sha256"],ids)
+        value = metrics.fid(x,canonical)
+        chosen.append(dict(r,fid=value))
+        key = "/".join([r["model"],r["protocol"],r["method"]])
+        if key in sources:
+            raise ValueError(f"Duplicate common final measurement {key}")
+        sources[key]=dict(feature_path=r["feature_path"],feature_sha256=x[0],steps=r["steps"],
+                          label=r["label"],median_seconds=r["seconds"],ordinary_fid=r["fid"],
+                          common_reference_fid=value,timing_path=r["timing_source"],timing_sha256=r["timing_sha256"],
+                          score_source=r["score_source"],score_sha256=r["score_sha256"])
+    display = []
+    canonical_paired = []
+    for model, priority in STUDIES.items():
+        entries = [r for r in chosen if r["model"] == model]
+        if not entries:
+            raise ValueError(f"Incomplete common final comparison for {model}")
+        if model=='flux':
+            import plot_flux_terminal_final5000 as terminal
+            quartet = [r for r in entries if r['protocol']==terminal.PANEL]
+            if quartet:
+                canonical_paired = terminal.common_contrasts(plot,metrics,quartet,paired,cohort,canonical[1],
+                                                             canonical_sha,bank)
+                # Show all four from the same latency session. Every preceding result is still in sources.
+                display.extend(quartet)
+                continue
+        # A measured bank may appear in multiple policy comparisons. Use a single point and
+        # the timing of its first pre-prioritized protocol. All sessions stay in sources.json.
+        ranks = {k:i for i,k in enumerate(priority)}
+        entries.sort(key=lambda r:(ranks.get(r["protocol"],len(ranks)),r["protocol"],r["method"]))
+        seen = set()
+        for r in entries:
+            if r["feature_sha256"] not in seen:
+                seen.add(r["feature_sha256"])
+                display.append(dict(r,protocol=PANEL,method=r["protocol"]+"/"+r["method"]))
+    target=Path(output)/"common_final5000"
+    target.mkdir(exist_ok=True)
+    annotations = []
+    for model,priority in STUDIES.items():
+        if any(r["model"]==model and r["style"]=="bf16" for r in display):
+            continue
+        available = {r["protocol"] for r in comparable if r["model"]==model}
+        annotation = next((v for protocol in priority for v in timing_only
+                           if v["model"]==model and v["protocol"]==protocol and protocol in available), None)
+        if annotation is None and model == "flux_dev":
+            # The dev BF16 study times precisely the same 50-step recipe on the common timing prompts.
+            observed = next((r for r in rows if (r["model"],r["method"],r["protocol"])==
+                             ("flux_dev","bf16","confirmation") and r["count"]==256), None)
+            if observed is not None:
+                annotation = dict(model=model,protocol="confirmation",label="BF16 (256-image study)",
+                                  calls=observed["calls"],seconds=observed["seconds"],source=observed["timing_source"],
+                                  sha256=observed["timing_sha256"])
+        if annotation is not None:
+            annotations.append(dict(annotation,source_protocol=annotation["protocol"],protocol=PANEL))
+    draw(display,target,styles,timing_only=annotations,paired=canonical_paired)
+    result=dict(n=len(ids),manifest_sha256=checksum,ordered_ids_sha256=row_hash(ids),
+                canonical_reference_path=plot.rel(pixart/"ordinary/features/reference.npz"),
+                canonical_reference_archive_sha256=canonical[0],canonical_reference_array_sha256=canonical_sha,
+                native_studies=markers,points=sources,timing_only=annotations)
+    if canonical_paired:
+        result["flux_terminal5000_paired"] = canonical_paired
+    atomic_write_text(target/"sources.json",json.dumps(result,indent=2,allow_nan=False)+"\n")
+    return True
