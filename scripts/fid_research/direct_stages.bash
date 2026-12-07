@@ -710,7 +710,7 @@ fi
 
 if [[ -s "$ff_up/smoke.json" ]]; then
     run_stage --no-plot sana-native-ff-up-last-block-fid120 "$ff_up/selection.json" \
-        "${velocity_env[@]}" "$py" "$ff_up_driver" train
+        "${velocity_env[@]}" "$py" "$dir/sana_ff_up_isolated.py" train
 fi
 if [[ -s "$ff_up/selection.json" ]]; then
     run_stage --no-plot sana-native-ff-up-last-block-fid400 "$ff_up/confirmation.json" \
