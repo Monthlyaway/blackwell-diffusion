@@ -199,6 +199,93 @@ if [[ -s "$exact_final/completion.json" ]]; then
     }
     run_stage sana-exact-bias-common5000-verify "$exact_final/verified.sha256" verify_exact_final
 fi
+# Complete the required four-family common evaluation before secondary development searches.
+dev_pooled=results/flux_dev/pooled_fid_v1
+if [[ -s results/flux_dev/direct_fid_gains_v1/rounds/1.json && -s "$dev_pooled/implementation.json" ]]; then
+    run_stage flux-dev-pooled-screen "$dev_pooled/challenger.json" \
+        env CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=2 "$py" "$dir/flux_dev_pooled_fid.py" screen
+fi
+if [[ -s "$dev_pooled/challenger.json" && -s results/flux_dev/direct_fid_gains_v1/latency.json ]]; then
+    run_stage flux-dev-pooled-fit "$dev_pooled/selection.json" \
+        env OPENBLAS_NUM_THREADS=2 "$py" "$dir/flux_dev_pooled_fid.py" fit
+fi
+if [[ -s "$dev_pooled/selection.json" && -s results/flux_dev/direct_fid_gains_v1/latency.json ]]; then
+    run_stage flux-dev-pooled-confirm "$dev_pooled/completion.json" \
+        env OPENBLAS_NUM_THREADS=2 "$py" "$dir/flux_dev_pooled_fid.py" confirm
+fi
+dev_pooled_final=results/flux_dev/pooled_fid_final5000_v1
+if [[ -s "$dev_pooled_final/protocol.json" && -s "$dev_pooled/completion.json" ]]; then
+    run_stage flux-dev-pooled-final-select "$dev_pooled_final/selection.json" \
+        env -u MKL_NUM_THREADS CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_dev_pooled_final5000.py" select
+fi
+
+schnell_search=results/flux/direct_fid_gains_v1
+schnell_anchors=results/reports/historical5000_fid_sensitivity
+if [[ -s "$schnell_search/rounds/0.json" && -s "$schnell_anchors/flux_custom_svd_iter_r32.json" &&
+      -s "$schnell_anchors/mjhq.json" && -s results/fid_protocol/protocol.json ]]; then
+    run_stage flux-supervisors results/flux/prospective_supervisors_v1/latency.json \
+        env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/compare_flux_supervisors.py"
+fi
+if [[ -s results/flux/prospective_supervisors_v1/latency.json && -s results/flux/radius_supervisor_v1/selection.json &&
+      -s "$schnell_search/selection.json" ]]; then
+    run_stage flux-extended-2000 results/flux/extended_supervisor_holdout/confirmation.json \
+        env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_supervisor_holdout.py"
+fi
+if [[ -s results/flux/extended_supervisor_holdout/confirmation.json ]]; then
+    run_stage flux-final5000 results/flux/extended_final5000/completion.json \
+        env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_final5000.py"
+fi
+
+# A closed optimizer can still supply one absolute final5000 result for its incumbent.
+for control_model in flux sana; do
+    if [[ "$control_model" == sana ]]; then
+        control_parent=results/sana/frozen_supervisor_final5000_v1
+        control_pythonpath="artifacts/software/triton34:$PYTHONPATH"
+    else
+        control_parent=results/flux/extended_final5000
+        control_pythonpath="$PYTHONPATH"
+    fi
+    control_output="results/$control_model/unified_native_final5000_v1"
+    if [[ -s "$control_parent/completion.json" && -s "$control_output/implementation.json" ]]; then
+        run_stage "$control_model-common-final5000" "$control_output/completion.json" \
+            env -u MKL_NUM_THREADS PYTHONPATH="$control_pythonpath" OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 \
+            "$py" "$dir/unified_sana_flux_final5000.py" "$control_model" evaluate
+    fi
+done
+
+sana_stable=results/sana/stable_search400
+sana_radius=results/sana/radius_supervisor_verification2000_v1
+if [[ -s results/sana/direct_fid_v1/selection.json && -s results/sana/deterministic_down_pilot16/design.json &&
+      -s results/sana/deterministic_down_pilot16/layout_validation.json && -s results/fid_protocol/protocol.json ]]; then
+    run_stage sana-supervisors results/sana/stable_search400/latency.json \
+        env PYTHONPATH="artifacts/software/triton34:$PYTHONPATH" OPENBLAS_NUM_THREADS=1 \
+        "$py" "$dir/fit_stable_search.py"
+fi
+# Stable runs first so radius can reuse its arms. Its driver also handles partial or missing donor banks.
+if [[ -s "$sana_radius/protocol.json" && -s "$sana_stable/design.json" && -s results/sana/radius_supervisor_v1/selection.json ]]; then
+    run_stage sana-frozen-supervisors-2000 results/sana/radius_supervisor_verification2000_v1/confirmation.json \
+        env PYTHONPATH="artifacts/software/triton34:$PYTHONPATH" OPENBLAS_NUM_THREADS=1 \
+        "$py" "$dir/sana_radius_holdout.py"
+fi
+if [[ -s results/sana/stable_search400/latency.json && -s results/sana/radius_supervisor_verification2000_v1/confirmation.json ]]; then
+    run_stage sana-final5000 results/sana/frozen_supervisor_final5000_v1/completion.json \
+        env PYTHONPATH="artifacts/software/triton34:$PYTHONPATH" OPENBLAS_NUM_THREADS=1 "$py" "$dir/sana_final5000.py"
+fi
+
+if [[ -s results/flux_dev/direct_fid_gains_v1/latency.json ]]; then
+    run_stage flux-dev-final5000 results/flux_dev/direct_fid_final5000/completion.json \
+        env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_dev_final5000.py"
+fi
+if [[ -s "$dev_pooled_final/selection.json" ]]; then
+    run_stage flux-dev-pooled-final5000 "$dev_pooled_final/completion.json" \
+        env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_dev_pooled_final5000.py" evaluate
+fi
+if [[ -s results/flux_dev/direct_fid_final5000/completion.json && -s "$dev_pooled_final/completion.json" &&
+      -s results/flux_dev/unified_native_final5000_v1/implementation.json ]]; then
+    run_stage flux-dev-common-final5000 results/flux_dev/unified_native_final5000_v1/completion.json \
+        env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_dev_unified_final5000.py" evaluate
+fi
+
 sana_depth=results/sana/depth_fid_v1
 if [[ -s results/pixart/masked_kv_final5000_v1/completion.json && -s "$sana_depth/initialization.json" ]]; then
     run_stage sana-depth-fid100 "$sana_depth/fit_selection.json" \
@@ -339,92 +426,6 @@ fi
 if [[ -s "$sana_kv/completion.json" && -s results/sana/masked_kv_final5000_v1/implementation.json ]]; then
     run_stage sana-masked-kv-final5000 results/sana/masked_kv_final5000_v1/completion.json \
         env OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=4 "$py" "$dir/sana_masked_kv_final5000.py" run
-fi
-
-dev_pooled=results/flux_dev/pooled_fid_v1
-if [[ -s results/flux_dev/direct_fid_gains_v1/rounds/1.json && -s "$dev_pooled/implementation.json" ]]; then
-    run_stage flux-dev-pooled-screen "$dev_pooled/challenger.json" \
-        env CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=2 "$py" "$dir/flux_dev_pooled_fid.py" screen
-fi
-if [[ -s "$dev_pooled/challenger.json" && -s results/flux_dev/direct_fid_gains_v1/latency.json ]]; then
-    run_stage flux-dev-pooled-fit "$dev_pooled/selection.json" \
-        env OPENBLAS_NUM_THREADS=2 "$py" "$dir/flux_dev_pooled_fid.py" fit
-fi
-if [[ -s "$dev_pooled/selection.json" && -s results/flux_dev/direct_fid_gains_v1/latency.json ]]; then
-    run_stage flux-dev-pooled-confirm "$dev_pooled/completion.json" \
-        env OPENBLAS_NUM_THREADS=2 "$py" "$dir/flux_dev_pooled_fid.py" confirm
-fi
-dev_pooled_final=results/flux_dev/pooled_fid_final5000_v1
-if [[ -s "$dev_pooled_final/protocol.json" && -s "$dev_pooled/completion.json" ]]; then
-    run_stage flux-dev-pooled-final-select "$dev_pooled_final/selection.json" \
-        env -u MKL_NUM_THREADS CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_dev_pooled_final5000.py" select
-fi
-
-schnell_search=results/flux/direct_fid_gains_v1
-schnell_anchors=results/reports/historical5000_fid_sensitivity
-if [[ -s "$schnell_search/rounds/0.json" && -s "$schnell_anchors/flux_custom_svd_iter_r32.json" &&
-      -s "$schnell_anchors/mjhq.json" && -s results/fid_protocol/protocol.json ]]; then
-    run_stage flux-supervisors results/flux/prospective_supervisors_v1/latency.json \
-        env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/compare_flux_supervisors.py"
-fi
-if [[ -s results/flux/prospective_supervisors_v1/latency.json && -s results/flux/radius_supervisor_v1/selection.json &&
-      -s "$schnell_search/selection.json" ]]; then
-    run_stage flux-extended-2000 results/flux/extended_supervisor_holdout/confirmation.json \
-        env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_supervisor_holdout.py"
-fi
-if [[ -s results/flux/extended_supervisor_holdout/confirmation.json ]]; then
-    run_stage flux-final5000 results/flux/extended_final5000/completion.json \
-        env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_final5000.py"
-fi
-
-# A closed optimizer can still supply one absolute final5000 result for its incumbent.
-for control_model in flux sana; do
-    if [[ "$control_model" == sana ]]; then
-        control_parent=results/sana/frozen_supervisor_final5000_v1
-        control_pythonpath="artifacts/software/triton34:$PYTHONPATH"
-    else
-        control_parent=results/flux/extended_final5000
-        control_pythonpath="$PYTHONPATH"
-    fi
-    control_output="results/$control_model/unified_native_final5000_v1"
-    if [[ -s "$control_parent/completion.json" && -s "$control_output/implementation.json" ]]; then
-        run_stage "$control_model-common-final5000" "$control_output/completion.json" \
-            env -u MKL_NUM_THREADS PYTHONPATH="$control_pythonpath" OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 \
-            "$py" "$dir/unified_sana_flux_final5000.py" "$control_model" evaluate
-    fi
-done
-
-sana_stable=results/sana/stable_search400
-sana_radius=results/sana/radius_supervisor_verification2000_v1
-if [[ -s results/sana/direct_fid_v1/selection.json && -s results/sana/deterministic_down_pilot16/design.json &&
-      -s results/sana/deterministic_down_pilot16/layout_validation.json && -s results/fid_protocol/protocol.json ]]; then
-    run_stage sana-supervisors results/sana/stable_search400/latency.json \
-        env PYTHONPATH="artifacts/software/triton34:$PYTHONPATH" OPENBLAS_NUM_THREADS=1 \
-        "$py" "$dir/fit_stable_search.py"
-fi
-# Stable runs first so radius can reuse its arms. Its driver also handles partial or missing donor banks.
-if [[ -s "$sana_radius/protocol.json" && -s "$sana_stable/design.json" && -s results/sana/radius_supervisor_v1/selection.json ]]; then
-    run_stage sana-frozen-supervisors-2000 results/sana/radius_supervisor_verification2000_v1/confirmation.json \
-        env PYTHONPATH="artifacts/software/triton34:$PYTHONPATH" OPENBLAS_NUM_THREADS=1 \
-        "$py" "$dir/sana_radius_holdout.py"
-fi
-if [[ -s results/sana/stable_search400/latency.json && -s results/sana/radius_supervisor_verification2000_v1/confirmation.json ]]; then
-    run_stage sana-final5000 results/sana/frozen_supervisor_final5000_v1/completion.json \
-        env PYTHONPATH="artifacts/software/triton34:$PYTHONPATH" OPENBLAS_NUM_THREADS=1 "$py" "$dir/sana_final5000.py"
-fi
-
-if [[ -s results/flux_dev/direct_fid_gains_v1/latency.json ]]; then
-    run_stage flux-dev-final5000 results/flux_dev/direct_fid_final5000/completion.json \
-        env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_dev_final5000.py"
-fi
-if [[ -s "$dev_pooled_final/selection.json" ]]; then
-    run_stage flux-dev-pooled-final5000 "$dev_pooled_final/completion.json" \
-        env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_dev_pooled_final5000.py" evaluate
-fi
-if [[ -s results/flux_dev/direct_fid_final5000/completion.json && -s "$dev_pooled_final/completion.json" &&
-      -s results/flux_dev/unified_native_final5000_v1/implementation.json ]]; then
-    run_stage flux-dev-common-final5000 results/flux_dev/unified_native_final5000_v1/completion.json \
-        env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_dev_unified_final5000.py" evaluate
 fi
 
 # Extra final candidates use the native controls from their completed common studies.
