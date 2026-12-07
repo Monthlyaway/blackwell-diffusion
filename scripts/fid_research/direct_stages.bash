@@ -134,6 +134,20 @@ if [[ -s results/pixart/masked_kv_final5000_v1/execution.json ]]; then
     run_stage pixart-masked-kv-final5000 results/pixart/masked_kv_final5000_v1/completion.json \
         env OPENBLAS_NUM_THREADS=4 OMP_NUM_THREADS=4 "$py" "$dir/pixart_kv_final5000.py"
 fi
+public_final=results/sana/public_bias_final5000_v1
+if [[ -s "$public_final/decision.json" && -s results/pixart/masked_kv_final5000_v1/completion.json ]]; then
+    run_stage sana-fused-public-final5000 "$public_final/completion.json" \
+        "${sana_public_env[@]}" "$py" "$dir/sana_public_bias_final5000.py" run
+fi
+if [[ -s "$public_final/completion.json" ]]; then
+    run_stage sana-fused-public-final5000-verify "$public_final/verified.sha256" \
+        verify_native_comparison "$public_final" sana_public_bias_final5000.py 4
+fi
+rank_fid=results/pixart/archive_rank_fid_v1/direct_fid_v1
+if [[ -s "$rank_fid/protocol.json" && -s results/pixart/masked_kv_final5000_v1/completion.json ]]; then
+    run_stage pixart-mixed-rank-fid100-and-fid400 "$rank_fid/completion.json" \
+        env OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=2 OMP_NUM_THREADS=2 PYTHONPATH="$dir:$PYTHONPATH" "$py" "$dir/pixart_rank_fid.py" run
+fi
 sana_depth=results/sana/depth_fid_v1
 if [[ -s results/pixart/masked_kv_final5000_v1/completion.json && -s "$sana_depth/initialization.json" ]]; then
     run_stage sana-depth-fid100 "$sana_depth/fit_selection.json" \
