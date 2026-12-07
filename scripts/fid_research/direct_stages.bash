@@ -1,3 +1,30 @@
+# --no-plot is for receipts that feed no FID–latency figure.
+run_stage() {
+    local refresh=1
+    if [[ $1 == --no-plot ]]; then
+        refresh=0
+        shift
+    fi
+    local label=$1 marker=$2
+    shift 2
+    if [[ -n "$current" || -v "attempted[$label]" || -s "$marker" ]]; then
+        return 0
+    fi
+    current=$label
+    attempted[$label]=1
+    echo "START $label $(date -Ins)"
+    if "$@" && [[ -s "$marker" ]]; then
+        echo "COMPLETE $label $(date -Ins)"
+        if [[ $refresh == 1 ]] && ! "$py" "$dir/plot_fid_latency.py"; then
+            echo "Could not refresh figure after $label" >&2
+            errors=$((errors + 1))
+        fi
+    else
+        echo "INCOMPLETE $label $(date -Ins)" >&2
+        errors=$((errors + 1))
+    fi
+}
+
 # Ordered experiments. Each successful stage produces the indicated result.
 sana_kv=results/sana/masked_kv_fid_transfer_v1
 sana_centered=results/sana/centered_key_fid_v1
@@ -151,28 +178,28 @@ if [[ -s results/pixart/masked_kv_final5000_v1/execution.json ]]; then
 fi
 kv_forecast=results/pixart/masked_kv_forecast5000_v1
 if [[ -s "$kv_forecast/forecast.json" && -s results/pixart/masked_kv_final5000_v1/completion.json ]]; then
-    run_stage pixart-fid1200-forecast-against-fid5000 "$kv_forecast/outcome.json" \
+    run_stage --no-plot pixart-fid1200-forecast-against-fid5000 "$kv_forecast/outcome.json" \
         env CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 \
         PYTHONPATH="$dir:$PYTHONPATH" "$py" "$dir/pixart_kv_forecast5000.py" compare
 fi
 recode_smoke=results/pixart/stored_scale_smoke_v1
 recode_env=(env PYTHONPATH="$dir:$PYTHONPATH" OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=2)
 if [[ -s "$recode_smoke/implementation.json" && -s results/pixart/masked_kv_final5000_v1/completion.json ]]; then
-    run_stage pixart-stored-e4m3-scale-hardware-oracle-and-clock "$recode_smoke/completion.json" \
+    run_stage --no-plot pixart-stored-e4m3-scale-hardware-oracle-and-clock "$recode_smoke/completion.json" \
         "${recode_env[@]}" "$py" "$dir/pixart_stored_scale_smoke.py" gpu
 fi
 lattice_smoke=results/pixart/rank32_lattice_smoke_v1
 lattice_env=(env PYTHONPATH="artifacts/software/triton34:$dir:$PYTHONPATH" OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1)
 if [[ -s "$lattice_smoke/implementation.json" && -s results/pixart/masked_kv_final5000_v1/completion.json ]]; then
-    run_stage pixart-hybrid-native-tile-oracle-and-repeat-a "$lattice_smoke/a.json" \
+    run_stage --no-plot pixart-hybrid-native-tile-oracle-and-repeat-a "$lattice_smoke/a.json" \
         "${lattice_env[@]}" "$py" "$dir/pixart_lattice_smoke.py" a
 fi
 if [[ -s "$lattice_smoke/a.json" ]]; then
-    run_stage pixart-hybrid-native-repeat-b-and-clock "$lattice_smoke/b.json" \
+    run_stage --no-plot pixart-hybrid-native-repeat-b-and-clock "$lattice_smoke/b.json" \
         "${lattice_env[@]}" "$py" "$dir/pixart_lattice_smoke.py" b
 fi
 if [[ -s "$lattice_smoke/b.json" ]]; then
-    run_stage pixart-hybrid-native-eligibility "$lattice_smoke/completion.json" \
+    run_stage --no-plot pixart-hybrid-native-eligibility "$lattice_smoke/completion.json" \
         "${lattice_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/pixart_lattice_smoke.py" verify
 fi
 velocity_fid=results/sana/public_velocity_fid_v1
@@ -192,7 +219,7 @@ fi
 recode_fid=results/pixart/activation_recode_fid_v1
 if [[ -s "$recode_fid/protocol.json" && -s "$recode_smoke/completion.json" && ! -s "$recode_fid/implementation.json" ]] &&
     "$py" -c 'import json,sys; sys.exit(json.load(open(sys.argv[1]))["advance"] is not True)' "$recode_smoke/completion.json"; then
-    run_stage pixart-stored-scale-bind "$recode_fid/implementation.json" \
+    run_stage --no-plot pixart-stored-scale-bind "$recode_fid/implementation.json" \
         "${recode_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/pixart_recode_fid.py" bind
 fi
 if [[ -s "$recode_fid/implementation.json" ]]; then
