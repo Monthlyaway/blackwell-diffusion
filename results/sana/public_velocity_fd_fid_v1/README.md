@@ -1,0 +1,40 @@
+# 静态 SANA 输出头的配对监督与分布监督
+
+在相同的 8 条速度场轨迹上，用配对最小二乘和逐时间步边缘高斯 Fréchet 距离分别拟合 32 个通道缩放与 32 个截距。两组解都已折叠进同样大小的 BF16 输出头。原版 SANA Nunchaku 检查点的 160 个原生 NVFP4 逻辑投影保持启用，每组均以同一个输出头执行全部 20 步。这个比较源于另外 8 条速度轨迹上出现的代理指标排名差异，登记于首次图像 FID 搜索结果产生前。[速度场分布结果](../public_velocity_fd_v1/report.md) · [图像评测协议](protocol.json)
+
+| 组别 | 物理输出头 | 搜索图像来源 |
+| --- | --- | --- |
+| stock | 原版检查点 | 姊妹实验的两个独立生成会话 |
+| static | 配对最小二乘 | 与 stock 同场，复用两个实际生成会话 |
+| moment | 通道边缘分布拟合 | 两个新的独立进程，每个生成 400 张 |
+
+三个头在同样的 400 条 MJHQ 搜索提示词、种子和 JPEG 上分别得到两次 CleanFID400。按两次完整 FID 的算术均值选择，精确相同时优先 stock，其次 static，再次 moment。搜索中 moment 与两个对照在不同进程运行，各次分差同时包括进程间生成波动；两次重复使用同一批提示词。选择文件保留逐次及平均 FID、所有配对差异、删除组区间、相同 PNG 数和逐特征重复均方差。
+
+两个实验都冻结赢家后，再在另外 400 条提示词上生成 1,200 张新图。三个固定头在同一进程内逐提示词交错生成。主要比较是 **moment − static 的 FID400**，无论哪一个头赢得搜索都报告。次要比较包含两个头分别相对 stock 的差值，以及预先选出的头相对 stock 的差值。每个删除组在每类删去 4 张图，使用十组配对删除获得近似 t(9) 95% 区间。这个确认集与本次搜索和速度拟合分离，曾用于此前的 SANA depth 开发。
+
+每次新的生成使用独立尝试目录。观察器在质量阶段验证每张图的 20 次实际头调用，同时将像素摘要绑定到原始 PNG。三个头常驻。确认延迟在同一进程中单独计时，每个头交错预热 3 次、同步计时 10 次，包含缓存嵌入读取、去噪和 VAE 解码。计时前移除质量观察器并核对权重和存储地址，计时后再次核对。
+
+## 顺序执行
+
+从仓库根目录执行。两次搜索以及两个确认阶段各使用独立 GPU 进程。任一确认任务的前置凭据为本目录的 `both_selections.json`。
+
+```bash
+export PYTHONPATH=src:scripts:scripts/fid_research:vendor/deepcompressor
+export HF_HUB_OFFLINE=1 PYTHONDONTWRITEBYTECODE=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=2 OMP_NUM_THREADS=2
+moment=scripts/fid_research/sana_public_velocity_fd_fid.py
+schedules=scripts/fid_research/sana_public_velocity_fid.py
+CUDA_VISIBLE_DEVICES='' .venv/bin/python "$moment" prepare
+CUDA_VISIBLE_DEVICES=0 .venv/bin/python "$schedules" search-a
+CUDA_VISIBLE_DEVICES=0 .venv/bin/python "$schedules" search-b
+CUDA_VISIBLE_DEVICES='' .venv/bin/python "$schedules" select
+CUDA_VISIBLE_DEVICES=0 .venv/bin/python "$moment" search-a
+CUDA_VISIBLE_DEVICES=0 .venv/bin/python "$moment" search-b
+CUDA_VISIBLE_DEVICES='' .venv/bin/python "$moment" select
+test -f results/sana/public_velocity_fd_fid_v1/both_selections.json
+CUDA_VISIBLE_DEVICES=0 .venv/bin/python "$schedules" confirm
+CUDA_VISIBLE_DEVICES=0 .venv/bin/python "$moment" confirm
+CUDA_VISIBLE_DEVICES='' .venv/bin/python "$schedules" verify
+CUDA_VISIBLE_DEVICES='' .venv/bin/python "$moment" verify
+```
+
+`selection.json` 与 `selected_head.safetensors` 保存冻结赢家和可部署头。`both_selections.json` 将两个研究的冻结文件绑定在一起。`confirmation.json` 包含所有确认 FID、配对差值、计时来源、特征和物理权重哈希；`completion.json` 记录完整独立确认的签名和图像计数。

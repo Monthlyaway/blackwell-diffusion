@@ -163,13 +163,34 @@ if [[ -s "$velocity_fid/search-b/completion.json" ]]; then
     run_stage sana-output-head-fid400-select "$velocity_fid/selection.json" \
         "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/sana_public_velocity_fid.py" select
 fi
-if [[ -s "$velocity_fid/selection.json" ]]; then
+velocity_fd=results/sana/public_velocity_fd_fid_v1
+if [[ -s "$velocity_fd/protocol.json" && -s "$velocity_fid/selection.json" ]]; then
+    run_stage sana-static-frechet-head-fid400-first "$velocity_fd/search-a/completion.json" \
+        "${velocity_env[@]}" "$py" "$dir/sana_public_velocity_fd_fid.py" search-a
+fi
+if [[ -s "$velocity_fd/search-a/completion.json" ]]; then
+    run_stage sana-static-frechet-head-fid400-repeat "$velocity_fd/search-b/completion.json" \
+        "${velocity_env[@]}" "$py" "$dir/sana_public_velocity_fd_fid.py" search-b
+fi
+if [[ -s "$velocity_fd/search-b/completion.json" && -s "$velocity_fid/selection.json" ]]; then
+    run_stage sana-static-frechet-head-select "$velocity_fd/both_selections.json" \
+        "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/sana_public_velocity_fd_fid.py" select
+fi
+if [[ -s "$velocity_fid/selection.json" && -s "$velocity_fd/both_selections.json" ]]; then
     run_stage sana-output-head-holdout400 "$velocity_fid/completion.json" \
         "${velocity_env[@]}" "$py" "$dir/sana_public_velocity_fid.py" confirm
 fi
 if [[ -s "$velocity_fid/completion.json" ]]; then
     run_stage sana-output-head-holdout400-verify "$velocity_fid/verified.sha256" \
         verify_native_comparison "$velocity_fid" sana_public_velocity_fid.py 2
+fi
+if [[ -s "$velocity_fd/both_selections.json" ]]; then
+    run_stage sana-static-frechet-head-holdout400 "$velocity_fd/completion.json" \
+        "${velocity_env[@]}" "$py" "$dir/sana_public_velocity_fd_fid.py" confirm
+fi
+if [[ -s "$velocity_fd/completion.json" ]]; then
+    run_stage sana-static-frechet-head-holdout400-verify "$velocity_fd/verified.sha256" \
+        verify_native_comparison "$velocity_fd" sana_public_velocity_fd_fid.py 2
 fi
 public_final=results/sana/public_bias_final5000_v1
 if [[ -s "$public_final/decision.json" && -s results/pixart/masked_kv_final5000_v1/completion.json ]]; then
