@@ -40,3 +40,20 @@ CUDA_VISIBLE_DEVICES='' .venv/bin/python scripts/fid_research/sana_mjhq_channel_
 .venv/bin/python scripts/fid_research/sana_mjhq_channel_holdout.py confirm
 CUDA_VISIBLE_DEVICES='' .venv/bin/python scripts/fid_research/sana_mjhq_channel_holdout.py verify
 ```
+
+## 共同 5,000 图终评
+
+FID400 与同场延迟通过门槛时，在与训练、确认均互斥的 5,000 条 MJHQ 提示上生成选中配置。公开权重的原始调度器复用同一面板上已核验的生成特征，另在新进程与候选交错计时。报告提供原始发行版、同场重测发行版和候选三行部署数据，并从特征及逐图时钟独立复算。未晋级时记录关闭原因及零次终评生成。[晋级规则](../mjhq_channel_gradient_final5000_v1/gate.json) · [终评实现绑定](../mjhq_channel_gradient_final5000_v1/protocol.json)
+
+```bash
+driver=scripts/fid_research/sana_mjhq_channel_final5000.py
+out=results/sana/mjhq_channel_gradient_final5000_v1
+CUDA_VISIBLE_DEVICES='' .venv/bin/python "$driver" gate
+if .venv/bin/python -c 'import json,sys; sys.exit(not json.load(open(sys.argv[1]))["promote"])' "$out/decision.json"; then
+    .venv/bin/python "$driver" quality
+    .venv/bin/python "$driver" time
+fi
+CUDA_VISIBLE_DEVICES='' .venv/bin/python "$driver" verify
+```
+
+首次 CPU 预检发现，引用发行版来源表的辅助文件在偏置实验中追加了延迟比的说明，文件哈希发生变化。已在训练图像生成前核对两版 `release_source` 的语法树完全相同，更新这一项文件哈希，重新通过预检。[首次绑定](../mjhq_channel_gradient_final5000_v1/protocol_initial.json)

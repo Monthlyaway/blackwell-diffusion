@@ -388,6 +388,26 @@ if [[ -s "$channel_mjhq/holdout_completion.json" ]]; then
         "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/sana_mjhq_channel_holdout.py" verify
 fi
 
+channel_final=results/sana/mjhq_channel_gradient_final5000_v1
+channel_final_driver="$dir/sana_mjhq_channel_final5000.py"
+if [[ -s "$channel_mjhq/holdout.verified.sha256" && -s "$channel_final/protocol.json" ]]; then
+    run_stage --no-plot sana-channel-gradient-gate5000 "$channel_final/decision.json" \
+        "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$channel_final_driver" gate
+fi
+if [[ -s "$channel_final/decision.json" && -s "$public_final/verified.sha256" ]] &&
+    "$py" -c 'import json,sys; sys.exit(not json.load(open(sys.argv[1]))["promote"])' "$channel_final/decision.json"; then
+    run_stage --no-plot sana-channel-gradient-quality5000 "$channel_final/quality.json" \
+        "${velocity_env[@]}" "$py" "$channel_final_driver" quality
+fi
+if [[ -s "$channel_final/quality.json" ]]; then
+    run_stage --no-plot sana-channel-gradient-time5000 "$channel_final/completion.json" \
+        "${velocity_env[@]}" "$py" "$channel_final_driver" time
+fi
+if [[ -s "$channel_final/completion.json" ]]; then
+    run_stage sana-channel-gradient-verify5000 "$channel_final/verified.sha256" \
+        "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$channel_final_driver" verify
+fi
+
 if [[ -s "$midpoint_fid/smoke.json" ]]; then
     run_stage --no-plot sana-midpoint-fid400-first "$midpoint_fid/search-a/completion.json" \
         "${velocity_env[@]}" "$py" "$midpoint_driver" search-a
