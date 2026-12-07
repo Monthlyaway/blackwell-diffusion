@@ -32,3 +32,7 @@ export PYTHONPATH=src:scripts:scripts/fid_research:vendor/deepcompressor
 .venv/bin/python scripts/fid_research/flux_anchored_prompt_gain.py train
 .venv/bin/python scripts/fid_research/flux_anchored_prompt_gain.py historical
 ```
+
+## 另一批 128 条提示上的冻结规则
+
+在新生成的 256 张原生端点图上，每条提示按已冻结的条件选择一张，与 128 张匹配 JPEG 计算 FID。训练选中固定高增益，得到 **173.92103**。单位增益是 177.92695，原端点监督的 T5 规则为 173.75427。作为事先保留的诊断，大背景监督的动态候选得到 174.42253，比静态高增益高 0.50150，配对 95% 区间 [−2.38610, +3.38909]。历史面板上的动态优势在这个样本上改变方向。[独立面板与删组](prospective.json) · [同批 PNG 的重复监督比较](../repeated_prompt_gain_fid_v1/README.md)
