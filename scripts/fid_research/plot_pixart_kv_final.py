@@ -88,4 +88,6 @@ def collect(plot,metrics,points,intervals,pending,rejected):
         intervals.append(dict(model='pixart',protocol=PANEL,candidate=v['candidate'],baseline=v['control'],contrast=key,
             primary=key=='fid_minus_'+BASE,difference=v['delta'],approximate_t95=v['approximate_t95'],groups=10,
             group_hash=spec['labels_sha256'],source=plot.rel(report),source_sha256=sha(report),
+            candidate_feature_sha256=proof['feature_sha256'][v['candidate']],control_feature_sha256=proof['feature_sha256'][v['control']],
+            timing_sha256=sha(timed),
             speedup_vs_control=clock['median_seconds'][v['control']]/clock['median_seconds'][v['candidate']]))

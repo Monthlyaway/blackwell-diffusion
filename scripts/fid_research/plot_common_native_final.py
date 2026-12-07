@@ -211,6 +211,12 @@ def publish(plot, metrics, rows, markers, output, styles, timing_only, paired=()
     canonical = bank(plot, pixart/"ordinary/features/reference.npz", pixart_scores["feature_sha256"]["reference"], ids,
                      images=jpeg_hashes)
     canonical_sha = matrix_sha(canonical[1])
+    # The K/V study supplies this exact reference bank, including its deletion groups for the interval.
+    pixart_pairs = [d for d in paired if (d['model'],d['protocol'])==('pixart','pixart_masked_kv5000') and d['primary']]
+    if (len(pixart_pairs)!=1 or pixart_pairs[0]['source_sha256']!=end['confirmation_sha256']
+            or any(pixart_pairs[0][key]!=pixart_scores['feature_sha256'][pixart_scores['roles'][role]]
+                   for role,key in [('fid','candidate_feature_sha256'),('svd32','control_feature_sha256')])):
+        raise ValueError('Missing verified primary PixArt K/V contrast for the canonical reference')
     comparable = [r for r in rows if r["count"]==5000 and r["quality_manifest_sha256"]==checksum]
     anchors = bf16_anchors(plot,cohort,checksum,canonical,canonical_sha,metrics,comparable)
     import plot_sana_fused_final as fused
@@ -326,11 +332,13 @@ def publish(plot, metrics, rows, markers, output, styles, timing_only, paired=()
         if annotation is not None:
             annotations.append(dict(annotation,source_protocol=annotation["protocol"],protocol=PANEL))
     head_pair=[head_stats['paired']] if head_stats else []
-    draw(display,target,styles,timing_only=annotations,paired=canonical_paired+dev_paired+sana_paired+head_pair,common_updates=promotions)
+    draw(display,target,styles,timing_only=annotations,paired=pixart_pairs+canonical_paired+dev_paired+sana_paired+head_pair,
+         common_updates=promotions)
     result=dict(n=len(ids),manifest_sha256=checksum,ordered_ids_sha256=row_hash(ids),
                 canonical_reference_path=plot.rel(pixart/"ordinary/features/reference.npz"),
                 canonical_reference_archive_sha256=canonical[0],canonical_reference_array_sha256=canonical_sha,
-                native_studies=markers,promoted_selections=promotions,points=sources,timing_only=annotations)
+                pixart_kv5000_primary=pixart_pairs[0],native_studies=markers,promoted_selections=promotions,points=sources,
+                timing_only=annotations)
     if anchors:
         result["full_bf16_endpoints"] = anchors
     if head_stats:

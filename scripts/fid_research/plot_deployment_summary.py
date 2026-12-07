@@ -3,6 +3,7 @@ import csv
 import json
 from collections import Counter
 from io import StringIO
+from math import isclose
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -206,6 +207,25 @@ def draw(rows, output, styles, timing_only=(), paired=(), common_updates=None):
                 subline=min(subline,.42*spacing)
             lab.text(.11,y-subline,metrics,
                      va='center',transform=lab.transAxes,fontsize=6.9 if compact else 7.3,color='#54636d')
+        if model=='pixart' and panel[0]['protocol'] in ('pixart_masked_kv5000','unified_native5000'):
+            pairs=[d for d in paired if (d['model'],d['protocol'])==(model,'pixart_masked_kv5000') and d['primary']]
+            if len(pairs)!=1 or pairs[0]['contrast']!='fid_minus_svd32' or pairs[0]['baseline']!='svd32':
+                raise ValueError('Missing primary PixArt K/V FID5000 contrast')
+            d=pairs[0]
+            # A common chart can display the same bank and clock through an inherited row.
+            arms=[next((r for r in panel if r['feature_sha256']==d[key] and r['timing_sha256']==d['timing_sha256']),None)
+                  for key in ('candidate_feature_sha256','control_feature_sha256')]
+            candidate,control=arms
+            if (candidate is None or control is None
+                    or not isclose(candidate['fid']-control['fid'],d['difference'],abs_tol=1e-6,rel_tol=0)):
+                raise ValueError('Primary PixArt K/V contrast differs from the displayed banks or clock')
+            low,high=d['approximate_t95']
+            paired_columns[(model,candidate['protocol'],candidate['method'])]=dict(
+                kv_minus_svd32_fid=d['difference'],kv_minus_svd32_t95_lo=low,kv_minus_svd32_t95_hi=high)
+            session=f" [{candidate['common_timing_session']}]" if show_sessions else ''
+            ax.annotate(f"FID-selected K/V − SVD32{session}  {d['difference']:+.3f}  [{low:+.3f}, {high:+.3f}] (95%)",
+                        xy=(0,0),xycoords='axes fraction',xytext=(0,-35),textcoords='offset points',
+                        fontsize=7.4,color='#475965')
         if panel[0]['protocol'] in ('sana_cfg_factorial400','sana_official_int4_400'):
             protocol=panel[0]['protocol']
             cfg=protocol=='sana_cfg_factorial400'

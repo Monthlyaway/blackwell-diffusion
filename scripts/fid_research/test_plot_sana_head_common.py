@@ -100,7 +100,7 @@ class PromotedHeadDisplay(unittest.TestCase):
         (self.target/'verified.sha256').unlink()
         rows=[*self.other,self.pub[0]]
         def figure_hashes():
-            self.assertTrue(common.publish(plot,f.fid,rows,self.markers,f.output,plot.STYLE,[]))
+            self.assertTrue(f.publish(rows,self.markers))
             return [plot.digest(f.output/'common_final5000'/('fid_latency_main.'+ext)) for ext in ('png','pdf','csv')]
         before=figure_hashes()
         (self.target/'confirmation.json').write_bytes(b'unfinished')
@@ -127,8 +127,9 @@ class PromotedHeadDisplay(unittest.TestCase):
             fallback=list(csv.DictReader(inp))
         self.assertEqual([r['common_timing_session'] for r in fallback],['T1','T2','T2'])
         for movement in (0.,.42):
-            f.arrays[self.canonical]=f.raw+movement
-            self.assertTrue(common.publish(plot,f.fid,self.pub+self.other,self.markers,f.output,plot.STYLE,[],paired=[self.pair]))
+            others=[r for r in self.other if r['model']!='pixart']
+            f.pixart(others,reference=f.raw+movement)
+            self.assertTrue(f.publish(self.pub+others,self.markers,paired=[self.pair]))
             dest=f.output/'common_final5000'
             source=plot.read(dest/'sources.json')
             final=source['sana_velocity_head5000']
