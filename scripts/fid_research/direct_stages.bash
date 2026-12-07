@@ -80,6 +80,10 @@ if [[ -s "$sana_depth/line_selection.json" && -s "$sana_depth/gradient_audit/pro
     run_stage sana-depth-gradient-audit "$sana_depth/gradient_audit/line.json" \
         env CUDA_VISIBLE_DEVICES='' PYTHONPATH="artifacts/software/triton34:$PYTHONPATH" OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=4 "$py" "$dir/sana_depth_gradient_audit.py" line
 fi
+if [[ -s "$sana_null/selection.json" && -s "$sana_null/ordinary_repeat128/protocol.json" ]]; then
+    run_stage sana-null-v-ordinary-repeat128 "$sana_null/ordinary_repeat128/completion.json" \
+        env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2 "$py" "$dir/sana_null_value_repeat.py" run
+fi
 if [[ -s results/pixart/masked_kv_final5000_v1/completion.json && -s results/pixart/reround_fid_v1/protocol.json ]]; then
     run_stage pixart-fid-reround results/pixart/reround_fid_v1/completion.json \
         env OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=4 "$py" "$dir/pixart_reround_fid.py" run
