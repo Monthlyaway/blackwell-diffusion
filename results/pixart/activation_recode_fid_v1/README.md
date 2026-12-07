@@ -20,7 +20,7 @@
 
 ```bash
 export HF_HUB_OFFLINE=1 OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=2 MKL_NUM_THREADS=2
-export PYTHONPATH=artifacts/software/triton34:src:scripts:scripts/fid_research:vendor/deepcompressor
+export PYTHONPATH=src:scripts:scripts/fid_research:vendor/deepcompressor
 driver=scripts/fid_research/pixart_recode_fid.py
 CUDA_VISIBLE_DEVICES='' .venv/bin/python "$driver" register
 CUDA_VISIBLE_DEVICES='' .venv/bin/python "$driver" bind

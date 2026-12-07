@@ -156,7 +156,7 @@ if [[ -s "$kv_forecast/forecast.json" && -s results/pixart/masked_kv_final5000_v
         PYTHONPATH="$dir:$PYTHONPATH" "$py" "$dir/pixart_kv_forecast5000.py" compare
 fi
 recode_smoke=results/pixart/stored_scale_smoke_v1
-recode_env=(env PYTHONPATH="artifacts/software/triton34:$dir:$PYTHONPATH" OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=2)
+recode_env=(env PYTHONPATH="$dir:$PYTHONPATH" OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=2)
 if [[ -s "$recode_smoke/implementation.json" && -s results/pixart/masked_kv_final5000_v1/completion.json ]]; then
     run_stage pixart-stored-e4m3-scale-hardware-oracle-and-clock "$recode_smoke/completion.json" \
         "${recode_env[@]}" "$py" "$dir/pixart_stored_scale_smoke.py" gpu
