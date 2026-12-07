@@ -259,64 +259,8 @@ if [[ -s "$velocity_fd/verified.sha256" && -s "$transport/prospective_choices.js
     run_stage sana-transport-three-selectors-holdout400 "$transport/prospective_result.json" \
         "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=2 "$py" "$dir/second_order_transport_public.py" holdout
 fi
-recode_fid=results/pixart/activation_recode_fid_v1
-if [[ -s "$recode_fid/protocol.json" && -s "$recode_smoke/completion.json" && ! -s "$recode_fid/implementation.json" ]] &&
-    "$py" -c 'import json,sys; sys.exit(json.load(open(sys.argv[1]))["advance"] is not True)' "$recode_smoke/completion.json"; then
-    run_stage --no-plot pixart-stored-scale-bind "$recode_fid/implementation.json" \
-        "${recode_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/pixart_recode_fid.py" bind
-fi
-if [[ -s "$recode_fid/implementation.json" ]]; then
-    run_stage --no-plot pixart-stored-scale-fid200-first "$recode_fid/search-a/completion.json" \
-        "${recode_env[@]}" "$py" "$dir/pixart_recode_fid.py" search-a
-fi
-if [[ -s "$recode_fid/search-a/completion.json" ]]; then
-    run_stage --no-plot pixart-stored-scale-fid200-repeat "$recode_fid/search-b/completion.json" \
-        "${recode_env[@]}" "$py" "$dir/pixart_recode_fid.py" search-b
-fi
-if [[ -s "$recode_fid/search-b/completion.json" ]]; then
-    run_stage --no-plot pixart-stored-scale-fid200-select "$recode_fid/selection.json" \
-        "${recode_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/pixart_recode_fid.py" select
-fi
-if [[ -s "$recode_fid/selection.json" ]]; then
-    run_stage pixart-stored-scale-fid400 "$recode_fid/completion.json" \
-        "${recode_env[@]}" "$py" "$dir/pixart_recode_fid.py" confirm
-fi
-if [[ -s "$recode_fid/completion.json" ]]; then
-    run_stage pixart-stored-scale-fid400-verify "$recode_fid/verified.json" \
-        "${recode_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/pixart_recode_fid.py" verify
-fi
-dev_dyadic=results/flux_dev/text_ff_dyadic_fid_v1
-dev_dyadic_env=(env -u MKL_NUM_THREADS PYTHONPATH="$dir:$PYTHONPATH" OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4)
-if [[ -s "$dev_dyadic/implementation.json" && -s results/pixart/masked_kv_final5000_v1/completion.json ]]; then
-    run_stage flux-dev-dyadic-fid128 "$dev_dyadic/selection.json" \
-        "${dev_dyadic_env[@]}" "$py" "$dir/flux_dev_dyadic_fid.py" fit
-fi
-if [[ -s "$dev_dyadic/selection.json" ]]; then
-    run_stage flux-dev-dyadic-fid256 "$dev_dyadic/completion.json" \
-        "${dev_dyadic_env[@]}" "$py" "$dir/flux_dev_dyadic_fid.py" confirm
-fi
-if [[ -s "$dev_dyadic/completion.json" ]]; then
-    verify_dev_dyadic() {
-        "${dev_dyadic_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/flux_dev_dyadic_fid.py" verify &&
-            sha256sum "$dev_dyadic/completion.json" > "$dev_dyadic/verified.sha256.tmp" &&
-            mv "$dev_dyadic/verified.sha256.tmp" "$dev_dyadic/verified.sha256"
-    }
-    run_stage flux-dev-dyadic-verify "$dev_dyadic/verified.sha256" verify_dev_dyadic
-fi
-official_int4=results/sana/official_int4_comparator_v1
-official_int4_env=(env PYTHONPATH="$dir:$PYTHONPATH" OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2)
-if [[ -s "$official_int4/protocol.json" && -s results/pixart/masked_kv_final5000_v1/completion.json ]]; then
-    run_stage sana-official-int4-smoke "$official_int4/smoke.json" \
-        "${official_int4_env[@]}" "$py" "$dir/sana_official_int4_fid.py" smoke
-fi
-if [[ -s "$official_int4/smoke.json" ]]; then
-    run_stage sana-official-int4-fid400 "$official_int4/completion.json" \
-        "${official_int4_env[@]}" "$py" "$dir/sana_official_int4_fid.py" run
-fi
-if [[ -s "$official_int4/completion.json" ]]; then
-    run_stage sana-official-int4-verify400 "$official_int4/verified.sha256" \
-        "${official_int4_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/sana_official_int4_fid.py" verify
-fi
+
+# These common SANA comparisons reuse the verified release and the frozen development choices.
 public_final=results/sana/public_bias_final5000_v1
 if [[ -s "$public_final/decision.json" && -s results/pixart/masked_kv_final5000_v1/completion.json ]]; then
     run_stage sana-fused-public-final5000 "$public_final/completion.json" \
@@ -325,11 +269,6 @@ fi
 if [[ -s "$public_final/completion.json" ]]; then
     run_stage sana-fused-public-final5000-verify "$public_final/verified.sha256" \
         verify_native_comparison "$public_final" sana_public_bias_final5000.py 4
-fi
-rank_fid=results/pixart/archive_rank_fid_v1/direct_fid_v1
-if [[ -s "$rank_fid/protocol.json" && -s results/pixart/masked_kv_final5000_v1/completion.json ]]; then
-    run_stage pixart-mixed-rank-fid100-and-fid400 "$rank_fid/completion.json" \
-        env OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=2 OMP_NUM_THREADS=2 PYTHONPATH="$dir:$PYTHONPATH" "$py" "$dir/pixart_rank_fid.py" run
 fi
 exact_final=results/sana/exact_bias_final5000_v1
 if [[ -s "$exact_final/protocol.json" && -s "$public_final/verified.sha256" ]]; then
@@ -344,6 +283,15 @@ if [[ -s "$exact_final/completion.json" ]]; then
             mv "$exact_final/verified.sha256.tmp" "$exact_final/verified.sha256"
     }
     run_stage sana-exact-bias-common5000-verify "$exact_final/verified.sha256" verify_exact_final
+fi
+if [[ -s "$velocity_head_final/decision.json" && -s "$public_final/verified.sha256" ]] &&
+    "$py" -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["promote"] else 1)' "$velocity_head_final/decision.json"; then
+    run_stage sana-output-head-final5000 "$velocity_head_final/completion.json" \
+        "${velocity_env[@]}" "$py" "$dir/sana_public_velocity_final5000.py" run
+fi
+if [[ -s "$velocity_head_final/completion.json" ]]; then
+    run_stage sana-output-head-final5000-verify "$velocity_head_final/verified.sha256" \
+        "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/sana_public_velocity_final5000.py" verify
 fi
 # Complete the required four-family common evaluation before secondary development searches.
 dev_pooled=results/flux_dev/pooled_fid_v1
@@ -432,6 +380,104 @@ if [[ -s results/flux_dev/direct_fid_final5000/completion.json && -s "$dev_poole
         env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_dev_unified_final5000.py" evaluate
 fi
 
+# Finish other ready 5,000-image comparisons and the smaller BF16 controls before new searches.
+if [[ -s "$sana_kv/completion.json" && -s results/sana/masked_kv_final5000_v1/implementation.json ]]; then
+    run_stage sana-masked-kv-final5000 results/sana/masked_kv_final5000_v1/completion.json \
+        env OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=4 "$py" "$dir/sana_masked_kv_final5000.py" run
+fi
+if [[ -s results/pixart/validated_fid_step_v1/selection.json ]]; then
+    run_stage pixart-fid-validated-step-confirm results/pixart/validated_fid_step_confirm800_v1/completion.json \
+        env OPENBLAS_NUM_THREADS=4 "$py" "$dir/pixart_validated_step.py" confirm
+fi
+if [[ -s results/pixart/fullpanel_up_confirm800_v1/completion.json &&
+      -s results/pixart/terminal_scale_confirm800_v1/completion.json &&
+      -s results/pixart/shrunk_up_confirm800_v1/completion.json &&
+      -s results/pixart/validated_fid_step_confirm800_v1/completion.json ]]; then
+    run_stage pixart-terminal-fid-final5000 results/pixart/terminal_fid_final5000_v1/completion.json \
+        env OPENBLAS_NUM_THREADS=4 "$py" "$dir/pixart_final_native_fid.py"
+fi
+for bf16_model in pixart sana flux; do
+    case "$bf16_model" in
+        pixart) bf16_parent=results/pixart/terminal_fid_final5000_v1 ;;
+        sana) bf16_parent=results/sana/frozen_supervisor_final5000_v1 ;;
+        flux) bf16_parent=results/flux/extended_final5000 ;;
+    esac
+    bf16_output="results/$bf16_model/common_bf16_final5000_v1"
+    if [[ -s "$bf16_parent/completion.json" && -s "$bf16_output/protocol.json" ]]; then
+        run_stage "$bf16_model-bf16-common5000" "$bf16_output/completion.json" \
+            env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 PYTHONPATH="$dir:$PYTHONPATH" \
+            "$py" "$dir/common_bf16_baselines.py" "$bf16_model" run
+    fi
+    if [[ -s "$bf16_output/completion.json" ]]; then
+        run_stage "$bf16_model-bf16-common5000-verify" "$bf16_output/verified.sha256" \
+            env -u MKL_NUM_THREADS CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 PYTHONPATH="$dir:$PYTHONPATH" \
+            "$py" "$dir/common_bf16_baselines.py" "$bf16_model" verify
+    fi
+done
+
+recode_fid=results/pixart/activation_recode_fid_v1
+if [[ -s "$recode_fid/protocol.json" && -s "$recode_smoke/completion.json" && ! -s "$recode_fid/implementation.json" ]] &&
+    "$py" -c 'import json,sys; sys.exit(json.load(open(sys.argv[1]))["advance"] is not True)' "$recode_smoke/completion.json"; then
+    run_stage --no-plot pixart-stored-scale-bind "$recode_fid/implementation.json" \
+        "${recode_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/pixart_recode_fid.py" bind
+fi
+if [[ -s "$recode_fid/implementation.json" ]]; then
+    run_stage --no-plot pixart-stored-scale-fid200-first "$recode_fid/search-a/completion.json" \
+        "${recode_env[@]}" "$py" "$dir/pixart_recode_fid.py" search-a
+fi
+if [[ -s "$recode_fid/search-a/completion.json" ]]; then
+    run_stage --no-plot pixart-stored-scale-fid200-repeat "$recode_fid/search-b/completion.json" \
+        "${recode_env[@]}" "$py" "$dir/pixart_recode_fid.py" search-b
+fi
+if [[ -s "$recode_fid/search-b/completion.json" ]]; then
+    run_stage --no-plot pixart-stored-scale-fid200-select "$recode_fid/selection.json" \
+        "${recode_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/pixart_recode_fid.py" select
+fi
+if [[ -s "$recode_fid/selection.json" ]]; then
+    run_stage pixart-stored-scale-fid400 "$recode_fid/completion.json" \
+        "${recode_env[@]}" "$py" "$dir/pixart_recode_fid.py" confirm
+fi
+if [[ -s "$recode_fid/completion.json" ]]; then
+    run_stage pixart-stored-scale-fid400-verify "$recode_fid/verified.json" \
+        "${recode_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/pixart_recode_fid.py" verify
+fi
+dev_dyadic=results/flux_dev/text_ff_dyadic_fid_v1
+dev_dyadic_env=(env -u MKL_NUM_THREADS PYTHONPATH="$dir:$PYTHONPATH" OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4)
+if [[ -s "$dev_dyadic/implementation.json" && -s results/pixart/masked_kv_final5000_v1/completion.json ]]; then
+    run_stage flux-dev-dyadic-fid128 "$dev_dyadic/selection.json" \
+        "${dev_dyadic_env[@]}" "$py" "$dir/flux_dev_dyadic_fid.py" fit
+fi
+if [[ -s "$dev_dyadic/selection.json" ]]; then
+    run_stage flux-dev-dyadic-fid256 "$dev_dyadic/completion.json" \
+        "${dev_dyadic_env[@]}" "$py" "$dir/flux_dev_dyadic_fid.py" confirm
+fi
+if [[ -s "$dev_dyadic/completion.json" ]]; then
+    verify_dev_dyadic() {
+        "${dev_dyadic_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/flux_dev_dyadic_fid.py" verify &&
+            sha256sum "$dev_dyadic/completion.json" > "$dev_dyadic/verified.sha256.tmp" &&
+            mv "$dev_dyadic/verified.sha256.tmp" "$dev_dyadic/verified.sha256"
+    }
+    run_stage flux-dev-dyadic-verify "$dev_dyadic/verified.sha256" verify_dev_dyadic
+fi
+official_int4=results/sana/official_int4_comparator_v1
+official_int4_env=(env PYTHONPATH="$dir:$PYTHONPATH" OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2)
+if [[ -s "$official_int4/protocol.json" && -s results/pixart/masked_kv_final5000_v1/completion.json ]]; then
+    run_stage sana-official-int4-smoke "$official_int4/smoke.json" \
+        "${official_int4_env[@]}" "$py" "$dir/sana_official_int4_fid.py" smoke
+fi
+if [[ -s "$official_int4/smoke.json" ]]; then
+    run_stage sana-official-int4-fid400 "$official_int4/completion.json" \
+        "${official_int4_env[@]}" "$py" "$dir/sana_official_int4_fid.py" run
+fi
+if [[ -s "$official_int4/completion.json" ]]; then
+    run_stage sana-official-int4-verify400 "$official_int4/verified.sha256" \
+        "${official_int4_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/sana_official_int4_fid.py" verify
+fi
+rank_fid=results/pixart/archive_rank_fid_v1/direct_fid_v1
+if [[ -s "$rank_fid/protocol.json" && -s results/pixart/masked_kv_final5000_v1/completion.json ]]; then
+    run_stage pixart-mixed-rank-fid100-and-fid400 "$rank_fid/completion.json" \
+        env OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=2 OMP_NUM_THREADS=2 PYTHONPATH="$dir:$PYTHONPATH" "$py" "$dir/pixart_rank_fid.py" run
+fi
 lattice_fid=results/pixart/rank32_lattice_direct_fid_v1
 if [[ -s "$lattice_smoke/completion.json" && -s "$lattice_fid/implementation.json" && ! -s "$lattice_fid/selection.json" ]] &&
     "$py" -c 'import json,sys; sys.exit(json.load(open(sys.argv[1]))["advance"] is not True)' "$lattice_smoke/completion.json"; then
@@ -609,10 +655,6 @@ if [[ -s "$physical_final/selection.json" && -s "$line_final/selection.json" && 
       ( ! -s results/pixart/masked_kv_final5000_v1/execution.json || -s results/pixart/masked_kv_final5000_v1/completion.json ) ]]; then
     run_stage pixart-trajectory-gain-final5000 results/pixart/trajectory_gain_final5000_v1/completion.json \
         env OPENBLAS_NUM_THREADS=4 "$py" "$dir/pixart_trajectory_final5000.py"
-fi
-if [[ -s "$sana_kv/completion.json" && -s results/sana/masked_kv_final5000_v1/implementation.json ]]; then
-    run_stage sana-masked-kv-final5000 results/sana/masked_kv_final5000_v1/completion.json \
-        env OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=4 "$py" "$dir/sana_masked_kv_final5000.py" run
 fi
 
 # Extra final candidates use the native controls from their completed common studies.
@@ -1074,10 +1116,6 @@ if [[ -s results/pixart/large_real_oof_fid_step_v1/fit_selection.json && -s resu
     run_stage pixart-cross-fitted-ordinary400 results/pixart/oof_step_ordinary400_v1/completion.json \
         env OPENBLAS_NUM_THREADS=2 "$py" "$dir/pixart_oof_confirm400.py"
 fi
-if [[ -s results/pixart/validated_fid_step_v1/selection.json ]]; then
-    run_stage pixart-fid-validated-step-confirm results/pixart/validated_fid_step_confirm800_v1/completion.json \
-        env OPENBLAS_NUM_THREADS=4 "$py" "$dir/pixart_validated_step.py" confirm
-fi
 if [[ -s results/pixart/validated_fid_step_confirm800_v1/completion.json ]]; then
     run_stage pixart-validation-step-forecast800 results/pixart/terminal_forecast800/validation_step_result.json \
         "$py" "$dir/pixart_forecast800.py" evaluate
@@ -1114,40 +1152,8 @@ if [[ -s results/flux_dev/direct_fid_gains_v1/latency.json && -s results/flux_de
     run_stage flux-dev-bf16-confirm256 results/flux_dev/bf16_confirm256_v1/completion.json \
         env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_dev_bf16_256.py" measure
 fi
-if [[ -s results/pixart/fullpanel_up_confirm800_v1/completion.json &&
-      -s results/pixart/terminal_scale_confirm800_v1/completion.json &&
-      -s results/pixart/shrunk_up_confirm800_v1/completion.json &&
-      -s results/pixart/validated_fid_step_confirm800_v1/completion.json ]]; then
-    run_stage pixart-terminal-fid-final5000 results/pixart/terminal_fid_final5000_v1/completion.json \
-        env OPENBLAS_NUM_THREADS=4 "$py" "$dir/pixart_final_native_fid.py"
-fi
-if [[ -s "$velocity_head_final/decision.json" && -s "$public_final/verified.sha256" ]] &&
-    "$py" -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["promote"] else 1)' "$velocity_head_final/decision.json"; then
-    run_stage sana-output-head-final5000 "$velocity_head_final/completion.json" \
-        "${velocity_env[@]}" "$py" "$dir/sana_public_velocity_final5000.py" run
-fi
-if [[ -s "$velocity_head_final/completion.json" ]]; then
-    run_stage sana-output-head-final5000-verify "$velocity_head_final/verified.sha256" \
-        "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/sana_public_velocity_final5000.py" verify
-fi
-for bf16_model in pixart sana flux; do
-    case "$bf16_model" in
-        pixart) bf16_parent=results/pixart/terminal_fid_final5000_v1 ;;
-        sana) bf16_parent=results/sana/frozen_supervisor_final5000_v1 ;;
-        flux) bf16_parent=results/flux/extended_final5000 ;;
-    esac
-    bf16_output="results/$bf16_model/common_bf16_final5000_v1"
-    if [[ -s "$bf16_parent/completion.json" && -s "$bf16_output/protocol.json" ]]; then
-        run_stage "$bf16_model-bf16-common5000" "$bf16_output/completion.json" \
-            env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 PYTHONPATH="$dir:$PYTHONPATH" \
-            "$py" "$dir/common_bf16_baselines.py" "$bf16_model" run
-    fi
-    if [[ -s "$bf16_output/completion.json" ]]; then
-        run_stage "$bf16_model-bf16-common5000-verify" "$bf16_output/verified.sha256" \
-            env -u MKL_NUM_THREADS CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 PYTHONPATH="$dir:$PYTHONPATH" \
-            "$py" "$dir/common_bf16_baselines.py" "$bf16_model" verify
-    fi
-done
+
+# The standalone 50-step BF16 control takes about 33 GPU hours.
 dev_bf16=results/flux_dev/common_bf16_final5000_v1
 if [[ -s "$dev_bf16/protocol.json" && -s results/flux_dev/unified_native_final5000_v1/completion.json &&
       -s results/pixart/masked_kv_final5000_v1/completion.json ]]; then
