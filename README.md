@@ -2,9 +2,11 @@
 
 ## 直接用 FID 选参
 
-SANA-1.6B 的公开第三方 SVDQ 检查点使用 Nunchaku 原生 NVFP4 内核，在统一 MJHQ5000 上得到 **FID5000 15.9903、0.5609 秒/图**。单张 RTX 5090、1024×1024、20 步、batch 1。5,000 张生成图与参考图的特征和十次原始计时已通过独立复算。这组图像作为下文重编译偏置实验的发行版对照。[终评与特征](results/sana/public_bias_final5000_v1/README.md) · [FID–Latency 主图](results/reports/direct_fid/fid_latency_main.png)
+SANA-1.6B 用 FID80 选出的半幅融合偏置，在统一 MJHQ5000 上取得 **FID5000 15.9794、0.5576 秒/图**。同后端零偏置为 **16.0513、0.5591 秒/图**，第三方原发行版为 **15.9903、0.5609 秒/图**。半幅减零偏置的配对差为 **−0.0719 [−0.1778, +0.0340]**，半幅减原发行版为 **−0.0108 [−0.0800, +0.0583]**。重编译两臂同场延迟比为 0.9972，原发行版单独计时。单张 RTX 5090、1024×1024、20 步、batch 1，各臂 160/200 个逻辑投影使用原生 NVFP4。当前区间仍包含零。[三臂终评与特征](results/sana/exact_bias_final5000_v1/README.md) · [FID–Latency 主图](results/reports/direct_fid/fid_latency_main.png)
 
 在 FLUX.1-dev 上，逐条替换实际生成图并重算完整 FID，用替换前后的分数差训练文本条件预测器，决定是否给前馈增益乘 1.0625。128 条提示的四折交叉拟合相对最佳静态端点降低了 0.4680 FID（2,500 张固定参考图）。将这个规则冻结并迁移到 FLUX.1-schnell，独立于拟合的 256 条提示得到 **135.6145 FID**。在 schnell 上重新拟合的动态规则为 **135.2871**，固定高增益为 **134.6823**。同一提示的 pooled CLIP 向量在两个模型上逐值相同，但两模型的单图替换 FID 标签秩相关只有 0.135。这组对比按提示选用已有原生端点的实图，每条提示一张。动态部署的延迟另行测量。[dev 训练与选择](results/flux_dev/prompt_gain_fid_v1/README.md) · [schnell 图像 FID、配对区间与复算](results/flux/prompt_gain_transfer_v1/README.md)
+
+同一训练目标换用 T5 条件后，两种 FLUX 的选择不同。schnell 选出按提示切换增益的规则，在 256 条留出提示上得到 **FID256 134.5696**，固定高增益为 **134.6823**，官方 Nunchaku 为 **135.7229**。动态减固定高增益的配对差为 **−0.1127 [−1.9547, +1.7293]**。此次按冻结规则从真实生成的端点 PNG 选图，该面板此前用于静态端点和 CLIP 规则评测。dev 的 T5 规则在四折训练比较中选回固定高增益，两模型的普通动态端到端时钟仍待测量。[逐提示路由、配对比较与可复算特征](results/reports/flux_context_gain_fid_v1/README.md)
 
 直接把解码图像 FD 反传到 SANA 末步的 32 个通道，在小样本上出现了过拟合。训练锚点 FD 从共享系数的 **89.5326** 降到 **89.5202**，两次留出观测却分别比共享系数高 **0.0299、0.0292**。八条训练提示四对四二分后的通道梯度平均符号一致率仅 **45.18%**。每个分数使用 400 张固定 MJHQ 锚点图、8 张 QDiff 末步后缀图以及 2,500 张训练参考图。下一项实验在 120 条 MJHQ 提示的完整标准 FID 上重新估计所有通道，实际渲染并比较共享、收缩和逐通道更新。[小样本实测与复算](results/sana/terminal_channel_fid_v1/README.md) · [直接 MJHQ 图像 FID 优化](results/sana/mjhq_channel_gradient_v1/README.md)
 
@@ -12,7 +14,7 @@ PixArt-Σ 在统一 MJHQ 终评上完成了三套部署，各生成 5,000 张图
 
 在两批共 1,200 条互不重叠的留出提示词上，PixArt-Σ 的半幅 K/V 更新取得 **FID1200 49.6651**，相同原生内核的 SVD32 为 **49.8284**。这组权重由另 200 条提示词的图像 FID 选出。合并两批已发表的图像后，配对差为 **−0.1633 [−0.8660, +0.5394]**。半幅模型在两次同场测量中为 1.5261、1.5162 秒/图，SVD32 分别为 1.5328、1.5244 秒/图。[合并结果、两组独立计时和复算命令](results/pixart/masked_kv_pooled_holdout1200_v1/README.md) · [四模型 FID–Latency 主图](results/reports/direct_fid/fid_latency_main.png)
 
-SANA 公开 NVFP4 权重的 20 个自注意力输出偏置可以在原生融合内核中恢复。在强度 0、0.5 和 1 之间，图像 FID80 选中 0.5。独立于搜索的 400 条提示词上，半幅和同后端零偏置分别得到 **FID400 102.8588 和 103.4805**，中位延迟均为 **0.5601 秒/图**。配对 ΔFID400 为 **−0.6217 [−2.2287, +0.9853]**。半幅、零偏置及第三方原发行版已登记进入统一 FID5000 评测。参考图来自 MJHQ-30K 收录的 Midjourney 图像。主图对每个模型标注评测图数，T1 和 T2 表示独立计时会话。[主图与数据](results/reports/direct_fid/README.md) · [偏置消融与部署](results/sana/exact_bias_fid_v1/results.md) · [FID5000 协议](results/sana/exact_bias_final5000_v1/protocol.json)
+SANA 公开 NVFP4 权重的 20 个自注意力输出偏置可以在原生融合内核中恢复。在强度 0、0.5 和 1 之间，图像 FID80 选中 0.5。独立于搜索的 400 条提示词上，半幅和同后端零偏置分别得到 **FID400 102.8588 和 103.4805**，中位延迟均为 **0.5601 秒/图**。配对 ΔFID400 为 **−0.6217 [−2.2287, +0.9853]**。这三套物理部署随后完成了上文的统一 FID5000 评测。参考图来自 MJHQ-30K 收录的 Midjourney 图像。主图对每个模型标注评测图数，T1 和 T2 表示独立计时会话。[主图与数据](results/reports/direct_fid/README.md) · [偏置消融与部署](results/sana/exact_bias_fid_v1/results.md) · [FID5000 协议](results/sana/exact_bias_final5000_v1/protocol.json)
 
 同种子重复生成揭示了小样本 FID 搜索的一个误差来源。SANA 原发行版前十层的偏置折叠在首次 FID80 上比原模型低 **3.7865**，相同 80 条提示词再生成一次后高 **3.4635**。保持生成图完全相同、改用 2500 张独立 MJHQ 参考图，两次的差仍分别为 **−2.6244 和 +0.7748**。新的静态输出头实验分别用局部速度分布的 Fréchet 距离和逐点 MSE 拟合相同数量的参数，再用两次独立进程的实测图像 FID400 均值选参。两个模型选择都冻结后才打开额外 400 条提示词的结果。[同种子重复](results/sana/public_bias_fid_v1/repeat80/report.md) · [参考集实验](results/sana/public_bias_fid_v1/repeat80/training_references/report.md) · [速度分布与物理权重](results/sana/public_velocity_fd_v1/report.md) · [图像 FID 对照](results/sana/public_velocity_fd_fid_v1/README.md)
 
