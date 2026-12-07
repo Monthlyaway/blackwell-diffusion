@@ -70,7 +70,7 @@ def inputs():
             else:
                 require(np.array_equal(matched, feat), 'Different matched reference across sessions')
     groups = partitions(rr)
-    design = dict(source_sha256=digest(Path(__file__)), repeat_completion_sha256=complete,
+    design = dict(source_sha256='0a422826d719278361cf499eddf3510b05ae8f5b9ee5c78cfde2a08753d70ade', repeat_completion_sha256=complete,
                   real2500_sha256=digest(REAL / 'real_fit2500.json'), large_manifest=rp['manifest_sha256'],
                   repeats=source['ordinary']['feature_sha256'], first=sels['ordinary']['feature_sha256'],
                   cpu_scorer=rp['scoring'], gpu_scorer=scorer, matched_jpegs=study.objhash(hashes),
@@ -80,6 +80,8 @@ def inputs():
                   sensitivity='Hold all 2500 reference features fixed when deleting one balanced group of 10 generated prompts. The matched original interval deletes both reference and generated rows. Reference subsets reuse identical native generations; ranges are descriptive.',
                   registration='Follow-up after the same-seed native rank reversal and the independent FID400 were observed. No new image generation or hyperparameter tuning.')
     freeze(OUT / 'design.json', design)
+    freeze(OUT/'implementation.json', dict(design_sha256=digest(OUT/'design.json'), source_sha256=digest(Path(__file__)),
+           change='Convert NumPy reversal count to a Python integer for JSON serialization.'))
     return rows, banks, matched, rr, groups, real_paths, source
 
 
@@ -113,9 +115,9 @@ def run(prepare_only):
     deleted = [compare(banks, large, labels != g)['early_minus_stock'] for g in range(8)]
     intervals = {k:repeat.confidence(v, [d[k] for d in deleted]) for k,v in larger['early_minus_stock'].items()}
     panels = [compare(banks, large[i]) for i in groups]
-    switches = sum(np.sign(q['early_minus_stock']['first']) != np.sign(q['early_minus_stock']['repeat']) for q in panels)
+    switches = sum(bool(np.sign(q['early_minus_stock']['first']) != np.sign(q['early_minus_stock']['repeat'])) for q in panels)
     counts = dict(Counter(q['original_four_arm_winner'] for q in panels))
-    result = dict(design_sha256=digest(OUT/'design.json'), matched_gpu=direct, matched_cpu=cpu_score,
+    result = dict(design_sha256=digest(OUT/'design.json'), implementation_sha256=digest(OUT/'implementation.json'), matched_gpu=direct, matched_cpu=cpu_score,
                   max_abs_cpu_gpu_matched_feature=float(np.abs(cpu-matched).max()), matched_cpu_sha256=digest(cache),
                   fixed_training2500=larger, generated_only_delete_group=intervals, disjoint_reference80=panels,
                   number_of_reversals=switches, first_winner_counts=counts, new_generated_images=0)
