@@ -1,0 +1,7 @@
+# 03:44 continuation plan
+
+Current original goal active; no new goal. Tool shell works login=false. codex_app summary calls hang; attempted with first work. get_goal succeeds. No foreign GPU compute task exists; do not touch desktop graphics/CPU services. Password not used.
+
+All three first32 search reports complete, including SANA I3 (IR1.374499, SVD1.299677, naive1.348746, BF161.372319). PixArt new discreteFFout1.070143, textKV1.007915. Original refinement queue failed at CUDA metric validation LPIPS difference2.7239e-5 vs1e-5. New metrics_resume agent owns only validate_cuda_metrics.py and temporary GPU validation; root waits for release then resumes remaining queue. Do not overlap GPU.
+
+Next: run correctedI5 images, four global E4M3 phase candidates, SANA/FLUX batching as already planned, encode search128. Score remaining32 and stop all score_watch processes via sentinel before expanding directories. Preserve32 metadata/report snapshots. Confirm top8 PixArt (close means), all4 native SANA and FLUX. Keep BF16/SVD+GPTQ/official controls. Batch1 across confirmation/final to preserve matched protocol unless actual evidence justifies change before freeze. Freeze winner and matched controls for official5000, run singleimage latency benchmark, then encode/generate/score5000 and publish actual FID/IR/CLIP quality-latency plots. Negative results remain visible; do not imply a gain merely because local MSE decreases or because first32 CI excludeszero.

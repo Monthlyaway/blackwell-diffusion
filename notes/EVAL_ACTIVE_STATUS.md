@@ -1,0 +1,18 @@
+Evaluation active status (CPU only)
+- Started SANA BF16 32 search CPU CLIPScore + ImageReward, threads=4, session3972.
+- Reading existing scorer and selector; will build standalone reporting/watcher scripts without touching runtime/calibration/native or evaluation.py fingerprints.
+- Need root's latest pending PixArt directory names for robust watcher; currently only six baseline dirs have configs.
+- Added standalone scripts/score_watch.py. It only scores complete search generation with canonical rows, full manifest/images/timings, matching seeds, and a completion snapshot newer than all generation outputs; invalid/test/capture runs are excluded. Runtime/evaluation source untouched.
+- SANA BF16 32 complete: CLIPScore 29.58772; ImageReward 1.37232 (different model; no direct comparative claim).
+- PixArt watcher is running CPU-only, threads4, session38349; log artifacts/logs/pixart_score_watch.log. It is now scoring i1_activation and will discover all later complete search1024 runs automatically. Stop cleanly after current sweep by creating artifacts/stop_score_watch.
+- Standalone report_search.py produces hash-verified table CSV/JSON/Markdown plus measured plot_campaign PNG/PDF under results/reports/pixart_search1024. Six baselines currently verify, including same runtime hashes.
+- Baseline ImageReward: SVD32 1.06351; SVD32+GPTQ 1.03807; BF16 1.02858; smooth naive .86123; raw naive .79795; naive+GPTQ .78154. SVD minus BF16 +.03493 has paired CI [-.02077,+.09536], so cannot claim better quality. SVD vs GPTQ CI [-.04590,+.11269]. SVD substantially exceeds all naive variants on this search32 subset.
+- i1_activation scored: ImageReward 1.01136 (below SVD32 mean), CLIP 28.78543, LPIPS .31853, PSNR17.82195. i1_error is now being scored.
+- All test5000 real reference files are present; no held-out scoring or generation started. Readiness/command documented in notes/FID_READINESS.md. Batched ImageReward validation runs on first8 search BF16 images only, 4 CPU threads, no evaluation source edit.
+- i1_error scored: ImageReward .97766, CLIP28.67320, LPIPS .29829, PSNR17.93725. It reduces LPIPS versus i1_activation but worsens ImageReward, reinforcing proxy-vs-quality disagreement.
+- Added automatic report watcher (session73826; artifacts/logs/search_report_watch.log), refreshing verified table/paired CI/plots as metrics.json appears. Same artifacts/stop_score_watch sentinel stops both watchers.
+- Batch ImageReward diagnostic passed numerical equivalence (<7.16e-7 max error), but only batch2 gave +15.8% short-run throughput, batch8 was 5.3% slower. Retained existing scalar scoring to avoid fingerprint churn; documented all results in notes/FID_READINESS.md.
+- i1_combined scored: ImageReward .98171, CLIP28.89820, LPIPS .30844, PSNR17.96705. I1 activation/error/combined all have lower mean ImageReward than baseline1.06351 on search32. No fingerprint differences: runtime hash ec6b8b00... identical; root's negative_prompt=None edit predates valid baselines.
+- Exact paired CI available in report: activation vs SVD Δ=-.05215,95%CI[-.13131,+.01974]; error Δ=-.08584,95%CI[-.27851,+.04564]. Neither yields evidence of an improvement. i2_ridge complete32 images and currently scoring.
+- CRITICAL NEGATIVE: i2_ridge complete CPU scores IR=-.89169, CLIP=22.98086, LPIPS=.69960, PSNR=11.41197. Full ridge is dramatically worse than SVD32. Keep negative record; regularization/blend follow-up warranted.
+- Actual I1 case inspection and interpretation written notes/eval_current.md; contact sheet saved results/reports/pixart_search1024/i1_selected_cases.png with explicit cherry-pick selection metadata. The large i1_error drop is concentrated in losing a prompt-critical laptop in the rocket/laptop prompt.

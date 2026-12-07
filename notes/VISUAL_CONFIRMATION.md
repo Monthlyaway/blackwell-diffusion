@@ -1,0 +1,9 @@
+# Search128 fixed-index visual inspection
+
+SANA: root inspected results/reports/sana_confirmation_new96_first6.png, using the fixed first6 newly added search prompts (manifest indices32–37) and BF16/SVD32/naive/I3 columns. Source image/config hashes and seeds are in the adjacent JSON. This is not score-selected or finaltest evidence.
+
+All four configurations preserve the broad subjects and styles in these six examples: overgrown building, yogurt/spoons, illustrated motorcycles, rainy street, flower line drawing, and costumed portrait. There is no obvious general collapse in this fixed set. Layout changes are visible, especially the motorcycle illustration, and fine structures differ in spoon and botanical shapes. These observations do not establish a winner or explain the aggregate ImageReward difference; the full128 scores and independent5000 remain necessary.
+
+Earlier fixed PixArt new96 examples were inspected at results/reports/pixart_confirmation_new96_first6.png. Initial32 SANA/PixArt grids remain in their archived screen32_report directories. Full prompt strings reside in artifacts/data/search.json; contact-sheet captions are visibly truncated for layout only.
+
+FLUX12B: root inspected results/reports/flux_confirmation_new96_first6.png on the same fixed indices32–37, with BF16/customSVD/officialV2/customI1/customI3 columns. All five retain the broad subjects and styles; no general collapse is apparent in these examples. Structural changes are more conspicuous than in the SANA grid: the first building's roof/enclosure, motorcycle placement, street foreground and flower arrangement vary. The yogurt image is comparatively similar. This illustrates why pixel/reference closeness and semantic image quality are different questions; it does not establish which quantizer is better. All examples are selected by fixed manifest position, not a score or preferred outcome.
