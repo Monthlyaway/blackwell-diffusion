@@ -12,7 +12,7 @@ from atomic_metadata import atomic_write_text
 # Choose the study by protocol, independent of its measured FID and latency.
 STUDIES = {
     'pixart': ('pixart_coordinate5000','pixart_reference_choice5000','pixart_line5000','pixart_physical5000','pixart_trajectory5000','pixart_masked_kv5000','fresh_final5000','unified_native5000','pixart_joint400','pixart_coordinate400','pixart_reference_choice400','pixart_pooled400','pixart_line400','pixart_local_secant400','pixart_poll400','pixart_secant400','pixart_trajectory400','pixart_masked_kv800','pixart_scope_baselines400','pixart_fid_kid400_ordinary','shrunk800'),
-    'sana': ('sana_depth5000','sana_masked_kv5000','fresh_final5000','unified_native5000','sana_depth400','sana_joint400','sana_radius2000','verification','sana_scope400','sana_centered_k400','sana_masked_kv400','sana_large_real256'),
+    'sana': ('sana_depth5000','sana_masked_kv5000','fresh_final5000','unified_native5000','sana_public400','sana_depth400','sana_joint400','sana_radius2000','verification','sana_scope400','sana_centered_k400','sana_masked_kv400','sana_large_real256'),
     'flux': ('flux_terminal5000','fresh_final5000','unified_native5000','flux_terminal400','verification','confirmation'),
     'flux_dev': ('flux_dev_v_row5000','flux_dev_floor5000','flux_dev_pooled5000','fresh_final5000','unified_native5000',
                  'flux_dev_v_row256','flux_dev_floor256','flux_dev_pooled256','confirmation'),
@@ -31,6 +31,13 @@ def panel_rows(rows, model):
             continue
         panel = [r for r in rows if r['model']==model and r['protocol']==protocol]
         if panel:
+            if protocol == 'sana_public400':
+                from plot_sana_public import DISPLAY
+                if (len(panel)!=len(DISPLAY) or {r['method'] for r in panel}!=set(DISPLAY)
+                        or len({(r['score_sha256'],r['timing_sha256'],r['timing_source']) for r in panel})!=1
+                        or any((r['count'],r['steps'],r['resolution'],r['calls'],r['native_projection_count'],r['total_projection_count'])
+                               !=(400,20,1024,10,DISPLAY[r['method']][2],200) for r in panel)):
+                    raise ValueError('Incomplete released SANA comparison or mixed clock')
             if protocol in ('flux_terminal400','flux_terminal5000'):
                 count = 5000 if protocol == 'flux_terminal5000' else 400
                 roles = {'unit', 'terminal', 'static', 'official'}
@@ -153,7 +160,7 @@ def draw(rows, output, styles, timing_only=(), paired=(), common_updates=None):
             if show_sessions:
                 label+=f" [{r['common_timing_session']}]"
             metrics=f'{r["fid"]:.3f} FID   ·   {r["seconds"]:.3f} s'
-            if r['protocol']=='sana_joint400':
+            if r['protocol'] in ('sana_joint400','sana_public400'):
                 label+=f'  ({r["native_projection_count"]}/{r["total_projection_count"]} NVFP4)'
                 metrics+=f'   ·   {r["speedup_vs_bf16"]:.2f}× BF16'
             lab.text(.11,y,label,va='center',transform=lab.transAxes,fontsize=7.6 if compact else 8.2)
@@ -162,6 +169,19 @@ def draw(rows, output, styles, timing_only=(), paired=(), common_updates=None):
                 subline=min(subline,.42*spacing)
             lab.text(.11,y-subline,metrics,
                      va='center',transform=lab.transAxes,fontsize=6.9 if compact else 7.3,color='#54636d')
+        if panel[0]['protocol'] == 'sana_public400':
+            primary = [d for d in paired if (d['model'],d['protocol'])==('sana','sana_public400') and d['primary']]
+            if (len(primary)!=1 or (primary[0]['candidate'],primary[0]['baseline'])!=('image_fid','public_nvfp4')
+                    or primary[0]['source_sha256']!=panel[0]['score_sha256']):
+                raise ValueError('Missing paired FID-selected K versus released SVDQ contrast')
+            delta = primary[0]
+            lo,hi=delta['approximate_t95']
+            lab.text(.025,.061,f"FID-selected K − released  {delta['difference']:+.2f}",fontsize=7.2,
+                     va='center',transform=lab.transAxes)
+            lab.text(.025,.002,f"Paired 95% interval  [{lo:+.2f}, {hi:+.2f}]",fontsize=6.9,color='#475965',
+                     va='center',transform=lab.transAxes)
+            paired_columns[(model,'sana_public400','image_fid')]=dict(selected_minus_release_fid=delta['difference'],
+                                                                      paired_t95_lo=lo,paired_t95_hi=hi)
         if panel[0]['protocol'] == 'flux_terminal5000':
             contrasts = [d for d in paired if (d['model'],d['protocol']) == (model,'flux_terminal5000')]
             controls = {'static':'all-step', 'unit':'custom unit', 'official':'official'}
@@ -207,7 +227,7 @@ def draw(rows, output, styles, timing_only=(), paired=(), common_updates=None):
     if any(r.get('common_timing_session') for r in selected):
         columns.extend(['source_protocol','common_timing_session','feature_path','feature_sha256','timing_sha256',
                         'score_sha256','selection_source','selection_sha256'])
-    if any(r['protocol'] in ('pixart_joint400','sana_joint400','sana_depth400','sana_depth5000') for r in selected):
+    if any(r['protocol'] in ('pixart_joint400','sana_joint400','sana_public400','sana_depth400','sana_depth5000') for r in selected):
         columns.extend(['speedup_vs_bf16','native_projection_count','total_projection_count','parameters_json','feature_path','feature_sha256','timing_sha256'])
     if any(r['protocol'] in ('flux_terminal400','flux_terminal5000') for r in selected):
         columns.extend(k for k in ('parameters_json','feature_path','feature_sha256','timing_sha256','selection_source',

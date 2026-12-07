@@ -14,6 +14,23 @@ Horizontal ranges are minima and maxima, not confidence limits. FID markers are 
 
 All FID values use 2048-dimensional clean-resized Inception features and matched MJHQ reference images. Absolute FID values depend on image count and prompt distribution. Each panel uses one checkpoint family, resolution, step count and prompt set. SANA smoothed rank 0 retains a zero low-rank branch padded to physical rank 16 in the measured kernel.
 
+## SANA released Nunchaku model on 400 development prompts
+
+The third-party released SVDQ model runs 160 of 200 logical projections in fused native NVFP4 and retains 40 BF16 text K/V projections. Its native self-attention constructor omits the nonzero output bias present in the released weights. The custom SVD32 and FID-selected K models run all 200 projections in native NVFP4. The BF16 text K/V control uses 160. All five single-image latency series come from one interleaved RTX 5090 session. [Weight and coverage audit](../../sana/public_nvfp4_baseline_v1/weights.md) · [Raw timing](../../sana/public_nvfp4_baseline_v1/latency.json)
+
+| Candidate minus control | ΔFID400 | Paired 95% interval |
+| --- | ---: | ---: |
+| **FID-selected K − Released SVDQ** | +0.8914 | [-1.2659, +3.0488] |
+| BF16 − Released SVDQ | +0.9265 | [-0.7464, +2.5995] |
+| BF16 text K/V − Released SVDQ | +0.9431 | [-0.9279, +2.8141] |
+| BF16 text K/V − BF16 | +0.0166 | [-2.1373, +2.1704] |
+| SVD32 − Released SVDQ | +1.0703 | [-1.8741, +4.0147] |
+| SVD32 − BF16 | +0.1438 | [-2.4710, +2.7586] |
+| SVD32 − BF16 text K/V | +0.1272 | [-1.9220, +2.1764] |
+| FID-selected K − BF16 | -0.0351 | [-2.1160, +2.0458] |
+| FID-selected K − BF16 text K/V | -0.0517 | [-1.8905, +1.7872] |
+| FID-selected K − SVD32 | -0.1789 | [-2.2379, +1.8802] |
+
 ## SANA text V selection on 128 search prompts
 
 All four ordinary 20-step native deployments use the same prompts, seeds and MJHQ reference features. The parent contributes 128 previously measured images. The three V updates contribute 384 new images.
@@ -78,6 +95,16 @@ PixArt FID800 plot markers use ordinary trajectories and deployment timings. Sha
 | PixArt-Σ · confirmation | bias against svd | +0.3373 | [-1.9051, +2.5797] |
 | PixArt-Σ · last_step80 | last_step against svd | +1.7385 | [-5.4680, +8.9451] |
 | PixArt-Σ · last_step80 | all_steps against svd | -1.0717 | [-6.6709, +4.5276] |
+| SANA-1.6B · sana_public400 | bf16 against public_nvfp4 | +0.9265 | [-0.7464, +2.5995] |
+| SANA-1.6B · sana_public400 | bf16_text_kv against public_nvfp4 | +0.9431 | [-0.9279, +2.8141] |
+| SANA-1.6B · sana_public400 | bf16_text_kv against bf16 | +0.0166 | [-2.1373, +2.1704] |
+| SANA-1.6B · sana_public400 | baseline against public_nvfp4 | +1.0703 | [-1.8741, +4.0147] |
+| SANA-1.6B · sana_public400 | baseline against bf16 | +0.1438 | [-2.4710, +2.7586] |
+| SANA-1.6B · sana_public400 | baseline against bf16_text_kv | +0.1272 | [-1.9220, +2.1764] |
+| SANA-1.6B · sana_public400 | image_fid against public_nvfp4 | +0.8914 | [-1.2659, +3.0488] |
+| SANA-1.6B · sana_public400 | image_fid against bf16 | -0.0351 | [-2.1160, +2.0458] |
+| SANA-1.6B · sana_public400 | image_fid against bf16_text_kv | -0.0517 | [-1.8905, +1.7872] |
+| SANA-1.6B · sana_public400 | image_fid against baseline | -0.1789 | [-2.2379, +1.8802] |
 | SANA-1.6B · sana_joint400 | bf16_text_kv against bf16 | +0.0166 | [-2.1373, +2.1704] |
 | SANA-1.6B · sana_joint400 | baseline against bf16 | +0.1438 | [-2.4710, +2.7586] |
 | SANA-1.6B · sana_joint400 | baseline against bf16_text_kv | +0.1272 | [-1.9220, +2.1764] |
