@@ -40,7 +40,10 @@ def features(path, ids):
                 or metadata["batch_size"] != 8 or metadata["tf32"] is not False
                 or len(metadata["image_hashes"]) != len(ids)):
             raise ValueError(f"Feature population or extraction settings differ at {path}")
-        return x, metadata["extractor_sha256"]
+        # Older FLUX receipts put the Inception checkpoint hash in extractor_sha256.
+        # Newer receipts store the scorer source and checkpoint hashes separately.
+        extractor = metadata["extractor_sha256"]
+        return x, (extractor, metadata.get("weights", extractor))
 
 
 def gaussian_fid(x, y):
@@ -68,7 +71,7 @@ def verify(row):
     x, extractor = features(checked_path(row["generated"], row["generated_sha256"]), ids)
     y, ref_extractor = features(checked_path(row["reference"], row["reference_sha256"]), ids)
     if extractor != ref_extractor:
-        raise ValueError("Generated and reference features use different Inception weights")
+        raise ValueError("Generated and reference features use different Inception code or weights")
     fid = gaussian_fid(x, y)
     score = json.loads(checked_path(row["score_source"], row["score_sha256"]).read_text())
     if (not math.isclose(fid, lookup(score, row["fid_key"]), rel_tol=0, abs_tol=1e-7)
