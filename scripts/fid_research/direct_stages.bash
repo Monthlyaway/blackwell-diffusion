@@ -113,6 +113,23 @@ if [[ -s "$dev_v/selection.json" ]]; then
             "$py" "$dir/flux_dev_v_row_fid.py" confirm
 fi
 dev_floor=results/flux_dev/text_ff_floor_fid_v1
+dev_floor_trajectory=results/flux_dev/text_ff_floor_trajectory_v1
+dev_floor_final=results/flux_dev/text_ff_floor_final5000_v1
+dev_floor_env=(env -u MKL_NUM_THREADS PYTHONPATH="artifacts/software/triton34:$PYTHONPATH" OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4)
+verify_dev_floor_output() {
+    local script=$1 folder=$2
+    "${dev_floor_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/$script" verify &&
+        sha256sum "$folder/completion.json" > "$folder/verified.sha256.tmp" &&
+        mv "$folder/verified.sha256.tmp" "$folder/verified.sha256"
+}
+if [[ -s "$dev_floor/protocol.json" && -s "$dev_floor/implementation.json" && -s "$dev_floor_trajectory/protocol.json" ]]; then
+    run_stage flux-dev-text-floor-trajectory "$dev_floor_trajectory/completion.json" \
+        "${dev_floor_env[@]}" "$py" "$dir/flux_dev_floor_trajectory.py" run
+fi
+if [[ -s "$dev_floor_trajectory/completion.json" ]]; then
+    run_stage flux-dev-text-floor-trajectory-verify "$dev_floor_trajectory/verified.sha256" \
+        verify_dev_floor_output flux_dev_floor_trajectory.py "$dev_floor_trajectory"
+fi
 if [[ -s results/pixart/masked_kv_final5000_v1/completion.json && -s "$dev_floor/implementation.json" ]]; then
     run_stage flux-dev-text-floor-fid128 "$dev_floor/selection.json" \
         env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_dev_floor_fid.py" fit
@@ -120,6 +137,24 @@ fi
 if [[ -s "$dev_floor/selection.json" ]]; then
     run_stage flux-dev-text-floor-fid256 "$dev_floor/completion.json" \
         env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_dev_floor_fid.py" confirm
+fi
+if [[ -s "$dev_floor/completion.json" && -s "$dev_floor_final/implementation.json" ]]; then
+    run_stage flux-dev-text-floor-final-gate "$dev_floor_final/selection.json" \
+        "${dev_floor_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/flux_dev_floor_final5000.py" gate
+fi
+if [[ -s "$dev_floor_final/selection.json" && ! -s "$dev_floor_final/completion.json" ]]; then
+    if [[ -s results/flux_dev/unified_native_final5000_v1/completion.json ]]; then
+        run_stage flux-dev-text-floor-final5000 "$dev_floor_final/completion.json" \
+            "${dev_floor_env[@]}" "$py" "$dir/flux_dev_floor_final5000.py" run
+    elif "$py" -c 'import json, sys; sys.exit(json.load(open(sys.argv[1]))["advance"] is not False)' "$dev_floor_final/selection.json"; then
+        # Recover an interruption between freezing a closed gate and publishing its zero-image receipt.
+        run_stage flux-dev-text-floor-final-close "$dev_floor_final/completion.json" \
+            "${dev_floor_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/flux_dev_floor_final5000.py" gate
+    fi
+fi
+if [[ -s "$dev_floor_final/completion.json" ]]; then
+    run_stage flux-dev-text-floor-final-verify "$dev_floor_final/verified.sha256" \
+        verify_dev_floor_output flux_dev_floor_final5000.py "$dev_floor_final"
 fi
 dev_v_final=results/flux_dev/v_row_gain_final5000_v1
 if [[ -s "$dev_v/completion.json" && -s "$dev_v_final/implementation.json" ]]; then
