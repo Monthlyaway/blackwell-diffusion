@@ -307,6 +307,32 @@ if [[ -s results/flux_dev/direct_fid_final5000/completion.json && -s "$dev_poole
         env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_dev_unified_final5000.py" evaluate
 fi
 
+cfg_image=results/sana/public_cfg_image_fid_v1
+if [[ -s "$cfg_image/protocol.json" && -s "$velocity_fid/search-a/completion.json" &&
+      -s "$velocity_fid/search-b/completion.json" ]]; then
+    run_stage sana-cfg-image-fid400-first "$cfg_image/search-a/completion.json" \
+        "${velocity_env[@]}" "$py" "$dir/sana_cfg_image_fid.py" search-a
+fi
+if [[ -s "$cfg_image/search-a/completion.json" ]]; then
+    run_stage sana-cfg-image-fid400-repeat "$cfg_image/search-b/completion.json" \
+        "${velocity_env[@]}" "$py" "$dir/sana_cfg_image_fid.py" search-b
+fi
+if [[ -s "$cfg_image/search-b/completion.json" ]]; then
+    run_stage sana-cfg-image-select "$cfg_image/selection.json" \
+        "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/sana_cfg_image_fid.py" select
+fi
+if [[ -s "$cfg_image/selection.json" ]]; then
+    run_stage sana-cfg-native-bf16-holdout400 "$cfg_image/completion.json" \
+        "${velocity_env[@]}" "$py" "$dir/sana_cfg_image_fid.py" confirm
+fi
+if [[ -s "$cfg_image/completion.json" ]]; then
+    verify_cfg_image() {
+        "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/sana_cfg_image_fid.py" verify &&
+            sha256sum "$cfg_image/completion.json" > "$cfg_image/verified.sha256.tmp" &&
+            mv "$cfg_image/verified.sha256.tmp" "$cfg_image/verified.sha256"
+    }
+    run_stage sana-cfg-native-bf16-verify400 "$cfg_image/verified.sha256" verify_cfg_image
+fi
 sana_depth=results/sana/depth_fid_v1
 if [[ -s results/pixart/masked_kv_final5000_v1/completion.json && -s "$sana_depth/initialization.json" ]]; then
     run_stage sana-depth-fid100 "$sana_depth/fit_selection.json" \
