@@ -752,6 +752,19 @@ if [[ -s "$schnell_context/extraction.json" ]]; then
         "${schnell_context_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$schnell_context_driver" evaluate
 fi
 
+quadrature=results/flux/terminal_quadrature_fid_v1
+quadrature_state=implementation.json
+for spec in 'driver capture geometry.json' 'driver train train/render.json' 'score train selection.json' \
+            'driver native holdout/native.json' 'driver bf16 holdout/bf16.json' 'driver combine holdout/render.json' \
+            'score holdout confirmation.json'; do
+    read -r program step output <<< "$spec"
+    if [[ -s "$quadrature/$quadrature_state" ]]; then
+        run_stage --no-plot "flux-schnell-quadrature-$program-$step" "$quadrature/$output" \
+            "${schnell_context_env[@]}" "$py" "$dir/flux_quadrature_$program.py" "$step"
+    fi
+    quadrature_state="$output"
+done
+
 schnell_context_final=results/flux/context_gain_final5000_v1
 schnell_context_final_driver="$dir/flux_schnell_context_final5000.py"
 if [[ -s "$schnell_context/verified.sha256" && -s "$schnell_context_final/implementation.json" ]]; then
