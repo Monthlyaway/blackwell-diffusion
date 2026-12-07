@@ -51,11 +51,20 @@ def load_group(directory,rows,reference,*,head):
         hashes=[digest(image_root/a/(r['filename']+'.png')) for r in rows]
         require(hashes==rec['images' if head else 'pngs'][a],'Different ordinary pixels')
     with np.load(directory/'confirm400/features.npz',allow_pickle=False) as f:
-        require(f['ids'].tolist()==[r['id'] for r in rows] and np.array_equal(f['groups'],groups(rows))
-                and np.array_equal(f['reference'],reference),'Different prompt ordering, groups or JPEG features')
+        require(f['ids'].tolist()==[r['id'] for r in rows] and np.array_equal(f['groups'],groups(rows)),
+                'Different prompt or group ordering')
+        own_reference = f['reference'].astype(float)
+        require(own_reference.shape==reference.shape and np.isfinite(own_reference).all(), 'Invalid reference features')
         data={a:f[a].astype(float) for a in ('stock',active)}
-    require(all(abs(gaussian_fid(data[k],reference)-rec['scores'][k])<1e-7 for k in data),'Score mismatch')
-    return data['stock'],data[active],digest(directory/'confirm400/execution.json')
+    own={a:gaussian_fid(x,own_reference) for a,x in data.items()}
+    require(all(abs(own[k]-rec['scores'][k])<1e-7 for k in data),'Original image FID does not reproduce')
+    canonical={a:gaussian_fid(x,reference) for a,x in data.items()}
+    audit=dict(original_scores=own,common_reference_scores=canonical,
+               score_change={a:canonical[a]-own[a] for a in data},
+               max_feature_difference=float(np.max(np.abs(own_reference-reference))),
+               relative_feature_l2=float(np.linalg.norm(own_reference-reference)/np.linalg.norm(reference)),
+               feature_bank=digest(directory/'confirm400/features.npz'))
+    return data['stock'],data[active],digest(directory/'confirm400/execution.json'),audit
 
 
 def run():
@@ -86,8 +95,8 @@ def run():
         uniform=f['features'].astype(float)
     require(abs(gaussian_fid(uniform,real)-second['fids']['native_crossfit'])<1e-7,'Crossfit score mismatch')
     s0=data['native_stock']
-    s1,offset,e1=load_group(OFFSET,rows,real,head=False)
-    s2,fit_head,e2=load_group(physical.OUT,rows,real,head=True)
+    s1,offset,e1,offset_ref=load_group(OFFSET,rows,real,head=False)
+    s2,fit_head,e2,head_ref=load_group(physical.OUT,rows,real,head=True)
     hardware=read(STUDY/'holdout_protocol.json')['stock_transformer']
     require(read(physical.cap.PARENT)['stock_transformer']==hardware and
             read(physical.OUT/'confirm400/execution.json')['native']==hardware and
@@ -120,8 +129,8 @@ def run():
     save_bank(OUT/'rows.npz',**archive)
     inputs=[STUDY/'holdout_completion.json',STUDY/'holdout_result.json',cross.OUT/'confirm_completion.json',
             cross.OUT/'confirm_result.json',OFFSET/'confirmation.json',physical.OUT/'confirmation.json',
-            parent.cap.midpoint.CONFIRM,OUT/'design.md',Path(__file__)]
-    store_result(OUT/'result.json',dict(n=len(ids),controls=controls,paired=paired,geometry=geom,delete_scores=tables[1:],
+            parent.cap.midpoint.CONFIRM,OUT/'design.md',OUT/'reference_replay.md',Path(__file__)]
+    store_result(OUT/'result.json',dict(n=len(ids),reference_extractions=dict(offset=offset_ref,head=head_ref),controls=controls,paired=paired,geometry=geom,delete_scores=tables[1:],
                  sources={str(p.resolve().relative_to(parent.ROOT)):digest(p) for p in inputs},rows_sha256=digest(OUT/'rows.npz')))
 
 
