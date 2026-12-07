@@ -11,8 +11,9 @@ from plot_sana_head_final import PANEL
 
 MIDPOINT = 'sana_midpoint_history5000'
 BLEND = 'sana_terminal_blend5000'
-SERIES = {PANEL:'head', MIDPOINT:'midpoint', BLEND:'blend'}
-FINALISTS = {PANEL:{'static', 'late'}, MIDPOINT:{'fd', 'mse'}, BLEND:{'minus_half','quarter','half','one'}}
+CHANNEL = 'sana_mjhq_channel_gradient5000'
+SERIES = {PANEL:'head', MIDPOINT:'midpoint', BLEND:'blend', CHANNEL:'channel'}
+FINALISTS = {PANEL:{'static', 'late'}, MIDPOINT:{'fd', 'mse'}, BLEND:{'minus_half','quarter','half','one'}, CHANNEL:{'selected'}}
 
 
 def linked_arms(rows, protocol=PANEL):
@@ -46,6 +47,9 @@ def linked_arms(rows, protocol=PANEL):
 
 
 def published_rows(plot, rows, protocol=PANEL, paired=None, metrics=None):
+    if protocol == CHANNEL:
+        from plot_sana_mjhq_channel_final import published_rows as channel_rows
+        return channel_rows(plot,metrics,rows,paired or ())
     if protocol == BLEND:
         from types import SimpleNamespace
         from plot_sana_blend_final import published_rows as blend_rows

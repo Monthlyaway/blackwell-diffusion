@@ -224,6 +224,7 @@ def publish(plot, metrics, rows, markers, output, styles, timing_only, paired=()
     fused.published_rows(plot,comparable)
     head.published_rows(plot,comparable)
     blend_closed = head.published_rows(plot,comparable,head.BLEND,paired,metrics)
+    channel_closed = head.published_rows(plot,comparable,head.CHANNEL,paired,metrics)
     midpoint_closed = head.published_rows(plot,comparable,head.MIDPOINT,paired)
     promotions = promoted_sources(plot, comparable)
     proofs = {m:{v for k,v in d["role_features"].items() if k in REQUIRED[m]} for m,d in markers.items()}
@@ -350,6 +351,8 @@ def publish(plot, metrics, rows, markers, output, styles, timing_only, paired=()
     result.update(promoted_sana)
     if blend_closed:
         result[head.BLEND] = blend_closed
+    if channel_closed:
+        result[head.CHANNEL] = channel_closed
     if midpoint_closed:
         result[head.MIDPOINT] = midpoint_closed
     if sana_paired:

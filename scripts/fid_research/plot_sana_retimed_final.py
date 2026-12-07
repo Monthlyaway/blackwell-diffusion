@@ -8,10 +8,10 @@ from sana_public_velocity_fid import verify_numbers as verify, objhash, require
 
 
 def comparison(plot, metrics, root, donor_root, panel, arm, plan, cohort, labels, donor, stock_receipts,
-               report, raw, settings, names, read_bank):
+               report, raw, settings, names, read_bank, *, score_file='confirmation.json'):
     ids = [r['id'] for r in cohort]
     roles = ['stock',arm]
-    selection, score, clock = (root/file for file in ('decision.json','confirmation.json','latency.json'))
+    selection, score, clock = (root/file for file in ('decision.json',score_file,'latency.json'))
     score_hash, clock_hash = map(plot.digest, (score,clock))
     run = report['run']
     ordinary = report['ordinary']
@@ -43,7 +43,7 @@ def comparison(plot, metrics, root, donor_root, panel, arm, plan, cohort, labels
         se, bounds = interval(value, [v[role]['fid'] for v in stats['deleted_scores']])
         origin = donor_root/'confirmation.json' if stock else score
         params = dict(physical=settings[role]['physical'],schedule_physical=settings[role]['schedule_physical'],
-                      transformer=plan['physical']['released'], generation_run=donor['run'] if stock else run, timing_run=run)
+                      transformer=plan['physical']['released'], generation_run=donor['run'] if stock else run, timing_run=raw['run'])
         params.update(settings[role])
         params.update(reference_array_sha256=ref_sha, native_projections=160, total_projections=200,
                       donor_completion_sha256=donor['stock_completion_sha256'], donor_execution_sha256=donor['run'],
