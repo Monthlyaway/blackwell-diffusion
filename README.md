@@ -2,6 +2,10 @@
 
 ## 直接用 FID 选参
 
+SANA 公开 NVFP4 权重的 20 个自注意力输出偏置可以在原生融合内核中恢复。在强度 0、0.5 和 1 之间，图像 FID80 选中 0.5。独立于搜索的 400 条提示词上，半幅和同后端零偏置分别得到 **FID400 102.8588 和 103.4805**，中位延迟均为 **0.5601 秒/图**。配对 ΔFID400 为 **−0.6217 [−2.2287, +0.9853]**。半幅、零偏置及第三方原发行版已登记进入统一 FID5000 评测。参考图来自 MJHQ-30K 收录的 Midjourney 图像。主图对每个模型标注评测图数，T1 和 T2 表示独立计时会话。[主图与数据](results/reports/direct_fid/README.md) · [偏置消融与部署](results/sana/exact_bias_fid_v1/results.md) · [FID5000 协议](results/sana/exact_bias_final5000_v1/protocol.json)
+
+同种子重复生成揭示了小样本 FID 搜索的一个误差来源。SANA 原发行版前十层的偏置折叠在首次 FID80 上比原模型低 **3.7865**，相同 80 条提示词再生成一次后高 **3.4635**。保持生成图完全相同、改用 2500 张独立 MJHQ 参考图，两次的差仍分别为 **−2.6244 和 +0.7748**。新的静态输出头实验分别用局部速度分布的 Fréchet 距离和逐点 MSE 拟合相同数量的参数，再用两次独立进程的实测图像 FID400 均值选参。两个模型选择都冻结后才打开额外 400 条提示词的结果。[同种子重复](results/sana/public_bias_fid_v1/repeat80/report.md) · [参考集实验](results/sana/public_bias_fid_v1/repeat80/training_references/report.md) · [速度分布与物理权重](results/sana/public_velocity_fd_v1/report.md) · [图像 FID 对照](results/sana/public_velocity_fd_fid_v1/README.md)
+
 在旧版 PixArt-Σ 的 42 套量化配置中，用相同 32 条提示词的生成图按 FID 重选。原 ImageReward 第 29 名的配置取得最低 **FID32 232.5438**，ImageReward 赢家为 239.0956，SVD32 为 237.9678。冻结 FID32 赢家后，在另外 96 条提示词上补齐生成。三者的 **FID96 分别为 191.9045、187.5874、188.1172**，同场交错计时分别为 1.5545、1.5539、1.5529 秒/图。直接 FID 选择减 ImageReward 选择的配对差为 **+4.3171 [−2.6221, +11.2563]**，减 SVD32 为 **+3.7872 [−0.6879, +8.2624]**。32 图筛选收益在留出集上发生反转，两个区间都包含零。[42 套原始筛选](results/pixart/archive_screen_fid_v1/report.md) · [留出 96 图的 FID–Latency 图](results/pixart/archive_screen_fid_v1/followup96/fid_latency.png) · [配对结果与时间](results/pixart/archive_screen_fid_v1/followup96/result.json)
 
 公开的第三方 SANA-1.6B SVDQ NVFP4 检查点在 Nunchaku 融合内核上取得 **FID400 103.0305、0.5536 秒/图**。相同提示词上的自定义 FID 选择、原生 SVD32、BF16 分别为 103.9220、104.1008、103.9571，同场单图中位延迟分别为 0.9079、0.9113、1.1708 秒。自定义 FID 选择减公开模型为 **+0.8914 [−1.2659, +3.0488]**。公开模型采用 160/200 个原生 NVFP4 逻辑投影并保留 BF16 文本 K/V，自定义 FID 选择使用 200/200 个。该比较涵盖执行后端、量化权重和投影覆盖差异。[五臂 FID–Latency](results/sana/public_nvfp4_baseline_v1/fid_latency.png) · [原始计时和配对差值](results/sana/public_nvfp4_baseline_v1/confirmation.json) · [四模型主图](results/reports/direct_fid/fid_latency_main.png)
