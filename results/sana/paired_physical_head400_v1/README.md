@@ -27,3 +27,6 @@ CUDA_VISIBLE_DEVICES='' .venv/bin/python "$driver" verify
 ```
 
 第一个 GPU 阶段准备 400 个冻结输入的文本嵌入，仅在第一条执行原始采样器和发行版末步复现。全量采集复用这一条的终态，随后还有 399 条普通轨迹。检查点仅保留最后一步所需张量与对应 PNG，位于本实验目录。评分后可用 `features.npz`、`result.json` 和 `report.md` 复核数值。源码检查和逐图完整性验证还需要原始状态、PNG 与源图像。
+
+
+新面板已完成 400 条普通发行版前缀和 800 张替代输出头图。发行版、配对 FID120 头、FD520 头的实图 FID400 分别为 **102.640464、102.640461、102.668137**。主比较 FD520 减配对头为 **+0.027677 [−0.160599,+0.215952]**。使用相同隐状态重新计算发行版头，在 400 条提示上的末步隐变量与解码 RGB 均逐值复现。图中普通部署和共前缀使用两组不同的 400 条提示。[全部配对区间](report.md) · [实际图像特征](features.npz) · [激活和 FID 有限变化](../head_activation_transfer_v1/README.md) · [FID–Latency 与配对差图](ordinary_and_paired_fid400.png) · [矢量图](ordinary_and_paired_fid400.pdf)
