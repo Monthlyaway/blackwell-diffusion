@@ -149,6 +149,28 @@ if [[ -s results/pixart/masked_kv_final5000_v1/execution.json ]]; then
     run_stage pixart-masked-kv-final5000 results/pixart/masked_kv_final5000_v1/completion.json \
         env OPENBLAS_NUM_THREADS=4 OMP_NUM_THREADS=4 "$py" "$dir/pixart_kv_final5000.py"
 fi
+velocity_fid=results/sana/public_velocity_fid_v1
+velocity_env=(env PYTHONPATH="$dir:$PYTHONPATH" OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1)
+if [[ -s "$velocity_fid/protocol.json" && -s results/pixart/masked_kv_final5000_v1/completion.json ]]; then
+    run_stage sana-output-head-fid400-first "$velocity_fid/search-a/completion.json" \
+        "${velocity_env[@]}" "$py" "$dir/sana_public_velocity_fid.py" search-a
+fi
+if [[ -s "$velocity_fid/search-a/completion.json" ]]; then
+    run_stage sana-output-head-fid400-repeat "$velocity_fid/search-b/completion.json" \
+        "${velocity_env[@]}" "$py" "$dir/sana_public_velocity_fid.py" search-b
+fi
+if [[ -s "$velocity_fid/search-b/completion.json" ]]; then
+    run_stage sana-output-head-fid400-select "$velocity_fid/selection.json" \
+        "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/sana_public_velocity_fid.py" select
+fi
+if [[ -s "$velocity_fid/selection.json" ]]; then
+    run_stage sana-output-head-holdout400 "$velocity_fid/completion.json" \
+        "${velocity_env[@]}" "$py" "$dir/sana_public_velocity_fid.py" confirm
+fi
+if [[ -s "$velocity_fid/completion.json" ]]; then
+    run_stage sana-output-head-holdout400-verify "$velocity_fid/verified.sha256" \
+        verify_native_comparison "$velocity_fid" sana_public_velocity_fid.py 2
+fi
 public_final=results/sana/public_bias_final5000_v1
 if [[ -s "$public_final/decision.json" && -s results/pixart/masked_kv_final5000_v1/completion.json ]]; then
     run_stage sana-fused-public-final5000 "$public_final/completion.json" \
