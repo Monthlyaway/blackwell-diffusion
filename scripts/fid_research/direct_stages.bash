@@ -304,6 +304,10 @@ if [[ -s "$spectral_bias/forecast.json" && -s "$exact_final/verified.sha256" ]];
     run_stage --no-plot sana-bias-spectral-forecast5000 "$spectral_bias/outcome.json" \
         "${sana_public_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/sana_bias_spectral_fid.py" compare
 fi
+if [[ -s "$exact_final/verified.sha256" && -s "$public_final/deployment_sources.csv" ]]; then
+    run_stage --no-plot sana-exact-bias-publish5000 "$exact_final/README.md" \
+        env CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=3 "$py" "$dir/publish_sana_exact_bias.py"
+fi
 if [[ -s "$velocity_head_final/decision.json" && -s "$public_final/verified.sha256" ]] &&
     "$py" -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["promote"] else 1)' "$velocity_head_final/decision.json"; then
     run_stage --no-plot sana-output-head-final5000 "$velocity_head_final/completion.json" \
