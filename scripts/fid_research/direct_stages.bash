@@ -790,6 +790,25 @@ if [[ -s "$schnell_context/extraction.json" ]]; then
         "${schnell_context_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$schnell_context_driver" evaluate
 fi
 
+policy_live="$schnell_policy/ordinary_quality2000"
+policy_live_driver="$dir/flux_policy_native_quality.py"
+if [[ -s "$policy_live/protocol.json" && -s "$policy_clock/verified.sha256" ]]; then
+    run_stage --no-plot flux-schnell-expected-fid-live-gate "$policy_live/gate.json" \
+        "${schnell_context_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$policy_live_driver" gate
+fi
+if [[ -s "$policy_live/gate.json" && -s "$schnell_context/verified.sha256" && ! -s "$policy_live/completion.json" ]]; then
+    run_stage --no-plot flux-schnell-expected-fid-live2000 "$policy_live/generation.json" \
+        "${schnell_context_env[@]}" "$py" "$policy_live_driver" generate
+fi
+if [[ -s "$policy_live/generation.json" ]]; then
+    run_stage --no-plot flux-schnell-expected-fid-live-features "$policy_live/extraction.json" \
+        "${schnell_context_env[@]}" "$py" "$policy_live_driver" extract
+fi
+if [[ -s "$policy_live/extraction.json" ]]; then
+    run_stage --no-plot flux-schnell-expected-fid-live-score "$policy_live/completion.json" \
+        "${schnell_context_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$policy_live_driver" score
+fi
+
 quadrature=results/flux/terminal_quadrature_fid_v1
 quadrature_state=implementation.json
 for spec in 'driver capture geometry.json' 'driver train train/render.json' 'score train selection.json' \
