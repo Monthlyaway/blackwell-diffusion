@@ -31,6 +31,8 @@ The third-party released SVDQ model runs 160 of 200 logical projections in fused
 | FID-selected K − BF16 text K/V | -0.0517 | [-1.8905, +1.7872] |
 | FID-selected K − SVD32 | -0.1789 | [-2.2379, +1.8802] |
 
+A separate four-candidate FID80 search selected the **early** physical bias configuration. Its paired FID400 difference against the release is +0.3436. [Search](../../sana/public_bias_fid_v1/selection.json) · [Confirmation](../../sana/public_bias_fid_v1/confirmation.json)
+
 ## SANA text V selection on 128 search prompts
 
 All four ordinary 20-step native deployments use the same prompts, seeds and MJHQ reference features. The parent contributes 128 previously measured images. The three V updates contribute 384 new images.
