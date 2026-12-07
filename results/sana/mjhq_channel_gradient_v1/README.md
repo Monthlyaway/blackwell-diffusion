@@ -57,3 +57,18 @@ CUDA_VISIBLE_DEVICES='' .venv/bin/python "$driver" verify
 ```
 
 首次 CPU 预检发现，引用发行版来源表的辅助文件在偏置实验中追加了延迟比的说明，文件哈希发生变化。已在训练图像生成前核对两版 `release_source` 的语法树完全相同，更新这一项文件哈希，重新通过预检。[首次绑定](../mjhq_channel_gradient_final5000_v1/protocol_initial.json)
+
+### 在相同 PNG 上核对 CPU 图像梯度
+
+首次 120 张标准 GPU FID 为 **174.406693**。第一条图像的 CPU/GPU Inception 相对 L2 差为 0.000104，超过旧程序的 0.000100 阈值，训练在产生第一条梯度前退出。独立在 CPU 上从磁盘逐张提取原始 PNG，120 张中有 28 张超过该阈值，最大相对 L2 差 0.000150，最大逐元素差 0.000657。将这份 CPU 生成特征与同一 GPU 真实特征比较，得到 174.407079。[逐图差异和输入哈希](adjoint_check/reference.json)
+
+重跑时使用原始 GPU 特征计算集合 FID 及其导数。分别在相同后端核对 VJP 前向和存档 PNG：GPU 解码 RGB 逐字节一致，CPU 导数前向的全部 120 个特征向量与同设备物理 PNG 提取逐项相等。在相同的零更新末步潜变量上，共享一次解码器反传，分别求出历史速度通道系数和常量速度偏移的梯度。最大 CUDA 内存分配 16.79 GiB。候选的训练分数仍使用 GPU 从实际 PNG 提取的图像特征。[逐图梯度收据](adjoint_check/complete.json) · [复现实验代码](../../../scripts/fid_research/sana_mjhq_vjp_replay.py)
+
+```bash
+export PYTHONPATH=src:scripts:vendor/deepcompressor
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2 MKL_NUM_THREADS=2
+CUDA_VISIBLE_DEVICES='' .venv/bin/python scripts/fid_research/sana_mjhq_vjp_replay.py references
+.venv/bin/python scripts/fid_research/sana_mjhq_vjp_replay.py backward
+.venv/bin/python scripts/fid_research/sana_mjhq_channel_optimizer.py gradient
+.venv/bin/python scripts/fid_research/sana_mjhq_channel_optimizer.py select
+```

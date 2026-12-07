@@ -389,8 +389,18 @@ if [[ -s "$channel_mjhq/capture.json" ]]; then
     run_stage --no-plot sana-channel-gradient-stock-fid120 "$channel_mjhq/stock_fid.json" \
         "${velocity_env[@]}" "$py" "$channel_capture" score
 fi
-if [[ -s "$channel_mjhq/stock_fid.json" ]]; then
-    run_stage --no-plot sana-channel-gradient-fit120 "$channel_mjhq/proposals.json" \
+offset_mjhq=results/sana/terminal_offset_fid_v1
+adjoint_check="$channel_mjhq/adjoint_check"
+if [[ -s "$channel_mjhq/stock_fid.json" && -s "$offset_mjhq/mjhq_protocol.json" ]]; then
+    run_stage --no-plot sana-terminal-image-vjp-reference120 "$adjoint_check/reference.json" \
+        "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/sana_mjhq_vjp_replay.py" references
+fi
+if [[ -s "$adjoint_check/reference.json" ]]; then
+    run_stage --no-plot sana-terminal-image-vjp120 "$adjoint_check/complete.json" \
+        "${velocity_env[@]}" "$py" "$dir/sana_mjhq_vjp_replay.py" backward
+fi
+if [[ -s "$adjoint_check/complete.json" ]]; then
+    run_stage --no-plot sana-channel-gradient-fit120-verified-pixels "$channel_mjhq/proposals.json" \
         "${velocity_env[@]}" "$py" "$channel_opt" gradient
 fi
 if [[ -s "$channel_mjhq/proposals.json" ]]; then
@@ -400,6 +410,10 @@ fi
 if [[ -s "$channel_mjhq/selection.json" ]]; then
     run_stage --no-plot sana-channel-gradient-verify120 "$channel_mjhq/selection.verified.sha256" \
         "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$channel_opt" verify
+fi
+if [[ -s "$adjoint_check/complete.json" ]]; then
+    run_stage --no-plot sana-terminal-offset-fit120 "$offset_mjhq/mjhq_selection.json" \
+        "${velocity_env[@]}" "$py" "$dir/sana_offset_mjhq.py" fit
 fi
 
 schnell_repeat=results/flux/repeated_prompt_gain_fid_v1
@@ -515,6 +529,10 @@ if [[ -s "$schnell_context_final/extraction.json" ]]; then
         "${schnell_context_env[@]}" CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=4 "$py" "$schnell_context_final_driver" evaluate
 fi
 
+if [[ -s "$offset_mjhq/mjhq_selection.json" ]]; then
+    run_stage --no-plot sana-terminal-offset-holdout400 "$offset_mjhq/confirmation.json" \
+        "${velocity_env[@]}" "$py" "$dir/sana_offset_confirm.py"
+fi
 if [[ -s "$channel_mjhq/selection.verified.sha256" && -s "$channel_mjhq/holdout_implementation.json" ]]; then
     run_stage --no-plot sana-channel-gradient-holdout400 "$channel_mjhq/holdout_completion.json" \
         "${velocity_env[@]}" "$py" "$dir/sana_mjhq_channel_holdout.py" confirm
