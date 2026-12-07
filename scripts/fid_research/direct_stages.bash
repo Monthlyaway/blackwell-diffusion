@@ -537,6 +537,21 @@ if [[ -s "$lite_result/extraction.json" ]]; then
         "${schnell_context_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/flux_lite_public_comparison.py" evaluate
 fi
 
+anchored_head=results/sana/anchored_physical_head_v1
+anchored_driver="$dir/sana_anchored_physical_head.py"
+if [[ -s "$anchored_head/protocol.json" && -s "$physical_head/selection.json" ]]; then
+    run_stage --no-plot sana-anchored-physical-head-fit "$anchored_head/proposal.json" \
+        "${velocity_env[@]}" "$py" "$anchored_driver" fit
+fi
+if [[ -s "$anchored_head/proposal.json" ]]; then
+    run_stage --no-plot sana-anchored-physical-head-fd520 "$anchored_head/selection.json" \
+        "${velocity_env[@]}" "$py" "$anchored_driver" select
+fi
+if [[ -s "$anchored_head/selection.json" ]]; then
+    run_stage --no-plot sana-anchored-physical-head-verify "$anchored_head/selection.verified.sha256" \
+        "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$anchored_driver" verify
+fi
+
 lite_shared=results/flux/lite_shared_qkv_fid_v1
 if [[ -s "$lite_shared/implementation.json" && -s "$lite_result/lite/smoke/render.json" ]]; then
     run_stage --no-plot flux-schnell-shared-qkv-smoke "$lite_shared/smoke.json" \
