@@ -1355,6 +1355,7 @@ def merge_sana_display(rows, sensitivity):
 def render(rows, sensitivity, output, timing_only=()):
     from plot_sana_scope400 import PANEL as sana_scope400, TITLE as sana_scope_title
     from plot_sana_public_heads import TITLES as sana_head_titles
+    from plot_sana_head_final import PANEL as sana_head5000, TITLE as sana_head_final_title
     from plot_sana_cfg_image import PANEL as sana_cfg400, TITLE as sana_cfg_title
     from plot_sana_official_int4 import PANEL as sana_int4_400, TITLE as sana_int4_title
     from plot_sana_fused_final import TITLES as sana_fused_titles, PUBLIC as sana_stock_final, REBUILT as sana_rebuilt_final
@@ -1391,7 +1392,7 @@ def render(rows, sensitivity, output, timing_only=()):
                          "axes.spines.right": False, "axes.edgecolor": "#aeb6bd", "text.color": "#192b39",
                          "axes.labelcolor": "#273b4b", "xtick.color": "#465562", "ytick.color": "#465562"})
     sections = []
-    for protocol in ("official", "confirmation", "sana_large_real256", "last_step80", "up320_fid", "up320_kid", "paired_last_step2000", "verification", "sana_radius2000", *sana_kv_titles, *sana_depth_titles, sana_scope400, sana_joint400, sana_public400, sana_exact400, *sana_head_titles, sana_cfg400, sana_int4_400, *sana_fused_titles, sana_null400, flux_terminal400, flux_terminal5000, *dev_physical_titles, "fresh_final5000", "pixart_scope_baselines400", *gated_titles, oof_panel, kv_panel, trajectory_panel, secant_panel, local_secant_panel, poll_panel, kv_final_panel, trajectory_final_panel, physical_final_panel, *line_titles, *pooled_titles, ref_panel, *coordinate_titles, joint_panel, dev_pool_final, "unified_native5000"):
+    for protocol in ("official", "confirmation", "sana_large_real256", "last_step80", "up320_fid", "up320_kid", "paired_last_step2000", "verification", "sana_radius2000", *sana_kv_titles, *sana_depth_titles, sana_scope400, sana_joint400, sana_public400, sana_exact400, *sana_head_titles, sana_cfg400, sana_int4_400, *sana_fused_titles, sana_head5000, sana_null400, flux_terminal400, flux_terminal5000, *dev_physical_titles, "fresh_final5000", "pixart_scope_baselines400", *gated_titles, oof_panel, kv_panel, trajectory_panel, secant_panel, local_secant_panel, poll_panel, kv_final_panel, trajectory_final_panel, physical_final_panel, *line_titles, *pooled_titles, ref_panel, *coordinate_titles, joint_panel, dev_pool_final, "unified_native5000"):
         group = []
         for model in MODEL_NAMES:
             points = [r for r in rows if r["model"] == model and r["protocol"] == protocol]
@@ -1439,7 +1440,7 @@ def render(rows, sensitivity, output, timing_only=()):
                    "unified_native5000":"Native incumbents · common final MJHQ5000",
                    "deployed800":"PixArt-Σ · ordinary deployments on 800 held-out prompts",
                    "pixart_scope_baselines400":"PixArt-Σ · BF16, custom SVD32 and FID/KID fits · common deployment benchmark",
-                   **sana_kv_titles, **sana_depth_titles, **sana_fused_titles, **sana_head_titles, sana_cfg400:sana_cfg_title, sana_int4_400:sana_int4_title, sana_scope400:sana_scope_title, sana_joint400:sana_joint_title, sana_public400:sana_public_title, sana_exact400:sana_exact_title, sana_null400:sana_null_title, flux_terminal400:flux_terminal_title, flux_terminal5000:flux_final_title, **dev_physical_titles, **gated_titles, oof_panel:oof_title, kv_panel:kv_title, kv_final_panel:kv_final_title, trajectory_panel:trajectory_title, trajectory_final_panel:trajectory_final_title, physical_final_panel:physical_final_title, **line_titles, **pooled_titles, ref_panel:ref_title, **coordinate_titles, joint_panel:joint_title, dev_pool_final:dev_pool_final_title, secant_panel:secant_title, local_secant_panel:local_secant_title, poll_panel:poll_title,
+                   **sana_kv_titles, **sana_depth_titles, **sana_fused_titles, **sana_head_titles, sana_cfg400:sana_cfg_title, sana_int4_400:sana_int4_title, sana_head5000:sana_head_final_title, sana_scope400:sana_scope_title, sana_joint400:sana_joint_title, sana_public400:sana_public_title, sana_exact400:sana_exact_title, sana_null400:sana_null_title, flux_terminal400:flux_terminal_title, flux_terminal5000:flux_final_title, **dev_physical_titles, **gated_titles, oof_panel:oof_title, kv_panel:kv_title, kv_final_panel:kv_final_title, trajectory_panel:trajectory_title, trajectory_final_panel:trajectory_final_title, physical_final_panel:physical_final_title, **line_titles, **pooled_titles, ref_panel:ref_title, **coordinate_titles, joint_panel:joint_title, dev_pool_final:dev_pool_final_title, secant_panel:secant_title, local_secant_panel:local_secant_title, poll_panel:poll_title,
                    "fid_kid400":"PixArt-Σ · FID and KID training with 2,500 real references · fresh 400-prompt comparison"}[section]
         fig.text(.055, at(y), heading, size=13, weight="bold", va="top")
         fig.add_artist(plt.Line2D([.055, .975], [at(y+.29)]*2, transform=fig.transFigure, color="#b7c1c6", linewidth=.8))
@@ -1460,6 +1461,8 @@ def render(rows, sensitivity, output, timing_only=()):
             subtitle = f"{points[0]['steps']} denoising steps  ·  {points[0]['count']:,} images per method"
             if protocol==sana_cfg400:
                 subtitle += "  ·  matched MJHQ references and a shared four-arm clock"
+            if protocol==sana_head5000:
+                subtitle += "  ·  common MJHQ references  ·  vertical bars show 95% group-deletion intervals"
             if protocol==sana_int4_400:
                 subtitle += "  ·  matched MJHQ references and a shared two-arm clock"
             if protocol=="sana_large_real256":
@@ -1481,7 +1484,8 @@ def render(rows, sensitivity, output, timing_only=()):
             for r in points:
                 x, f = r["seconds"], r["fid"]
                 color, marker = STYLE[r["style"]]
-                ax.errorbar(x, f, xerr=[[x-r["min_seconds"]], [r["max_seconds"]-x]],
+                yerr=[[f-r["fid_t95_lo"]],[r["fid_t95_hi"]-f]] if protocol==sana_head5000 else None
+                ax.errorbar(x, f, yerr=yerr, xerr=[[x-r["min_seconds"]], [r["max_seconds"]-x]],
                             fmt=marker, ms=11 if marker=="*" else 7.5, color=color, mfc=color,
                             mec="white", mew=.8, capsize=3.4, elinewidth=1.5, zorder=4)
             ax.margins(x=.12, y=.20)
@@ -1514,7 +1518,7 @@ def render(rows, sensitivity, output, timing_only=()):
             displayed = [select] if select else []
             if (model,protocol)==('flux_dev','confirmation') and not displayed:
                 displayed = [s for s in differences if (s['candidate'],s['baseline'])==('official','bf16')]
-            if protocol in (sana_scope400,sana_joint400,sana_null400,sana_public400,sana_exact400,sana_cfg400,sana_int4_400,*sana_fused_titles,*sana_head_titles) or protocol in sana_depth_titles or protocol in sana_kv_titles or protocol in gated_titles or protocol in (oof_panel, kv_panel, trajectory_panel, secant_panel, local_secant_panel, poll_panel, kv_final_panel, trajectory_final_panel, physical_final_panel, *line_titles, *pooled_titles, ref_panel, *coordinate_titles, dev_pool_final):
+            if protocol in (sana_scope400,sana_joint400,sana_null400,sana_public400,sana_exact400,sana_cfg400,sana_int4_400,sana_head5000,*sana_fused_titles,*sana_head_titles) or protocol in sana_depth_titles or protocol in sana_kv_titles or protocol in gated_titles or protocol in (oof_panel, kv_panel, trajectory_panel, secant_panel, local_secant_panel, poll_panel, kv_final_panel, trajectory_final_panel, physical_final_panel, *line_titles, *pooled_titles, ref_panel, *coordinate_titles, dev_pool_final):
                 displayed = [s for s in differences if s['primary']]
             if protocol==joint_panel:
                 displayed = [s for s in differences if s['contrast']=='full_minus_svd32']
@@ -1549,6 +1553,8 @@ def render(rows, sensitivity, output, timing_only=()):
                     target = "Selected overlay − released SVDQ"
                 elif protocol in (sana_exact400,sana_rebuilt_final):
                     target = "Half bias − rebuilt zero"
+                elif protocol==sana_head5000:
+                    target = "FID-selected output head − released stock"
                 elif protocol==sana_cfg400:
                     target = "NVFP4 schedule change − BF16 schedule change"
                 elif protocol==sana_int4_400:
@@ -1623,6 +1629,8 @@ def main():
     sana_null_search = sana_null_plot.collect(sys.modules[__name__],fresh,paired,pending)
     import plot_sana_fused_final as sana_fused_plot
     sana_fused_final = sana_fused_plot.collect(sys.modules[__name__],metrics,fresh,paired,pending)
+    import plot_sana_head_final as head_final
+    head_final_report = head_final.collect(sys.modules[__name__],metrics,fresh,paired,pending,rejected)
     import plot_sana_public_heads as heads
     head_reports = heads.collect(sys.modules[__name__],metrics,fresh,paired,pending)
     import plot_sana_cfg_image as cfg_plot
@@ -1721,6 +1729,8 @@ def main():
     if dev_physical:
         fields.extend(k for k in ('trial_kind','state_sha256','checkpoint_sha256','reference_array_sha256','feature_array_sha256',
                                   'ordered_reference_images_sha256','encoder_sha256') if k not in fields)
+    if head_final_report is not None:
+        fields.extend(k for k in ('fid_t95_lo','fid_t95_hi') if k not in fields)
     writer = csv.DictWriter(buf, fieldnames=fields, extrasaction="ignore", lineterminator="\n")
     writer.writeheader()
     writer.writerows(rows)
@@ -1789,7 +1799,7 @@ def main():
     if head_reports:
         evidence["sana_public_heads"] = head_reports
         evidence["sana_public_heads_reader_sha256"] = digest(Path(heads.__file__))
-    for reader, report in ((cfg_plot,cfg_report),(int4_plot,int4_report)):
+    for reader, report in ((cfg_plot,cfg_report),(int4_plot,int4_report),(head_final,head_final_report)):
         if report is not None:
             evidence[reader.PANEL] = report
             evidence[reader.PANEL+"_reader_sha256"] = digest(Path(reader.__file__))
@@ -1811,6 +1821,7 @@ def main():
     notes.extend(sana_public_plot.markdown(sys.modules[__name__],sana_public_contrasts))
     notes.extend(cfg_plot.markdown(cfg_report))
     notes.extend(int4_plot.markdown(int4_report))
+    notes.extend(head_final.markdown(head_final_report))
     notes.extend(heads.markdown(head_reports))
     if head_reports:
         notes.extend(["[Output-head FID and latency figure](sana_public_heads_fid_latency.pdf)", ""])
@@ -1883,6 +1894,8 @@ def main():
                   'All four ran together for the separate ordinary-deployment timing block. The full plot displays '
                   'the paired full-gradient minus grid-center contrast. The data include all five registered comparisons.', '']
     for item in rejected:
+        if item['study']=='public_velocity_final5000_v1':
+            notes += [f"The SANA output-head decision allocated zero FID5000 images after the independent FID400 and latency comparison. [Frozen allocation](../../{item['source'].removeprefix('results/')})", '']
         if item['study']=='trajectory_gain_final5000_v1':
             notes += [f"The trajectory update did not advance to FID5000. At FID400, its differences from SVD32 and "
                       f"the grid center were {item['delta_vs_svd32']:+.4f} and {item['delta_vs_center']:+.4f}. "
@@ -1974,6 +1987,11 @@ def main():
         study_names.update({folder:sana_fused_plot.TITLES[k] for k,folder in sana_fused_plot.FOLDERS.items()})
         study_names[sana_public_plot.stock.OUT.name] = 'released Nunchaku SVDQ and matched controls on 400 prompts'
         study_names['frozen_supervisor_final5000_v1'] = 'conditional SANA FID5000'
+        study_names.update(public_cfg_image_fid_v1='CFG schedule and precision at MJHQ400',
+                           official_int4_comparator_v1='official INT4 versus public NVFP4 at MJHQ400',
+                           public_velocity_fid_v1='physical output-head schedules at MJHQ400',
+                           public_velocity_fd_fid_v1='physical static output heads at MJHQ400',
+                           public_velocity_final5000_v1='conditional output-head comparison at MJHQ5000')
         study_names['masked_kv_final5000_v1'] = 'conditional mask-aware text K/V FID5000'
         study_names[joint_plot.STUDY] = 'eight direct-FID policies at ordinary FID400 with jointly timed BF16'
         study_names.update(coordinate_plot.TITLES)

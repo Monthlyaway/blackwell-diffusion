@@ -8,6 +8,7 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 
 from atomic_metadata import atomic_write_text
+from plot_sana_head_common import PANEL as SANA_HEAD_FINAL,linked_arms
 
 # Choose the study by protocol, independent of its measured FID and latency.
 STUDIES = {
@@ -48,6 +49,11 @@ def panel_rows(rows, model):
                     raise ValueError('Missing released or same-backend rebuilt SANA measurement')
                 panel = [dict(r, common_timing_session='T1',source_protocol=protocol) for r in panel]
                 panel.extend(dict(r,common_timing_session='T2',source_protocol=r['protocol']) for r in rebuilt)
+                heads=linked_arms(rows)
+                if heads:
+                    tag='T3' if rebuilt else 'T2'
+                    panel.extend(dict(r,method=SANA_HEAD_FINAL+'/'+r['method'],common_timing_session=tag,
+                                      source_protocol=SANA_HEAD_FINAL) for r in heads.values())
                 if any((r['count'],r['steps'],r['resolution'],r['calls'])!=(5000,20,1024,10) for r in panel):
                     raise ValueError('Unmatched SANA final cohort or clock')
             if protocol == 'sana_public400':
@@ -163,8 +169,8 @@ def draw(rows, output, styles, timing_only=(), paired=(), common_updates=None):
         right=max(r['max_seconds'] for r in panel)
         xpad=max(.12*(right-left),.003*left)
         ax.set_xlim(max(0.,left-xpad),right+xpad)
-        ymin=min(r['fid'] for r in panel)
-        ymax=max(r['fid'] for r in panel)
+        ymin=min(r.get('fid_t95_lo',r['fid']) for r in panel)
+        ymax=max(r.get('fid_t95_hi',r['fid']) for r in panel)
         ypad=max(.12*(ymax-ymin),.08)
         ax.set_ylim(ymin-ypad,ymax+ypad)
         lab.text(.02,.97,f'{steps} steps   ·   {panel[0]["resolution"]} px',transform=lab.transAxes,
@@ -183,6 +189,8 @@ def draw(rows, output, styles, timing_only=(), paired=(), common_updates=None):
             ax.plot([r['min_seconds'],r['max_seconds']],[r['fid']]*2,color=color,alpha=.52,lw=1.25)
             ax.scatter(r['seconds'],r['fid'],color=color,marker=mark,s=78 if mark=='*' else 50,
                        edgecolors='white',linewidths=.6,zorder=3)
+            if r.get('source_protocol')==SANA_HEAD_FINAL:
+                ax.vlines(r['seconds'],r['fid_t95_lo'],r['fid_t95_hi'],color=color,alpha=.75,lw=1.2)
             y=(.86 if compact else .81)-j*spacing
             lab.scatter(.04,y,s=36,marker=mark,color=color,transform=lab.transAxes)
             label=r['label']
@@ -258,6 +266,22 @@ def draw(rows, output, styles, timing_only=(), paired=(), common_updates=None):
                 ax.annotate(f"{label}  {d['difference']:+.3f}  [{lo:+.3f}, {hi:+.3f}] (95%)",
                             xy=(0,0), xycoords='axes fraction', xytext=(0,-35), textcoords='offset points',
                             fontsize=7.4, color='#475965')
+        head=[r for r in panel if r.get('source_protocol')==SANA_HEAD_FINAL]
+        if head:
+            pairs=[d for d in paired if (d['model'],d['protocol'])==(model,SANA_HEAD_FINAL)]
+            if len(pairs)!=1 or not pairs[0]['primary'] or pairs[0]['baseline']!='stock' or len(head)!=2:
+                raise ValueError('Missing paired final SANA head result')
+            delta=pairs[0]
+            observed=[r for r in head if r['method'].split('/')[-1]==delta['candidate']]
+            if len(observed)!=1 or any(r['score_sha256']!=delta['source_sha256'] for r in head):
+                raise ValueError('Final SANA head interval uses another source')
+            low,high=delta['approximate_t95']
+            candidate=observed[0]
+            paired_columns[(model,candidate['protocol'],candidate['method'])]=dict(head_minus_stock_fid=delta['difference'],
+                        head_minus_stock_t95_lo=low,head_minus_stock_t95_hi=high)
+            ax.annotate(f"Head − stock  {delta['difference']:+.3f}  [{low:+.3f}, {high:+.3f}] (95%)",
+                        xy=(0,0),xycoords='axes fraction',xytext=(0,-48 if len(fused)>1 else -35),
+                        textcoords='offset points',fontsize=7.4,color='#475965')
         if panel[0]['protocol'] == 'flux_terminal5000':
             contrasts = [d for d in paired if (d['model'],d['protocol']) == (model,'flux_terminal5000')]
             controls = {'static':'all-step', 'unit':'custom unit', 'official':'official'}
@@ -301,6 +325,8 @@ def draw(rows, output, styles, timing_only=(), paired=(), common_updates=None):
     if any(len({r['common_timing_session'] for r in selected if r['model']==model and r.get('common_timing_session')})>1
            for model in STUDIES):
         notes.append('T1, T2, … identify separate timing sessions within each model.')
+    if any(r.get('source_protocol')==SANA_HEAD_FINAL for r in selected):
+        notes.append('Vertical bars on the SANA head comparison show 95% prompt-deletion intervals.')
     if common_updates is not None:
         waiting=[v['label'] for v in common_updates.values() if v['status']=='pending']
         if waiting:
@@ -332,6 +358,8 @@ def draw(rows, output, styles, timing_only=(), paired=(), common_updates=None):
         columns.extend(k for k in ('trial_kind','parameters_json','state_sha256','checkpoint_sha256','reference_array_sha256',
                                    'feature_path','feature_sha256','timing_sha256','selection_source','selection_sha256','score_sha256')
                        if k not in columns)
+    if any(r.get('source_protocol')==SANA_HEAD_FINAL for r in selected):
+        columns.extend(['fid_t95_lo','fid_t95_hi'])
     if paired_columns:
         columns.extend(dict.fromkeys(k for values in paired_columns.values() for k in values))
     writer=csv.DictWriter(buf,fieldnames=columns,extrasaction='ignore')
