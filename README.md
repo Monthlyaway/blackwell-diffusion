@@ -2,7 +2,7 @@
 
 ## 直接用 FID 选参
 
-把旧版 PixArt-Σ 的 42 套量化配置放回同一批 32 条提示词上，直接按图像 FID 重选。原 ImageReward 第 29 名的混合校准尺度配置得到最低 FID32 **232.5438**，ImageReward 赢家为 **239.0956**，SVD32 为 **237.9678**。三者的原始单图中位延迟分别为 1.4906、1.4955、1.4845 秒。复用 1,376 张原图，零新增生成。FID32 赢家的另外 96 张图尚待补测；限定在已有 96 图且符合延迟预算的 8 套配置中，FID 选择相对 ImageReward 选择的 ΔFID96 为 −0.2449 [−6.5536, +6.0638]。[全部 42 套的 FID–Latency 图与原始特征](results/pixart/archive_screen_fid_v1/report.md)
+在旧版 PixArt-Σ 的 42 套量化配置中，用相同 32 条提示词的生成图按 FID 重选。原 ImageReward 第 29 名的配置取得最低 **FID32 232.5438**，ImageReward 赢家为 239.0956，SVD32 为 237.9678。冻结 FID32 赢家后，在另外 96 条提示词上补齐生成。三者的 **FID96 分别为 191.9045、187.5874、188.1172**，同场交错计时分别为 1.5545、1.5539、1.5529 秒/图。直接 FID 选择减 ImageReward 选择的配对差为 **+4.3171 [−2.6221, +11.2563]**，减 SVD32 为 **+3.7872 [−0.6879, +8.2624]**。32 图筛选收益在留出集上发生反转，两个区间都包含零。[42 套原始筛选](results/pixart/archive_screen_fid_v1/report.md) · [留出 96 图的 FID–Latency 图](results/pixart/archive_screen_fid_v1/followup96/fid_latency.png) · [配对结果与时间](results/pixart/archive_screen_fid_v1/followup96/result.json)
 
 PixArt 完整轨迹 FID 选择的 56 个 K/V 上投影，以及 SANA 图像 FID 选择的 20 个 K 上投影，已随仓库分发。两个适配器分别为 4.13 MB 和 2.87 MB。用实验的原生 SVD32 基线安装后，已逐字节核对 PixArt 的 280 个层文件和 SANA 的 200 个层文件。[适配器与 CPU 安装命令](adapters/README.md)
 
