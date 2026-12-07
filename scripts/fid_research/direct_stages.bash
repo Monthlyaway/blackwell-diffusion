@@ -313,6 +313,39 @@ if [[ -s "$velocity_head_final/completion.json" ]]; then
     run_stage sana-output-head-final5000-verify "$velocity_head_final/verified.sha256" \
         "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/sana_public_velocity_final5000.py" verify
 fi
+# Obtain independent FLUX-dev and schnell image-FID decisions after the SANA fused comparison.
+dev_pooled=results/flux_dev/pooled_fid_v1
+if [[ -s results/flux_dev/direct_fid_gains_v1/rounds/1.json && -s "$dev_pooled/implementation.json" ]]; then
+    run_stage flux-dev-pooled-screen "$dev_pooled/challenger.json" \
+        env CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=2 "$py" "$dir/flux_dev_pooled_fid.py" screen
+fi
+if [[ -s "$dev_pooled/challenger.json" && -s results/flux_dev/direct_fid_gains_v1/latency.json ]]; then
+    run_stage flux-dev-pooled-fit "$dev_pooled/selection.json" \
+        env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_dev_pooled_fid.py" fit
+fi
+if [[ -s "$dev_pooled/selection.json" && -s results/flux_dev/direct_fid_gains_v1/latency.json ]]; then
+    run_stage flux-dev-pooled-confirm "$dev_pooled/completion.json" \
+        env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_dev_pooled_fid.py" confirm
+fi
+dev_pooled_final=results/flux_dev/pooled_fid_final5000_v1
+if [[ -s "$dev_pooled_final/protocol.json" && -s "$dev_pooled/completion.json" ]]; then
+    run_stage flux-dev-pooled-final-select "$dev_pooled_final/selection.json" \
+        env -u MKL_NUM_THREADS CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_dev_pooled_final5000.py" select
+fi
+
+schnell_search=results/flux/direct_fid_gains_v1
+schnell_anchors=results/reports/historical5000_fid_sensitivity
+if [[ -s "$schnell_search/rounds/0.json" && -s "$schnell_anchors/flux_custom_svd_iter_r32.json" &&
+      -s "$schnell_anchors/mjhq.json" && -s results/fid_protocol/protocol.json ]]; then
+    run_stage flux-supervisors results/flux/prospective_supervisors_v1/latency.json \
+        env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/compare_flux_supervisors.py"
+fi
+if [[ -s results/flux/prospective_supervisors_v1/latency.json && -s results/flux/radius_supervisor_v1/selection.json &&
+      -s "$schnell_search/selection.json" ]]; then
+    run_stage flux-extended-2000 results/flux/extended_supervisor_holdout/confirmation.json \
+        env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_supervisor_holdout.py"
+fi
+
 if [[ -s "$midpoint_fid/smoke.json" ]]; then
     run_stage --no-plot sana-midpoint-fid400-first "$midpoint_fid/search-a/completion.json" \
         "${velocity_env[@]}" "$py" "$midpoint_driver" search-a
@@ -353,26 +386,6 @@ if [[ -s "$midpoint_final/completion.json" ]]; then
         "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=4 "$py" "$dir/sana_midpoint_final5000.py" verify
 fi
 
-# Complete the remaining four-family common panels before the later development searches.
-dev_pooled=results/flux_dev/pooled_fid_v1
-if [[ -s results/flux_dev/direct_fid_gains_v1/rounds/1.json && -s "$dev_pooled/implementation.json" ]]; then
-    run_stage flux-dev-pooled-screen "$dev_pooled/challenger.json" \
-        env CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=2 "$py" "$dir/flux_dev_pooled_fid.py" screen
-fi
-if [[ -s "$dev_pooled/challenger.json" && -s results/flux_dev/direct_fid_gains_v1/latency.json ]]; then
-    run_stage flux-dev-pooled-fit "$dev_pooled/selection.json" \
-        env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_dev_pooled_fid.py" fit
-fi
-if [[ -s "$dev_pooled/selection.json" && -s results/flux_dev/direct_fid_gains_v1/latency.json ]]; then
-    run_stage flux-dev-pooled-confirm "$dev_pooled/completion.json" \
-        env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_dev_pooled_fid.py" confirm
-fi
-dev_pooled_final=results/flux_dev/pooled_fid_final5000_v1
-if [[ -s "$dev_pooled_final/protocol.json" && -s "$dev_pooled/completion.json" ]]; then
-    run_stage flux-dev-pooled-final-select "$dev_pooled_final/selection.json" \
-        env -u MKL_NUM_THREADS CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_dev_pooled_final5000.py" select
-fi
-
 if [[ -s "$blend_fid/smoke.json" && -s "$blend_fid/holdout_protocol.json" ]]; then
     run_stage --no-plot sana-terminal-blend-first400 "$blend_fid/search-a/completion.json" \
         "${velocity_env[@]}" "$py" "$blend_search" search-a
@@ -411,18 +424,6 @@ if [[ -s "$blend_final/completion.json" ]]; then
         "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=4 "$py" "$dir/sana_blend_final5000.py" verify
 fi
 
-schnell_search=results/flux/direct_fid_gains_v1
-schnell_anchors=results/reports/historical5000_fid_sensitivity
-if [[ -s "$schnell_search/rounds/0.json" && -s "$schnell_anchors/flux_custom_svd_iter_r32.json" &&
-      -s "$schnell_anchors/mjhq.json" && -s results/fid_protocol/protocol.json ]]; then
-    run_stage flux-supervisors results/flux/prospective_supervisors_v1/latency.json \
-        env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/compare_flux_supervisors.py"
-fi
-if [[ -s results/flux/prospective_supervisors_v1/latency.json && -s results/flux/radius_supervisor_v1/selection.json &&
-      -s "$schnell_search/selection.json" ]]; then
-    run_stage flux-extended-2000 results/flux/extended_supervisor_holdout/confirmation.json \
-        env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_supervisor_holdout.py"
-fi
 if [[ -s results/flux/extended_supervisor_holdout/confirmation.json ]]; then
     run_stage flux-final5000 results/flux/extended_final5000/completion.json \
         env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_final5000.py"
