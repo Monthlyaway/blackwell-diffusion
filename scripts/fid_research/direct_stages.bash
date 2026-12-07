@@ -521,7 +521,7 @@ if [[ -s "$lite_result/lite/render.json" && -s "$lite_result/lite/latency.json" 
         "${schnell_context_env[@]}" "$py" "$dir/flux_lite_public_comparison.py" extract
 fi
 if [[ -s "$lite_result/extraction.json" ]]; then
-    run_stage --no-plot flux-schnell-public-lite-fid256 "$lite_result/verified.sha256" \
+    run_stage flux-schnell-public-lite-fid256 "$lite_result/verified.sha256" \
         "${schnell_context_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/flux_lite_public_comparison.py" evaluate
 fi
 

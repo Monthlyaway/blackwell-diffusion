@@ -97,6 +97,9 @@ def panel_rows(rows, model):
             if (model,protocol) == ('flux_dev','flux_dev_pooled256'):
                 from plot_flux_dev_bf16_256 import shared_rows
                 panel=shared_rows(rows,model,protocol,panel)
+            if (model,protocol)==('flux','confirmation'):
+                from plot_flux_lite_public import include_on_confirmation
+                panel=include_on_confirmation(panel,rows)
             signatures = {(r['count'],r['quality_manifest_sha256'],r['ids_sha256'],r['steps'],r['resolution']) for r in panel}
             if (len(signatures)!=1 or any(r['calls']<1 or min(r['seconds'],r['fid'])<=0 for r in panel)
                     or len({r['method'] for r in panel})!=len(panel)):
