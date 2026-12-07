@@ -677,6 +677,26 @@ if [[ -s "$channel_final/completion.json" ]]; then
         "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$channel_steps" final5000 verify
 fi
 
+physical_final=results/sana/physical_head_final5000_v1
+physical_final_driver="$dir/sana_physical_head_final5000.py"
+if [[ -s "$physical_final/protocol.json" && -s "$physical_head/confirmation.json" ]]; then
+    run_stage --no-plot sana-physical-head-gate5000 "$physical_final/decision.json" \
+        "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$physical_final_driver" gate
+fi
+if [[ -s "$physical_final/decision.json" && -s "$public_final/verified.sha256" ]] &&
+    "$py" -c 'import json,sys; sys.exit(not json.load(open(sys.argv[1]))["promote"])' "$physical_final/decision.json"; then
+    run_stage --no-plot sana-physical-head-quality5000 "$physical_final/quality.json" \
+        "${velocity_env[@]}" "$py" "$physical_final_driver" quality
+fi
+if [[ -s "$physical_final/quality.json" ]]; then
+    run_stage --no-plot sana-physical-head-time5000 "$physical_final/completion.json" \
+        "${velocity_env[@]}" "$py" "$physical_final_driver" time
+fi
+if [[ -s "$physical_final/completion.json" ]]; then
+    run_stage sana-physical-head-verify5000 "$physical_final/verified.sha256" \
+        "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$physical_final_driver" verify
+fi
+
 if [[ -s "$midpoint_fid/smoke.json" ]]; then
     run_stage --no-plot sana-midpoint-fid400-first "$midpoint_fid/search-a/completion.json" \
         "${velocity_env[@]}" "$py" "$midpoint_driver" search-a

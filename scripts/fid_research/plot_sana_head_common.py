@@ -12,8 +12,9 @@ from plot_sana_head_final import PANEL
 MIDPOINT = 'sana_midpoint_history5000'
 BLEND = 'sana_terminal_blend5000'
 CHANNEL = 'sana_mjhq_channel_gradient5000'
-SERIES = {PANEL:'head', MIDPOINT:'midpoint', BLEND:'blend', CHANNEL:'channel'}
-FINALISTS = {PANEL:{'static', 'late'}, MIDPOINT:{'fd', 'mse'}, BLEND:{'minus_half','quarter','half','one'}, CHANNEL:{'selected'}}
+PHYSICAL = 'sana_physical_head5000'
+SERIES = {PANEL:'head', MIDPOINT:'midpoint', BLEND:'blend', CHANNEL:'channel', PHYSICAL:'trained head'}
+FINALISTS = {PANEL:{'static', 'late'}, MIDPOINT:{'fd', 'mse'}, BLEND:{'minus_half','quarter','half','one'}, CHANNEL:{'selected'}, PHYSICAL:{'candidate'}}
 
 
 def linked_arms(rows, protocol=PANEL):
@@ -47,6 +48,9 @@ def linked_arms(rows, protocol=PANEL):
 
 
 def published_rows(plot, rows, protocol=PANEL, paired=None, metrics=None):
+    if protocol == PHYSICAL:
+        from plot_sana_physical_head_final import published_rows as physical_rows
+        return physical_rows(plot,metrics,rows,paired or ())
     if protocol == CHANNEL:
         from plot_sana_mjhq_channel_final import published_rows as channel_rows
         return channel_rows(plot,metrics,rows,paired or ())

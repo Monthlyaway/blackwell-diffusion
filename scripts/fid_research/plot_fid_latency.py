@@ -1425,7 +1425,8 @@ def render(rows, sensitivity, output, timing_only=()):
     import plot_sana_midpoint_final as midpoint_final
     import plot_sana_blend_final as blend_final
     import plot_sana_mjhq_channel_final as channel_final
-    retimed_finals = (midpoint_final.PANEL, blend_final.PANEL, channel_final.PANEL)
+    import plot_sana_physical_head_final as physical_head_final
+    retimed_finals = (midpoint_final.PANEL, blend_final.PANEL, channel_final.PANEL, physical_head_final.PANEL)
     for model,protocol in [('pixart',recode.PANEL),('flux_dev',dyadic.PANEL),('pixart',lattice.PANEL),('sana',midpoint.PANEL),('sana',blend.PANEL),
                            *[('sana',p) for p in retimed_finals]]:
         points=[r for r in rows if (r['model'],r['protocol'])==(model,protocol)]
@@ -1448,7 +1449,7 @@ def render(rows, sensitivity, output, timing_only=()):
     for section, panels in sections:
         row_height = panel_height(section)
         heading = {lite_panel:lite_title,flux_context_final:flux_context_final_title,flux_context2000:flux_context_title,"official":"Official MJHQ evaluation", "confirmation":"Held-out MJHQ confirmation",
-                   recode.PANEL:recode.TITLE, dyadic.PANEL:dyadic.TITLE, lattice.PANEL:lattice.TITLE, midpoint.PANEL:midpoint.TITLE, blend.PANEL:blend.TITLE, midpoint_final.PANEL:midpoint_final.TITLE, blend_final.PANEL:blend_final.TITLE, channel_final.PANEL:channel_final.TITLE,
+                   recode.PANEL:recode.TITLE, dyadic.PANEL:dyadic.TITLE, lattice.PANEL:lattice.TITLE, midpoint.PANEL:midpoint.TITLE, blend.PANEL:blend.TITLE, midpoint_final.PANEL:midpoint_final.TITLE, blend_final.PANEL:blend_final.TITLE, channel_final.PANEL:channel_final.TITLE, physical_head_final.PANEL:physical_head_final.TITLE,
                    "sana_large_real256":"SANA · 2,500-reference FID selection · four configurations timed together",
                    "last_step80":"PixArt final-step bias · ordinary full trajectories",
                    "up320_fid":"PixArt step-20 up projection · FID-selected · reused development cohort",
@@ -1582,6 +1583,8 @@ def render(rows, sensitivity, output, timing_only=()):
                     target = 'FID choice − ' + ('released encoder' if contrast['contrast']=='selected_minus_wheel' else 'all-site recoding')
                 elif protocol==lattice.PANEL:
                     target = 'Hybrid FID choice − released SVD32'
+                elif protocol==physical_head_final.PANEL:
+                    target = 'FID-trained terminal matrix − released stock'
                 elif protocol==channel_final.PANEL:
                     target = 'FID120 channel update − released stock'
                 elif protocol==blend_final.PANEL:
@@ -1693,6 +1696,8 @@ def main():
     import plot_sana_blend_final as blend_final
     blend_final_report = blend_final.collect(sys.modules[__name__],metrics,fresh,paired,pending,rejected)
     import plot_sana_mjhq_channel_final as channel_final
+    import plot_sana_physical_head_final as physical_head_final
+    physical_head_report = physical_head_final.collect(sys.modules[__name__],metrics,fresh,paired,pending,rejected)
     channel_final_report = channel_final.collect(sys.modules[__name__],metrics,fresh,paired,pending,rejected)
     midpoint_final_report = midpoint_final.collect(sys.modules[__name__],metrics,fresh,paired,pending,rejected)
     import plot_sana_public_heads as heads
@@ -1801,7 +1806,7 @@ def main():
         fields.extend(k for k in ('trial_kind','state_sha256','checkpoint_sha256','reference_array_sha256','feature_array_sha256',
                                   'ordered_reference_images_sha256','encoder_sha256') if k not in fields)
     if head_final_report is not None or recode_report is not None or lattice_report is not None or midpoint_report is not None or blend_report is not None or any(
-            result and result['status']=='measured' for result in (midpoint_final_report,blend_final_report,channel_final_report)):
+            result and result['status']=='measured' for result in (midpoint_final_report,blend_final_report,channel_final_report,physical_head_report)):
         fields.extend(k for k in ('fid_t95_lo','fid_t95_hi') if k not in fields)
     writer = csv.DictWriter(buf, fieldnames=fields, extrasaction="ignore", lineterminator="\n")
     writer.writeheader()
@@ -1875,7 +1880,7 @@ def main():
         evidence["sana_public_heads"] = head_reports
         evidence["sana_public_heads_reader_sha256"] = digest(Path(heads.__file__))
     for reader, report in ((cfg_plot,cfg_report),(midpoint,midpoint_report),(midpoint_final,midpoint_final_report),
-                           (blend,blend_report),(blend_final,blend_final_report),(channel_final,channel_final_report),
+                           (blend,blend_report),(blend_final,blend_final_report),(channel_final,channel_final_report),(physical_head_final,physical_head_report),
                            (int4_plot,int4_report),(head_final,head_final_report),
                            (recode,recode_report),(dyadic,dyadic_report),(lattice,lattice_report)):
         if report is not None:
