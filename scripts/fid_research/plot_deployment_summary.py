@@ -15,7 +15,7 @@ from plot_sana_head_common import SERIES as SANA_FINALISTS, linked_arms
 STUDIES = {
     'pixart': ('pixart_coordinate5000','pixart_reference_choice5000','pixart_line5000','pixart_physical5000','pixart_trajectory5000','pixart_masked_kv5000','fresh_final5000','unified_native5000','pixart_joint400','pixart_coordinate400','pixart_reference_choice400','pixart_pooled400','pixart_line400','pixart_local_secant400','pixart_poll400','pixart_secant400','pixart_trajectory400','pixart_masked_kv800','pixart_scope_baselines400','pixart_fid_kid400_ordinary','shrunk800'),
     'sana': ('sana_public5000','sana_depth5000','sana_masked_kv5000','fresh_final5000','unified_native5000','sana_public400','sana_depth400','sana_joint400','sana_radius2000','verification','sana_scope400','sana_centered_k400','sana_masked_kv400','sana_large_real256','sana_cfg_factorial400','sana_official_int4_400'),
-    'flux': ('flux_terminal5000','fresh_final5000','unified_native5000','flux_context2000','flux_terminal400','verification','confirmation'),
+    'flux': ('flux_schnell_context5000','flux_terminal5000','fresh_final5000','unified_native5000','flux_context2000','flux_terminal400','verification','confirmation'),
     'flux_dev': ('flux_dev_v_row5000','flux_dev_floor5000','flux_dev_pooled5000','fresh_final5000','unified_native5000',
                  'flux_dev_v_row256','flux_dev_floor256','flux_dev_pooled256','confirmation'),
 }
@@ -74,6 +74,16 @@ def panel_rows(rows, model):
                         raise ValueError('Incomplete rebuilt SANA comparison or mixed clock')
                     panel = [dict(r, common_timing_session='T1') for r in panel]
                     panel.extend(dict(r, common_timing_session='T2') for r in rebuilt)
+            if protocol == 'flux_schnell_context5000':
+                if len(panel)!=4 or {r['method'] for r in panel}!={'unit','challenger','adaptive','official'}:
+                    raise ValueError('Missing ordinary schnell T5 final arms')
+                local_clocks={(r['timing_source'],r['timing_sha256']) for r in panel if r['method']!='official'}
+                release=next(r for r in panel if r['method']=='official')
+                if (len(local_clocks)!=1 or (release['timing_source'],release['timing_sha256']) in local_clocks
+                        or len({r['score_sha256'] for r in panel})!=1
+                        or any((r['count'],r['steps'],r['resolution'],r['calls'])!=(5000,4,1024,10) for r in panel)):
+                    raise ValueError('Changed T5 ordinary cohort or clock')
+                panel=[dict(r,source_protocol=protocol,common_timing_session='T2' if r['method']=='official' else 'T1') for r in panel]
             if protocol in ('flux_terminal400','flux_terminal5000'):
                 count = 5000 if protocol == 'flux_terminal5000' else 400
                 roles = {'unit', 'terminal', 'static', 'official'}
@@ -324,11 +334,25 @@ def draw(rows, output, styles, timing_only=(), paired=(), common_updates=None):
                 lab.text(.025,.151-.054*k,
                          f"Δ vs {controls[d['baseline']]}  {d['difference']:+.2f}  [{lo:+.2f}, {hi:+.2f}]",
                          fontsize=6.8,color='#475965',va='center',transform=lab.transAxes)
+        context='flux_schnell_context5000'
+        if model=='flux' and any(r.get('source_protocol')==context for r in panel):
+            d, = [d for d in paired if d['model']==model and d['protocol']==context and d['primary']]
+            candidate, = [r for r in panel if r.get('source_protocol')==context and r['method'].split('/')[-1]=='adaptive']
+            if (candidate['score_sha256']!=d['source_sha256'] or d['baseline']!='challenger' or d['candidate']!='adaptive'):
+                raise ValueError('Different paired T5 final measurements')
+            low,high=d['approximate_t95']
+            ax.annotate(f"T5 − fixed FF  {d['difference']:+.3f}  [{low:+.3f}, {high:+.3f}] (95%)",
+                        xy=(0,0),xycoords='axes fraction',xytext=(0,-35),textcoords='offset points',
+                        fontsize=7.4,color='#475965')
+            paired_columns[(model,candidate['protocol'],candidate['method'])]=dict(
+                t5_minus_fixed_ff_fid=d['difference'],t5_minus_fixed_ff_t95_lo=low,t5_minus_fixed_ff_t95_hi=high)
         if panel[0]['protocol']=='unified_native5000' and model in ('flux','flux_dev'):
             for d in paired:
                 if d['model']!=model:
                     continue
                 source=d['protocol']
+                if source==context:
+                    continue
                 arm=d['baseline'] if model=='flux' else d['candidate']
                 observed=[r for r in panel if r.get('source_protocol')==source and r['method']==source+'/'+arm]
                 if not observed:

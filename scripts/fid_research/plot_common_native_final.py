@@ -246,6 +246,7 @@ def publish(plot, metrics, rows, markers, output, styles, timing_only, paired=()
                           score_source=r["score_source"],score_sha256=r["score_sha256"])
     display = []
     canonical_paired = []
+    context_paired = []
     sana_paired = []
     promoted_sana = {}
     dev_paired = []
@@ -280,15 +281,24 @@ def publish(plot, metrics, rows, markers, output, styles, timing_only, paired=()
                 entries = [*pairs,*bf16]
         if model=='flux':
             import plot_flux_terminal_final5000 as terminal
+            import plot_flux_context_final5000 as context
+            routed = [r for r in entries if r['protocol']==context.PANEL]
+            if routed:
+                context_paired = context.common_contrasts(plot,metrics,routed,paired,cohort,canonical[1],canonical_sha,bank)
+                for r in routed:
+                    item=sources['/'.join([model,r['protocol'],r['method']])]
+                    item.update(selection_source=r['selection_source'],selection_sha256=r['selection_sha256'],
+                                parameters=json.loads(r['parameters_json']))
             quartet = [r for r in entries if r['protocol']==terminal.PANEL]
             if quartet:
                 canonical_paired = terminal.common_contrasts(plot,metrics,quartet,paired,cohort,canonical[1],
                                                              canonical_sha,bank)
                 # Show all four from the same latency session. Every preceding result is still in sources.
-                if not bf16:
-                    display.extend(quartet)
-                    continue
-                entries = [*quartet,*bf16]
+                if not routed:
+                    if not bf16:
+                        display.extend(quartet)
+                        continue
+                    entries = [*quartet,*bf16]
         ranks = {k:i for i,k in enumerate(priority)}
         focus = promotions.get(model,{}).get('protocol')
         entries.sort(key=lambda r:(r["protocol"]!=focus,ranks.get(r["protocol"],len(ranks)),r["protocol"],r["method"]))
@@ -304,7 +314,7 @@ def publish(plot, metrics, rows, markers, output, styles, timing_only, paired=()
         for r in entries:
             item = r["feature_sha256"]
             metadata = {}
-            if model in PROMOTED or bf16:
+            if model in PROMOTED or bf16 or model=='flux' and context_paired:
                 # The same scored images may have a separate, freshly timed control in each study.
                 clock = (r["timing_source"],r["timing_sha256"])
                 item = (item,clock)
@@ -339,7 +349,7 @@ def publish(plot, metrics, rows, markers, output, styles, timing_only, paired=()
         if annotation is not None:
             annotations.append(dict(annotation,source_protocol=annotation["protocol"],protocol=PANEL))
     sana_schedule_pairs=[stats['paired'] for stats in promoted_sana.values()]
-    draw(display,target,styles,timing_only=annotations,paired=pixart_pairs+canonical_paired+dev_paired+sana_paired+sana_schedule_pairs,
+    draw(display,target,styles,timing_only=annotations,paired=pixart_pairs+canonical_paired+context_paired+dev_paired+sana_paired+sana_schedule_pairs,
          common_updates=promotions)
     result=dict(n=len(ids),manifest_sha256=checksum,ordered_ids_sha256=row_hash(ids),
                 canonical_reference_path=plot.rel(pixart/"ordinary/features/reference.npz"),
@@ -359,6 +369,8 @@ def publish(plot, metrics, rows, markers, output, styles, timing_only, paired=()
         result["sana_fused5000_paired"] = sana_paired
     if dev_paired:
         result["dev_physical5000_paired"]=dev_paired
+    if context_paired:
+        result["flux_schnell_context5000_paired"] = context_paired
     if canonical_paired:
         result["flux_terminal5000_paired"] = canonical_paired
     atomic_write_text(target/"sources.json",json.dumps(result,indent=2,allow_nan=False)+"\n")
