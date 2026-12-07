@@ -667,15 +667,6 @@ if [[ -s "$paired_physical/verified.sha256" && -s "$head_transfer/train.json" ]]
         "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/sana_head_activation_transfer.py" fresh
 fi
 
-if [[ -s "$ff_up/smoke.json" ]]; then
-    run_stage --no-plot sana-native-ff-up-last-block-fid120 "$ff_up/selection.json" \
-        "${velocity_env[@]}" "$py" "$ff_up_driver" train
-fi
-if [[ -s "$ff_up/selection.json" ]]; then
-    run_stage --no-plot sana-native-ff-up-last-block-fid400 "$ff_up/confirmation.json" \
-        "${velocity_env[@]}" "$py" "$ff_up_driver" confirm
-fi
-
 if [[ -s "$dev_pooled/selection.json" && -s results/flux_dev/direct_fid_gains_v1/latency.json ]]; then
     run_stage flux-dev-pooled-confirm "$dev_pooled/completion.json" \
         env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_dev_pooled_fid.py" confirm
@@ -715,6 +706,15 @@ if [[ -s "$lite_fused/selection.json" ]]; then
     fi
     run_stage --no-plot flux-schnell-fused-qkv-fid256 "$lite_fused/confirmation.json" \
         "${schnell_context_env[@]}" "$py" "$fused_score" holdout
+fi
+
+if [[ -s "$ff_up/smoke.json" ]]; then
+    run_stage --no-plot sana-native-ff-up-last-block-fid120 "$ff_up/selection.json" \
+        "${velocity_env[@]}" "$py" "$ff_up_driver" train
+fi
+if [[ -s "$ff_up/selection.json" ]]; then
+    run_stage --no-plot sana-native-ff-up-last-block-fid400 "$ff_up/confirmation.json" \
+        "${velocity_env[@]}" "$py" "$ff_up_driver" confirm
 fi
 
 dev_pooled_final=results/flux_dev/pooled_fid_final5000_v1
