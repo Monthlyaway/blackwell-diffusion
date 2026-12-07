@@ -2,6 +2,8 @@
 
 ## 直接用 FID 选参
 
+PixArt-Σ 在统一 MJHQ 终评上完成了三套部署，各生成 5,000 张图。用独立 FID200 从五套权重中选出的半幅文本 K/V 更新取得 **FID5000 16.9658、1.5377 秒/图**。原生 SVD32 为 **16.9883、1.5283 秒/图**，文本 K/V 保留 BF16 的混合精度对照为 **16.8969、1.5307 秒/图**。半幅减 SVD32 的配对差为 **−0.0226**，十个分层删组的近似 95% 区间为 **[−0.2434, +0.1982]**。开发集上观察到的差值在终评中缩小，现有数据不足以判定半幅修正稳定优于 SVD32。[终评、特征与独立复算](results/pixart/masked_kv_final5000_v1/README.md) · [FID–Latency 主图](results/reports/direct_fid/fid_latency_main.png)
+
 在两批共 1,200 条互不重叠的留出提示词上，PixArt-Σ 的半幅 K/V 更新取得 **FID1200 49.6651**，相同原生内核的 SVD32 为 **49.8284**。这组权重由另 200 条提示词的图像 FID 选出。合并两批已发表的图像后，配对差为 **−0.1633 [−0.8660, +0.5394]**。半幅模型在两次同场测量中为 1.5261、1.5162 秒/图，SVD32 分别为 1.5328、1.5244 秒/图。[合并结果、两组独立计时和复算命令](results/pixart/masked_kv_pooled_holdout1200_v1/README.md) · [四模型 FID–Latency 主图](results/reports/direct_fid/fid_latency_main.png)
 
 SANA 公开 NVFP4 权重的 20 个自注意力输出偏置可以在原生融合内核中恢复。在强度 0、0.5 和 1 之间，图像 FID80 选中 0.5。独立于搜索的 400 条提示词上，半幅和同后端零偏置分别得到 **FID400 102.8588 和 103.4805**，中位延迟均为 **0.5601 秒/图**。配对 ΔFID400 为 **−0.6217 [−2.2287, +0.9853]**。半幅、零偏置及第三方原发行版已登记进入统一 FID5000 评测。参考图来自 MJHQ-30K 收录的 Midjourney 图像。主图对每个模型标注评测图数，T1 和 T2 表示独立计时会话。[主图与数据](results/reports/direct_fid/README.md) · [偏置消融与部署](results/sana/exact_bias_fid_v1/results.md) · [FID5000 协议](results/sana/exact_bias_final5000_v1/protocol.json)
