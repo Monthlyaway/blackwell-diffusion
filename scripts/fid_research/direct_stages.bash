@@ -234,6 +234,12 @@ if [[ -s "$recode_fid/search-b/completion.json" ]]; then
     run_stage pixart-stored-scale-fid200-select "$recode_fid/selection.json" \
         "${recode_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/pixart_recode_fid.py" select
 fi
+dev_dyadic=results/flux_dev/text_ff_dyadic_fid_v1
+dev_dyadic_env=(env -u MKL_NUM_THREADS PYTHONPATH="$dir:$PYTHONPATH" OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4)
+if [[ -s "$dev_dyadic/implementation.json" && -s results/pixart/masked_kv_final5000_v1/completion.json ]]; then
+    run_stage flux-dev-dyadic-fid128 "$dev_dyadic/selection.json" \
+        "${dev_dyadic_env[@]}" "$py" "$dir/flux_dev_dyadic_fid.py" fit
+fi
 velocity_fd=results/sana/public_velocity_fd_fid_v1
 if [[ -s "$velocity_fd/protocol.json" && -s "$velocity_fid/selection.json" ]]; then
     run_stage sana-static-frechet-head-fid400-first "$velocity_fd/search-a/completion.json" \
@@ -284,6 +290,18 @@ fi
 if [[ -s "$recode_fid/completion.json" ]]; then
     run_stage pixart-stored-scale-fid400-verify "$recode_fid/verified.json" \
         "${recode_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/pixart_recode_fid.py" verify
+fi
+if [[ -s "$dev_dyadic/selection.json" ]]; then
+    run_stage flux-dev-dyadic-fid256 "$dev_dyadic/completion.json" \
+        "${dev_dyadic_env[@]}" "$py" "$dir/flux_dev_dyadic_fid.py" confirm
+fi
+if [[ -s "$dev_dyadic/completion.json" ]]; then
+    verify_dev_dyadic() {
+        "${dev_dyadic_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/flux_dev_dyadic_fid.py" verify &&
+            sha256sum "$dev_dyadic/completion.json" > "$dev_dyadic/verified.sha256.tmp" &&
+            mv "$dev_dyadic/verified.sha256.tmp" "$dev_dyadic/verified.sha256"
+    }
+    run_stage flux-dev-dyadic-verify "$dev_dyadic/verified.sha256" verify_dev_dyadic
 fi
 official_int4=results/sana/official_int4_comparator_v1
 official_int4_env=(env PYTHONPATH="$dir:$PYTHONPATH" OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2)
