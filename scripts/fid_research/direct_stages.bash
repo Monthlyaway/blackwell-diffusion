@@ -277,6 +277,14 @@ if [[ -s "$public_final/completion.json" ]]; then
     run_stage sana-fused-public-final5000-verify "$public_final/verified.sha256" \
         verify_native_comparison "$public_final" sana_public_bias_final5000.py 4
 fi
+blend_fid=results/sana/terminal_blend_image_fid_v1
+blend_search="$dir/sana_blend_image_search.py"
+blend_holdout="$dir/sana_blend_image_holdout.py"
+blend_final=results/sana/terminal_blend_final5000_v1
+if [[ -s "$blend_fid/implementation.json" && -s "$blend_final/protocol.json" && -s "$public_final/verified.sha256" ]]; then
+    run_stage --no-plot sana-terminal-blend-stock-replay-smoke "$blend_fid/smoke.json" \
+        "${velocity_env[@]}" "$py" "$blend_search" smoke
+fi
 exact_final=results/sana/exact_bias_final5000_v1
 if [[ -s "$exact_final/protocol.json" && -s "$public_final/verified.sha256" ]]; then
     run_stage --no-plot sana-exact-bias-common5000 "$exact_final/completion.json" \
@@ -363,6 +371,44 @@ dev_pooled_final=results/flux_dev/pooled_fid_final5000_v1
 if [[ -s "$dev_pooled_final/protocol.json" && -s "$dev_pooled/completion.json" ]]; then
     run_stage flux-dev-pooled-final-select "$dev_pooled_final/selection.json" \
         env -u MKL_NUM_THREADS CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_dev_pooled_final5000.py" select
+fi
+
+if [[ -s "$blend_fid/smoke.json" && -s "$blend_fid/holdout_protocol.json" ]]; then
+    run_stage --no-plot sana-terminal-blend-first400 "$blend_fid/search-a/completion.json" \
+        "${velocity_env[@]}" "$py" "$blend_search" search-a
+fi
+if [[ -s "$blend_fid/search-a/completion.json" ]]; then
+    run_stage --no-plot sana-terminal-blend-repeat400 "$blend_fid/search-b/completion.json" \
+        "${velocity_env[@]}" "$py" "$blend_search" search-b
+fi
+if [[ -s "$blend_fid/search-b/completion.json" ]]; then
+    run_stage --no-plot sana-terminal-blend-select "$blend_fid/selection.json" \
+        "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$blend_search" select
+fi
+if [[ -s "$blend_fid/selection.json" ]]; then
+    run_stage --no-plot sana-terminal-blend-verify-search "$blend_fid/selection.verified.sha256" \
+        "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$blend_search" verify
+fi
+if [[ -s "$blend_fid/selection.verified.sha256" ]]; then
+    run_stage --no-plot sana-terminal-blend-holdout400 "$blend_fid/completion.json" \
+        "${velocity_env[@]}" "$py" "$blend_holdout" confirm
+fi
+if [[ -s "$blend_fid/completion.json" ]]; then
+    run_stage sana-terminal-blend-verify400 "$blend_fid/verified.sha256" \
+        "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$blend_holdout" verify
+fi
+if [[ -s "$blend_fid/verified.sha256" ]]; then
+    run_stage --no-plot sana-terminal-blend-final-gate "$blend_final/decision.json" \
+        "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/sana_blend_final5000.py" gate
+fi
+if [[ -s "$blend_final/decision.json" && -s "$public_final/verified.sha256" ]] &&
+    "$py" -c 'import json,sys; sys.exit(not json.load(open(sys.argv[1]))["promote"])' "$blend_final/decision.json"; then
+    run_stage --no-plot sana-terminal-blend-final5000 "$blend_final/completion.json" \
+        "${velocity_env[@]}" OPENBLAS_NUM_THREADS=4 "$py" "$dir/sana_blend_final5000.py" run
+fi
+if [[ -s "$blend_final/completion.json" ]]; then
+    run_stage sana-terminal-blend-verify5000 "$blend_final/verified.sha256" \
+        "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=4 "$py" "$dir/sana_blend_final5000.py" verify
 fi
 
 schnell_search=results/flux/direct_fid_gains_v1
