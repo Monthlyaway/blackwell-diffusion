@@ -112,6 +112,15 @@ if [[ -s "$dev_v/selection.json" ]]; then
         env -u MKL_NUM_THREADS PYTHONPATH="artifacts/software/triton34:$PYTHONPATH" OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 \
             "$py" "$dir/flux_dev_v_row_fid.py" confirm
 fi
+dev_floor=results/flux_dev/text_ff_floor_fid_v1
+if [[ -s results/pixart/masked_kv_final5000_v1/completion.json && -s "$dev_floor/implementation.json" ]]; then
+    run_stage flux-dev-text-floor-fid128 "$dev_floor/selection.json" \
+        env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_dev_floor_fid.py" fit
+fi
+if [[ -s "$dev_floor/selection.json" ]]; then
+    run_stage flux-dev-text-floor-fid256 "$dev_floor/completion.json" \
+        env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_dev_floor_fid.py" confirm
+fi
 dev_v_final=results/flux_dev/v_row_gain_final5000_v1
 if [[ -s "$dev_v/completion.json" && -s "$dev_v_final/implementation.json" ]]; then
     run_stage flux-dev-v-row-final-gate "$dev_v_final/selection.json" \
