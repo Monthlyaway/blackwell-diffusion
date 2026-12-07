@@ -134,6 +134,12 @@ CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=2 \
   .venv/bin/python scripts/fid_research/plot_fid_latency.py
 ```
 
+仓库附有 PixArt、SANA 各 400 张和两个 FLUX 模型各 256 张的独立开发评测数据。仅用 Python 3.11 和 NumPy 即可按原提示词顺序从 2048 维 Inception 特征复算 19 个部署点的 FID，并从每组十次原始计时复算中位数和范围。[逐点原始数据索引](results/reports/direct_fid/development_sources.csv)
+
+```bash
+OPENBLAS_NUM_THREADS=2 python3 scripts/fid_research/verify_deployment_table.py
+```
+
 Python 在 `.venv/bin/python`；外网下载代理为 `http://127.0.0.1:7897`。Python 依赖通过用户提供的内网索引安装，不走该代理。所有下载固定版本且校验 SHA256；模型和数据位于 `artifacts/`，上游仓库位于 `vendor/`。
 
 ```bash
