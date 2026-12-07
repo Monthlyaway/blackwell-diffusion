@@ -320,6 +320,20 @@ if [[ -s "$midpoint_fid/completion.json" ]]; then
     run_stage sana-midpoint-native-bf16-fid400-verify "$midpoint_fid/verified.sha256" \
         verify_native_comparison "$midpoint_fid" sana_midpoint_image_fid.py 2
 fi
+midpoint_final=results/sana/midpoint_history_final5000_v1
+if [[ -s "$midpoint_fid/verified.sha256" && -s "$midpoint_final/protocol.json" ]]; then
+    run_stage --no-plot sana-midpoint-final5000-gate "$midpoint_final/decision.json" \
+        "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/sana_midpoint_final5000.py" gate
+fi
+if [[ -s "$midpoint_final/decision.json" && -s "$public_final/verified.sha256" ]] &&
+    "$py" -c 'import json,sys; sys.exit(not json.load(open(sys.argv[1]))["promote"])' "$midpoint_final/decision.json"; then
+    run_stage --no-plot sana-midpoint-final5000 "$midpoint_final/completion.json" \
+        "${velocity_env[@]}" OPENBLAS_NUM_THREADS=4 "$py" "$dir/sana_midpoint_final5000.py" run
+fi
+if [[ -s "$midpoint_final/completion.json" ]]; then
+    run_stage sana-midpoint-final5000-verify "$midpoint_final/verified.sha256" \
+        "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=4 "$py" "$dir/sana_midpoint_final5000.py" verify
+fi
 
 # Complete the remaining four-family common panels before the later development searches.
 dev_pooled=results/flux_dev/pooled_fid_v1
