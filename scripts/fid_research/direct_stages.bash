@@ -586,6 +586,14 @@ if [[ -s "$offset_mjhq/mjhq_selection.json" ]]; then
         "${velocity_env[@]}" "$py" "$dir/sana_offset_confirm.py"
 fi
 
+lite_fused=results/flux/lite_fused_qkv_fid_v1
+fused_driver="$dir/flux_lite_fused_driver.py"
+fused_score="$dir/flux_lite_fused_score.py"
+if [[ -s "$lite_fused/implementation.json" ]]; then
+    run_stage --no-plot flux-schnell-fused-qkv-smoke "$lite_fused/smoke.json" \
+        "${schnell_context_env[@]}" "$lite_py" "$fused_driver" smoke
+fi
+
 if [[ -s "$physical_head/selection.json" ]]; then
     run_stage --no-plot sana-physical-head-ordinary-fid400 "$physical_head/confirmation.json" \
         "${velocity_env[@]}" "$py" "$dir/sana_physical_head_confirm.py"
@@ -671,6 +679,23 @@ if [[ -s "$dev_prompt_confirm/completion.json" ]]; then
     run_stage --no-plot flux-dev-prompt-confirm256-verify "$dev_prompt_confirm/verified.sha256" \
         "${dev_prompt_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dev_prompt_driver" verify
 fi
+if [[ -s "$lite_fused/smoke.json" ]]; then
+    run_stage --no-plot flux-schnell-fused-qkv-train128 "$lite_fused/train/render.json" \
+        "${schnell_context_env[@]}" "$lite_py" "$fused_driver" train
+fi
+if [[ -s "$lite_fused/train/render.json" ]]; then
+    run_stage --no-plot flux-schnell-fused-qkv-fid128 "$lite_fused/selection.json" \
+        "${schnell_context_env[@]}" "$py" "$fused_score" train
+fi
+if [[ -s "$lite_fused/selection.json" ]]; then
+    if "$py" -c 'import json,sys; sys.exit(json.load(open(sys.argv[1]))["winner"] != "fused")' "$lite_fused/selection.json"; then
+        run_stage --no-plot flux-schnell-fused-qkv-images256 "$lite_fused/holdout/render.json" \
+            "${schnell_context_env[@]}" "$lite_py" "$fused_driver" holdout
+    fi
+    run_stage --no-plot flux-schnell-fused-qkv-fid256 "$lite_fused/confirmation.json" \
+        "${schnell_context_env[@]}" "$py" "$fused_score" holdout
+fi
+
 dev_pooled_final=results/flux_dev/pooled_fid_final5000_v1
 if [[ -s "$dev_pooled_final/protocol.json" && -s "$dev_pooled/completion.json" ]]; then
     run_stage flux-dev-pooled-final-select "$dev_pooled_final/selection.json" \
