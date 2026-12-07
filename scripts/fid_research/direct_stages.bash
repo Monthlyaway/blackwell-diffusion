@@ -805,7 +805,7 @@ if [[ -s "$policy_live/generation.json" ]]; then
         "${schnell_context_env[@]}" "$py" "$policy_live_driver" extract
 fi
 if [[ -s "$policy_live/extraction.json" ]]; then
-    run_stage --no-plot flux-schnell-expected-fid-live-score "$policy_live/completion.json" \
+    run_stage flux-schnell-expected-fid-live-score "$policy_live/completion.json" \
         "${schnell_context_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$policy_live_driver" score
 fi
 

@@ -1364,6 +1364,7 @@ def render(rows, sensitivity, output, timing_only=()):
     from plot_sana_joint400 import PANEL as sana_joint400, TITLE as sana_joint_title
     from plot_sana_null_value import PANEL as sana_null400, TITLE as sana_null_title
     from plot_flux_dev_physical import TRIALS as dev_physical_titles
+    from plot_flux_policy_native2000 import PANEL as rb_panel, TITLE as rb_title
     from plot_flux_context2000 import PANEL as flux_context2000, TITLE as flux_context_title
     from plot_flux_lite_public import PANEL as lite_panel, TITLE as lite_title
     from plot_flux_context_final5000 import PANEL as flux_context_final, TITLE as flux_context_final_title
@@ -1397,7 +1398,7 @@ def render(rows, sensitivity, output, timing_only=()):
                          "axes.spines.right": False, "axes.edgecolor": "#aeb6bd", "text.color": "#192b39",
                          "axes.labelcolor": "#273b4b", "xtick.color": "#465562", "ytick.color": "#465562"})
     sections = []
-    for protocol in ("official", "confirmation", "sana_large_real256", "last_step80", "up320_fid", "up320_kid", "paired_last_step2000", "verification", "sana_radius2000", *sana_kv_titles, *sana_depth_titles, sana_scope400, sana_joint400, sana_public400, sana_exact400, *sana_head_titles, sana_cfg400, sana_int4_400, *sana_fused_titles, sana_head5000, sana_null400, flux_terminal400, flux_terminal5000, flux_context2000, flux_context_final, lite_panel, *dev_physical_titles, "fresh_final5000", "pixart_scope_baselines400", *gated_titles, oof_panel, kv_panel, trajectory_panel, secant_panel, local_secant_panel, poll_panel, kv_final_panel, trajectory_final_panel, physical_final_panel, *line_titles, *pooled_titles, ref_panel, *coordinate_titles, joint_panel, dev_pool_final, "unified_native5000"):
+    for protocol in ("official", "confirmation", "sana_large_real256", "last_step80", "up320_fid", "up320_kid", "paired_last_step2000", "verification", "sana_radius2000", *sana_kv_titles, *sana_depth_titles, sana_scope400, sana_joint400, sana_public400, sana_exact400, *sana_head_titles, sana_cfg400, sana_int4_400, *sana_fused_titles, sana_head5000, sana_null400, flux_terminal400, flux_terminal5000, flux_context2000, rb_panel, flux_context_final, lite_panel, *dev_physical_titles, "fresh_final5000", "pixart_scope_baselines400", *gated_titles, oof_panel, kv_panel, trajectory_panel, secant_panel, local_secant_panel, poll_panel, kv_final_panel, trajectory_final_panel, physical_final_panel, *line_titles, *pooled_titles, ref_panel, *coordinate_titles, joint_panel, dev_pool_final, "unified_native5000"):
         group = []
         for model in MODEL_NAMES:
             points = [r for r in rows if r["model"] == model and r["protocol"] == protocol]
@@ -1448,7 +1449,7 @@ def render(rows, sensitivity, output, timing_only=()):
     y = 1.06
     for section, panels in sections:
         row_height = panel_height(section)
-        heading = {lite_panel:lite_title,flux_context_final:flux_context_final_title,flux_context2000:flux_context_title,"official":"Official MJHQ evaluation", "confirmation":"Held-out MJHQ confirmation",
+        heading = {rb_panel:rb_title,lite_panel:lite_title,flux_context_final:flux_context_final_title,flux_context2000:flux_context_title,"official":"Official MJHQ evaluation", "confirmation":"Held-out MJHQ confirmation",
                    recode.PANEL:recode.TITLE, dyadic.PANEL:dyadic.TITLE, lattice.PANEL:lattice.TITLE, midpoint.PANEL:midpoint.TITLE, blend.PANEL:blend.TITLE, midpoint_final.PANEL:midpoint_final.TITLE, blend_final.PANEL:blend_final.TITLE, channel_final.PANEL:channel_final.TITLE, physical_head_final.PANEL:physical_head_final.TITLE,
                    "sana_large_real256":"SANA · 2,500-reference FID selection · four configurations timed together",
                    "last_step80":"PixArt final-step bias · ordinary full trajectories",
@@ -1482,6 +1483,8 @@ def render(rows, sensitivity, output, timing_only=()):
             subtitle = f"{points[0]['steps']} denoising steps  ·  {points[0]['count']:,} images per method"
             if protocol==sana_cfg400:
                 subtitle += "  ·  matched MJHQ references and a shared four-arm clock"
+            if protocol==rb_panel:
+                subtitle += "  ·  four custom arms timed together; official checkpoint timed separately"
             if protocol in (midpoint.PANEL,blend.PANEL):
                 subtitle += "  ·  constant CFG 4.5  ·  shared four-arm clock"
             if protocol in (recode.PANEL,lattice.PANEL,midpoint.PANEL,blend.PANEL):
@@ -1544,7 +1547,7 @@ def render(rows, sensitivity, output, timing_only=()):
                 select = next((s for s in differences if s["candidate"] == "radius_adjusted"
                                and s["baseline"] == "query_FID_round1"), select)
             displayed = [select] if select else []
-            if protocol in (recode.PANEL,dyadic.PANEL,lattice.PANEL,midpoint.PANEL,blend.PANEL,*retimed_finals):
+            if protocol in (rb_panel,recode.PANEL,dyadic.PANEL,lattice.PANEL,midpoint.PANEL,blend.PANEL,*retimed_finals):
                 displayed = [s for s in differences if s['primary']]
             if (model,protocol)==('flux_dev','confirmation') and not displayed:
                 displayed = [s for s in differences if (s['candidate'],s['baseline'])==('official','bf16')]
@@ -1579,6 +1582,8 @@ def render(rows, sensitivity, output, timing_only=()):
                 lo, hi = contrast["approximate_t95"]
                 if protocol == "official":
                     target = "I3 − SVD"
+                elif protocol==rb_panel:
+                    target = "Expected-FID policy − projected-T5 policy"
                 elif protocol==recode.PANEL:
                     target = 'FID choice − ' + ('released encoder' if contrast['contrast']=='selected_minus_wheel' else 'all-site recoding')
                 elif protocol==lattice.PANEL:
@@ -1678,6 +1683,8 @@ def main():
     flux_terminal = flux_terminal_plot.collect(sys.modules[__name__],fresh,paired,pending,rejected)
     import plot_flux_context2000 as context_plot
     context_plot.collect(sys.modules[__name__],fresh,paired)
+    import plot_flux_policy_native2000 as policy_plot
+    policy_plot.collect(sys.modules[__name__],metrics,fresh,paired)
     import plot_flux_lite_public as lite_plot
     lite_plot.collect(sys.modules[__name__],fresh,paired)
     import plot_flux_context_final5000 as context_final_plot

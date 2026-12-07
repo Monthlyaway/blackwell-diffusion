@@ -15,7 +15,7 @@ from plot_sana_head_common import SERIES as SANA_FINALISTS, linked_arms
 STUDIES = {
     'pixart': ('pixart_coordinate5000','pixart_reference_choice5000','pixart_line5000','pixart_physical5000','pixart_trajectory5000','pixart_masked_kv5000','fresh_final5000','unified_native5000','pixart_joint400','pixart_coordinate400','pixart_reference_choice400','pixart_pooled400','pixart_line400','pixart_local_secant400','pixart_poll400','pixart_secant400','pixart_trajectory400','pixart_masked_kv800','pixart_scope_baselines400','pixart_fid_kid400_ordinary','shrunk800'),
     'sana': ('sana_public5000','sana_depth5000','sana_masked_kv5000','fresh_final5000','unified_native5000','sana_public400','sana_depth400','sana_joint400','sana_radius2000','verification','sana_scope400','sana_centered_k400','sana_masked_kv400','sana_large_real256','sana_cfg_factorial400','sana_official_int4_400'),
-    'flux': ('flux_schnell_context5000','flux_terminal5000','fresh_final5000','unified_native5000','flux_context2000','flux_terminal400','verification','confirmation'),
+    'flux': ('flux_schnell_context5000','flux_terminal5000','fresh_final5000','unified_native5000','flux_expected_fid2000','flux_context2000','flux_terminal400','verification','confirmation'),
     'flux_dev': ('flux_dev_v_row5000','flux_dev_floor5000','flux_dev_pooled5000','fresh_final5000','unified_native5000',
                  'flux_dev_v_row256','flux_dev_floor256','flux_dev_pooled256','confirmation'),
 }
@@ -74,15 +74,18 @@ def panel_rows(rows, model):
                         raise ValueError('Incomplete rebuilt SANA comparison or mixed clock')
                     panel = [dict(r, common_timing_session='T1') for r in panel]
                     panel.extend(dict(r, common_timing_session='T2') for r in rebuilt)
-            if protocol == 'flux_schnell_context5000':
-                if len(panel)!=4 or {r['method'] for r in panel}!={'unit','challenger','adaptive','official'}:
-                    raise ValueError('Missing ordinary schnell T5 final arms')
+            if protocol in ('flux_schnell_context5000','flux_expected_fid2000'):
+                count = 5000 if protocol=='flux_schnell_context5000' else 2000
+                policies = {'adaptive'} if count==5000 else {'live','old_t5'}
+                arms = {'unit','challenger','official',*policies}
+                if len(panel)!=len(arms) or {r['method'] for r in panel}!=arms:
+                    raise ValueError('Missing ordinary schnell policy arms')
                 local_clocks={(r['timing_source'],r['timing_sha256']) for r in panel if r['method']!='official'}
                 release=next(r for r in panel if r['method']=='official')
                 if (len(local_clocks)!=1 or (release['timing_source'],release['timing_sha256']) in local_clocks
                         or len({r['score_sha256'] for r in panel})!=1
-                        or any((r['count'],r['steps'],r['resolution'],r['calls'])!=(5000,4,1024,10) for r in panel)):
-                    raise ValueError('Changed T5 ordinary cohort or clock')
+                        or any((r['count'],r['steps'],r['resolution'],r['calls'])!=(count,4,1024,10) for r in panel)):
+                    raise ValueError('Changed ordinary schnell policy cohort or clock')
                 panel=[dict(r,source_protocol=protocol,common_timing_session='T2' if r['method']=='official' else 'T1') for r in panel]
             if protocol in ('flux_terminal400','flux_terminal5000'):
                 count = 5000 if protocol == 'flux_terminal5000' else 400
