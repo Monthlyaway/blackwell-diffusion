@@ -47,3 +47,7 @@ P=.venv/bin/python
 $P scripts/fid_research/sana_offset_mjhq.py fit
 $P scripts/fid_research/sana_offset_confirm.py
 ```
+
+### 直接优化 120 张 MJHQ 图像
+
+以公开原生生成的 stock PNG 对匹配 JPEG 得到 FID120 **174.406693**。32 维常量速度偏移的梯度预测下降 0.038337，使用相同前缀实际重新解码的 FID120 为 **174.387371**，下降 0.019322。按原协议选中此偏移，独立 400 提示端到端验证使用新的完整原生生成。另一个末步通道方法在同样的 stock 图像上训练，梯度作用于不同的物理参数。[提议](mjhq_proposal.json) · [候选图像和 FID](mjhq_selection.json) · [同设备 VJP 验证](../mjhq_channel_gradient_v1/adjoint_check/reference.json)

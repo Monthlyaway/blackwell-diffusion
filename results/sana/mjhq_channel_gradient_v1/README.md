@@ -72,3 +72,17 @@ CUDA_VISIBLE_DEVICES='' .venv/bin/python scripts/fid_research/sana_mjhq_vjp_repl
 .venv/bin/python scripts/fid_research/sana_mjhq_channel_optimizer.py gradient
 .venv/bin/python scripts/fid_research/sana_mjhq_channel_optimizer.py select
 ```
+
+### 训练图像的真实前向结果
+
+保持每条提示前 19 步的实际 NVFP4 轨迹和同一真实 JPEG。中心梯度在 19 个通道建议正更新，在 13 个通道建议负更新。每个提议执行真实末步、BF16 解码、PNG 和 GPU clean Inception 评分。
+
+| 系数配置 | FID120 的一阶预测变化 | 实际 FID120 | 实际变化 |
+| --- | ---: | ---: | ---: |
+| 零更新 | 0 | 174.406693 | 0 |
+| 统一 +0.25 | −0.194052 | 174.149945 | −0.256748 |
+| 统一 +0.5 | −0.388104 | 174.100972 | −0.305721 |
+| 分通道 ±0.25 | −0.600566 | 173.987405 | −0.419288 |
+| 分通道 ±0.5 | −1.201132 | **173.634098** | **−0.772595** |
+
+120 个共同原生前缀产生了 480 张新的候选 PNG。按各提示估计的通道间差异经收缩后落在统一增益上，训练最低值来自未收缩的 32 通道方向。四臂 FID400 采用训练选中的 ±0.5，独立检验这个通道方向是否迁移。[提议与梯度](proposals.json) · [训练选择](selection.json) · [后续两折验证](../mjhq_channel_crossfit_v1/protocol.json)
