@@ -37,6 +37,11 @@ def base_slopes():
     h = basis(read(OUT/'protocol.json'))
     measured=np.asarray(poll['slopes'])
     anchor,real = study.scalar.reference_banks()
+    real_mean=real.mean(0,dtype=np.float64)
+    anchor_sum=anchor.sum(0,dtype=np.float64)
+    def score_mean(bank):
+        diff=(anchor_sum+bank.sum(0,dtype=np.float64))/(len(anchor)+len(bank))-real_mean
+        return float(diff@diff)
     with np.load(OUT/'fit_features.npz',allow_pickle=False) as ctl, np.load(OUT/'poll_features.npz',allow_pickle=False) as probes:
         require(ctl['ids'].tolist() == probes['ids'].tolist() == design['fit'],'Different slope fit panel')
         fd,cot = fid_cotangent(np.concatenate([anchor,ctl['stock']]),real)
@@ -44,11 +49,21 @@ def base_slopes():
         cot = cot[-8:]
         first_order = []
         nonlinear = []
+        mean_slopes = []
         for j in range(4):
             diff = probes[f'h{j}_plus'].astype(np.float64)-probes[f'h{j}_minus'].astype(np.float64)
             predicted = float(np.vdot(cot,diff/.5))
+            mean_slopes.append((score_mean(probes[f'h{j}_plus'])-score_mean(probes[f'h{j}_minus']))/.5)
             first_order.append(predicted)
             nonlinear.append(float(measured[j]-predicted))
+    heldout_terms={}
+    with np.load(OUT/'heldout_features.npz',allow_pickle=False) as held:
+        require(held['ids'].tolist()==design['heldout'], 'Different heldout decomposition order')
+        for run,entry in result['runs'].items():
+            means={arm:score_mean(held[run+'_'+arm]) for arm in entry['scores']}
+            heldout_terms[run]={arm:{'mean_delta':m-means['stock'],
+                'covariance_delta':float(entry['scores'][arm]-entry['scores']['stock']-(m-means['stock']))}
+                for arm,m in means.items()}
     local_rows=[]
     for i,row,data in study.scalar.load_split(design,'fit'):
         g = study.source.guided
@@ -62,6 +77,8 @@ def base_slopes():
     return dict(implementation=sha(Path(__file__)),protocol=sha(OUT/'slope_protocol.json'),verified=sha(OUT/'verification.json'),
                 fit_ids=design['fit'],directions=h.tolist(),measured_image_fd=measured.tolist(),
                 first_order_feature_fd=first_order,nonlinear_fd_remainder=nonlinear,
+                mean_distance_slopes=mean_slopes,covariance_distance_slopes=(measured-mean_slopes).tolist(),
+                heldout_delta_components=heldout_terms,
                 feature_tangent_agreement=agreement(measured,first_order),
                 teacher_mse_first_draw=local.tolist(),teacher_mse_per_prompt=local_rows,
                 teacher_mse_agreement=local_comparison)

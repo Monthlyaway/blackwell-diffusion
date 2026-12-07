@@ -40,7 +40,7 @@ def independently_fit(h, scores):
     return slopes, g, {'proposal_quarter':-.25*np.sign(g),'proposal_half':-.5*np.sign(g)}
 
 
-def decoded_feature(row,state,gain,entry,split,run,arm,scorer):
+def decoded_feature(row,state,gain,entry,split,run,arm,scorer,decoder=None):
     x,scheduler,vel = state
     gain32 = np.array(gain,dtype=np.float32)
     flow = vel[1]+torch.from_numpy(gain32).view(32,1,1)*(vel[0]-vel[1])
@@ -60,12 +60,16 @@ def decoded_feature(row,state,gain,entry,split,run,arm,scorer):
     require(sha(path) == entry['png_sha256'], 'PNG hash mismatch')
     with Image.open(path) as im:
         require(im.format == 'PNG' and im.mode == 'RGB' and im.size == (1024,1024), 'Wrong generated image')
+        if decoder is not None:
+            replay = decoder.decode(z)
+            require(replay.mode == 'RGB' and replay.size == im.size and replay.tobytes() == im.tobytes(),
+                    'Independent DC-AE suffix rerender differs')
     v = scorer.fid_features([path])[0]
     require(v.shape == (2048,) and v.dtype == np.float32 and array_hash(v) == entry['feature_sha256'], 'Feature mismatch')
     return v
 
 
-def panel(archive,record,gains,split,run,design,reference,anchor,scorer):
+def panel(archive,record,gains,split,run,design,reference,anchor,scorer,decoder):
     rows = study.scalar.load_split(design,split)
     states = [native_state(i,row,fields,run) for i,row,fields in rows]
     key_prefix = '' if split == 'fit' else run+'_'
@@ -76,8 +80,11 @@ def panel(archive,record,gains,split,run,design,reference,anchor,scorer):
         for arm,gain in gains.items():
             entries = record['images'][arm]
             require(len(entries) == len(rows) == 8, 'Wrong split size')
-            vectors = np.stack([decoded_feature(row,state,gain,entry,split,run,arm,scorer)
-                    for (_,row,_),state,entry in zip(rows,states,entries,strict=True)])
+            # Re-decode one prechosen fit poll image and the last challenger image in each heldout draw.
+            checks = (0,) if split == 'fit' and arm == 'h0_plus' else (
+                (7,) if split == 'heldout' and arm in ('proposal_quarter','proposal_half') else ())
+            vectors = np.stack([decoded_feature(row,state,gain,entry,split,run,arm,scorer,decoder if j in checks else None)
+                    for j,((_,row,_),state,entry) in enumerate(zip(rows,states,entries,strict=True))])
             require(np.array_equal(vectors,bank[key_prefix+arm]), 'Feature archive mismatch')
             if arm in ('stock','scalar'):
                 require(control_receipts(split,run,arm) == entries
@@ -101,9 +108,10 @@ def verify():
     reference = FixedReference(real)
     h = basis(p)
     scorer = study.source.ImageEvaluator(device='cpu',batch_size=1)
+    decoder = study.scalar.render.Renderer()
     probe = {f'h{j}_{name}':mult*v for j,v in enumerate(h) for name,mult in [('minus',-.25),('plus',.25)]}
     def score(name,record,gains,split='fit',run='native'):
-        return panel(OUT/(name+'_features.npz'),record,gains,split,run,design,reference,anchor,scorer)
+        return panel(OUT/(name+'_features.npz'),record,gains,split,run,design,reference,anchor,scorer,decoder)
     polls = score('poll',poll,probe)
     errors = {'poll':validate(polls,poll['scores'])}
     # Source FIT uses full double precision cross-factor SVD; reconstructed slopes can differ in their tail digits.
@@ -129,7 +137,8 @@ def verify():
     code = [Path(__file__),Path(inspect.getfile(FixedReference)),Path(inspect.getfile(native_state))]
     store_result(OUT/'verification.json',dict(result=sha(OUT/'result.json'),fit=sha(OUT/'fit.json'),poll=sha(OUT/'poll.json'),
                  verifier_sources={str(x.resolve().relative_to(ROOT)):sha(x) for x in code},selected=chosen,challenger=best,
-                 total_reextracted_pngs=8*(len(probe)+len(fixed)+len(steps)+2*(len(fixed)+1)),max_absolute_errors=errors))
+                 exact_rgb_rerenders=[p['fit_ids'][0]+'/h0_plus/native',p['heldout_ids'][-1]+'/'+best+'/native',
+                     p['heldout_ids'][-1]+'/'+best+'/native_repeat'],total_reextracted_pngs=8*(len(probe)+len(fixed)+len(steps)+2*(len(fixed)+1)),max_absolute_errors=errors))
 
 
 if __name__ == '__main__':
