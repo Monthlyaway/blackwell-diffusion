@@ -53,6 +53,15 @@ if [[ -s results/pixart/masked_kv_final5000_v1/completion.json && -s "$sana_dept
     run_stage sana-depth-fid100 "$sana_depth/fit_selection.json" \
         env PYTHONPATH="artifacts/software/triton34:$PYTHONPATH" OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=4 "$py" "$dir/sana_depth_search.py" fit
 fi
+archive_winner=results/pixart/archive_screen_fid_v1/followup96
+if [[ -s "$archive_winner/protocol.json" ]]; then
+    run_stage pixart-archive-fid32-winner-generate96 "$archive_winner/gpu_complete.json" \
+        env OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=8 PYTHONPATH="$dir:$PYTHONPATH" "$py" "$dir/pixart_archive_winner96.py" gpu
+fi
+if [[ -s "$archive_winner/gpu_complete.json" ]]; then
+    run_stage pixart-archive-fid32-winner-score96 "$archive_winner/completion.json" \
+        env CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=4 PYTHONPATH="$dir:$PYTHONPATH" "$py" "$dir/pixart_archive_winner96.py" score
+fi
 if [[ -s "$sana_depth/fit_selection.json" ]]; then
     run_stage sana-depth-fid160 "$sana_depth/line_selection.json" \
         env PYTHONPATH="artifacts/software/triton34:$PYTHONPATH" OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=4 "$py" "$dir/sana_depth_search.py" line
@@ -94,20 +103,24 @@ if [[ -s results/pixart/gptq_transfer400_v1/state_binding.json ]]; then
     run_stage pixart-gptq-fid-transfer400 results/pixart/gptq_transfer400_v1/completion.json \
         env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2 "$py" "$dir/pixart_gptq_transfer400.py" run
 fi
-verify_comparison400() {
+verify_native_comparison() {
     local folder=$1 script=$2 threads=$3
     env -u MKL_NUM_THREADS CUDA_VISIBLE_DEVICES='' PYTHONPATH="$dir:$PYTHONPATH" OPENBLAS_NUM_THREADS="$threads" OMP_NUM_THREADS=2 \
         "$py" "$dir/$script" verify &&
         sha256sum "$folder/completion.json" > "$folder/verified.sha256.tmp" &&
         mv "$folder/verified.sha256.tmp" "$folder/verified.sha256"
 }
+if [[ -s "$archive_winner/completion.json" ]]; then
+    run_stage pixart-archive-fid32-winner-verify96 "$archive_winner/verified.sha256" \
+        verify_native_comparison "$archive_winner" pixart_archive_winner96.py 2
+fi
 if [[ -s "$sana_public/completion.json" ]]; then
     run_stage sana-public-nvfp4-fid400-verify "$sana_public/verified.sha256" \
-        verify_comparison400 "$sana_public" sana_public_nvfp4_eval.py 4
+        verify_native_comparison "$sana_public" sana_public_nvfp4_eval.py 4
 fi
 if [[ -s results/pixart/gptq_transfer400_v1/completion.json ]]; then
     run_stage pixart-gptq-fid-transfer400-verify results/pixart/gptq_transfer400_v1/verified.sha256 \
-        verify_comparison400 results/pixart/gptq_transfer400_v1 pixart_gptq_transfer400.py 1
+        verify_native_comparison results/pixart/gptq_transfer400_v1 pixart_gptq_transfer400.py 1
 fi
 if [[ -s "$sana_null/selection.json" && -s "$sana_null/ordinary_repeat128/protocol.json" ]]; then
     run_stage sana-null-v-ordinary-repeat128 "$sana_null/ordinary_repeat128/completion.json" \
