@@ -414,6 +414,11 @@ if [[ -s "$schnell_repeat/holdout_generation.json" ]]; then
     run_stage --no-plot flux-schnell-repeat-holdout-fid128 "$schnell_repeat/outcome.json" \
         "${schnell_context_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$schnell_repeat_driver" evaluate
 fi
+schnell_anchored=results/flux/anchored_prompt_gain_fid_v1
+if [[ -s "$schnell_anchored/selection.json" && -s "$schnell_repeat/outcome.json" ]]; then
+    run_stage --no-plot flux-schnell-anchored-gain-fid128 "$schnell_anchored/prospective.json" \
+        "${context_cpu[@]}" "$py" "$dir/flux_anchored_prompt_gain.py" prospective
+fi
 if [[ -s "$dev_pooled/selection.json" && -s results/flux_dev/direct_fid_gains_v1/latency.json ]]; then
     run_stage flux-dev-pooled-confirm "$dev_pooled/completion.json" \
         env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_dev_pooled_fid.py" confirm
