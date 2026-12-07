@@ -13,6 +13,18 @@ import verify_sana_terminal_channel_fid as verify
 
 
 class ChannelEvidenceTest(TestCase):
+    def test_noncontiguous_bf16_left_mm_keeps_product(self):
+        from sana_terminal_channel_fid import FloatConvolutionBackward
+        gen=torch.Generator().manual_seed(901)
+        left=torch.randn((17,64),generator=gen).bfloat16().T
+        right=torch.randn((17,31),generator=gen).bfloat16()
+        self.assertFalse(left.is_contiguous())
+        original=left@right
+        with FloatConvolutionBackward():
+            actual=left@right
+        torch.testing.assert_close(actual,original,atol=0,rtol=0)
+        self.assertEqual(actual.dtype,torch.bfloat16)
+
     def test_driver_dictionary_order_does_not_choose_tie(self):
         s={'channel_0.5':4.,'channel_0.25':4.,'scalar':4.,'stock':4.}
         self.assertEqual(verify.choices(s),('stock','channel_0.25'))

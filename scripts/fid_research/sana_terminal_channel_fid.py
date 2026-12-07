@@ -6,6 +6,7 @@ import hashlib
 import os
 from pathlib import Path
 import tempfile
+import time
 
 import numpy as np
 from PIL import Image
@@ -84,6 +85,9 @@ class FloatConvolutionBackward(TorchDispatchMode):
     """Keep the BF16 forward and use the available CPU FP32 convolution adjoint."""
     def __torch_dispatch__(self, func, types, args=(), kwargs=None):
         kwargs = kwargs or {}
+        if func == torch.ops.aten.mm.default and args[0].dtype == torch.bfloat16 and not args[0].is_contiguous():
+            # A column-major left operand selects a slow generic BF16 kernel on this CPU.
+            return func(args[0].contiguous(), args[1], **kwargs)
         if func == torch.ops.aten.convolution_backward.default and args[0].dtype == torch.bfloat16:
             dy, inputs, weight, *options = args
             outputs = func(dy.float(), inputs.float(), weight.float(), *options, **kwargs)
@@ -94,6 +98,18 @@ class FloatConvolutionBackward(TorchDispatchMode):
 def center_gradients(rows, model, evaluator, bank, cotangent):
     grads, diagnostics = [], []
     for i, (index, row, data) in enumerate(rows):
+        row_file = cache/'gradients'/(row['filename']+'.json')
+        origin = dict(id=row['id'], binding=sha(out/'binding.json'),
+                      cotangent_sha256=hashlib.sha256(np.ascontiguousarray(cotangent[i]).tobytes()).hexdigest())
+        if row_file.exists():
+            saved = read(row_file)
+            grad = np.asarray(saved['gradient'], dtype=np.float64)
+            require(all(saved[k]==v for k,v in origin.items()) and grad.shape==(32,) and np.isfinite(grad).all(),
+                    'Changed terminal calibration row')
+            grads.append(grad)
+            diagnostics.append(saved['diagnostic'])
+            continue
+        start = time.monotonic()
         state = native_state(index, row, data, 'native')
         _, solver, _, diff, entry, stock = state
         z = updated(state, np.zeros(32))
@@ -111,7 +127,10 @@ def center_gradients(rows, model, evaluator, bank, cotangent):
         grad = channel_derivative(dz[0], diff, solver.sigmas[-2])
         require(torch.isfinite(grad).all() and grad.norm() > 0, 'Degenerate channel gradient')
         grads.append(grad.numpy())
-        diagnostics.append(dict(id=row['id'], rgb_sha256=sha(path), **error))
+        diagnostic = dict(id=row['id'], rgb_sha256=sha(path), seconds=time.monotonic()-start, **error)
+        diagnostics.append(diagnostic)
+        row_file.parent.mkdir(parents=True, exist_ok=True)
+        store_result(row_file, dict(**origin, gradient=grad.tolist(), diagnostic=diagnostic))
         print('calibration VJP', i+1, '/', len(rows), flush=True)
     return np.stack(grads), diagnostics
 

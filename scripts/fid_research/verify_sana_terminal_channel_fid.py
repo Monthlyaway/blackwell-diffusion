@@ -11,6 +11,7 @@ from PIL import Image
 import torch
 
 from blackwell_quant.evaluation import ImageEvaluator
+from pixart_fid_cotangent import fid_cotangent
 from sana_budget_fid_math import FixedReference
 import sana_terminal_blend as scalar
 from sana_terminal_blend_register import ROOT, SOURCE, read, require, sha
@@ -62,7 +63,7 @@ def check_sources():
     return spec,sha(OUT/'binding.json')
 
 
-def recover_gradient(design, binding, fit):
+def recover_gradient(design, binding, fit, train_cot, strict_hash):
     grad = read(OUT/'gradient.json')
     require(sha(OUT/'gradient.json')==fit['gradient_sha256'] and grad['binding']==fit['binding']==binding,
             'Changed gradient or fit source')
@@ -70,10 +71,18 @@ def recover_gradient(design, binding, fit):
     require(per.shape==(8,32) and np.isfinite(per).all() and np.all(np.linalg.norm(per,axis=1)>0)
             and [d['id'] for d in grad['diagnostics']]==design['fit'], 'Malformed or misordered calibration gradients')
     by_id = {r['id']:r for r in read(ROOT/'artifacts/data/calibration.json')}
-    for d in grad['diagnostics']:
+    cot_hash_matches=0
+    for i,d in enumerate(grad['diagnostics']):
+        checkpoint=read(CACHE/'gradients'/(by_id[d['id']]['filename']+'.json'))
+        h=checkpoint['cotangent_sha256']
+        require(checkpoint['id']==d['id'] and checkpoint['binding']==binding and checkpoint['diagnostic']==d
+                and np.array_equal(checkpoint['gradient'],per[i]) and len(bytes.fromhex(h))==32,
+                'Different cached row VJP or diagnostics')
+        cot_hash_matches+=int(h==array_hash(train_cot[i]))
         old = read(SOURCE/'rows'/(by_id[d['id']]['filename']+'.json'))
         require(d['rgb_sha256']==old['png_sha256']['stock'] and np.isfinite(d['cpu_gpu_feature_max_abs'])
                 and 0<=d['cpu_gpu_feature_relative_l2']<=1e-4, 'Invalid surrogate forward diagnostic')
+    require(not strict_hash or cot_hash_matches==len(per), 'Feature cotangent bytes differ; use the original BLAS thread count and environment')
     g = per.sum(axis=0)
     require(np.array_equal(g,grad['gradient']) and float(np.mean(np.sign(per[:4].sum(0))==np.sign(per[4:].sum(0))))
             ==grad['halves_sign_agreement'], 'Incorrect pooled gradient or split-half agreement')
@@ -81,7 +90,7 @@ def recover_gradient(design, binding, fit):
     require(set(gains)==set(fit['gains']) and all(np.array_equal(v,fit['gains'][a]) for a,v in gains.items()), 'Nonregistered channel box step')
     linear = {a:float(g@v) for a,v in gains.items()} | {'scalar':float(-.5*g.sum())}
     same_scores(linear,fit['linearized_changes'])
-    return gains,g,grad['base']
+    return gains,g,grad['base'],cot_hash_matches
 
 
 def scalar_feature_key(split,run,arm):
@@ -156,15 +165,26 @@ def score_images(rows,run,split,arms,sources,gains,archive,controls,scorer,bindi
     return scores
 
 
-def verify(stage):
+def verify(stage, strict_hash=False):
     design,binding=check_sources()
     fit=read(OUT/'fit.json')
     require(sha(OUT/'fit_features.npz')==fit['features_sha256'] and set(fit['images'])==set(RADII),'Invalid fit feature or candidate identity')
-    gains,g,base=recover_gradient(design,binding,fit)
     anchor,real=scalar.reference_banks()
     require(anchor.shape==(400,2048) and real.shape==(2500,2048),'Different FD context')
     ref=FixedReference(real)
     scorer=ImageEvaluator(device='cpu',batch_size=1)
+    with np.load(PARENT/'features.npz',allow_pickle=False) as arrays:
+        stock=arrays['fit_native_stock'].astype(np.float64)
+        direction=arrays['fit_native_grid_-0.5'].astype(np.float64)-stock
+    direction/=np.linalg.norm(direction)
+    _,cot=fid_cotangent(np.concatenate([anchor,stock]),real)
+    central=[]
+    for step in (-.001,.001):
+        mixed=np.concatenate([anchor,stock+step*direction])
+        central.append(ref.bind(mixed).fid(np.arange(len(mixed))))
+    directional_error=abs((central[1]-central[0])/.002-float(np.vdot(cot[-8:],direction)))
+    require(directional_error<2e-7,'Invalid anchored feature cotangent along a real image displacement')
+    gains,g,base,cot_hash_matches=recover_gradient(design,binding,fit,cot[-8:],strict_hash)
     with np.load(PARENT/'features.npz',allow_pickle=False) as controls, np.load(OUT/'fit_features.npz',allow_pickle=False) as archive:
         require(set(archive.files)==set(FIT_ORDER)|{'ids'} and archive['ids'].tolist()==controls['fit_ids'].tolist()==design['fit'], 'Invalid training archive')
         train=score_images(scalar.load_split(design,'fit'),'native','fit',FIT_ORDER,fit['images'],gains,archive,controls,scorer,binding,anchor,ref)
@@ -175,7 +195,8 @@ def verify(stage):
     require((selected,best)==(fit['selected'],fit['best_channel']), 'Different training choices')
     summary=dict(fit_sha256=sha(OUT/'fit.json'),fit=train,selected=selected,best_channel=best,
                  channel_gradient_sign_counts=dict(positive=int(sum(g>0)),negative=int(sum(g<0)),zero=int(sum(g==0))),
-                 verified_fit_pngs=8*len(FIT_ORDER),max_abs_score_error=err)
+                 verified_fit_pngs=8*len(FIT_ORDER),max_abs_score_error=err,
+                 feature_directional_derivative_error=directional_error,exact_feature_cotangent_hashes=cot_hash_matches)
     if stage=='fit':
         return summary
     result=read(OUT/'result.json')
@@ -204,9 +225,10 @@ def verify(stage):
 if __name__=='__main__':
     cli=argparse.ArgumentParser(description=__doc__)
     cli.add_argument('stage',nargs='?',default='all',choices=('fit','all'))
-    stage=cli.parse_args().stage
+    cli.add_argument('--exact-cotangent',action='store_true',help='Require bitwise matching feature cotangent SHA-256 (original BLAS team size).')
+    args=cli.parse_args()
     require(os.environ.get('CUDA_VISIBLE_DEVICES')=='', 'Run with CUDA_VISIBLE_DEVICES empty')
     torch.set_num_threads(3)
     torch.set_num_interop_threads(1)
     with torch.inference_mode():
-        print(json.dumps(verify(stage),indent=2,allow_nan=False))
+        print(json.dumps(verify(args.stage,args.exact_cotangent),indent=2,allow_nan=False))
