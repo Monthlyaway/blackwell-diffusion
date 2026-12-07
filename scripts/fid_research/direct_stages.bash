@@ -149,6 +149,12 @@ if [[ -s results/pixart/masked_kv_final5000_v1/execution.json ]]; then
     run_stage pixart-masked-kv-final5000 results/pixart/masked_kv_final5000_v1/completion.json \
         env OPENBLAS_NUM_THREADS=4 OMP_NUM_THREADS=4 "$py" "$dir/pixart_kv_final5000.py"
 fi
+kv_forecast=results/pixart/masked_kv_forecast5000_v1
+if [[ -s "$kv_forecast/forecast.json" && -s results/pixart/masked_kv_final5000_v1/completion.json ]]; then
+    run_stage pixart-fid1200-forecast-against-fid5000 "$kv_forecast/outcome.json" \
+        env CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 \
+        PYTHONPATH="$dir:$PYTHONPATH" "$py" "$dir/pixart_kv_forecast5000.py" compare
+fi
 velocity_fid=results/sana/public_velocity_fid_v1
 velocity_env=(env PYTHONPATH="$dir:$PYTHONPATH" OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1)
 if [[ -s "$velocity_fid/protocol.json" && -s results/pixart/masked_kv_final5000_v1/completion.json ]]; then
