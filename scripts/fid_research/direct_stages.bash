@@ -955,3 +955,33 @@ if [[ -s results/pixart/fullpanel_up_confirm800_v1/completion.json &&
     run_stage pixart-terminal-fid-final5000 results/pixart/terminal_fid_final5000_v1/completion.json \
         env OPENBLAS_NUM_THREADS=4 "$py" "$dir/pixart_final_native_fid.py"
 fi
+for bf16_model in pixart sana flux; do
+    case "$bf16_model" in
+        pixart) bf16_parent=results/pixart/terminal_fid_final5000_v1 ;;
+        sana) bf16_parent=results/sana/frozen_supervisor_final5000_v1 ;;
+        flux) bf16_parent=results/flux/extended_final5000 ;;
+    esac
+    bf16_output="results/$bf16_model/common_bf16_final5000_v1"
+    if [[ -s "$bf16_parent/completion.json" && -s "$bf16_output/protocol.json" ]]; then
+        run_stage "$bf16_model-bf16-common5000" "$bf16_output/completion.json" \
+            env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 PYTHONPATH="$dir:$PYTHONPATH" \
+            "$py" "$dir/common_bf16_baselines.py" "$bf16_model" run
+    fi
+    if [[ -s "$bf16_output/completion.json" ]]; then
+        run_stage "$bf16_model-bf16-common5000-verify" "$bf16_output/verified.sha256" \
+            env -u MKL_NUM_THREADS CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 PYTHONPATH="$dir:$PYTHONPATH" \
+            "$py" "$dir/common_bf16_baselines.py" "$bf16_model" verify
+    fi
+done
+dev_bf16=results/flux_dev/common_bf16_final5000_v1
+if [[ -s "$dev_bf16/protocol.json" && -s results/flux_dev/unified_native_final5000_v1/completion.json &&
+      -s results/pixart/masked_kv_final5000_v1/completion.json ]]; then
+    run_stage flux-dev-bf16-common5000 "$dev_bf16/completion.json" \
+        env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 PYTHONPATH="$dir:$PYTHONPATH" \
+        "$py" "$dir/flux_dev_bf16_common5000.py" run
+fi
+if [[ -s "$dev_bf16/completion.json" ]]; then
+    run_stage flux-dev-bf16-common5000-verify "$dev_bf16/verified.sha256" \
+        env -u MKL_NUM_THREADS CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 PYTHONPATH="$dir:$PYTHONPATH" \
+        "$py" "$dir/flux_dev_bf16_common5000.py" verify
+fi
