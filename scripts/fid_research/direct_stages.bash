@@ -375,6 +375,12 @@ if [[ -s "$dev_prompt/outcome.json" && -s "$gain_permutation/selection.json" ]];
         "${context_cpu[@]}" "$py" "$dir/flux_gain_permutation_fid.py" dev
 fi
 
+flux_atomic=results/flux/atomic_reduction_v1
+if [[ -s "$flux_atomic/hardware_protocol.json" ]]; then
+    run_stage --no-plot flux-schnell-atomic-microprobe "$flux_atomic/hardware.json" \
+        env -u MKL_NUM_THREADS PYTHONPATH="artifacts/software/triton34:$dir:$PYTHONPATH" OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 \
+        "$py" "$dir/flux_atomic_microprobe.py" run
+fi
 if [[ -s "$channel_mjhq/smoke.json" ]]; then
     run_stage --no-plot sana-channel-gradient-capture120 "$channel_mjhq/capture.json" \
         "${velocity_env[@]}" "$py" "$channel_capture" capture
