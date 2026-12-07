@@ -84,7 +84,7 @@ def capture(pipe, teacher, row, run):
         for hook in hooks:
             hook.remove()
     require(all(len(entries) == 20 for entries in data.values()), 'Incomplete denoising trajectory')
-    arrays = {k: torch.stack(entries) for k, entries in data.items()}
+    arrays = {k: torch.stack(entries).contiguous() for k, entries in data.items()}
     require(all(torch.isfinite(x).all() for x in arrays.values()), 'Nonfinite capture')
     arrays['spatial_positions'] = ix
     file = CACHE / (row['filename'] + '.safetensors')
