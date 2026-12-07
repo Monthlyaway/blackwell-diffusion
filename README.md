@@ -4,6 +4,8 @@
 
 SANA-1.6B 的公开第三方 SVDQ 检查点使用 Nunchaku 原生 NVFP4 内核，在统一 MJHQ5000 上得到 **FID5000 15.9903、0.5609 秒/图**。单张 RTX 5090、1024×1024、20 步、batch 1。5,000 张生成图与参考图的特征和十次原始计时已通过独立复算。这组图像作为下文重编译偏置实验的发行版对照。[终评与特征](results/sana/public_bias_final5000_v1/README.md) · [FID–Latency 主图](results/reports/direct_fid/fid_latency_main.png)
 
+在 FLUX.1-dev 上，逐条替换实际生成图并重算完整 FID，用替换前后的分数差训练文本条件预测器，决定是否给前馈增益乘 1.0625。128 条提示的四折交叉拟合相对最佳静态端点降低了 0.4680 FID（2,500 张固定参考图）。将这个规则冻结并迁移到 FLUX.1-schnell，独立于拟合的 256 条提示得到 **135.6145 FID**。在 schnell 上重新拟合的动态规则为 **135.2871**，固定高增益为 **134.6823**。同一提示的 pooled CLIP 向量在两个模型上逐值相同，但两模型的单图替换 FID 标签秩相关只有 0.135。这组对比按提示选用已有原生端点的实图，每条提示一张。动态部署的延迟另行测量。[dev 训练与选择](results/flux_dev/prompt_gain_fid_v1/README.md) · [schnell 图像 FID、配对区间与复算](results/flux/prompt_gain_transfer_v1/README.md)
+
 直接把解码图像 FD 反传到 SANA 末步的 32 个通道，在小样本上出现了过拟合。训练锚点 FD 从共享系数的 **89.5326** 降到 **89.5202**，两次留出观测却分别比共享系数高 **0.0299、0.0292**。八条训练提示四对四二分后的通道梯度平均符号一致率仅 **45.18%**。每个分数使用 400 张固定 MJHQ 锚点图、8 张 QDiff 末步后缀图以及 2,500 张训练参考图。下一项实验在 120 条 MJHQ 提示的完整标准 FID 上重新估计所有通道，实际渲染并比较共享、收缩和逐通道更新。[小样本实测与复算](results/sana/terminal_channel_fid_v1/README.md) · [直接 MJHQ 图像 FID 优化](results/sana/mjhq_channel_gradient_v1/README.md)
 
 PixArt-Σ 在统一 MJHQ 终评上完成了三套部署，各生成 5,000 张图。用独立 FID200 从五套权重中选出的半幅文本 K/V 更新取得 **FID5000 16.9658、1.5377 秒/图**。原生 SVD32 为 **16.9883、1.5283 秒/图**，文本 K/V 保留 BF16 的混合精度对照为 **16.8969、1.5307 秒/图**。半幅减 SVD32 的配对差为 **−0.0226**，十个分层删组的近似 95% 区间为 **[−0.2434, +0.1982]**。开发集上观察到的差值在终评中缩小，现有数据不足以判定半幅修正稳定优于 SVD32。[终评、特征与独立复算](results/pixart/masked_kv_final5000_v1/README.md) · [FID–Latency 主图](results/reports/direct_fid/fid_latency_main.png)
