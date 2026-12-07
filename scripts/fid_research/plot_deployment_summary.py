@@ -14,13 +14,21 @@ STUDIES = {
     'pixart': ('pixart_coordinate5000','pixart_reference_choice5000','pixart_line5000','pixart_physical5000','pixart_trajectory5000','pixart_masked_kv5000','fresh_final5000','unified_native5000','pixart_joint400','pixart_coordinate400','pixart_reference_choice400','pixart_pooled400','pixart_line400','pixart_local_secant400','pixart_poll400','pixart_secant400','pixart_trajectory400','pixart_masked_kv800','pixart_scope_baselines400','pixart_fid_kid400_ordinary','shrunk800'),
     'sana': ('sana_depth5000','sana_masked_kv5000','fresh_final5000','unified_native5000','sana_depth400','sana_joint400','sana_radius2000','verification','sana_scope400','sana_centered_k400','sana_masked_kv400','sana_large_real256'),
     'flux': ('flux_terminal5000','fresh_final5000','unified_native5000','flux_terminal400','verification','confirmation'),
-    'flux_dev': ('flux_dev_pooled5000','fresh_final5000','unified_native5000','flux_dev_pooled256','confirmation'),
+    'flux_dev': ('flux_dev_v_row5000','flux_dev_floor5000','flux_dev_pooled5000','fresh_final5000','unified_native5000',
+                 'flux_dev_v_row256','flux_dev_floor256','flux_dev_pooled256','confirmation'),
 }
 NAMES = {'pixart':'PixArt-Σ','sana':'SANA-1.6B','flux':'FLUX.1-schnell','flux_dev':'FLUX.1-dev'}
 
 
 def panel_rows(rows, model):
     for protocol in STUDIES[model]:
+        if model=='flux_dev' and protocol in ('flux_dev_v_row5000','flux_dev_v_row256'):
+            from plot_flux_dev_physical import physical_panels
+            selected=physical_panels(rows,5000 if protocol.endswith('5000') else 256)
+            if selected:
+                return selected
+        if protocol in ('flux_dev_floor5000','flux_dev_floor256','flux_dev_v_row5000','flux_dev_v_row256'):
+            continue
         panel = [r for r in rows if r['model']==model and r['protocol']==protocol]
         if panel:
             if protocol in ('flux_terminal400','flux_terminal5000'):
@@ -53,6 +61,37 @@ def panel_rows(rows, model):
     return []
 
 
+def draw_dev_pairs(fig,slot,panel,styles,paired,columns):
+    """Each native dev trial keeps its control and its own FID and timing axes."""
+    from plot_flux_dev_physical import paired_for
+    ds=paired_for(panel,paired)
+    grid=slot.subgridspec(len(ds),2,width_ratios=[1.12,1.1],hspace=.92,wspace=.18)
+    for i,d in enumerate(ds):
+        points=[r for r in panel if r['protocol']==d['protocol']]
+        ax=fig.add_subplot(grid[i,0]); legend=fig.add_subplot(grid[i,1]); legend.axis('off')
+        ax.set_title('FLUX.1-dev · '+points[0]['trial_kind'],loc='left',fontsize=11,fontweight='bold',pad=4)
+        ax.set_ylabel(f"FID · {points[0]['count']:,}",fontsize=8)
+        if i==len(ds)-1:
+            ax.set_xlabel('Median seconds per image',fontsize=8)
+        ax.tick_params(labelsize=7)
+        ax.ticklabel_format(style='plain',useOffset=False)
+        ax.grid(True,alpha=.21,linewidth=.7)
+        ax.margins(x=.16,y=.24)
+        for j,r in enumerate(points):
+            color,mark=styles[r['style']]
+            ax.plot([r['min_seconds'],r['max_seconds']],[r['fid']]*2,color=color,alpha=.60,lw=1.2)
+            ax.scatter(r['seconds'],r['fid'],color=color,marker=mark,s=48,edgecolors='white',linewidths=.5,zorder=3)
+            y=.86-.31*j
+            legend.scatter(.04,y,color=color,marker=mark,s=28,transform=legend.transAxes)
+            legend.text(.11,y,r['label'],fontsize=8,va='center',transform=legend.transAxes)
+            legend.text(.11,y-.14,f"{r['fid']:.3f} FID · {r['seconds']:.3f} s",fontsize=7.2,
+                        va='center',color='#475965',transform=legend.transAxes)
+        lo,hi=d['approximate_t95']
+        legend.text(.01,.15,f"ΔFID {d['difference']:+.2f}  [{lo:+.2f}, {hi:+.2f}]",fontsize=7.3,transform=legend.transAxes)
+        legend.text(.01,-.02,'vs paired official · 95% interval',fontsize=6.7,color='#475965',transform=legend.transAxes)
+        columns[('flux_dev',d['protocol'],'selected')]=dict(selected_minus_unit_fid=d['difference'],paired_t95_lo=lo,paired_t95_hi=hi)
+
+
 def draw(rows, output, styles, timing_only=(), paired=()):
     output=Path(output)
     fig=plt.figure(figsize=(12.4,8.2),facecolor='white')
@@ -60,13 +99,16 @@ def draw(rows, output, styles, timing_only=(), paired=()):
     selected=[]
     paired_columns={}
     for i,model in enumerate(STUDIES):
+        panel=panel_rows(rows,model)
+        selected.extend(panel)
+        if panel and model=='flux_dev' and panel[0].get('trial_kind'):
+            draw_dev_pairs(fig,grid[i//2,i%2],panel,styles,paired,paired_columns)
+            continue
         inner=grid[i//2,i%2].subgridspec(1,2,width_ratios=[1.05,1],wspace=.09)
         ax=fig.add_subplot(inner[0,0])
         lab=fig.add_subplot(inner[0,1])
         lab.axis('off')
         ax.set_title(NAMES[model],loc='left',fontsize=14,fontweight='bold',pad=8)
-        panel=panel_rows(rows,model)
-        selected.extend(panel)
         if not panel:
             ax.axis('off')
             ax.text(.02,.52,'Independent FID pending',transform=ax.transAxes,fontsize=10,color='#52616b')
@@ -148,8 +190,12 @@ def draw(rows, output, styles, timing_only=(), paired=()):
     if any(r['protocol'] in ('flux_terminal400','flux_terminal5000') for r in selected):
         columns.extend(k for k in ('parameters_json','feature_path','feature_sha256','timing_sha256','selection_source',
                                    'selection_sha256','score_sha256') if k not in columns)
+    if any(r.get('trial_kind') for r in selected):
+        columns.extend(k for k in ('trial_kind','parameters_json','state_sha256','checkpoint_sha256','reference_array_sha256',
+                                   'feature_path','feature_sha256','timing_sha256','selection_source','selection_sha256','score_sha256')
+                       if k not in columns)
     if paired_columns:
-        columns.extend(('terminal_minus_method_fid','paired_t95_lo','paired_t95_hi'))
+        columns.extend(dict.fromkeys(k for values in paired_columns.values() for k in values))
     writer=csv.DictWriter(buf,fieldnames=columns,extrasaction='ignore')
     writer.writeheader()
     writer.writerows(dict(r,**paired_columns.get((r['model'],r['protocol'],r['method']),{})) for r in selected)

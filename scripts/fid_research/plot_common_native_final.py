@@ -137,10 +137,18 @@ def publish(plot, metrics, rows, markers, output, styles, timing_only, paired=()
                           score_source=r["score_source"],score_sha256=r["score_sha256"])
     display = []
     canonical_paired = []
+    dev_paired = []
     for model, priority in STUDIES.items():
         entries = [r for r in chosen if r["model"] == model]
         if not entries:
             raise ValueError(f"Incomplete common final comparison for {model}")
+        if model=='flux_dev':
+            import plot_flux_dev_physical as dev
+            pairs=dev.physical_panels(entries,5000)
+            if pairs:
+                dev_paired=dev.common_contrasts(plot,metrics,pairs,paired,cohort,canonical[1],canonical_sha,bank)
+                display.extend(pairs)
+                continue
         if model=='flux':
             import plot_flux_terminal_final5000 as terminal
             quartet = [r for r in entries if r['protocol']==terminal.PANEL]
@@ -178,11 +186,13 @@ def publish(plot, metrics, rows, markers, output, styles, timing_only, paired=()
                                   sha256=observed["timing_sha256"])
         if annotation is not None:
             annotations.append(dict(annotation,source_protocol=annotation["protocol"],protocol=PANEL))
-    draw(display,target,styles,timing_only=annotations,paired=canonical_paired)
+    draw(display,target,styles,timing_only=annotations,paired=canonical_paired+dev_paired)
     result=dict(n=len(ids),manifest_sha256=checksum,ordered_ids_sha256=row_hash(ids),
                 canonical_reference_path=plot.rel(pixart/"ordinary/features/reference.npz"),
                 canonical_reference_archive_sha256=canonical[0],canonical_reference_array_sha256=canonical_sha,
                 native_studies=markers,points=sources,timing_only=annotations)
+    if dev_paired:
+        result["dev_physical5000_paired"]=dev_paired
     if canonical_paired:
         result["flux_terminal5000_paired"] = canonical_paired
     atomic_write_text(target/"sources.json",json.dumps(result,indent=2,allow_nan=False)+"\n")

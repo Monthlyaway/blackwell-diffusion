@@ -1355,6 +1355,7 @@ def merge_sana_display(rows, sensitivity):
 def render(rows, sensitivity, output, timing_only=()):
     from plot_sana_scope400 import PANEL as sana_scope400, TITLE as sana_scope_title
     from plot_sana_joint400 import PANEL as sana_joint400, TITLE as sana_joint_title
+    from plot_flux_dev_physical import TRIALS as dev_physical_titles
     from plot_flux_terminal400 import PANEL as flux_terminal400, TITLE as flux_terminal_title
     from plot_flux_terminal_final5000 import PANEL as flux_terminal5000, TITLE as flux_final_title
     from plot_sana_masked_kv import TITLES as sana_kv_titles
@@ -1383,7 +1384,7 @@ def render(rows, sensitivity, output, timing_only=()):
                          "axes.spines.right": False, "axes.edgecolor": "#aeb6bd", "text.color": "#192b39",
                          "axes.labelcolor": "#273b4b", "xtick.color": "#465562", "ytick.color": "#465562"})
     sections = []
-    for protocol in ("official", "confirmation", "sana_large_real256", "last_step80", "up320_fid", "up320_kid", "paired_last_step2000", "verification", "sana_radius2000", *sana_kv_titles, *sana_depth_titles, sana_scope400, sana_joint400, flux_terminal400, flux_terminal5000, "fresh_final5000", "pixart_scope_baselines400", *gated_titles, oof_panel, kv_panel, trajectory_panel, secant_panel, local_secant_panel, poll_panel, kv_final_panel, trajectory_final_panel, physical_final_panel, *line_titles, *pooled_titles, ref_panel, *coordinate_titles, joint_panel, dev_pool_final, "unified_native5000"):
+    for protocol in ("official", "confirmation", "sana_large_real256", "last_step80", "up320_fid", "up320_kid", "paired_last_step2000", "verification", "sana_radius2000", *sana_kv_titles, *sana_depth_titles, sana_scope400, sana_joint400, flux_terminal400, flux_terminal5000, *dev_physical_titles, "fresh_final5000", "pixart_scope_baselines400", *gated_titles, oof_panel, kv_panel, trajectory_panel, secant_panel, local_secant_panel, poll_panel, kv_final_panel, trajectory_final_panel, physical_final_panel, *line_titles, *pooled_titles, ref_panel, *coordinate_titles, joint_panel, dev_pool_final, "unified_native5000"):
         group = []
         for model in MODEL_NAMES:
             points = [r for r in rows if r["model"] == model and r["protocol"] == protocol]
@@ -1431,7 +1432,7 @@ def render(rows, sensitivity, output, timing_only=()):
                    "unified_native5000":"Native incumbents · common final MJHQ5000",
                    "deployed800":"PixArt-Σ · ordinary deployments on 800 held-out prompts",
                    "pixart_scope_baselines400":"PixArt-Σ · BF16, custom SVD32 and FID/KID fits · common deployment benchmark",
-                   **sana_kv_titles, **sana_depth_titles, sana_scope400:sana_scope_title, sana_joint400:sana_joint_title, flux_terminal400:flux_terminal_title, flux_terminal5000:flux_final_title, **gated_titles, oof_panel:oof_title, kv_panel:kv_title, kv_final_panel:kv_final_title, trajectory_panel:trajectory_title, trajectory_final_panel:trajectory_final_title, physical_final_panel:physical_final_title, **line_titles, **pooled_titles, ref_panel:ref_title, **coordinate_titles, joint_panel:joint_title, dev_pool_final:dev_pool_final_title, secant_panel:secant_title, local_secant_panel:local_secant_title, poll_panel:poll_title,
+                   **sana_kv_titles, **sana_depth_titles, sana_scope400:sana_scope_title, sana_joint400:sana_joint_title, flux_terminal400:flux_terminal_title, flux_terminal5000:flux_final_title, **dev_physical_titles, **gated_titles, oof_panel:oof_title, kv_panel:kv_title, kv_final_panel:kv_final_title, trajectory_panel:trajectory_title, trajectory_final_panel:trajectory_final_title, physical_final_panel:physical_final_title, **line_titles, **pooled_titles, ref_panel:ref_title, **coordinate_titles, joint_panel:joint_title, dev_pool_final:dev_pool_final_title, secant_panel:secant_title, local_secant_panel:local_secant_title, poll_panel:poll_title,
                    "fid_kid400":"PixArt-Σ · FID and KID training with 2,500 real references · fresh 400-prompt comparison"}[section]
         fig.text(.055, at(y), heading, size=13, weight="bold", va="top")
         fig.add_artist(plt.Line2D([.055, .975], [at(y+.29)]*2, transform=fig.transFigure, color="#b7c1c6", linewidth=.8))
@@ -1523,7 +1524,7 @@ def render(rows, sensitivity, output, timing_only=()):
             if protocol=='pixart_scope_baselines400':
                 displayed = [s for s in differences if s['contrast'] in ('fid_minus_bf16','kid_minus_bf16',
                              'fid_minus_svd32_kv_bf16','kid_minus_svd32_kv_bf16')]
-            if protocol in ('sana_large_real256',flux_terminal400,flux_terminal5000):
+            if protocol in ('sana_large_real256',flux_terminal400,flux_terminal5000) or protocol in dev_physical_titles:
                 displayed = differences
             if protocol=='shrunk800' and any(s['candidate']=='large_real' for s in differences):
                 displayed = [s for s in differences if s['candidate']=='large_real']
@@ -1588,6 +1589,8 @@ def main():
     fresh, paired, pending, untimed = confirmation_data(metrics)
     rejected = joint_panels(metrics, fresh, paired, pending)
     rejected.extend(last_step_panel(metrics, fresh, paired, pending))
+    import plot_flux_dev_physical as dev_physical_plot
+    dev_physical=dev_physical_plot.collect(sys.modules[__name__],metrics,fresh,paired,pending,rejected)
     import plot_flux_terminal400 as flux_terminal_plot
     flux_terminal = flux_terminal_plot.collect(sys.modules[__name__],fresh,paired,pending,rejected)
     import plot_flux_terminal_final5000 as flux_final_plot
@@ -1669,6 +1672,9 @@ def main():
     if any(r['protocol'] in (*sana_depth_plot.TITLES,sana_joint_plot.PANEL,sana_scope_plot.PANEL,'pixart_scope_baselines400',kv_plot.PANEL,trajectory_plot.PANEL,tr_final.PANEL,fd_plot.PANEL,local_secant_plot.PANEL,poll_plot.PANEL,physical_final_plot.PANEL,*line_plot.TITLES,pooled_plot.PIXART,ref_plot.PANEL,*coordinate_plot.TITLES,joint_plot.PANEL,pooled_final_plot.PANEL) for r in rows):
         fields.extend(['speedup_vs_bf16','native_projection_count','total_projection_count'])
     fields.extend(k for k in ('feature_path','feature_sha256') if k not in fields and any(k in r for r in rows))
+    if dev_physical:
+        fields.extend(k for k in ('trial_kind','state_sha256','checkpoint_sha256','reference_array_sha256','feature_array_sha256',
+                                  'ordered_reference_images_sha256','encoder_sha256') if k not in fields)
     writer = csv.DictWriter(buf, fieldnames=fields, extrasaction="ignore", lineterminator="\n")
     writer.writeheader()
     writer.writerows(rows)
@@ -1678,6 +1684,8 @@ def main():
                 "uncertainty": "Horizontal ranges are minima and maxima, not confidence limits. FID markers are full-panel point estimates. Optional intervals refer to paired candidate minus control FID only and use delete-group sensitivity with a t critical value. Official intervals use CPU re-extracted features, new panels reuse their scored features. Both omit diffusion-seed replication and finite-sample bias correction.",
                 "code_sha256": digest(Path(__file__)), "source_report": rel(RESULTS/"reports/final5000/report.json"),
                 "source_report_sha256": digest(RESULTS/"reports/final5000/report.json")}
+    evidence['dev_physical_reader_sha256']=digest(Path(dev_physical_plot.__file__))
+    evidence['dev_physical_studies']=dev_physical
     evidence["flux_terminal5000_reader_sha256"] = digest(Path(flux_final_plot.__file__))
     if flux_terminal_final is not None:
         evidence["flux_terminal5000"] = flux_terminal_final
