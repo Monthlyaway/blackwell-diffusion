@@ -6,6 +6,8 @@
 
 公开的第三方 SANA-1.6B SVDQ NVFP4 检查点在 Nunchaku 融合内核上取得 **FID400 103.0305、0.5536 秒/图**。相同提示词上的自定义 FID 选择、原生 SVD32、BF16 分别为 103.9220、104.1008、103.9571，同场单图中位延迟分别为 0.9079、0.9113、1.1708 秒。自定义 FID 选择减公开模型为 **+0.8914 [−1.2659, +3.0488]**。公开模型采用 160/200 个原生 NVFP4 逻辑投影并保留 BF16 文本 K/V，自定义 FID 选择使用 200/200 个。该比较涵盖执行后端、量化权重和投影覆盖差异。[五臂 FID–Latency](results/sana/public_nvfp4_baseline_v1/fid_latency.png) · [原始计时和配对差值](results/sana/public_nvfp4_baseline_v1/confirmation.json) · [四模型主图](results/reports/direct_fid/fid_latency_main.png)
 
+在同一公开 SANA 内核上直接用真实图像 FID80 选择静态偏置。只修正前十层的权重使 FID80 从 187.6461 降至 183.8597。独立 FID400 为 **103.3741**，原始公开权重为 **103.0305**，配对差 **+0.3436 [−1.4454, +2.1326]**。两者延迟分别为 0.5578、0.5598 秒/图。依照在确认前固定的规则，这项修正止于 400 图，公开权重进入统一 5000 图评测。[四点搜索、独立确认与可加载权重](results/sana/public_bias_fid_v1/results.md)
+
 PixArt 完整轨迹 FID 选择的 56 个 K/V 上投影，以及 SANA 图像 FID 选择的 20 个 K 上投影，已随仓库分发。两个适配器分别为 4.13 MB 和 2.87 MB。用实验的原生 SVD32 基线安装后，已逐字节核对 PixArt 的 280 个层文件和 SANA 的 200 个层文件。[适配器与 CPU 安装命令](adapters/README.md)
 
 **同五组 SANA 权重，两种选参目标。** 在读取独立 FID400 前，局部投影 MSE 选出半幅 K/V，实际生成图的 FID128 选出只改 K。两者共享 250 条文本的拟合开销，FID 选参额外生成 640 张图。独立 400 条提示词上，FID 选择减局部选择为 **+0.0923 [−1.2878,+1.4725]**。两组候选均在 200/200 个目标投影上保留原生 NVFP4。下表五种配置共用同一轮交错延迟测量。[选参成本与稳定性](results/sana/local_vs_image_fid_v1/report.md) · [五种部署的 FID、延迟和配对区间](results/sana/joint_objectives_scope400_v1/confirmation.json) · [只改 K 的可加载权重](artifacts/calibration/sana/fid_masked_kv_parent) · [独立加载与出图核验](results/sana/fid_kv_deployment_check_v1/completion.json)
