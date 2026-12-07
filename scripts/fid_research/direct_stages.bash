@@ -62,6 +62,15 @@ if [[ -s "$sana_null/selection.json" && -s "$sana_depth/line_selection.json" ]];
     run_stage sana-null-value-fid400 "$sana_null/completion.json" \
         env OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=4 "$py" "$dir/sana_null_value_fid.py" confirm
 fi
+sana_null_local="$sana_null/local_comparison400"
+if [[ -s "$sana_null/selection.json" && -s "$sana_null_local/implementation.json" ]]; then
+    run_stage sana-null-local-selection "$sana_null_local/selection.json" \
+        env -u MKL_NUM_THREADS CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2 "$py" "$dir/sana_null_local_comparison.py" select
+fi
+if [[ -s "$sana_null_local/selection.json" && -s "$sana_null/completion.json" && -s "$sana_depth/line_selection.json" ]]; then
+    run_stage sana-null-local-fid400 "$sana_null_local/completion.json" \
+        env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2 "$py" "$dir/sana_null_local_comparison.py" confirm
+fi
 if [[ -s "$sana_depth/line_selection.json" && -s "$sana_depth/confirmation_protocol.json" &&
       ( ! -s "$sana_null/fid_protocol.json" || -s "$sana_null/selection.json" ) ]]; then
     run_stage sana-depth-fid400 "$sana_depth/completion.json" \
