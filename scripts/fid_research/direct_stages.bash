@@ -231,11 +231,11 @@ if [[ -s "$velocity_fd/search-b/completion.json" && -s "$velocity_fid/selection.
 fi
 transport=results/reports/second_order_transport_fid_v1
 if [[ -s "$velocity_fd/both_selections.json" && -s "$transport/prospective_protocol.json" ]]; then
-    run_stage sana-transport-three-selectors128 "$transport/prospective_choices.json" \
+    run_stage --no-plot sana-transport-three-selectors128 "$transport/prospective_choices.json" \
         "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=2 "$py" "$dir/second_order_transport_public.py" select
 fi
 if [[ -s "$velocity_fid/selection.json" && -s "$velocity_fd/both_selections.json" && -s "$transport/prospective_choices.json" ]]; then
-    run_stage sana-output-head-holdout400 "$velocity_fid/completion.json" \
+    run_stage --no-plot sana-output-head-holdout400 "$velocity_fid/completion.json" \
         "${velocity_env[@]}" "$py" "$dir/sana_public_velocity_fid.py" confirm
 fi
 if [[ -s "$velocity_fid/completion.json" ]]; then
@@ -248,7 +248,7 @@ if [[ -s "$velocity_fid/verified.sha256" && -s "$velocity_head_final/protocol.js
         "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/sana_public_velocity_final5000.py" gate
 fi
 if [[ -s "$velocity_fd/both_selections.json" && -s "$transport/prospective_choices.json" ]]; then
-    run_stage sana-static-frechet-head-holdout400 "$velocity_fd/completion.json" \
+    run_stage --no-plot sana-static-frechet-head-holdout400 "$velocity_fd/completion.json" \
         "${velocity_env[@]}" "$py" "$dir/sana_public_velocity_fd_fid.py" confirm
 fi
 if [[ -s "$velocity_fd/completion.json" ]]; then
@@ -256,14 +256,14 @@ if [[ -s "$velocity_fd/completion.json" ]]; then
         verify_native_comparison "$velocity_fd" sana_public_velocity_fd_fid.py 2
 fi
 if [[ -s "$velocity_fd/verified.sha256" && -s "$transport/prospective_choices.json" ]]; then
-    run_stage sana-transport-three-selectors-holdout400 "$transport/prospective_result.json" \
+    run_stage --no-plot sana-transport-three-selectors-holdout400 "$transport/prospective_result.json" \
         "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=2 "$py" "$dir/second_order_transport_public.py" holdout
 fi
 
 # These common SANA comparisons reuse the verified release and the frozen development choices.
 public_final=results/sana/public_bias_final5000_v1
 if [[ -s "$public_final/decision.json" && -s results/pixart/masked_kv_final5000_v1/completion.json ]]; then
-    run_stage sana-fused-public-final5000 "$public_final/completion.json" \
+    run_stage --no-plot sana-fused-public-final5000 "$public_final/completion.json" \
         "${sana_public_env[@]}" "$py" "$dir/sana_public_bias_final5000.py" run
 fi
 if [[ -s "$public_final/completion.json" ]]; then
@@ -272,7 +272,7 @@ if [[ -s "$public_final/completion.json" ]]; then
 fi
 exact_final=results/sana/exact_bias_final5000_v1
 if [[ -s "$exact_final/protocol.json" && -s "$public_final/verified.sha256" ]]; then
-    run_stage sana-exact-bias-common5000 "$exact_final/completion.json" \
+    run_stage --no-plot sana-exact-bias-common5000 "$exact_final/completion.json" \
         "${sana_exact_env[@]}" OPENBLAS_NUM_THREADS=4 "$py" "$dir/sana_exact_bias_final5000.py" run
 fi
 if [[ -s "$exact_final/completion.json" ]]; then
@@ -286,7 +286,7 @@ if [[ -s "$exact_final/completion.json" ]]; then
 fi
 if [[ -s "$velocity_head_final/decision.json" && -s "$public_final/verified.sha256" ]] &&
     "$py" -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["promote"] else 1)' "$velocity_head_final/decision.json"; then
-    run_stage sana-output-head-final5000 "$velocity_head_final/completion.json" \
+    run_stage --no-plot sana-output-head-final5000 "$velocity_head_final/completion.json" \
         "${velocity_env[@]}" "$py" "$dir/sana_public_velocity_final5000.py" run
 fi
 if [[ -s "$velocity_head_final/completion.json" ]]; then
