@@ -29,3 +29,17 @@
 在第一双流块，对 256 个已捕获 token 检查 QKV 的原版、格点和固定顺序 DOWN，检验 FP4 编码、E4M3 尺度和硬件单分块屏蔽参考。继续固定第一层 FF 的三个量化输入，在同一原生 GEMM 上请求保存 BF16 GELU 输出并取消其下一层原子 DOWN，用固定顺序乘积生成第二层秩缓冲。微测记录原版和替代路径的重复位差、输出误差和交错耗时。后续跨进程的整模型同提示图像复验和普通推理计时，才能支持端到端可复现性或速度的判断。 [硬件协议](hardware_protocol.json) · [微测程序](../../../scripts/fid_research/flux_atomic_microprobe.py)
 
 首次 CPU 预检在读取单流投影截取区间时遇到 PyTorch 元组与已登记 JSON 数组的表示差异。修正只将两边的序列统一为 JSON 类型；两版的组、采样、数学方法及所有其他源代码绑定相同。 [初版预登记](protocol_initial.json) · [实际执行协议](protocol.json)
+
+### 微测结果
+
+QKV 格点整数参考中有 0 个硬件分块值被限幅。固定与格点 QKV 的逐词重复结果分别为 True、True。显式保存 BF16 GELU 的后处理保留量化字节且重复一致为 True。
+
+| 256 个捕获 token 的子图 | 方法 | 三次预热后十次调用的中位微秒 |
+| --- | --- | ---: |
+| qkv | release | 61.92 |
+| qkv | fixed | 82.57 |
+| qkv | lattice | 84.88 |
+| gelu | fused_release | 159.77 |
+| gelu | materialized_fixed | 190.64 |
+
+FF 比较复用第一层量化结果，QKV 时间止于归一化前。 [硬件原始样本与完整缓冲对照](hardware.json)
