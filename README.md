@@ -4,6 +4,8 @@
 
 SANA-1.6B 的公开第三方 SVDQ 检查点使用 Nunchaku 原生 NVFP4 内核，在统一 MJHQ5000 上得到 **FID5000 15.9903、0.5609 秒/图**。单张 RTX 5090、1024×1024、20 步、batch 1。5,000 张生成图与参考图的特征和十次原始计时已通过独立复算。这组图像作为下文重编译偏置实验的发行版对照。[终评与特征](results/sana/public_bias_final5000_v1/README.md) · [FID–Latency 主图](results/reports/direct_fid/fid_latency_main.png)
 
+直接把解码图像 FD 反传到 SANA 末步的 32 个通道，在小样本上出现了过拟合。训练锚点 FD 从共享系数的 **89.5326** 降到 **89.5202**，两次留出观测却分别比共享系数高 **0.0299、0.0292**。八条训练提示四对四二分后的通道梯度平均符号一致率仅 **45.18%**。每个分数使用 400 张固定 MJHQ 锚点图、8 张 QDiff 末步后缀图以及 2,500 张训练参考图。下一项实验在 120 条 MJHQ 提示的完整标准 FID 上重新估计所有通道，实际渲染并比较共享、收缩和逐通道更新。[小样本实测与复算](results/sana/terminal_channel_fid_v1/README.md) · [直接 MJHQ 图像 FID 优化](results/sana/mjhq_channel_gradient_v1/README.md)
+
 PixArt-Σ 在统一 MJHQ 终评上完成了三套部署，各生成 5,000 张图。用独立 FID200 从五套权重中选出的半幅文本 K/V 更新取得 **FID5000 16.9658、1.5377 秒/图**。原生 SVD32 为 **16.9883、1.5283 秒/图**，文本 K/V 保留 BF16 的混合精度对照为 **16.8969、1.5307 秒/图**。半幅减 SVD32 的配对差为 **−0.0226**，十个分层删组的近似 95% 区间为 **[−0.2434, +0.1982]**。开发集上观察到的差值在终评中缩小，现有数据不足以判定半幅修正稳定优于 SVD32。[终评、特征与独立复算](results/pixart/masked_kv_final5000_v1/README.md) · [FID–Latency 主图](results/reports/direct_fid/fid_latency_main.png)
 
 在两批共 1,200 条互不重叠的留出提示词上，PixArt-Σ 的半幅 K/V 更新取得 **FID1200 49.6651**，相同原生内核的 SVD32 为 **49.8284**。这组权重由另 200 条提示词的图像 FID 选出。合并两批已发表的图像后，配对差为 **−0.1633 [−0.8660, +0.5394]**。半幅模型在两次同场测量中为 1.5261、1.5162 秒/图，SVD32 分别为 1.5328、1.5244 秒/图。[合并结果、两组独立计时和复算命令](results/pixart/masked_kv_pooled_holdout1200_v1/README.md) · [四模型 FID–Latency 主图](results/reports/direct_fid/fid_latency_main.png)

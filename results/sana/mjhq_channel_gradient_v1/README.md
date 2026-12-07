@@ -1,0 +1,29 @@
+# 用标准 MJHQ 图像 FID 训练 SANA 的末步更新
+
+从已登记的 400 条 MJHQ 搜索提示中按固定哈希每类选 12 条，得到 120 条。对每条提示，用公开 SANA 原生 NVFP4 权重执行完整的 20 步普通生成，保存最后两次引导速度、末步输入、求解器历史、原始终态和 PNG。零更新需要复现普通管线的终态和 RGB。120 张生成图与同序的 120 张 MJHQ 参考图直接计算标准 2,048 维图像 FID。[训练提示及种子](train120.json) · [模型、内核、去重与回放协议](capture_protocol.json)
+
+此前在八条 QDiff 轨迹上，从图像 FD 反传得到的通道更新在拟合样本上优于共享系数，两个留出面板上都落后于共享系数。训练提示四对四二分后，通道梯度的平均符号一致率为 45.18%。这次在 120 条真实 MJHQ 训练提示上重新计算参数梯度，直接从这批图像学习共享系数与通道差异。[先前的梯度与实际图像对照](../terminal_channel_fid_v1/README.md)
+
+在原始系数为零处，先计算完整 FID 对全部 120 个生成特征向量的导数。然后从各自的解码图像将导数传回对应的末步更新。保留 CUDA 的 BF16 DC-AE 前向与原始 RGB，CPU clean Inception 反向使用舍入的直通估计和缩放近似导数。每条提示单独核对来源、RGB 和特征，并保存其 32 个通道贡献。
+
+训练程序提出三类方向。
+
+- 将所有通道梯度合并，给整个末步使用同一更新系数。
+- 将逐通道梯度向共享均值收缩。不同提示对同一通道偏差的内积越低，保留的通道差异越小。
+- 保留逐通道梯度的所有符号。
+
+在每个方向上比较半径 0.25 和 0.5，保留原始零更新，合并得到同一组 32 个系数的候选。每个物理候选都使用同一条前缀完成新末步更新、完整解码、PNG 转换和特征评分。选择实际 FID120 最低者。最多需要 120 条完整原生轨迹和另外 720 次后缀解码。搜索成本与普通单图部署延迟分别记录。[优化、平局处理与评测范围](optimizer_protocol.json) · [可加载的调度器](../../../src/blackwell_quant/research/sana_terminal_channel.py)
+
+单卡队列按以下顺序执行训练阶段。独立质量与延迟结果以普通部署的留出测量为准。
+
+```bash
+export HF_HUB_OFFLINE=1 TOKENIZERS_PARALLELISM=false
+export PYTHONPATH=scripts/fid_research:src:scripts:vendor/deepcompressor
+export OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1
+.venv/bin/python scripts/fid_research/sana_mjhq_channel_capture.py smoke
+.venv/bin/python scripts/fid_research/sana_mjhq_channel_capture.py capture
+.venv/bin/python scripts/fid_research/sana_mjhq_channel_capture.py score
+.venv/bin/python scripts/fid_research/sana_mjhq_channel_optimizer.py gradient
+.venv/bin/python scripts/fid_research/sana_mjhq_channel_optimizer.py select
+CUDA_VISIBLE_DEVICES='' .venv/bin/python scripts/fid_research/sana_mjhq_channel_optimizer.py verify
+```
