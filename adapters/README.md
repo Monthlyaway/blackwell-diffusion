@@ -2,11 +2,15 @@
 
 从仓库根目录运行。适配器以完整 BF16 矩阵替换本项目 `svd_iter_r32` 校准状态中的逻辑 `up`。PixArt 完整去噪梯度权重包含 28 个块的 56 个 K/V 矩阵，文件大小为 4,134,496 字节。SANA 只改 K 的权重包含 20 个块的 20 个矩阵，文件大小为 2,869,248 字节。选择依据与普通推理核验见各自清单。[PixArt 清单](pixart-full-fid/manifest.json) · [SANA 清单](sana-k-fid/manifest.json)
 
+PixArt 半幅 K/V 适配器包含相同 56 个上投影，各取校准更新的一半，大小为 4,134,496 字节。FID200 从五组权重中选择了这套参数。其普通原生部署在 1,200 条留出提示词上的 FID 为 49.6651。按清单重建后，280 个层文件逐字节匹配原实验发布的完整状态。[半幅清单](pixart-half-kv-fid/manifest.json) · [实测质量及延迟](../results/pixart/masked_kv_pooled_holdout1200_v1/README.md)
+
 ## 从已有基线安装
 
 ```bash
 .venv/bin/python scripts/native_up_adapter.py install adapters/pixart-full-fid \
   artifacts/calibration/pixart/svd_iter_r32 artifacts/rebuilt/pixart-full-fid
+.venv/bin/python scripts/native_up_adapter.py install adapters/pixart-half-kv-fid \
+  artifacts/calibration/pixart/svd_iter_r32 artifacts/rebuilt/pixart-half-kv-fid
 .venv/bin/python scripts/native_up_adapter.py install adapters/sana-k-fid \
   artifacts/calibration/sana/svd_iter_r32 artifacts/rebuilt/sana-k-fid
 ```
