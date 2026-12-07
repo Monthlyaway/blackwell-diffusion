@@ -453,13 +453,26 @@ if [[ -s "$channel_crossfit/selection.json" ]]; then
     run_stage --no-plot sana-terminal-crossfit-verify120 "$channel_crossfit/verification.json" \
         "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$crossfit_driver" verify
 fi
-if [[ -s "$channel_mjhq/selection.verified.sha256" && -s "$channel_mjhq/holdout_implementation.json" ]]; then
+channel_steps="$dir/sana_mjhq_observed_steps.py"
+channel_banks="$channel_mjhq/confirm/features"
+if [[ -s "$channel_mjhq/selection.verified.sha256" && -s "$channel_mjhq/holdout_implementation.json" &&
+      ! -s "$channel_banks/bf16_selected.npz" ]]; then
     run_stage --no-plot sana-channel-gradient-holdout400 "$channel_mjhq/holdout_completion.json" \
-        "${velocity_env[@]}" "$py" "$dir/sana_mjhq_channel_holdout.py" confirm
+        "${velocity_env[@]}" "$py" "$dir/sana_mjhq_channel_generate.py"
 fi
-if [[ -s "$channel_mjhq/holdout_completion.json" ]]; then
+if [[ -s "$channel_banks/reference.npz" && -s "$channel_banks/native_stock.npz" &&
+      -s "$channel_banks/native_selected.npz" && -s "$channel_banks/bf16_stock.npz" &&
+      -s "$channel_banks/bf16_selected.npz" ]]; then
+    run_stage --no-plot sana-channel-gradient-trace-audit "$channel_mjhq/trace_representation.json" \
+        "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$channel_steps" audit
+fi
+if [[ -s "$channel_mjhq/trace_representation.json" ]]; then
+    run_stage --no-plot sana-channel-gradient-holdout400-float-grid "$channel_mjhq/holdout_completion.json" \
+        "${velocity_env[@]}" "$py" "$channel_steps" holdout confirm
+fi
+if [[ -s "$channel_mjhq/holdout_completion.json" && -s "$channel_mjhq/trace_representation.json" ]]; then
     run_stage --no-plot sana-channel-gradient-verify400 "$channel_mjhq/holdout.verified.sha256" \
-        "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/sana_mjhq_channel_holdout.py" verify
+        "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$channel_steps" holdout verify
 fi
 
 physical_head=results/sana/physical_head_fid_v1
@@ -477,22 +490,21 @@ if [[ -s "$physical_head/capture.json" ]]; then
 fi
 
 crossfit_env=(env PYTHONPATH="$dir:$PYTHONPATH" OPENBLAS_NUM_THREADS=3 OMP_NUM_THREADS=3 MKL_NUM_THREADS=3)
-crossfit_confirm="$dir/sana_mjhq_crossfit_confirm.py"
 if [[ -s "$channel_crossfit/confirm_protocol.json" && -s "$channel_mjhq/holdout.verified.sha256" ]]; then
     run_stage --no-plot sana-crossfit-ordinary400 "$channel_crossfit/confirm/quality.json" \
-        "${crossfit_env[@]}" "$py" "$crossfit_confirm" generate
+        "${crossfit_env[@]}" "$py" "$channel_steps" crossfit generate
 fi
 if [[ -s "$channel_crossfit/confirm/quality.json" ]]; then
     run_stage --no-plot sana-crossfit-native-time400 "$channel_crossfit/confirm/clock.json" \
-        "${crossfit_env[@]}" "$py" "$crossfit_confirm" time
+        "${crossfit_env[@]}" "$py" "$channel_steps" crossfit time
 fi
 if [[ -s "$channel_crossfit/confirm/clock.json" ]]; then
     run_stage --no-plot sana-crossfit-native-fid400 "$channel_crossfit/confirm_completion.json" \
-        "${crossfit_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$crossfit_confirm" evaluate
+        "${crossfit_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$channel_steps" crossfit evaluate
 fi
 if [[ -s "$channel_crossfit/confirm_completion.json" ]]; then
     run_stage --no-plot sana-crossfit-native-verify400 "$channel_crossfit/confirm.verified.sha256" \
-        "${crossfit_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$crossfit_confirm" verify
+        "${crossfit_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$channel_steps" crossfit verify
 fi
 
 lite_result=results/flux/nunchaku_lite_public_v1
@@ -647,23 +659,22 @@ if [[ -s "$schnell_context_final/extraction.json" ]]; then
 fi
 
 channel_final=results/sana/mjhq_channel_gradient_final5000_v1
-channel_final_driver="$dir/sana_mjhq_channel_final5000.py"
 if [[ -s "$channel_mjhq/holdout.verified.sha256" && -s "$channel_final/protocol.json" ]]; then
     run_stage --no-plot sana-channel-gradient-gate5000 "$channel_final/decision.json" \
-        "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$channel_final_driver" gate
+        "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$channel_steps" final5000 gate
 fi
 if [[ -s "$channel_final/decision.json" && -s "$public_final/verified.sha256" ]] &&
     "$py" -c 'import json,sys; sys.exit(not json.load(open(sys.argv[1]))["promote"])' "$channel_final/decision.json"; then
     run_stage --no-plot sana-channel-gradient-quality5000 "$channel_final/quality.json" \
-        "${velocity_env[@]}" "$py" "$channel_final_driver" quality
+        "${velocity_env[@]}" "$py" "$channel_steps" final5000 quality
 fi
 if [[ -s "$channel_final/quality.json" ]]; then
     run_stage --no-plot sana-channel-gradient-time5000 "$channel_final/completion.json" \
-        "${velocity_env[@]}" "$py" "$channel_final_driver" time
+        "${velocity_env[@]}" "$py" "$channel_steps" final5000 time
 fi
 if [[ -s "$channel_final/completion.json" ]]; then
     run_stage sana-channel-gradient-verify5000 "$channel_final/verified.sha256" \
-        "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$channel_final_driver" verify
+        "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$channel_steps" final5000 verify
 fi
 
 if [[ -s "$midpoint_fid/smoke.json" ]]; then

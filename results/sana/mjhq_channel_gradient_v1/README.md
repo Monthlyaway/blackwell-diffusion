@@ -86,3 +86,9 @@ CUDA_VISIBLE_DEVICES='' .venv/bin/python scripts/fid_research/sana_mjhq_vjp_repl
 | 分通道 ±0.5 | −1.201132 | **173.634098** | **−0.772595** |
 
 120 个共同原生前缀产生了 480 张新的候选 PNG。按各提示估计的通道间差异经收缩后落在统一增益上，训练最低值来自未收缩的 32 通道方向。四臂 FID400 采用训练选中的 ±0.5，独立检验这个通道方向是否迁移。[提议与梯度](proposals.json) · [训练选择](selection.json) · [后续两折验证](../mjhq_channel_crossfit_v1/protocol.json)
+
+### 独立 400 条的轨迹核验
+
+调度器的 20 个时间步是整数。传给去噪器的同一时间步会广播为两个浮点数，对应无条件和有条件分支。原生成器已逐元素核验 CFG、末步速度和求解器阶数，四组部署均完成了 400 张图。原复核器按整数序列计算预期 JSON 哈希，在读取这些真实轨迹时退出。按实际浮点序列重建预期哈希后，1,600 张 PNG 的 RGB 字节、提示、种子、执行身份和对应轨迹全部通过核验。原始观测保存在各组的 `confirm/observed` 目录。
+
+新机器可以用 `sana_mjhq_channel_generate.py` 从头生成。已有图像可以依次运行 `sana_mjhq_observed_steps.py audit`、`holdout confirm` 和 `holdout verify`，后两条命令使用同一脚本。该脚本也为后续两折和终评实验提供一致的时间步编码。[四种部署的原始及复核哈希](trace_representation.json)
