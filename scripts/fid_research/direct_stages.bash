@@ -80,6 +80,35 @@ if [[ -s "$sana_depth/line_selection.json" && -s "$sana_depth/gradient_audit/pro
     run_stage sana-depth-gradient-audit "$sana_depth/gradient_audit/line.json" \
         env CUDA_VISIBLE_DEVICES='' PYTHONPATH="artifacts/software/triton34:$PYTHONPATH" OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=4 "$py" "$dir/sana_depth_gradient_audit.py" line
 fi
+sana_public=results/sana/public_nvfp4_baseline_v1
+sana_public_env=(env -u MKL_NUM_THREADS PYTHONPATH="$dir:$PYTHONPATH" OPENBLAS_NUM_THREADS=4 OMP_NUM_THREADS=4)
+if [[ -s "$sana_public/execution.json" ]]; then
+    run_stage sana-public-nvfp4-smoke "$sana_public/smoke.json" \
+        "${sana_public_env[@]}" "$py" "$dir/sana_public_nvfp4_eval.py" smoke
+fi
+if [[ -s "$sana_public/smoke.json" ]]; then
+    run_stage sana-public-nvfp4-fid400 "$sana_public/completion.json" \
+        "${sana_public_env[@]}" "$py" "$dir/sana_public_nvfp4_eval.py" run
+fi
+if [[ -s results/pixart/gptq_transfer400_v1/state_binding.json ]]; then
+    run_stage pixart-gptq-fid-transfer400 results/pixart/gptq_transfer400_v1/completion.json \
+        env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2 "$py" "$dir/pixart_gptq_transfer400.py" run
+fi
+verify_comparison400() {
+    local folder=$1 script=$2 threads=$3
+    env -u MKL_NUM_THREADS CUDA_VISIBLE_DEVICES='' PYTHONPATH="$dir:$PYTHONPATH" OPENBLAS_NUM_THREADS="$threads" OMP_NUM_THREADS=2 \
+        "$py" "$dir/$script" verify &&
+        sha256sum "$folder/completion.json" > "$folder/verified.sha256.tmp" &&
+        mv "$folder/verified.sha256.tmp" "$folder/verified.sha256"
+}
+if [[ -s "$sana_public/completion.json" ]]; then
+    run_stage sana-public-nvfp4-fid400-verify "$sana_public/verified.sha256" \
+        verify_comparison400 "$sana_public" sana_public_nvfp4_eval.py 4
+fi
+if [[ -s results/pixart/gptq_transfer400_v1/completion.json ]]; then
+    run_stage pixart-gptq-fid-transfer400-verify results/pixart/gptq_transfer400_v1/verified.sha256 \
+        verify_comparison400 results/pixart/gptq_transfer400_v1 pixart_gptq_transfer400.py 1
+fi
 if [[ -s "$sana_null/selection.json" && -s "$sana_null/ordinary_repeat128/protocol.json" ]]; then
     run_stage sana-null-v-ordinary-repeat128 "$sana_null/ordinary_repeat128/completion.json" \
         env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2 "$py" "$dir/sana_null_value_repeat.py" run
