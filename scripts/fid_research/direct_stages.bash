@@ -291,6 +291,11 @@ if [[ -s "$exact_final/completion.json" ]]; then
     }
     run_stage sana-exact-bias-common5000-verify "$exact_final/verified.sha256" verify_exact_final
 fi
+spectral_bias=results/sana/exact_bias_spectral_fid_v1
+if [[ -s "$spectral_bias/forecast.json" && -s "$exact_final/verified.sha256" ]]; then
+    run_stage --no-plot sana-bias-spectral-forecast5000 "$spectral_bias/outcome.json" \
+        "${sana_public_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/sana_bias_spectral_fid.py" compare
+fi
 if [[ -s "$velocity_head_final/decision.json" && -s "$public_final/verified.sha256" ]] &&
     "$py" -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["promote"] else 1)' "$velocity_head_final/decision.json"; then
     run_stage --no-plot sana-output-head-final5000 "$velocity_head_final/completion.json" \
