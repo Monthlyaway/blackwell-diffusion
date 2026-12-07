@@ -758,6 +758,19 @@ if [[ -s "$schnell_policy/routes2000.json" && -s results/flux/prospective_superv
     run_stage --no-plot flux-schnell-expected-fid-confirm2000 "$schnell_policy/confirmation2000.json" \
         "${dev_prompt_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/flux_policy_rb_explore_confirm.py" confirm2000
 fi
+policy_clock="$schnell_policy/native_clock"
+if [[ -s "$policy_clock/protocol.json" && -s "$schnell_policy/confirmation2000.json" ]]; then
+    run_stage --no-plot flux-schnell-expected-fid-clock-gate "$policy_clock/gate.json" \
+        "${dev_prompt_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/flux_policy_native_clock.py" gate
+fi
+if [[ -s "$policy_clock/gate.json" ]]; then
+    run_stage --no-plot flux-schnell-expected-fid-clock "$policy_clock/completion.json" \
+        "${dev_prompt_env[@]}" "$py" "$dir/flux_policy_native_clock.py" time
+fi
+if [[ -s "$policy_clock/completion.json" ]]; then
+    run_stage --no-plot flux-schnell-expected-fid-clock-verify "$policy_clock/verified.sha256" \
+        "${dev_prompt_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/flux_policy_native_clock.py" verify
+fi
 
 if [[ -s "$schnell_context/native_timing.json" && -s "$schnell_context/routes.json" &&
       -s results/flux/extended_supervisor_holdout/confirmation.json ]]; then
