@@ -731,6 +731,11 @@ if [[ -s "$schnell_search/rounds/0.json" && -s "$schnell_anchors/flux_custom_svd
         env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/compare_flux_supervisors.py"
 fi
 schnell_text=results/flux/prompt_gain_transfer2000_v1
+schnell_policy=results/flux/policy_expected_fid_exploratory_v1
+if [[ -s "$schnell_policy/confirm2000_protocol.json" && -s results/flux/prospective_supervisors_v1/latency.json ]]; then
+    run_stage --no-plot flux-schnell-expected-fid-routes2000 "$schnell_policy/routes2000.json" \
+        "${dev_prompt_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/flux_policy_rb_explore_confirm.py" routes2000
+fi
 if [[ -s results/flux/prospective_supervisors_v1/latency.json && -s results/flux/prompt_gain_transfer_v1/selection.json ]]; then
     run_stage --no-plot flux-schnell-prompt-route2000 "$schnell_text/routes.json" \
         "${dev_prompt_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/flux_schnell_prompt_transfer2000.py" routes
@@ -747,6 +752,11 @@ fi
 if [[ -s "$schnell_text/routes.json" && -s results/flux/extended_supervisor_holdout/confirmation.json ]]; then
     run_stage --no-plot flux-schnell-prompt-fid2000 "$schnell_text/README.md" \
         "${dev_prompt_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/flux_schnell_prompt_transfer2000.py" evaluate
+fi
+if [[ -s "$schnell_policy/routes2000.json" && -s results/flux/prospective_supervisors_v1/confirmation.json &&
+      -s results/flux/extended_supervisor_holdout/confirmation.json ]]; then
+    run_stage --no-plot flux-schnell-expected-fid-confirm2000 "$schnell_policy/confirmation2000.json" \
+        "${dev_prompt_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/flux_policy_rb_explore_confirm.py" confirm2000
 fi
 
 if [[ -s "$schnell_context/native_timing.json" && -s "$schnell_context/routes.json" &&
