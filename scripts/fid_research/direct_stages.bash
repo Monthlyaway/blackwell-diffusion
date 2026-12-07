@@ -350,6 +350,26 @@ if [[ -s "$dev_pooled/selection.json" && -s results/flux_dev/direct_fid_gains_v1
     run_stage flux-dev-pooled-confirm "$dev_pooled/completion.json" \
         env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_dev_pooled_fid.py" confirm
 fi
+dev_prompt_confirm=results/flux_dev/prompt_gain_confirm256_v1
+dev_prompt_driver="$dir/flux_dev_prompt_gain_confirm256.py"
+dev_prompt_env=(env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4)
+if [[ -s "$dev_prompt/outcome.json" && -s "$dev_prompt_confirm/protocol.json" ]]; then
+    run_stage --no-plot flux-dev-prompt-confirm256-gate "$dev_prompt_confirm/decision.json" \
+        "${dev_prompt_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dev_prompt_driver" gate
+fi
+if [[ -s "$dev_prompt_confirm/decision.json" && -s "$dev_pooled/completion.json" ]] &&
+    "$py" -c 'import json,sys; sys.exit(not json.load(open(sys.argv[1]))["promote"])' "$dev_prompt_confirm/decision.json"; then
+    run_stage --no-plot flux-dev-prompt-confirm256-quality "$dev_prompt_confirm/quality.json" \
+        "${dev_prompt_env[@]}" "$py" "$dev_prompt_driver" quality
+fi
+if [[ -s "$dev_prompt_confirm/quality.json" ]]; then
+    run_stage --no-plot flux-dev-prompt-confirm256-time "$dev_prompt_confirm/completion.json" \
+        "${dev_prompt_env[@]}" "$py" "$dev_prompt_driver" time
+fi
+if [[ -s "$dev_prompt_confirm/completion.json" ]]; then
+    run_stage --no-plot flux-dev-prompt-confirm256-verify "$dev_prompt_confirm/verified.sha256" \
+        "${dev_prompt_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dev_prompt_driver" verify
+fi
 dev_pooled_final=results/flux_dev/pooled_fid_final5000_v1
 if [[ -s "$dev_pooled_final/protocol.json" && -s "$dev_pooled/completion.json" ]]; then
     run_stage flux-dev-pooled-final-select "$dev_pooled_final/selection.json" \
@@ -363,10 +383,19 @@ if [[ -s "$schnell_search/rounds/0.json" && -s "$schnell_anchors/flux_custom_svd
     run_stage flux-supervisors results/flux/prospective_supervisors_v1/latency.json \
         env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/compare_flux_supervisors.py"
 fi
+schnell_text=results/flux/prompt_gain_transfer2000_v1
+if [[ -s results/flux/prospective_supervisors_v1/latency.json && -s results/flux/prompt_gain_transfer_v1/selection.json ]]; then
+    run_stage --no-plot flux-schnell-prompt-route2000 "$schnell_text/routes.json" \
+        "${dev_prompt_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/flux_schnell_prompt_transfer2000.py" routes
+fi
 if [[ -s results/flux/prospective_supervisors_v1/latency.json && -s results/flux/radius_supervisor_v1/selection.json &&
       -s "$schnell_search/selection.json" ]]; then
     run_stage flux-extended-2000 results/flux/extended_supervisor_holdout/confirmation.json \
         env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_supervisor_holdout.py"
+fi
+if [[ -s "$schnell_text/routes.json" && -s results/flux/extended_supervisor_holdout/confirmation.json ]]; then
+    run_stage --no-plot flux-schnell-prompt-fid2000 "$schnell_text/README.md" \
+        "${dev_prompt_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/flux_schnell_prompt_transfer2000.py" evaluate
 fi
 
 if [[ -s "$channel_mjhq/smoke.json" ]]; then
