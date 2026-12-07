@@ -13,6 +13,8 @@
 
 第 1–8 个 QDiff 提示参与过 CFG 拟合，第 9–16 个提示作机制留出。主比较在后八个提示上逐一记录相对终步教师的速度、终态、像素和 Inception 误差，以两次原生调用的变化衡量单步生成波动。另将每组图像特征分别附加到相同的 400 张 MJHQ 提示下生成的原生锚点图上，对固定的 2500 张 MJHQ 训练参考图计算经验 Fréchet 距离。这个混合提示、单步替换的敏感性实验与完整 20 步部署的独立 FID400 和 FID5000 分开报告。[独立闭环 CFG 图像实验](../public_cfg_image_fid_v1/README.md)
 
+在 8 个留出提示上，终步 CFG 2.25 使每张图的 Inception 特征都更接近终步教师，平均平方距离从 2.05546 降至 0.68880。以生成输出对 MJHQ 参考的图像 FID 衡量，方向发生变化：408 对 2500 图的经验 FID 从 89.80847 变为 89.81272。相同条件下重复原生调用得到 89.82512，使用真正教师的终步得到 89.82842。400 张共享锚点图的 Inception 特征沿用此前 CUDA 提取，后缀图及参考图在 CPU 上提取，使用相同权重与缩放定义。[完整分解及逐组结果](scoring.md) · [测量数据](scoring.json)
+
 从仓库根目录复现。渲染在每个提示完成后保存 PNG 和校验和，核验阶段依据已保存的 PNG 重新提取特征。
 
 ```bash
@@ -21,5 +23,8 @@ export PYTHONPATH=src:scripts:scripts/fid_research:vendor/deepcompressor
 .venv/bin/python scripts/fid_research/sana_terminal_image_response.py prepare
 .venv/bin/python scripts/fid_research/sana_terminal_image_response.py render
 .venv/bin/python scripts/fid_research/sana_terminal_image_response.py verify
-.venv/bin/python -m unittest test_sana_terminal_image_response
+.venv/bin/python scripts/fid_research/sana_terminal_features_score.py prepare
+.venv/bin/python scripts/fid_research/sana_terminal_features_score.py score
+.venv/bin/python scripts/fid_research/sana_terminal_features_score.py verify
+.venv/bin/python -m unittest test_sana_terminal_image_response test_sana_terminal_features_score
 ```
