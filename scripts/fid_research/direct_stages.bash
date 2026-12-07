@@ -205,15 +205,15 @@ fi
 velocity_fid=results/sana/public_velocity_fid_v1
 velocity_env=(env PYTHONPATH="$dir:$PYTHONPATH" OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1)
 if [[ -s "$velocity_fid/protocol.json" && -s results/pixart/masked_kv_final5000_v1/completion.json ]]; then
-    run_stage sana-output-head-fid400-first "$velocity_fid/search-a/completion.json" \
+    run_stage --no-plot sana-output-head-fid400-first "$velocity_fid/search-a/completion.json" \
         "${velocity_env[@]}" "$py" "$dir/sana_public_velocity_fid.py" search-a
 fi
 if [[ -s "$velocity_fid/search-a/completion.json" ]]; then
-    run_stage sana-output-head-fid400-repeat "$velocity_fid/search-b/completion.json" \
+    run_stage --no-plot sana-output-head-fid400-repeat "$velocity_fid/search-b/completion.json" \
         "${velocity_env[@]}" "$py" "$dir/sana_public_velocity_fid.py" search-b
 fi
 if [[ -s "$velocity_fid/search-b/completion.json" ]]; then
-    run_stage sana-output-head-fid400-select "$velocity_fid/selection.json" \
+    run_stage --no-plot sana-output-head-fid400-select "$velocity_fid/selection.json" \
         "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/sana_public_velocity_fid.py" select
 fi
 recode_fid=results/pixart/activation_recode_fid_v1
@@ -242,15 +242,15 @@ if [[ -s "$dev_dyadic/implementation.json" && -s results/pixart/masked_kv_final5
 fi
 velocity_fd=results/sana/public_velocity_fd_fid_v1
 if [[ -s "$velocity_fd/protocol.json" && -s "$velocity_fid/selection.json" ]]; then
-    run_stage sana-static-frechet-head-fid400-first "$velocity_fd/search-a/completion.json" \
+    run_stage --no-plot sana-static-frechet-head-fid400-first "$velocity_fd/search-a/completion.json" \
         "${velocity_env[@]}" "$py" "$dir/sana_public_velocity_fd_fid.py" search-a
 fi
 if [[ -s "$velocity_fd/search-a/completion.json" ]]; then
-    run_stage sana-static-frechet-head-fid400-repeat "$velocity_fd/search-b/completion.json" \
+    run_stage --no-plot sana-static-frechet-head-fid400-repeat "$velocity_fd/search-b/completion.json" \
         "${velocity_env[@]}" "$py" "$dir/sana_public_velocity_fd_fid.py" search-b
 fi
 if [[ -s "$velocity_fd/search-b/completion.json" && -s "$velocity_fid/selection.json" ]]; then
-    run_stage sana-static-frechet-head-select "$velocity_fd/both_selections.json" \
+    run_stage --no-plot sana-static-frechet-head-select "$velocity_fd/both_selections.json" \
         "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/sana_public_velocity_fd_fid.py" select
 fi
 transport=results/reports/second_order_transport_fid_v1
@@ -450,15 +450,15 @@ fi
 cfg_image=results/sana/public_cfg_image_fid_v1
 if [[ -s "$cfg_image/protocol.json" && -s "$velocity_fid/search-a/completion.json" &&
       -s "$velocity_fid/search-b/completion.json" ]]; then
-    run_stage sana-cfg-image-fid400-first "$cfg_image/search-a/completion.json" \
+    run_stage --no-plot sana-cfg-image-fid400-first "$cfg_image/search-a/completion.json" \
         "${velocity_env[@]}" "$py" "$dir/sana_cfg_image_fid.py" search-a
 fi
 if [[ -s "$cfg_image/search-a/completion.json" ]]; then
-    run_stage sana-cfg-image-fid400-repeat "$cfg_image/search-b/completion.json" \
+    run_stage --no-plot sana-cfg-image-fid400-repeat "$cfg_image/search-b/completion.json" \
         "${velocity_env[@]}" "$py" "$dir/sana_cfg_image_fid.py" search-b
 fi
 if [[ -s "$cfg_image/search-b/completion.json" ]]; then
-    run_stage sana-cfg-image-select "$cfg_image/selection.json" \
+    run_stage --no-plot sana-cfg-image-select "$cfg_image/selection.json" \
         "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/sana_cfg_image_fid.py" select
 fi
 if [[ -s "$cfg_image/selection.json" ]]; then
