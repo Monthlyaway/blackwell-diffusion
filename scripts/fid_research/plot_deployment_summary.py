@@ -92,9 +92,13 @@ def draw_dev_pairs(fig,slot,panel,styles,paired,columns):
         columns[('flux_dev',d['protocol'],'selected')]=dict(selected_minus_unit_fid=d['difference'],paired_t95_lo=lo,paired_t95_hi=hi)
 
 
-def draw(rows, output, styles, timing_only=(), paired=()):
+def draw(rows, output, styles, timing_only=(), paired=(), common_updates=None):
     output=Path(output)
-    fig=plt.figure(figsize=(12.4,8.2),facecolor='white')
+    height=8.2
+    if common_updates is not None:
+        count=Counter(r['model'] for r in rows if r.get('common_timing_session'))
+        height+=.5*max(0,max(count.values(),default=0)-6)
+    fig=plt.figure(figsize=(12.4,height),facecolor='white')
     grid=fig.add_gridspec(2,2,left=.075,right=.975,bottom=.10,top=.875,wspace=.27,hspace=.44)
     selected=[]
     paired_columns={}
@@ -132,6 +136,7 @@ def draw(rows, output, styles, timing_only=(), paired=()):
                  va='top',fontsize=9,color='#52616b')
         compact = panel[0]['protocol']=='pixart_joint400'
         spacing = .095 if compact else min(.16,.78/max(len(panel),1))
+        show_sessions=len({r.get('common_timing_session') for r in panel})>1
         occurrences=Counter()
         for j,r in enumerate(panel):
             color,mark=styles[r['style']]
@@ -145,12 +150,17 @@ def draw(rows, output, styles, timing_only=(), paired=()):
             y=(.86 if compact else .81)-j*spacing
             lab.scatter(.04,y,s=36,marker=mark,color=color,transform=lab.transAxes)
             label=r['label']
+            if show_sessions:
+                label+=f" [{r['common_timing_session']}]"
             metrics=f'{r["fid"]:.3f} FID   ·   {r["seconds"]:.3f} s'
             if r['protocol']=='sana_joint400':
                 label+=f'  ({r["native_projection_count"]}/{r["total_projection_count"]} NVFP4)'
                 metrics+=f'   ·   {r["speedup_vs_bf16"]:.2f}× BF16'
             lab.text(.11,y,label,va='center',transform=lab.transAxes,fontsize=7.6 if compact else 8.2)
-            lab.text(.11,y-(.048 if compact else .057),metrics,
+            subline=.048 if compact else .057
+            if show_sessions:
+                subline=min(subline,.42*spacing)
+            lab.text(.11,y-subline,metrics,
                      va='center',transform=lab.transAxes,fontsize=6.9 if compact else 7.3,color='#54636d')
         if panel[0]['protocol'] == 'flux_terminal5000':
             contrasts = [d for d in paired if (d['model'],d['protocol']) == (model,'flux_terminal5000')]
@@ -176,6 +186,15 @@ def draw(rows, output, styles, timing_only=(), paired=()):
              fontsize=10.5,color='#475965')
     fig.text(.075,.028,'Latency includes cached embeddings, denoising and VAE decoding. Horizontal lines span ten timed calls. '
              'Compare FID within each panel.',fontsize=8.2,color='#475965')
+    if common_updates is not None:
+        notes=[]
+        if any(len({r['common_timing_session'] for r in selected if r['model']==model and r.get('common_timing_session')})>1
+               for model in STUDIES):
+            notes.append('T1, T2, … identify separate timing sessions within each model.')
+        waiting=[v['label'] for v in common_updates.values() if v['status']=='pending']
+        if waiting:
+            notes.append('FID5000 is pending for '+', '.join(waiting)+'.')
+        fig.text(.075,.010,' '.join(notes),fontsize=8,color='#475965')
     for suffix in ('png','pdf'):
         path=output/f'fid_latency_main.{suffix}'
         tmp=path.with_suffix('.tmp')
@@ -185,6 +204,9 @@ def draw(rows, output, styles, timing_only=(), paired=()):
     buf=StringIO()
     columns=['model','protocol','method','label','count','steps','resolution','fid','seconds','min_seconds',
              'max_seconds','calls','quality_manifest_sha256','score_source','timing_source']
+    if any(r.get('common_timing_session') for r in selected):
+        columns.extend(['source_protocol','common_timing_session','feature_path','feature_sha256','timing_sha256',
+                        'score_sha256','selection_source','selection_sha256'])
     if any(r['protocol'] in ('pixart_joint400','sana_joint400','sana_depth400','sana_depth5000') for r in selected):
         columns.extend(['speedup_vs_bf16','native_projection_count','total_projection_count','parameters_json','feature_path','feature_sha256','timing_sha256'])
     if any(r['protocol'] in ('flux_terminal400','flux_terminal5000') for r in selected):

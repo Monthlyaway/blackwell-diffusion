@@ -211,6 +211,67 @@ class CommonNative(unittest.TestCase):
         with self.assertRaises(ValueError):
             common.collect(plot,self.fid,[])
 
+    def test_promoted_methods_arrive_independently_and_keep_their_own_controls(self):
+        rows=[]
+        controls={m:self.normalized(m,'measured') for m in common.STEPS}
+        markers=common.collect(plot,self.fid,rows)
+        canonical=self.pixart(rows)
+        roles={'sana':{'selected':'k4_v0','baseline':'k0_v0'},
+               'pixart':{'full':'full_0','svd32':'svd32','grid_center':'grid_center','svd32_kv_bf16':'mixed'}}
+        for model,r in roles.items():
+            folder=common.PROMOTED[model][0]
+            gains={'gains':[1.,0.]} if model=='sana' else {'gain':[.75,.503]}
+            self.js(f'results/{model}/{folder}/selection.json',dict(advance=True,roles=r,**gains))
+            self.file(f'results/{model}/{folder}/confirmation.json',b'incomplete')
+        target=self.output/'common_final5000'
+        self.assertTrue(self.publish(rows,markers))
+        status=plot.read(target/'sources.json')['promoted_selections']
+        self.assertEqual({m:d['status'] for m,d in status.items()},{'sana':'pending','pixart':'pending'})
+
+        for model in ('sana','pixart'):
+            folder,protocol,*_=common.PROMOTED[model]
+            root=self.results/model/folder
+            select=root/'selection.json'
+            hashes={}
+            medians={}
+            additions=[]
+            clock=self.js(plot.rel(root/'latency.json'),dict(session=protocol))
+            for role,name in roles[model].items():
+                measured=controls['sana']['roles']['svd'] if (model,role)==('sana','baseline') else self.role(root,name,1+len(additions),canonical)
+                r=self.row(model,name,measured,protocol)
+                r.update(timing_source=plot.rel(clock),timing_sha256=plot.digest(clock),selection_source=plot.rel(select),
+                         selection_sha256=plot.digest(select),seconds=3.5,min_seconds=3.1,max_seconds=3.9)
+                additions.append(r)
+                hashes[name]=r['feature_sha256']
+                medians[name]=r['seconds']
+            report=self.js(plot.rel(root/'confirmation.json'),dict(feature_sha256=hashes,median_seconds=medians))
+            self.js(plot.rel(root/'completion.json'),dict(status='measured',n=5000,selection_sha256=plot.digest(select),
+                                                     confirmation_sha256=plot.digest(report),latency_sha256=plot.digest(clock)))
+            for r in additions:
+                r.update(score_source=plot.rel(report),score_sha256=plot.digest(report))
+            rows.extend(additions)
+            with self.assertRaisesRegex(ValueError,'Missing promoted winner'):
+                self.publish(rows[:-1],markers)
+            with self.assertRaisesRegex(ValueError,'another quality source or timing session'):
+                self.publish([*rows[:-1],dict(rows[-1],timing_source='unrelated/latency.json')],markers)
+            self.assertTrue(self.publish(rows,markers))
+            status=plot.read(target/'sources.json')['promoted_selections']
+            self.assertEqual(status[model]['timing_sha256'],plot.digest(clock))
+            self.assertEqual(status[model]['status'],'measured')
+            if model=='sana':
+                self.assertEqual(status['pixart']['status'],'pending')
+            with (target/'fid_latency_main.csv').open() as f:
+                chart=list(csv.DictReader(f))
+            matched=[r for r in chart if r['source_protocol']==protocol and r['model']==model]
+            self.assertEqual({r['method'].split('/',1)[1] for r in matched},set(roles[model].values()))
+            self.assertEqual({(r['timing_source'],r['timing_sha256']) for r in matched},{(plot.rel(clock),plot.digest(clock))})
+            self.assertEqual(len({r['common_timing_session'] for r in matched}),1)
+            if model=='sana':
+                self.assertIn('FID-selected text K',{r['label'] for r in matched})
+                copies=[r for r in chart if r['feature_sha256']==hashes['k0_v0']]
+                self.assertEqual(len(copies),2)
+                self.assertEqual(len({r['common_timing_session'] for r in copies}),2)
+
     def test_inherited_fresh_and_all_comparable_scores_and_files(self):
         rows = []
         for m,status in [('sana','inherited'),('flux','measured'),('flux_dev','measured')]:

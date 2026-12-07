@@ -13,6 +13,51 @@ TITLE = "Native incumbents · common final MJHQ5000"
 STEPS = {"sana":20, "flux":4, "flux_dev":50}
 REQUIRED = {"sana":{"svd","i3"}, "flux":{"official","custom_unit"}, "flux_dev":{"official"}}
 STYLES = {"svd":"svd", "custom_unit":"svd", "official":"official", "i3":"local", "selected":"gain"}
+PROMOTED = {
+    "pixart": ("trajectory_gain_final5000_v1", "pixart_trajectory5000", "full", "svd32", "PixArt 20-step FID gradient"),
+    "sana": ("masked_kv_final5000_v1", "sana_masked_kv5000", "selected", "baseline", "SANA text K/V update"),
+}
+
+
+def promoted_sources(plot, rows):
+    """Follow the frozen decisions independently, without opening unfinished final measurements."""
+    updates = {}
+    for model, (folder, protocol, winner_role, control_role, label) in PROMOTED.items():
+        root = plot.RESULTS/model/folder
+        choice, end = root/'selection.json', root/'completion.json'
+        study_rows = [r for r in rows if (r['model'],r['protocol']) == (model,protocol)]
+        if not choice.is_file():
+            plot.require(not study_rows and not end.is_file(), 'Final measurement without its frozen decision')
+            continue
+        decision = plot.read(choice)
+        candidate, control = (decision['roles'][k] for k in (winner_role,control_role))
+        gains = decision.get('gain' if model=='pixart' else 'gains')
+        if model=='sana' and gains==[1.,0.]:
+            label='SANA FID-selected text K'
+        status = dict(label=label,protocol=protocol,selection_source=plot.rel(choice),selection_sha256=plot.digest(choice),
+                      candidate=candidate,control=control,gains=gains)
+        if not decision['advance'] or not end.is_file():
+            plot.require(not study_rows, 'Incomplete or closed final study has plotted measurements')
+            updates[model] = dict(status,status='pending' if decision['advance'] else 'not_advanced')
+            continue
+        done = plot.read(end)
+        score, clock = root/'confirmation.json', root/'latency.json'
+        report = plot.read(score)
+        methods = {r['method'] for r in study_rows}
+        plot.require(done['status']=='measured' and done['n']==5000 and candidate!=control
+                     and methods==set(decision['roles'].values()) and len(methods)==len(study_rows)
+                     and done['selection_sha256']==status['selection_sha256']
+                     and done['confirmation_sha256']==plot.digest(score) and done['latency_sha256']==plot.digest(clock),
+                     'Missing promoted winner or controls in its completed common final study')
+        for r in study_rows:
+            a = r['method']
+            plot.require((r['timing_source'],r['timing_sha256'])==(plot.rel(clock),done['latency_sha256'])
+                         and (r['score_source'],r['score_sha256'])==(plot.rel(score),done['confirmation_sha256'])
+                         and (r['selection_source'],r['selection_sha256'])==(plot.rel(choice),status['selection_sha256'])
+                         and r['feature_sha256']==report['feature_sha256'][a] and r['seconds']==report['median_seconds'][a],
+                         'Promoted candidate or control has another quality source or timing session')
+        updates[model] = dict(status,status='measured',completion_sha256=plot.digest(end),timing_sha256=done['latency_sha256'])
+    return updates
 
 
 def bank(plot, name, sha, ids, *, images=None):
@@ -118,6 +163,7 @@ def publish(plot, metrics, rows, markers, output, styles, timing_only, paired=()
                      images=jpeg_hashes)
     canonical_sha = matrix_sha(canonical[1])
     comparable = [r for r in rows if r["count"]==5000 and r["quality_manifest_sha256"]==checksum]
+    promotions = promoted_sources(plot, comparable)
     proofs = {m:{v for k,v in d["role_features"].items() if k in REQUIRED[m]} for m,d in markers.items()}
     proofs["pixart"] = {pixart_scores["feature_sha256"][pixart_scores["roles"][role]] for role in ("svd32","fid")}
     if any(not checks <= {r["feature_sha256"] for r in comparable if r["model"]==model}
@@ -158,15 +204,27 @@ def publish(plot, metrics, rows, markers, output, styles, timing_only, paired=()
                 # Show all four from the same latency session. Every preceding result is still in sources.
                 display.extend(quartet)
                 continue
-        # A measured bank may appear in multiple policy comparisons. Use a single point and
-        # the timing of its first pre-prioritized protocol. All sessions stay in sources.json.
         ranks = {k:i for i,k in enumerate(priority)}
-        entries.sort(key=lambda r:(ranks.get(r["protocol"],len(ranks)),r["protocol"],r["method"]))
+        focus = promotions.get(model,{}).get('protocol')
+        entries.sort(key=lambda r:(r["protocol"]!=focus,ranks.get(r["protocol"],len(ranks)),r["protocol"],r["method"]))
         seen = set()
+        sessions = {}
         for r in entries:
-            if r["feature_sha256"] not in seen:
-                seen.add(r["feature_sha256"])
-                display.append(dict(r,protocol=PANEL,method=r["protocol"]+"/"+r["method"]))
+            item = r["feature_sha256"]
+            metadata = {}
+            if model in PROMOTED:
+                # The same scored images may have a separate, freshly timed control in each study.
+                clock = (r["timing_source"],r["timing_sha256"])
+                item = (item,clock)
+                tag = sessions.setdefault(clock, f"T{len(sessions)+1}")
+                metadata = dict(common_timing_session=tag,source_protocol=r["protocol"])
+                if (model=='sana' and r["protocol"]==focus and r["method"]==promotions[model]["candidate"]
+                        and promotions[model]["gains"]==[1.,0.]):
+                    metadata["label"]="FID-selected text K"
+                sources["/".join([model,r["protocol"],r["method"]])].update(metadata)
+            if item not in seen:
+                seen.add(item)
+                display.append(dict(r,protocol=PANEL,method=r["protocol"]+"/"+r["method"],**metadata))
     target=Path(output)/"common_final5000"
     target.mkdir(exist_ok=True)
     annotations = []
@@ -186,11 +244,11 @@ def publish(plot, metrics, rows, markers, output, styles, timing_only, paired=()
                                   sha256=observed["timing_sha256"])
         if annotation is not None:
             annotations.append(dict(annotation,source_protocol=annotation["protocol"],protocol=PANEL))
-    draw(display,target,styles,timing_only=annotations,paired=canonical_paired+dev_paired)
+    draw(display,target,styles,timing_only=annotations,paired=canonical_paired+dev_paired,common_updates=promotions)
     result=dict(n=len(ids),manifest_sha256=checksum,ordered_ids_sha256=row_hash(ids),
                 canonical_reference_path=plot.rel(pixart/"ordinary/features/reference.npz"),
                 canonical_reference_archive_sha256=canonical[0],canonical_reference_array_sha256=canonical_sha,
-                native_studies=markers,points=sources,timing_only=annotations)
+                native_studies=markers,promoted_selections=promotions,points=sources,timing_only=annotations)
     if dev_paired:
         result["dev_physical5000_paired"]=dev_paired
     if canonical_paired:
