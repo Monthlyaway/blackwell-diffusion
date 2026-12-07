@@ -396,6 +396,24 @@ if [[ -s "$channel_mjhq/selection.json" ]]; then
         "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$channel_opt" verify
 fi
 
+schnell_repeat=results/flux/repeated_prompt_gain_fid_v1
+schnell_repeat_driver="$dir/flux_schnell_repeat_fid.py"
+if [[ -s "$schnell_repeat/protocol.json" ]]; then
+    run_stage --no-plot flux-schnell-repeat-train-images128 "$schnell_repeat/train_generation.json" \
+        "${schnell_context_env[@]}" "$py" "$schnell_repeat_driver" train-images
+fi
+if [[ -s "$schnell_repeat/train_generation.json" ]]; then
+    run_stage --no-plot flux-schnell-repeat-fit128 "$schnell_repeat/selection.json" \
+        "${schnell_context_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$schnell_repeat_driver" fit
+fi
+if [[ -s "$schnell_repeat/selection.json" ]]; then
+    run_stage --no-plot flux-schnell-repeat-holdout-images128 "$schnell_repeat/holdout_generation.json" \
+        "${schnell_context_env[@]}" "$py" "$schnell_repeat_driver" holdout-images
+fi
+if [[ -s "$schnell_repeat/holdout_generation.json" ]]; then
+    run_stage --no-plot flux-schnell-repeat-holdout-fid128 "$schnell_repeat/outcome.json" \
+        "${schnell_context_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$schnell_repeat_driver" evaluate
+fi
 if [[ -s "$dev_pooled/selection.json" && -s results/flux_dev/direct_fid_gains_v1/latency.json ]]; then
     run_stage flux-dev-pooled-confirm "$dev_pooled/completion.json" \
         env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_dev_pooled_fid.py" confirm
@@ -468,6 +486,22 @@ fi
 if [[ -s "$schnell_context/extraction.json" ]]; then
     run_stage flux-schnell-context-fid2000 "$schnell_context/verified.sha256" \
         "${schnell_context_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$schnell_context_driver" evaluate
+fi
+
+schnell_context_final=results/flux/context_gain_final5000_v1
+schnell_context_final_driver="$dir/flux_schnell_context_final5000.py"
+if [[ -s "$schnell_context/verified.sha256" && -s "$schnell_context_final/implementation.json" ]]; then
+    run_stage --no-plot flux-schnell-context-final-gate "$schnell_context_final/decision.json" \
+        "${schnell_context_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$schnell_context_final_driver" gate
+fi
+if [[ -s "$schnell_context_final/decision.json" && -s results/flux/unified_native_final5000_v1/completion.json ]] &&
+    "$py" -c 'import json,sys; sys.exit(not json.load(open(sys.argv[1]))["advance_final5000"])' "$schnell_context_final/decision.json"; then
+    run_stage --no-plot flux-schnell-context-final-native5000 "$schnell_context_final/extraction.json" \
+        "${schnell_context_env[@]}" "$py" "$schnell_context_final_driver" run
+fi
+if [[ -s "$schnell_context_final/extraction.json" ]]; then
+    run_stage flux-schnell-context-final-fid5000 "$schnell_context_final/verified.sha256" \
+        "${schnell_context_env[@]}" CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=4 "$py" "$schnell_context_final_driver" evaluate
 fi
 
 if [[ -s "$channel_mjhq/selection.verified.sha256" && -s "$channel_mjhq/holdout_implementation.json" ]]; then
