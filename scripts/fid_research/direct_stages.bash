@@ -462,11 +462,59 @@ if [[ -s "$channel_mjhq/holdout_completion.json" ]]; then
         "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/sana_mjhq_channel_holdout.py" verify
 fi
 
+physical_head=results/sana/physical_head_fid_v1
+if [[ -s "$physical_head/protocol.json" ]]; then
+    run_stage --no-plot sana-physical-head-smoke "$physical_head/smoke.json" \
+        "${velocity_env[@]}" "$py" "$dir/sana_physical_head_capture.py" smoke
+fi
+if [[ -s "$physical_head/smoke.json" ]]; then
+    run_stage --no-plot sana-physical-head-capture120 "$physical_head/capture.json" \
+        "${velocity_env[@]}" "$py" "$dir/sana_physical_head_capture.py" capture
+fi
+if [[ -s "$physical_head/capture.json" ]]; then
+    run_stage --no-plot sana-physical-head-weight-fid120 "$physical_head/selection.json" \
+        "${velocity_env[@]}" "$py" "$dir/sana_physical_head_optimize.py" fit
+fi
+
+lite_result=results/flux/nunchaku_lite_public_v1
+lite_worker="$dir/flux_lite_public_native.py"
+lite_py=artifacts/software/nunchaku_lite_public_v1/env/bin/python
+if [[ -s "$lite_result/environment.json" && -s "$lite_result/quality_design.json" && -s "$lite_result/lite_noise.json" ]]; then
+    for backend in official lite; do
+        worker_py="$py"
+        if [[ "$backend" == lite ]]; then worker_py="$lite_py"; fi
+        run_stage --no-plot "flux-schnell-public-$backend-smoke" "$lite_result/$backend/smoke/render.json" \
+            "${schnell_context_env[@]}" "$worker_py" "$lite_worker" smoke --backend "$backend"
+    done
+fi
+if [[ -s "$lite_result/official/smoke/render.json" && -s "$lite_result/lite/smoke/render.json" ]]; then
+    for backend in official lite; do
+        worker_py="$py"
+        if [[ "$backend" == lite ]]; then worker_py="$lite_py"; fi
+        run_stage --no-plot "flux-schnell-public-$backend-time" "$lite_result/$backend/latency.json" \
+            "${schnell_context_env[@]}" "$worker_py" "$lite_worker" time --backend "$backend"
+    done
+    run_stage --no-plot flux-schnell-public-lite-images256 "$lite_result/lite/render.json" \
+        "${schnell_context_env[@]}" "$lite_py" "$lite_worker" generate --backend lite
+fi
+if [[ -s "$lite_result/lite/render.json" && -s "$lite_result/lite/latency.json" && -s "$lite_result/official/latency.json" ]]; then
+    run_stage --no-plot flux-schnell-public-lite-features256 "$lite_result/extraction.json" \
+        "${schnell_context_env[@]}" "$py" "$dir/flux_lite_public_comparison.py" extract
+fi
+if [[ -s "$lite_result/extraction.json" ]]; then
+    run_stage --no-plot flux-schnell-public-lite-fid256 "$lite_result/verified.sha256" \
+        "${schnell_context_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/flux_lite_public_comparison.py" evaluate
+fi
+
 if [[ -s "$offset_mjhq/mjhq_selection.json" ]]; then
     run_stage --no-plot sana-terminal-offset-holdout400 "$offset_mjhq/confirmation.json" \
         "${velocity_env[@]}" "$py" "$dir/sana_offset_confirm.py"
 fi
 
+if [[ -s "$physical_head/selection.json" ]]; then
+    run_stage --no-plot sana-physical-head-ordinary-fid400 "$physical_head/confirmation.json" \
+        "${velocity_env[@]}" "$py" "$dir/sana_physical_head_confirm.py"
+fi
 if [[ -s "$dev_pooled/selection.json" && -s results/flux_dev/direct_fid_gains_v1/latency.json ]]; then
     run_stage flux-dev-pooled-confirm "$dev_pooled/completion.json" \
         env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_dev_pooled_fid.py" confirm
