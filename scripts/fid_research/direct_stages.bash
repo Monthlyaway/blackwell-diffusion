@@ -369,6 +369,33 @@ if [[ -s "$dev_prompt/outcome.json" && -s "$dev_prompt_null/protocol.json" ]]; t
     run_stage --no-plot flux-dev-prompt-routing-null128 "$dev_prompt_null/holdout.json" \
         env CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=1 "$py" "$dir/flux_dev_prompt_routing_null.py" holdout
 fi
+gain_permutation=results/reports/flux_permutation_gain_fid_v1
+if [[ -s "$dev_prompt/outcome.json" && -s "$gain_permutation/selection.json" ]]; then
+    run_stage --no-plot flux-dev-permutation-fid128 "$gain_permutation/dev_holdout.json" \
+        "${context_cpu[@]}" "$py" "$dir/flux_gain_permutation_fid.py" dev
+fi
+
+if [[ -s "$channel_mjhq/smoke.json" ]]; then
+    run_stage --no-plot sana-channel-gradient-capture120 "$channel_mjhq/capture.json" \
+        "${velocity_env[@]}" "$py" "$channel_capture" capture
+fi
+if [[ -s "$channel_mjhq/capture.json" ]]; then
+    run_stage --no-plot sana-channel-gradient-stock-fid120 "$channel_mjhq/stock_fid.json" \
+        "${velocity_env[@]}" "$py" "$channel_capture" score
+fi
+if [[ -s "$channel_mjhq/stock_fid.json" ]]; then
+    run_stage --no-plot sana-channel-gradient-fit120 "$channel_mjhq/proposals.json" \
+        "${velocity_env[@]}" "$py" "$channel_opt" gradient
+fi
+if [[ -s "$channel_mjhq/proposals.json" ]]; then
+    run_stage --no-plot sana-channel-gradient-select120 "$channel_mjhq/selection.json" \
+        "${velocity_env[@]}" "$py" "$channel_opt" select
+fi
+if [[ -s "$channel_mjhq/selection.json" ]]; then
+    run_stage --no-plot sana-channel-gradient-verify120 "$channel_mjhq/selection.verified.sha256" \
+        "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$channel_opt" verify
+fi
+
 if [[ -s "$dev_pooled/selection.json" && -s results/flux_dev/direct_fid_gains_v1/latency.json ]]; then
     run_stage flux-dev-pooled-confirm "$dev_pooled/completion.json" \
         env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_dev_pooled_fid.py" confirm
@@ -439,29 +466,8 @@ if [[ -s "$schnell_context/native_verified.json" ]]; then
         "${schnell_context_env[@]}" "$py" "$schnell_context_driver" extract
 fi
 if [[ -s "$schnell_context/extraction.json" ]]; then
-    run_stage --no-plot flux-schnell-context-fid2000 "$schnell_context/verified.sha256" \
+    run_stage flux-schnell-context-fid2000 "$schnell_context/verified.sha256" \
         "${schnell_context_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$schnell_context_driver" evaluate
-fi
-
-if [[ -s "$channel_mjhq/smoke.json" ]]; then
-    run_stage --no-plot sana-channel-gradient-capture120 "$channel_mjhq/capture.json" \
-        "${velocity_env[@]}" "$py" "$channel_capture" capture
-fi
-if [[ -s "$channel_mjhq/capture.json" ]]; then
-    run_stage --no-plot sana-channel-gradient-stock-fid120 "$channel_mjhq/stock_fid.json" \
-        "${velocity_env[@]}" "$py" "$channel_capture" score
-fi
-if [[ -s "$channel_mjhq/stock_fid.json" ]]; then
-    run_stage --no-plot sana-channel-gradient-fit120 "$channel_mjhq/proposals.json" \
-        "${velocity_env[@]}" "$py" "$channel_opt" gradient
-fi
-if [[ -s "$channel_mjhq/proposals.json" ]]; then
-    run_stage --no-plot sana-channel-gradient-select120 "$channel_mjhq/selection.json" \
-        "${velocity_env[@]}" "$py" "$channel_opt" select
-fi
-if [[ -s "$channel_mjhq/selection.json" ]]; then
-    run_stage --no-plot sana-channel-gradient-verify120 "$channel_mjhq/selection.verified.sha256" \
-        "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$channel_opt" verify
 fi
 
 if [[ -s "$channel_mjhq/selection.verified.sha256" && -s "$channel_mjhq/holdout_implementation.json" ]]; then
