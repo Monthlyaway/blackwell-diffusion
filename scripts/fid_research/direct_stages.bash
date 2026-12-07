@@ -439,6 +439,34 @@ if [[ -s "$schnell_anchored/selection.json" && -s "$schnell_repeat/outcome.json"
     run_stage --no-plot flux-schnell-anchored-gain-fid128 "$schnell_anchored/prospective.json" \
         "${context_cpu[@]}" "$py" "$dir/flux_anchored_prompt_gain.py" prospective
 fi
+channel_crossfit=results/sana/mjhq_channel_crossfit_v1
+crossfit_driver="$dir/sana_mjhq_channel_crossfit.py"
+if [[ -s "$channel_crossfit/implementation.json" && -s "$channel_mjhq/selection.verified.sha256" ]]; then
+    run_stage --no-plot sana-terminal-crossfit-two-gradients "$channel_crossfit/directions.json" \
+        "${velocity_env[@]}" "$py" "$crossfit_driver" fit
+fi
+if [[ -s "$channel_crossfit/directions.json" ]]; then
+    run_stage --no-plot sana-terminal-crossfit-select120 "$channel_crossfit/selection.json" \
+        "${velocity_env[@]}" "$py" "$crossfit_driver" select
+fi
+if [[ -s "$channel_crossfit/selection.json" ]]; then
+    run_stage --no-plot sana-terminal-crossfit-verify120 "$channel_crossfit/verification.json" \
+        "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$crossfit_driver" verify
+fi
+if [[ -s "$channel_mjhq/selection.verified.sha256" && -s "$channel_mjhq/holdout_implementation.json" ]]; then
+    run_stage --no-plot sana-channel-gradient-holdout400 "$channel_mjhq/holdout_completion.json" \
+        "${velocity_env[@]}" "$py" "$dir/sana_mjhq_channel_holdout.py" confirm
+fi
+if [[ -s "$channel_mjhq/holdout_completion.json" ]]; then
+    run_stage --no-plot sana-channel-gradient-verify400 "$channel_mjhq/holdout.verified.sha256" \
+        "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/sana_mjhq_channel_holdout.py" verify
+fi
+
+if [[ -s "$offset_mjhq/mjhq_selection.json" ]]; then
+    run_stage --no-plot sana-terminal-offset-holdout400 "$offset_mjhq/confirmation.json" \
+        "${velocity_env[@]}" "$py" "$dir/sana_offset_confirm.py"
+fi
+
 if [[ -s "$dev_pooled/selection.json" && -s results/flux_dev/direct_fid_gains_v1/latency.json ]]; then
     run_stage flux-dev-pooled-confirm "$dev_pooled/completion.json" \
         env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_dev_pooled_fid.py" confirm
@@ -527,19 +555,6 @@ fi
 if [[ -s "$schnell_context_final/extraction.json" ]]; then
     run_stage flux-schnell-context-final-fid5000 "$schnell_context_final/verified.sha256" \
         "${schnell_context_env[@]}" CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=4 "$py" "$schnell_context_final_driver" evaluate
-fi
-
-if [[ -s "$offset_mjhq/mjhq_selection.json" ]]; then
-    run_stage --no-plot sana-terminal-offset-holdout400 "$offset_mjhq/confirmation.json" \
-        "${velocity_env[@]}" "$py" "$dir/sana_offset_confirm.py"
-fi
-if [[ -s "$channel_mjhq/selection.verified.sha256" && -s "$channel_mjhq/holdout_implementation.json" ]]; then
-    run_stage --no-plot sana-channel-gradient-holdout400 "$channel_mjhq/holdout_completion.json" \
-        "${velocity_env[@]}" "$py" "$dir/sana_mjhq_channel_holdout.py" confirm
-fi
-if [[ -s "$channel_mjhq/holdout_completion.json" ]]; then
-    run_stage --no-plot sana-channel-gradient-verify400 "$channel_mjhq/holdout.verified.sha256" \
-        "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/sana_mjhq_channel_holdout.py" verify
 fi
 
 channel_final=results/sana/mjhq_channel_gradient_final5000_v1
