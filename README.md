@@ -2,6 +2,8 @@
 
 ## 直接用 FID 选参
 
+PixArt 完整轨迹 FID 选择的 56 个 K/V 上投影，以及 SANA 图像 FID 选择的 20 个 K 上投影，已随仓库分发。两个适配器分别为 4.13 MB 和 2.87 MB。用实验的原生 SVD32 基线安装后，已逐字节核对 PixArt 的 280 个层文件和 SANA 的 200 个层文件。[适配器与 CPU 安装命令](adapters/README.md)
+
 **同五组 SANA 权重，两种选参目标。** 在读取独立 FID400 前，局部投影 MSE 选出半幅 K/V，实际生成图的 FID128 选出只改 K。两者共享 250 条文本的拟合开销，FID 选参额外生成 640 张图。独立 400 条提示词上，FID 选择减局部选择为 **+0.0923 [−1.2878,+1.4725]**。两组候选均在 200/200 个目标投影上保留原生 NVFP4。下表五种配置共用同一轮交错延迟测量。[选参成本与稳定性](results/sana/local_vs_image_fid_v1/report.md) · [五种部署的 FID、延迟和配对区间](results/sana/joint_objectives_scope400_v1/confirmation.json) · [只改 K 的可加载权重](artifacts/calibration/sana/fid_masked_kv_parent) · [独立加载与出图核验](results/sana/fid_kv_deployment_check_v1/completion.json)
 
 | SANA 部署 | FID400 | 中位秒/图 | 相对 BF16 加速 |
