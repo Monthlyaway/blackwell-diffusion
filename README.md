@@ -2,6 +2,8 @@
 
 ## 直接用 FID 选参
 
+在两批共 1,200 条互不重叠的留出提示词上，PixArt-Σ 的半幅 K/V 更新取得 **FID1200 49.6651**，相同原生内核的 SVD32 为 **49.8284**。这组权重由另 200 条提示词的图像 FID 选出。合并两批已发表的图像后，配对差为 **−0.1633 [−0.8660, +0.5394]**。半幅模型在两次同场测量中为 1.5261、1.5162 秒/图，SVD32 分别为 1.5328、1.5244 秒/图。[合并结果、两组独立计时和复算命令](results/pixart/masked_kv_pooled_holdout1200_v1/README.md) · [四模型 FID–Latency 主图](results/reports/direct_fid/fid_latency_main.png)
+
 SANA 公开 NVFP4 权重的 20 个自注意力输出偏置可以在原生融合内核中恢复。在强度 0、0.5 和 1 之间，图像 FID80 选中 0.5。独立于搜索的 400 条提示词上，半幅和同后端零偏置分别得到 **FID400 102.8588 和 103.4805**，中位延迟均为 **0.5601 秒/图**。配对 ΔFID400 为 **−0.6217 [−2.2287, +0.9853]**。半幅、零偏置及第三方原发行版已登记进入统一 FID5000 评测。参考图来自 MJHQ-30K 收录的 Midjourney 图像。主图对每个模型标注评测图数，T1 和 T2 表示独立计时会话。[主图与数据](results/reports/direct_fid/README.md) · [偏置消融与部署](results/sana/exact_bias_fid_v1/results.md) · [FID5000 协议](results/sana/exact_bias_final5000_v1/protocol.json)
 
 同种子重复生成揭示了小样本 FID 搜索的一个误差来源。SANA 原发行版前十层的偏置折叠在首次 FID80 上比原模型低 **3.7865**，相同 80 条提示词再生成一次后高 **3.4635**。保持生成图完全相同、改用 2500 张独立 MJHQ 参考图，两次的差仍分别为 **−2.6244 和 +0.7748**。新的静态输出头实验分别用局部速度分布的 Fréchet 距离和逐点 MSE 拟合相同数量的参数，再用两次独立进程的实测图像 FID400 均值选参。两个模型选择都冻结后才打开额外 400 条提示词的结果。[同种子重复](results/sana/public_bias_fid_v1/repeat80/report.md) · [参考集实验](results/sana/public_bias_fid_v1/repeat80/training_references/report.md) · [速度分布与物理权重](results/sana/public_velocity_fd_v1/report.md) · [图像 FID 对照](results/sana/public_velocity_fd_fid_v1/README.md)
