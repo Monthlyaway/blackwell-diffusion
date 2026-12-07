@@ -361,11 +361,11 @@ if [[ -s results/flux_dev/direct_fid_gains_v1/rounds/1.json && -s "$dev_pooled/i
 fi
 if [[ -s "$dev_pooled/challenger.json" && -s results/flux_dev/direct_fid_gains_v1/latency.json ]]; then
     run_stage flux-dev-pooled-fit "$dev_pooled/selection.json" \
-        env OPENBLAS_NUM_THREADS=2 "$py" "$dir/flux_dev_pooled_fid.py" fit
+        env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_dev_pooled_fid.py" fit
 fi
 if [[ -s "$dev_pooled/selection.json" && -s results/flux_dev/direct_fid_gains_v1/latency.json ]]; then
     run_stage flux-dev-pooled-confirm "$dev_pooled/completion.json" \
-        env OPENBLAS_NUM_THREADS=2 "$py" "$dir/flux_dev_pooled_fid.py" confirm
+        env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_dev_pooled_fid.py" confirm
 fi
 dev_pooled_final=results/flux_dev/pooled_fid_final5000_v1
 if [[ -s "$dev_pooled_final/protocol.json" && -s "$dev_pooled/completion.json" ]]; then
