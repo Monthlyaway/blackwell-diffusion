@@ -21,3 +21,11 @@ export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2 MKL_NUM_THREADS=2
 .venv/bin/python scripts/fid_research/sana_mjhq_channel_crossfit.py select
 CUDA_VISIBLE_DEVICES='' .venv/bin/python scripts/fid_research/sana_mjhq_channel_crossfit.py verify
 ```
+
+### 普通 400 张的轨迹复核
+
+噪声预测器收到的时间步为浮点数，调度器的时间步为整数。两组数值逐项相等，序列化后的 SHA-256 不同。父实验对 1,600 张普通生成图逐张核对了解码像素与观测收据。两折确认阶段沿用这份审计，生成、计时、评估和重放均经同一入口。复核需要已完成的父实验与本轮特征归档。[父实验的轨迹审计](../mjhq_channel_gradient_v1/trace_representation.json) · [确认协议](confirm_protocol.json)
+
+```bash
+CUDA_VISIBLE_DEVICES='' .venv/bin/python scripts/fid_research/sana_mjhq_observed_steps.py crossfit verify
+```

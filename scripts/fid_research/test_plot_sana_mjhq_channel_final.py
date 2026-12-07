@@ -15,6 +15,12 @@ from test_sana_mjhq_channel_final5000 import fixture
 src=reader.source
 
 
+def observed_trace(spec, gains):
+    trace = src.holdout.deploy.expected_trace(spec, ('native', gains))
+    trace['denoiser_timesteps'] = [[float(t) for t in pair] for pair in trace['denoiser_timesteps']]
+    return trace
+
+
 class Registration(TestCase):
     def test_reader_matches_frozen_final_protocol(self):
         self.assertEqual(reader.PROTOCOL_SHA, plot.digest(src.OUT/'protocol.json'))
@@ -54,7 +60,8 @@ class ChannelPublication(TestCase):
         result.update(origin)
         if not stock:
             result['latency_sha256']=put(self.parent/'confirm/latency.json',dict(median_seconds=result['median_seconds']))
-            result['observed_calls']=dict(processes=[['boot',1,2]])
+            result['observed_calls']=dict(processes=[['boot',1,2]], traces={
+                'native_stock':observed_trace(self.spec,[0.]*32),'native_selected':observed_trace(self.spec,choice['gains'])})
         result_hash=put(self.parent/'holdout_result.json',result)
         (self.parent/'holdout_report.md').write_text('holdout')
         hold=self.parent/'holdout_completion.json'
@@ -102,7 +109,7 @@ class ChannelPublication(TestCase):
         h.measured()
         (h.root/'verified.sha256').unlink()
         route=self.gate()
-        tr=src.holdout.deploy.expected_trace(self.spec,('native',route['gains']))
+        tr=observed_trace(self.spec,route['gains'])
         donor=h.report['stock_donor']
         run=put(self.root/'execution.json',dict(protocol=self.proof,decision=self.decision,embeddings=donor['embeddings_sha256'],
                 stock_completion=donor['stock_completion_sha256'],selected=route['selected'],gains=route['gains'],trace=reader.objhash({'selected':tr})))

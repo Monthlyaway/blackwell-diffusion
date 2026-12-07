@@ -7,6 +7,7 @@ from plot_sana_head_final import common_cohort, read_bank, stock_source
 from plot_sana_public import verified
 from plot_sana_retimed_final import comparison
 import sana_mjhq_channel_final5000 as source
+from sana_mjhq_observed_steps import physical_trace
 
 TITLE = 'SANA · image-FID120-selected terminal channels on the common final 5,000'
 PROTOCOL_SHA = 'c002bfe06b6dcafadc33b51f0ba03abfe3f684d248803401472c020a5a1d44e2'
@@ -84,7 +85,9 @@ def measured(plot,metrics,root,donor_root,plan,spec,choice,hold):
             and quality['donor']==donor and quality['n']==5000 and quality['decision']==decision and quality['run']==run
             and quality['gains']==choice['gains'] and clock_sha!=donor['latency_sha256'], 'Different final channel measurements')
     roles=source.native_roles(choice)
-    traces={k:source.holdout.deploy.expected_trace(spec,v) for k,v in roles.items()}
+    traces={k:physical_trace(spec,v) for k,v in roles.items()}
+    require(all(objhash(traces[k])==objhash(hold['observed_calls']['traces']['native_'+k]) for k in roles),
+            'Final native schedule differs from verified physical holdout traces')
     calls,ordinary=quality['observations'],quality['ordinary']
     require(plot.read(root/'execution.json')==dict(protocol=PROTOCOL_SHA,decision=decision,embeddings=donor['embeddings_sha256'],
             stock_completion=donor['stock_completion_sha256'],selected=choice['selected'],gains=choice['gains'],
