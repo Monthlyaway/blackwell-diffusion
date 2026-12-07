@@ -325,6 +325,15 @@ if [[ -s "$channel_mjhq/capture_protocol.json" && -s "$channel_mjhq/optimizer_pr
         "${velocity_env[@]}" "$py" "$channel_capture" smoke
 fi
 
+schnell_context=results/flux/context_gain_confirm2000_v1
+schnell_context_driver="$dir/flux_schnell_context_confirm2000.py"
+schnell_context_native="$dir/flux_schnell_context_native.py"
+schnell_context_env=(env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4)
+if [[ -s "$schnell_context/native_protocol.json" && -s "$schnell_context/intent.json" ]]; then
+    run_stage --no-plot flux-schnell-context-native-clock "$schnell_context/native_timing.json" \
+        "${schnell_context_env[@]}" "$py" "$schnell_context_native" smoke-time
+fi
+
 # Obtain independent FLUX-dev and schnell image-FID decisions after the SANA fused comparison.
 dev_pooled=results/flux_dev/pooled_fid_v1
 if [[ -s results/flux_dev/direct_fid_gains_v1/rounds/1.json && -s "$dev_pooled/implementation.json" ]]; then
@@ -340,6 +349,20 @@ if [[ -s "$dev_prompt/selection.json" && -s "$dev_pooled/selection.json" ]]; the
     run_stage --no-plot flux-dev-prompt-gain-replay128 "$dev_prompt/outcome.json" \
         env -u MKL_NUM_THREADS CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 \
             "$py" "$dir/flux_dev_prompt_gain_fid.py" evaluate
+fi
+context_fit=results/reports/flux_context_gain_fid_v1
+context_cpu=(env CUDA_VISIBLE_DEVICES='' OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1)
+if [[ -s "$context_fit/selection.json" && -s "$dev_prompt/outcome.json" ]]; then
+    run_stage --no-plot flux-dev-context-image-fid128 "$context_fit/outcome_dev.json" \
+        "${context_cpu[@]}" "$py" "$dir/flux_context_evaluate.py" evaluate-dev
+fi
+if [[ -s "$context_fit/outcome_dev.json" ]]; then
+    run_stage --no-plot flux-dev-context-verify128 "$context_fit/verify_dev.json" \
+        "${context_cpu[@]}" "$py" "$dir/flux_context_verify.py" dev
+fi
+if [[ -s "$context_fit/verify_dev.json" ]]; then
+    run_stage --no-plot flux-dev-context-portable128 "$context_fit/portable_dev_holdout.json" \
+        "${context_cpu[@]}" "$py" "$dir/flux_context_portable.py" export dev holdout
 fi
 dev_prompt_null=results/flux_dev/prompt_gain_routing_null_v1
 if [[ -s "$dev_prompt/outcome.json" && -s "$dev_prompt_null/protocol.json" ]]; then
@@ -388,6 +411,10 @@ if [[ -s results/flux/prospective_supervisors_v1/latency.json && -s results/flux
     run_stage --no-plot flux-schnell-prompt-route2000 "$schnell_text/routes.json" \
         "${dev_prompt_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/flux_schnell_prompt_transfer2000.py" routes
 fi
+if [[ -s "$schnell_context/implementation.json" && -s results/flux/prospective_supervisors_v1/latency.json ]]; then
+    run_stage --no-plot flux-schnell-context-routes2000 "$schnell_context/routes.json" \
+        "${schnell_context_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$schnell_context_driver" routes
+fi
 if [[ -s results/flux/prospective_supervisors_v1/latency.json && -s results/flux/radius_supervisor_v1/selection.json &&
       -s "$schnell_search/selection.json" ]]; then
     run_stage flux-extended-2000 results/flux/extended_supervisor_holdout/confirmation.json \
@@ -396,6 +423,24 @@ fi
 if [[ -s "$schnell_text/routes.json" && -s results/flux/extended_supervisor_holdout/confirmation.json ]]; then
     run_stage --no-plot flux-schnell-prompt-fid2000 "$schnell_text/README.md" \
         "${dev_prompt_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/flux_schnell_prompt_transfer2000.py" evaluate
+fi
+
+if [[ -s "$schnell_context/native_timing.json" && -s "$schnell_context/routes.json" &&
+      -s results/flux/extended_supervisor_holdout/confirmation.json ]]; then
+    run_stage --no-plot flux-schnell-context-generate2000 "$schnell_context/native_generation.json" \
+        "${schnell_context_env[@]}" "$py" "$schnell_context_native" generate
+fi
+if [[ -s "$schnell_context/native_generation.json" ]]; then
+    run_stage --no-plot flux-schnell-context-verify-images2000 "$schnell_context/native_verified.json" \
+        "${schnell_context_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$schnell_context_native" verify
+fi
+if [[ -s "$schnell_context/native_verified.json" ]]; then
+    run_stage --no-plot flux-schnell-context-inception2000 "$schnell_context/extraction.json" \
+        "${schnell_context_env[@]}" "$py" "$schnell_context_driver" extract
+fi
+if [[ -s "$schnell_context/extraction.json" ]]; then
+    run_stage --no-plot flux-schnell-context-fid2000 "$schnell_context/verified.sha256" \
+        "${schnell_context_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$schnell_context_driver" evaluate
 fi
 
 if [[ -s "$channel_mjhq/smoke.json" ]]; then
