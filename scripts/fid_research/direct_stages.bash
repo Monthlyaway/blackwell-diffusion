@@ -317,6 +317,14 @@ if [[ -s "$velocity_head_final/completion.json" ]]; then
     run_stage sana-output-head-final5000-verify "$velocity_head_final/verified.sha256" \
         "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/sana_public_velocity_final5000.py" verify
 fi
+channel_mjhq=results/sana/mjhq_channel_gradient_v1
+channel_capture="$dir/sana_mjhq_channel_capture.py"
+channel_opt="$dir/sana_mjhq_channel_optimizer.py"
+if [[ -s "$channel_mjhq/capture_protocol.json" && -s "$channel_mjhq/optimizer_protocol.json" ]]; then
+    run_stage --no-plot sana-channel-gradient-gpu-smoke "$channel_mjhq/smoke.json" \
+        "${velocity_env[@]}" "$py" "$channel_capture" smoke
+fi
+
 # Obtain independent FLUX-dev and schnell image-FID decisions after the SANA fused comparison.
 dev_pooled=results/flux_dev/pooled_fid_v1
 if [[ -s results/flux_dev/direct_fid_gains_v1/rounds/1.json && -s "$dev_pooled/implementation.json" ]]; then
@@ -348,6 +356,27 @@ if [[ -s results/flux/prospective_supervisors_v1/latency.json && -s results/flux
       -s "$schnell_search/selection.json" ]]; then
     run_stage flux-extended-2000 results/flux/extended_supervisor_holdout/confirmation.json \
         env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_supervisor_holdout.py"
+fi
+
+if [[ -s "$channel_mjhq/smoke.json" ]]; then
+    run_stage --no-plot sana-channel-gradient-capture120 "$channel_mjhq/capture.json" \
+        "${velocity_env[@]}" "$py" "$channel_capture" capture
+fi
+if [[ -s "$channel_mjhq/capture.json" ]]; then
+    run_stage --no-plot sana-channel-gradient-stock-fid120 "$channel_mjhq/stock_fid.json" \
+        "${velocity_env[@]}" "$py" "$channel_capture" score
+fi
+if [[ -s "$channel_mjhq/stock_fid.json" ]]; then
+    run_stage --no-plot sana-channel-gradient-fit120 "$channel_mjhq/proposals.json" \
+        "${velocity_env[@]}" "$py" "$channel_opt" gradient
+fi
+if [[ -s "$channel_mjhq/proposals.json" ]]; then
+    run_stage --no-plot sana-channel-gradient-select120 "$channel_mjhq/selection.json" \
+        "${velocity_env[@]}" "$py" "$channel_opt" select
+fi
+if [[ -s "$channel_mjhq/selection.json" ]]; then
+    run_stage --no-plot sana-channel-gradient-verify120 "$channel_mjhq/selection.verified.sha256" \
+        "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$channel_opt" verify
 fi
 
 if [[ -s "$midpoint_fid/smoke.json" ]]; then
