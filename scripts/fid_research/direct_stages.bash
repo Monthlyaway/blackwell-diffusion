@@ -583,6 +583,25 @@ if [[ -s "$physical_head/selection.json" ]]; then
     run_stage --no-plot sana-physical-head-ordinary-fid400 "$physical_head/confirmation.json" \
         "${velocity_env[@]}" "$py" "$dir/sana_physical_head_confirm.py"
 fi
+anchored_confirm_driver="$dir/sana_anchored_head_confirm.py"
+if [[ -s "$anchored_head/selection.verified.sha256" && -s "$anchored_head/confirm_implementation.json" &&
+      -s "$physical_head/confirmation.json" ]]; then
+    run_stage --no-plot sana-anchored-head-confirm400-pixels "$anchored_head/confirm400/quality.json" \
+        "${velocity_env[@]}" "$py" "$anchored_confirm_driver" generate
+fi
+if [[ -s "$anchored_head/confirm400/quality.json" ]]; then
+    run_stage --no-plot sana-anchored-head-confirm400-clocks "$anchored_head/confirm400/clock.json" \
+        "${velocity_env[@]}" "$py" "$anchored_confirm_driver" time
+fi
+if [[ -s "$anchored_head/confirm400/clock.json" ]]; then
+    run_stage --no-plot sana-anchored-head-confirm400-fid "$anchored_head/confirm_completion.json" \
+        "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$anchored_confirm_driver" evaluate
+fi
+if [[ -s "$anchored_head/confirm_completion.json" ]]; then
+    run_stage --no-plot sana-anchored-head-confirm400-verify "$anchored_head/confirm.verified.sha256" \
+        "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$anchored_confirm_driver" verify
+fi
+
 if [[ -s "$dev_pooled/selection.json" && -s results/flux_dev/direct_fid_gains_v1/latency.json ]]; then
     run_stage flux-dev-pooled-confirm "$dev_pooled/completion.json" \
         env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_dev_pooled_fid.py" confirm
