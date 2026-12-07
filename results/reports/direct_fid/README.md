@@ -14,6 +14,19 @@ Horizontal ranges are minima and maxima, not confidence limits. FID markers are 
 
 All FID values use 2048-dimensional clean-resized Inception features and matched MJHQ reference images. Absolute FID values depend on image count and prompt distribution. Each panel uses one checkpoint family, resolution, step count and prompt set. SANA smoothed rank 0 retains a zero low-rank branch padded to physical rank 16 in the measured kernel.
 
+## SANA text V selection on 128 search prompts
+
+All four ordinary 20-step native deployments use the same prompts, seeds and MJHQ reference features. The parent contributes 128 previously measured images. The three V updates contribute 384 new images.
+
+| Native weights | Search FID128 |
+| --- | ---: |
+| K-only parent | 167.0943 |
+| Empty-prompt V | 167.7140 |
+| Positive-token V | 168.0910 |
+| Both V updates | 167.9602 |
+
+Selected **K-only parent** for independent FID400. [Search scores and feature receipts](../../sana/null_value_fid_v1/selection.json)
+
 The step-conditioned PixArt bias was fitted on 40 training prompts and frozen after a separate 40-prompt rerank. The 80-image panel measures three ordinary full-trajectory deployments. The 2000-image paired panel scores a shared native prefix, with an exact original-suffix reconstruction check per pair. Its latency comes from ordinary end-to-end deployed generation. The separate 400-image gradient-bias panel uses its own checkpoint.
 
 PixArt selected static native text K/V up-projection gains by matched FID200. The selected native weights, baseline SVD32 and BF16 text K/V control were evaluated on the same 800 fresh paired prompts with a common latency benchmark. Identical physical roles share one point. The BF16 text K/V control retains 224 native projections out of 280.
@@ -204,7 +217,7 @@ The local K/V output secant and original full STE used the same FID40 loss (239.
 
 FLUX.1-dev generated zero final5000 images after the frozen promotion gate. The FID256 difference was +0.0000, and the selected-to-official latency ratio was 1.0000 (limit 1.05). The search selected unit gains.
 
-Confirmation measurements pending for FLUX.1-schnell (extended selector verification), FLUX.1-schnell (conditional fresh FID5000), FLUX.1-schnell (FID and KID selection), SANA-1.6B (native and fixed-order search), PixArt-Σ (paired 2000-image final-step bias), FLUX.1-schnell (gain search), FLUX.1-schnell (gain search), SANA-1.6B (gain search), SANA-1.6B (gain search), SANA-1.6B (conditional mask-aware text K/V FID5000), SANA-1.6B (frozen FID, KID and radius selections on 2000 prompts), SANA-1.6B (conditional SANA FID5000), PixArt-Σ (Validation-selected FID step on 800 prompts), PixArt-Σ (conditional ordinary deployment of row-tied scales on 400 fresh prompts), PixArt-Σ (out-of-fold versus training-minimum steps at ordinary FID400), PixArt-Σ (conditional mask-aware text K/V FID5000), PixArt-Σ (conditional FID5000 for the full-trajectory gradient), PixArt-Σ (pooled FID140 selection and ordinary FID400), FLUX.1-dev (pooled FID256 selection and separate ordinary FID256), FLUX.1-dev (ordinary BF16 FID256 and matched ten-call latency), FLUX.1-dev (conditional independent FID5000 for the pooled dev choice).
+Confirmation measurements pending for FLUX.1-schnell (extended selector verification), FLUX.1-schnell (conditional fresh FID5000), FLUX.1-schnell (FID and KID selection), SANA-1.6B (native and fixed-order search), PixArt-Σ (paired 2000-image final-step bias), FLUX.1-dev (gain search), FLUX.1-dev (gain search), FLUX.1-dev (gain search), FLUX.1-dev (gain search), FLUX.1-schnell (gain search), FLUX.1-schnell (gain search), SANA-1.6B (gain search), SANA-1.6B (gain search), SANA-1.6B (gain search), SANA-1.6B (conditional mask-aware text K/V FID5000), SANA-1.6B (frozen FID, KID and radius selections on 2000 prompts), SANA-1.6B (conditional SANA FID5000), PixArt-Σ (Validation-selected FID step on 800 prompts), PixArt-Σ (conditional ordinary deployment of row-tied scales on 400 fresh prompts), PixArt-Σ (out-of-fold versus training-minimum steps at ordinary FID400), PixArt-Σ (conditional mask-aware text K/V FID5000), PixArt-Σ (conditional FID5000 for the full-trajectory gradient), PixArt-Σ (pooled FID140 selection and ordinary FID400), FLUX.1-dev (pooled FID256 selection and separate ordinary FID256), FLUX.1-dev (ordinary BF16 FID256 and matched ten-call latency), FLUX.1-dev (conditional independent FID5000 for the pooled dev choice).
 
 PixArt FID400 up projection did not pass the FID160 gate. The study rendered zero FID800 validation triples.
 

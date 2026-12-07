@@ -47,29 +47,37 @@ class NullValuePlotTest(unittest.TestCase):
     def test_panel_uses_own_clock_and_never_replaces_main(self):
         from plot_deployment_summary import STUDIES
         self.assertNotIn(reader.PANEL,STUDIES['sana'])
+        self.check_confirmed('positive')
+
+    def test_unchanged_parent_has_one_point_without_a_synthetic_contrast(self):
+        self.check_confirmed('parent')
+
+    def check_confirmed(self,winner):
+        self.search['selected'] = winner
         study.record(self.select,{})
         self.search['selection_sha256']=plot.digest(self.select)
         study.record(self.manifest,self.rows)
         groups=study.objhash(study.parent.groups(self.rows).tolist())
         spec=dict(groups_sha256=groups,rows_sha256={'confirm':study.objhash(self.rows)},
                   manifest_sha256={'confirm':plot.digest(self.manifest)},physical_sha256={'parent':'sha-p','positive':'sha-v'})
-        arms=['parent','positive']
+        arms=list(dict.fromkeys(['parent',winner]))
         clock=self.out/'confirm400/latency.json'
         samples={a:[dict(seconds=1.+i*.1)]*10 for i,a in enumerate(arms)}
         study.record(clock,dict(samples=samples))
-        report=dict(run='ordinary',advance=True,scores={a:{'fid':30.-i} for i,a in enumerate(arms)},
-                    selected_minus_parent={'full':{'delta':{'fid':-1.}},'intervals':{'fid':{'approximate_t95':[-3.,1.]}}},
+        delta=-1. if winner!='parent' else 0.
+        report=dict(run='ordinary',advance=(winner!='parent'),scores={a:{'fid':30.-i} for i,a in enumerate(arms)},
+                    selected_minus_parent={'full':{'delta':{'fid':delta}},'intervals':{'fid':{'approximate_t95':[-3.,1.] if delta else [0.,0.]}}},
                     feature_sha256={a:a for a in arms},median_seconds={a:samples[a][0]['seconds'] for a in arms})
         study.record(self.out/'confirmation.json',report)
-        done=dict(status='measured',n=400,selected='positive',advance=True,run='ordinary',new_quality_images=800,
-                  new_timing_calls=26,selection_sha256=plot.digest(self.select),confirmation_sha256=plot.digest(self.out/'confirmation.json'),
+        done=dict(status='measured',n=400,selected=winner,advance=(winner!='parent'),run='ordinary',new_quality_images=400*len(arms),
+                  new_timing_calls=13*len(arms),selection_sha256=plot.digest(self.select),confirmation_sha256=plot.digest(self.out/'confirmation.json'),
                   latency_sha256=plot.digest(clock))
         study.record(self.out/'completion.json',done)
         with patch.object(reader,'search_evidence',return_value=(spec,self.search)), patch.object(study,'evaluate',return_value=report):
             self.collect()
-            self.assertEqual([p['fid'] for p in self.points],[30.,29.])
+            self.assertEqual([p['fid'] for p in self.points],[30.-i for i in range(len(arms))])
             self.assertTrue(all(p['count']==400 and p['timing_sha256']==done['latency_sha256'] for p in self.points))
-            self.assertEqual(self.intervals[0]['difference'],-1.)
+            self.assertEqual([v['difference'] for v in self.intervals],[-1.] if winner!='parent' else [])
             plot.render(self.points,self.intervals,self.root)
             self.assertTrue((self.root/'fid_latency.png').stat().st_size>10000)
             self.assertTrue((self.root/'fid_latency.pdf').stat().st_size>10000)
