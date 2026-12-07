@@ -615,6 +615,29 @@ if [[ -s "$anchored_head/confirm_completion.json" ]]; then
         "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$anchored_confirm_driver" verify
 fi
 
+paired_physical=results/sana/paired_physical_head400_v1
+paired_physical_driver="$dir/sana_paired_physical_heads.py"
+if [[ -s "$paired_physical/implementation.json" ]]; then
+    run_stage --no-plot sana-paired-physical-fresh400-smoke "$paired_physical/smoke.json" \
+        "${velocity_env[@]}" "$py" "$paired_physical_driver" smoke
+fi
+if [[ -s "$paired_physical/smoke.json" ]]; then
+    run_stage --no-plot sana-paired-physical-fresh400-images "$paired_physical/capture.json" \
+        "${velocity_env[@]}" "$py" "$paired_physical_driver" capture
+fi
+if [[ -s "$paired_physical/capture.json" ]]; then
+    run_stage --no-plot sana-paired-physical-fresh400-clean "$paired_physical/extraction.json" \
+        "${velocity_env[@]}" "$py" "$paired_physical_driver" extract
+fi
+if [[ -s "$paired_physical/extraction.json" ]]; then
+    run_stage --no-plot sana-paired-physical-fresh400-fid "$paired_physical/completion.json" \
+        "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$paired_physical_driver" evaluate
+fi
+if [[ -s "$paired_physical/completion.json" ]]; then
+    run_stage --no-plot sana-paired-physical-fresh400-verify "$paired_physical/verified.sha256" \
+        "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$paired_physical_driver" verify
+fi
+
 if [[ -s "$ff_up/smoke.json" ]]; then
     run_stage --no-plot sana-native-ff-up-last-block-fid120 "$ff_up/selection.json" \
         "${velocity_env[@]}" "$py" "$ff_up_driver" train
