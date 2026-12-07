@@ -108,14 +108,17 @@ def publish():
     writer.writeheader()
     writer.writerows(rows)
     atomic_write_text(REBUILT/'deployment_sources.csv',output.getvalue())
+    half_time = score['rebuilt_timing']['seconds']['half']
+    zero_time = score['rebuilt_timing']['seconds']['zero']
     lines = ['# SANA-1.6B 融合偏置的统一 FID5000', '',
              '在独立的 80 条搜索提示上，生成图像 FID 从零偏置、半幅和全幅三个配置中选出半幅。独立开发集上半幅减零偏置的 FID400 差为 −0.6217。随后冻结两套重编译权重，在共同 MJHQ5000 上各普通生成 5,000 张图。另复用第三方发布的原生 NVFP4 检查点生成的同一批 5,000 张图。[预先登记的协议](protocol.json) · [偏置选择](../exact_bias_fid_v1/selection.json) · [原发行版终评](../public_bias_final5000_v1/README.md)', '',
              '| 物理部署 | FID5000 ↓ | 中位秒/图 | 十次计时范围（秒） |','| --- | ---: | ---: | ---: |',*table,'',
              '三个配置均使用单张 RTX 5090、1024×1024、20 步、CFG 4.5、batch 1。160 个逻辑投影使用原生 NVFP4，40 个文本 K/V 投影使用 BF16。延迟包含缓存文本条件下的去噪、DC-AE 解码及 PIL 转换。重编译的两臂同场交错计时，原发行版来自独立计时会话，每臂预热三次、同步测量十次。[原始计时](latency.json) · [权重覆盖率](../public_nvfp4_baseline_v1/weights.md)', '',
+             f'半幅偏置的单图中位延迟是同场零偏置的 **{half_time/zero_time:.4f} 倍**，中位数之差为 **{1000*(half_time-zero_time):+.2f} 毫秒/图**。', '',
              '| 配对比较 | ΔFID5000 | 分层删组近似 95% 区间 |','| --- | ---: | ---: |']
     for (a,b),(delta,lo,hi) in contrasts.items():
         lines.append(f'| {NAMES[a]} 减 {NAMES[b]} | {delta:+.4f} | [{lo:+.4f}, {hi:+.4f}] |')
-    lines += ['', '半幅减零偏置衡量同一重编译后端的偏置贡献。零偏置减原发行版衡量更换后端后的变化。每个删组包含十类各 50 条提示，三个配置与参考图按相同行删除。区间反映这批提示词与种子上的取样敏感性。绝对 FID 使用 2,048 维 clean Inception 特征，并用独立的 QR/SVD 实现复算。[完整分解、删组结果与来源](confirmation.json) · [部署数据源表](deployment_sources.csv) · [FID–Latency 主图](../../reports/direct_fid/fid_latency_main.png)', '',
+    lines += ['', '半幅减零偏置衡量同一重编译后端的偏置贡献。零偏置减原发行版衡量更换后端后的变化。每个删组包含十类各 50 条提示，三个配置与参考图按相同行删除。区间反映这批提示词与种子上的取样敏感性。每条提示在每个配置中使用一次普通生成，原生内核重复前向的额外波动需用另一轮生成估计。绝对 FID 使用 2,048 维 clean Inception 特征，并用独立的 QR/SVD 实现复算。[完整分解、删组结果与来源](confirmation.json) · [部署数据源表](deployment_sources.csv) · [FID–Latency 主图](../../reports/direct_fid/fid_latency_main.png)', '',
               '从仓库根目录可用 CPU 核对全部三行和十次原始计时。', '',
               '```bash', 'OPENBLAS_NUM_THREADS=3 .venv/bin/python scripts/fid_research/verify_deployment_table.py --index results/sana/exact_bias_final5000_v1/deployment_sources.csv', '```','']
     atomic_write_text(REBUILT/'README.md','\n'.join(lines))
