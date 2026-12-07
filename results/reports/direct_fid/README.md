@@ -33,6 +33,8 @@ The third-party released SVDQ model runs 160 of 200 logical projections in fused
 
 A separate four-candidate FID80 search selected the **early** physical bias configuration. Its paired FID400 difference against the release is +0.3436. [Search](../../sana/public_bias_fid_v1/selection.json) · [Confirmation](../../sana/public_bias_fid_v1/confirmation.json)
 
+The half-strength self-attention bias selected by FID80 changed FID400 by -0.6217 against zero bias on the same rebuilt native backend (paired 95% interval [-2.2287, +0.9853]). Both rebuilt models share an interleaved timing session. The release has its own timing session. [Weights, speed and independent confirmation](../../sana/exact_bias_fid_v1/results.md)
+
 ## SANA text V selection on 128 search prompts
 
 All four ordinary 20-step native deployments use the same prompts, seeds and MJHQ reference features. The parent contributes 128 previously measured images. The three V updates contribute 384 new images.
@@ -97,6 +99,7 @@ PixArt FID800 plot markers use ordinary trajectories and deployment timings. Sha
 | PixArt-Σ · confirmation | bias against svd | +0.3373 | [-1.9051, +2.5797] |
 | PixArt-Σ · last_step80 | last_step against svd | +1.7385 | [-5.4680, +8.9451] |
 | PixArt-Σ · last_step80 | all_steps against svd | -1.0717 | [-6.6709, +4.5276] |
+| SANA-1.6B · sana_exact_bias400 | half against zero | -0.6217 | [-2.2287, +0.9853] |
 | SANA-1.6B · sana_public400 | bf16 against public_nvfp4 | +0.9265 | [-0.7464, +2.5995] |
 | SANA-1.6B · sana_public400 | bf16_text_kv against public_nvfp4 | +0.9431 | [-0.9279, +2.8141] |
 | SANA-1.6B · sana_public400 | bf16_text_kv against bf16 | +0.0166 | [-2.1373, +2.1704] |

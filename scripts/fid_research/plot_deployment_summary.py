@@ -38,6 +38,15 @@ def panel_rows(rows, model):
                         or any((r['count'],r['steps'],r['resolution'],r['calls'],r['native_projection_count'],r['total_projection_count'])
                                !=(400,20,1024,10,DISPLAY[r['method']][2],200) for r in panel)):
                     raise ValueError('Incomplete released SANA comparison or mixed clock')
+                rebuilt = [r for r in rows if r['model'] == model and r['protocol'] == 'sana_exact_bias400']
+                if rebuilt:
+                    if (len(rebuilt) != 2 or {r['method'] for r in rebuilt} != {'zero', 'half'}
+                            or len({(r['score_sha256'], r['timing_sha256']) for r in rebuilt}) != 1
+                            or any((r['calls'],r['native_projection_count'],r['total_projection_count']) != (10,160,200)
+                                   for r in rebuilt) or rebuilt[0]['timing_sha256'] == panel[0]['timing_sha256']):
+                        raise ValueError('Incomplete rebuilt SANA comparison or mixed clock')
+                    panel = [dict(r, common_timing_session='T1') for r in panel]
+                    panel.extend(dict(r, common_timing_session='T2') for r in rebuilt)
             if protocol in ('flux_terminal400','flux_terminal5000'):
                 count = 5000 if protocol == 'flux_terminal5000' else 400
                 roles = {'unit', 'terminal', 'static', 'official'}
@@ -141,7 +150,8 @@ def draw(rows, output, styles, timing_only=(), paired=(), common_updates=None):
         ax.set_ylim(ymin-ypad,ymax+ypad)
         lab.text(.02,.97,f'{steps} steps   ·   {panel[0]["resolution"]} px',transform=lab.transAxes,
                  va='top',fontsize=9,color='#52616b')
-        compact = panel[0]['protocol']=='pixart_joint400'
+        has_bias = any(r['protocol'] == 'sana_exact_bias400' for r in panel)
+        compact = panel[0]['protocol']=='pixart_joint400' or has_bias
         spacing = .095 if compact else min(.16,.78/max(len(panel),1))
         show_sessions=len({r.get('common_timing_session') for r in panel})>1
         occurrences=Counter()
@@ -160,7 +170,7 @@ def draw(rows, output, styles, timing_only=(), paired=(), common_updates=None):
             if show_sessions:
                 label+=f" [{r['common_timing_session']}]"
             metrics=f'{r["fid"]:.3f} FID   ·   {r["seconds"]:.3f} s'
-            if r['protocol'] in ('sana_joint400','sana_public400'):
+            if r['protocol'] in ('sana_joint400','sana_public400') and not has_bias:
                 label+=f'  ({r["native_projection_count"]}/{r["total_projection_count"]} NVFP4)'
                 metrics+=f'   ·   {r["speedup_vs_bf16"]:.2f}× BF16'
             lab.text(.11,y,label,va='center',transform=lab.transAxes,fontsize=7.6 if compact else 8.2)
@@ -176,12 +186,25 @@ def draw(rows, output, styles, timing_only=(), paired=(), common_updates=None):
                 raise ValueError('Missing paired FID-selected K versus released SVDQ contrast')
             delta = primary[0]
             lo,hi=delta['approximate_t95']
-            lab.text(.025,.061,f"FID-selected K − released  {delta['difference']:+.2f}",fontsize=7.2,
+            if has_bias:
+                observed = [d for d in paired if d['model'] == model and d['protocol'] == 'sana_exact_bias400'
+                            and d['candidate'] == 'half' and d['baseline'] == 'zero']
+                rebuilt = next(r for r in panel if r['protocol'] == 'sana_exact_bias400')
+                if len(observed) != 1 or observed[0]['source_sha256'] != rebuilt['score_sha256']:
+                    raise ValueError('Missing within-backend paired SANA bias result')
+                shown = observed[0]
+                lo, hi = shown['approximate_t95']
+                caption = f"Half bias − rebuilt zero  {shown['difference']:+.2f}"
+                paired_columns[(model,'sana_exact_bias400','half')] = dict(selected_minus_zero_fid=shown['difference'],
+                                                                         paired_t95_lo=lo,paired_t95_hi=hi)
+            else:
+                caption = f"FID-selected K − released  {delta['difference']:+.2f}"
+            lab.text(.025,.061,caption,fontsize=7.2,
                      va='center',transform=lab.transAxes)
             lab.text(.025,.002,f"Paired 95% interval  [{lo:+.2f}, {hi:+.2f}]",fontsize=6.9,color='#475965',
                      va='center',transform=lab.transAxes)
             paired_columns[(model,'sana_public400','image_fid')]=dict(selected_minus_release_fid=delta['difference'],
-                                                                      paired_t95_lo=lo,paired_t95_hi=hi)
+                    paired_t95_lo=delta['approximate_t95'][0],paired_t95_hi=delta['approximate_t95'][1])
         if panel[0]['protocol'] == 'flux_terminal5000':
             contrasts = [d for d in paired if (d['model'],d['protocol']) == (model,'flux_terminal5000')]
             controls = {'static':'all-step', 'unit':'custom unit', 'official':'official'}
@@ -206,19 +229,21 @@ def draw(rows, output, styles, timing_only=(), paired=(), common_updates=None):
              fontsize=10.5,color='#475965')
     fig.text(.075,.028,'Latency includes cached embeddings, denoising and VAE decoding. Horizontal lines span ten timed calls. '
              'Compare FID within each panel.',fontsize=8.2,color='#475965')
+    notes=[]
+    if any(len({r['common_timing_session'] for r in selected if r['model']==model and r.get('common_timing_session')})>1
+           for model in STUDIES):
+        notes.append('T1, T2, … identify separate timing sessions within each model.')
     if common_updates is not None:
-        notes=[]
-        if any(len({r['common_timing_session'] for r in selected if r['model']==model and r.get('common_timing_session')})>1
-               for model in STUDIES):
-            notes.append('T1, T2, … identify separate timing sessions within each model.')
         waiting=[v['label'] for v in common_updates.values() if v['status']=='pending']
         if waiting:
             notes.append('FID5000 is pending for '+', '.join(waiting)+'.')
+    if notes:
         fig.text(.075,.010,' '.join(notes),fontsize=8,color='#475965')
     for suffix in ('png','pdf'):
         path=output/f'fid_latency_main.{suffix}'
         tmp=path.with_suffix('.tmp')
-        fig.savefig(tmp,format=suffix,dpi=170)
+        metadata = {'CreationDate': None} if suffix == 'pdf' else None
+        fig.savefig(tmp,format=suffix,dpi=170,metadata=metadata)
         tmp.replace(path)
     plt.close(fig)
     buf=StringIO()
@@ -228,7 +253,8 @@ def draw(rows, output, styles, timing_only=(), paired=(), common_updates=None):
         columns.extend(['source_protocol','common_timing_session','feature_path','feature_sha256','timing_sha256',
                         'score_sha256','selection_source','selection_sha256'])
     if any(r['protocol'] in ('pixart_joint400','sana_joint400','sana_public400','sana_depth400','sana_depth5000') for r in selected):
-        columns.extend(['speedup_vs_bf16','native_projection_count','total_projection_count','parameters_json','feature_path','feature_sha256','timing_sha256'])
+        columns.extend(k for k in ('speedup_vs_bf16','native_projection_count','total_projection_count','parameters_json',
+                                   'feature_path','feature_sha256','timing_sha256') if k not in columns)
     if any(r['protocol'] in ('flux_terminal400','flux_terminal5000') for r in selected):
         columns.extend(k for k in ('parameters_json','feature_path','feature_sha256','timing_sha256','selection_source',
                                    'selection_sha256','score_sha256') if k not in columns)

@@ -116,6 +116,19 @@ class PublicSanaPlotTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'checksum'):
             reader.collect(plot,[],[],[])
 
+    def test_rebuilt_pair_keeps_a_separate_clock(self):
+        self.fixture()
+        public, intervals = [], []
+        reader.collect(plot, public, intervals, [])
+        rebuilt = [dict(public[0], method=arm, label=arm, protocol='sana_exact_bias400',
+                        timing_sha256='rebuilt-clock', score_sha256='rebuilt-score') for arm in ('zero', 'half')]
+        matched = main.panel_rows(public + rebuilt, 'sana')
+        self.assertEqual([r['common_timing_session'] for r in matched], ['T1'] * 5 + ['T2'] * 2)
+        with self.assertRaisesRegex(ValueError, 'Incomplete rebuilt'):
+            main.panel_rows(public + rebuilt[:1], 'sana')
+        with self.assertRaisesRegex(ValueError, 'Incompatible'):
+            main.panel_rows(public + [rebuilt[0], dict(rebuilt[1], ids_sha256='different')], 'sana')
+
 
 if __name__=='__main__':
     unittest.main()
