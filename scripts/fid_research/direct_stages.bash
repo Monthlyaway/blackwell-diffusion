@@ -44,15 +44,6 @@ if [[ -s "$sana_null/fit_receipt.json" && -s "$sana_null/fid_protocol.json" ]]; 
     run_stage sana-null-value-fid128 "$sana_null/selection.json" \
         env OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=4 "$py" "$dir/sana_null_value_fid.py" search
 fi
-if [[ -s results/pixart/masked_kv_final5000_v1/execution.json ]]; then
-    run_stage pixart-masked-kv-final5000 results/pixart/masked_kv_final5000_v1/completion.json \
-        env OPENBLAS_NUM_THREADS=4 OMP_NUM_THREADS=4 "$py" "$dir/pixart_kv_final5000.py"
-fi
-sana_depth=results/sana/depth_fid_v1
-if [[ -s results/pixart/masked_kv_final5000_v1/completion.json && -s "$sana_depth/initialization.json" ]]; then
-    run_stage sana-depth-fid100 "$sana_depth/fit_selection.json" \
-        env PYTHONPATH="artifacts/software/triton34:$PYTHONPATH" OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=4 "$py" "$dir/sana_depth_search.py" fit
-fi
 archive_winner=results/pixart/archive_screen_fid_v1/followup96
 if [[ -s "$archive_winner/protocol.json" ]]; then
     run_stage pixart-archive-fid32-winner-generate96 "$archive_winner/gpu_complete.json" \
@@ -61,6 +52,40 @@ fi
 if [[ -s "$archive_winner/gpu_complete.json" ]]; then
     run_stage pixart-archive-fid32-winner-score96 "$archive_winner/completion.json" \
         env CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=4 PYTHONPATH="$dir:$PYTHONPATH" "$py" "$dir/pixart_archive_winner96.py" score
+fi
+sana_public=results/sana/public_nvfp4_baseline_v1
+sana_public_env=(env -u MKL_NUM_THREADS PYTHONPATH="$dir:$PYTHONPATH" OPENBLAS_NUM_THREADS=4 OMP_NUM_THREADS=4)
+if [[ -s "$sana_public/execution.json" ]]; then
+    run_stage sana-public-nvfp4-smoke "$sana_public/smoke.json" \
+        "${sana_public_env[@]}" "$py" "$dir/sana_public_nvfp4_eval.py" smoke
+fi
+if [[ -s "$sana_public/smoke.json" ]]; then
+    run_stage sana-public-nvfp4-fid400 "$sana_public/completion.json" \
+        "${sana_public_env[@]}" "$py" "$dir/sana_public_nvfp4_eval.py" run
+fi
+verify_native_comparison() {
+    local folder=$1 script=$2 threads=$3
+    env -u MKL_NUM_THREADS CUDA_VISIBLE_DEVICES='' PYTHONPATH="$dir:$PYTHONPATH" OPENBLAS_NUM_THREADS="$threads" OMP_NUM_THREADS=2 \
+        "$py" "$dir/$script" verify &&
+        sha256sum "$folder/completion.json" > "$folder/verified.sha256.tmp" &&
+        mv "$folder/verified.sha256.tmp" "$folder/verified.sha256"
+}
+if [[ -s "$archive_winner/completion.json" ]]; then
+    run_stage pixart-archive-fid32-winner-verify96 "$archive_winner/verified.sha256" \
+        verify_native_comparison "$archive_winner" pixart_archive_winner96.py 2
+fi
+if [[ -s "$sana_public/completion.json" ]]; then
+    run_stage sana-public-nvfp4-fid400-verify "$sana_public/verified.sha256" \
+        verify_native_comparison "$sana_public" sana_public_nvfp4_eval.py 4
+fi
+if [[ -s results/pixart/masked_kv_final5000_v1/execution.json ]]; then
+    run_stage pixart-masked-kv-final5000 results/pixart/masked_kv_final5000_v1/completion.json \
+        env OPENBLAS_NUM_THREADS=4 OMP_NUM_THREADS=4 "$py" "$dir/pixart_kv_final5000.py"
+fi
+sana_depth=results/sana/depth_fid_v1
+if [[ -s results/pixart/masked_kv_final5000_v1/completion.json && -s "$sana_depth/initialization.json" ]]; then
+    run_stage sana-depth-fid100 "$sana_depth/fit_selection.json" \
+        env PYTHONPATH="artifacts/software/triton34:$PYTHONPATH" OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=4 "$py" "$dir/sana_depth_search.py" fit
 fi
 if [[ -s "$sana_depth/fit_selection.json" ]]; then
     run_stage sana-depth-fid160 "$sana_depth/line_selection.json" \
@@ -89,34 +114,9 @@ if [[ -s "$sana_depth/line_selection.json" && -s "$sana_depth/gradient_audit/pro
     run_stage sana-depth-gradient-audit "$sana_depth/gradient_audit/line.json" \
         env CUDA_VISIBLE_DEVICES='' PYTHONPATH="artifacts/software/triton34:$PYTHONPATH" OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=4 "$py" "$dir/sana_depth_gradient_audit.py" line
 fi
-sana_public=results/sana/public_nvfp4_baseline_v1
-sana_public_env=(env -u MKL_NUM_THREADS PYTHONPATH="$dir:$PYTHONPATH" OPENBLAS_NUM_THREADS=4 OMP_NUM_THREADS=4)
-if [[ -s "$sana_public/execution.json" ]]; then
-    run_stage sana-public-nvfp4-smoke "$sana_public/smoke.json" \
-        "${sana_public_env[@]}" "$py" "$dir/sana_public_nvfp4_eval.py" smoke
-fi
-if [[ -s "$sana_public/smoke.json" ]]; then
-    run_stage sana-public-nvfp4-fid400 "$sana_public/completion.json" \
-        "${sana_public_env[@]}" "$py" "$dir/sana_public_nvfp4_eval.py" run
-fi
 if [[ -s results/pixart/gptq_transfer400_v1/state_binding.json ]]; then
     run_stage pixart-gptq-fid-transfer400 results/pixart/gptq_transfer400_v1/completion.json \
         env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2 "$py" "$dir/pixart_gptq_transfer400.py" run
-fi
-verify_native_comparison() {
-    local folder=$1 script=$2 threads=$3
-    env -u MKL_NUM_THREADS CUDA_VISIBLE_DEVICES='' PYTHONPATH="$dir:$PYTHONPATH" OPENBLAS_NUM_THREADS="$threads" OMP_NUM_THREADS=2 \
-        "$py" "$dir/$script" verify &&
-        sha256sum "$folder/completion.json" > "$folder/verified.sha256.tmp" &&
-        mv "$folder/verified.sha256.tmp" "$folder/verified.sha256"
-}
-if [[ -s "$archive_winner/completion.json" ]]; then
-    run_stage pixart-archive-fid32-winner-verify96 "$archive_winner/verified.sha256" \
-        verify_native_comparison "$archive_winner" pixart_archive_winner96.py 2
-fi
-if [[ -s "$sana_public/completion.json" ]]; then
-    run_stage sana-public-nvfp4-fid400-verify "$sana_public/verified.sha256" \
-        verify_native_comparison "$sana_public" sana_public_nvfp4_eval.py 4
 fi
 if [[ -s results/pixart/gptq_transfer400_v1/completion.json ]]; then
     run_stage pixart-gptq-fid-transfer400-verify results/pixart/gptq_transfer400_v1/verified.sha256 \
