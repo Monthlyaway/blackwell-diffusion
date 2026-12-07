@@ -220,6 +220,20 @@ if [[ -s "$official_int4/completion.json" ]]; then
     run_stage sana-official-int4-verify400 "$official_int4/verified.sha256" \
         "${official_int4_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/sana_official_int4_fid.py" verify
 fi
+lattice_smoke=results/pixart/rank32_lattice_smoke_v1
+lattice_env=(env PYTHONPATH="artifacts/software/triton34:$dir:$PYTHONPATH" OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1)
+if [[ -s "$lattice_smoke/implementation.json" && -s results/pixart/masked_kv_final5000_v1/completion.json ]]; then
+    run_stage pixart-hybrid-native-tile-oracle-and-repeat-a "$lattice_smoke/a.json" \
+        "${lattice_env[@]}" "$py" "$dir/pixart_lattice_smoke.py" a
+fi
+if [[ -s "$lattice_smoke/a.json" ]]; then
+    run_stage pixart-hybrid-native-repeat-b-and-clock "$lattice_smoke/b.json" \
+        "${lattice_env[@]}" "$py" "$dir/pixart_lattice_smoke.py" b
+fi
+if [[ -s "$lattice_smoke/b.json" ]]; then
+    run_stage pixart-hybrid-native-eligibility "$lattice_smoke/completion.json" \
+        "${lattice_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/pixart_lattice_smoke.py" verify
+fi
 public_final=results/sana/public_bias_final5000_v1
 if [[ -s "$public_final/decision.json" && -s results/pixart/masked_kv_final5000_v1/completion.json ]]; then
     run_stage sana-fused-public-final5000 "$public_final/completion.json" \
