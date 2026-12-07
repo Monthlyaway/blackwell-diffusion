@@ -590,6 +590,12 @@ if [[ -s "$physical_head/selection.json" ]]; then
     run_stage --no-plot sana-physical-head-ordinary-fid400 "$physical_head/confirmation.json" \
         "${velocity_env[@]}" "$py" "$dir/sana_physical_head_confirm.py"
 fi
+repeat_controls=results/sana/repeated_stock400_v1
+if [[ -s "$physical_head/confirmation.json" && -s "$offset_mjhq/confirmation.json" && -s "$channel_crossfit/confirm.verified.sha256" ]]; then
+    run_stage --no-plot sana-three-stock-fid400 "$repeat_controls/result.json" \
+        "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/sana_repeated_stock400.py"
+fi
+
 anchored_confirm_driver="$dir/sana_anchored_head_confirm.py"
 if [[ -s "$anchored_head/selection.verified.sha256" && -s "$anchored_head/confirm_implementation.json" &&
       -s "$physical_head/confirmation.json" ]]; then
