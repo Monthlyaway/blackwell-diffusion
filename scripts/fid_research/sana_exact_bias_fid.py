@@ -22,6 +22,7 @@ OUT = stock.OUT.parent/'exact_bias_fid_v1'
 SOURCE = ROOT/'artifacts/software/sana_attention_bias/source'
 PATCH = Path(__file__).with_name('sana_exact_output_bias.patch')
 COMMIT = 'c01772562ab103d4958349250df626696d763d89'
+SENTINEL = 512.
 POINTS = {'zero':0., 'half':.5, 'full':1.}
 KEYS = [f'transformer_blocks.{i}.attn.out_proj.bias' for i in range(20)]
 WIDTH = 2240
@@ -149,7 +150,7 @@ class Deployment:
 
 
 def sentinel_bank(full):
-    sign = torch.where(torch.arange(WIDTH)%2==0,32.,-32.).bfloat16()
+    sign = torch.where(torch.arange(WIDTH)%2==0,SENTINEL,-SENTINEL).bfloat16()
     sentinel = {}
     for k,v in full.items():
         logical=packed_vector(v).clone()
@@ -225,7 +226,7 @@ def smoke(rows,banks,plan):
         m.loadDict(banks['full'],True)
     freeze(OUT/'smoke.json',dict(status='passed', binding_sha256=digest(OUT/'binding.json'), id=row['id'], seed=row['seed'],
           ordinary_gain=1., steps=steps, rgb_bytes_sha256=hashlib.sha256(pix.tobytes()).hexdigest(),
-          sentinel_amplitude=32., sentinel_relative_rms_error=seen, **trace))
+          sentinel_amplitude=SENTINEL, sentinel_relative_rms_error=seen, **trace))
 
 
 def smoke_hash(search):
@@ -233,7 +234,7 @@ def smoke_hash(search):
     require(s['binding_sha256']==digest(OUT/'binding.json') and s['status']=='passed' and
             (s['id'],s['seed'])==(search[0]['id'],search[0]['seed']) and len(s['steps'])==20
             and s['ordinary_gain']==1. and np.isfinite(s['steps']).all() and len(s['rgb_bytes_sha256'])==64
-            and s['sentinel_amplitude']==32. and set(s['sentinel_relative_rms_error'])=={str(i) for i in range(20)}
+            and s['sentinel_amplitude']==SENTINEL and set(s['sentinel_relative_rms_error'])=={str(i) for i in range(20)}
             and all(0<=v<.15 for v in s['sentinel_relative_rms_error'].values()),'Missing patched-runtime bias response')
     names=[name for name,n in s['fp4_kernel_counts'].items() for _ in range(n)]
     require(all(s[k]==v for k,v in stock.kernel_summary(names).items()), 'Wrong patched-runtime kernel profile')
