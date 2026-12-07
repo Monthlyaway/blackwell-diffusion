@@ -27,3 +27,16 @@ export OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1
 .venv/bin/python scripts/fid_research/sana_mjhq_channel_optimizer.py select
 CUDA_VISIBLE_DEVICES='' .venv/bin/python scripts/fid_research/sana_mjhq_channel_optimizer.py verify
 ```
+
+## 独立 400 提示确认
+
+在本实验生成首张图像前已固定确认面板和晋级规则。若 FID120 选中零更新，确认阶段新增图像、预热和计时次数均为零。若选中非零更新，两种精度分别生成原始配置和选中配置，每组 400 张。四组共用提示、种子、真实 JPEG 和每条提示的生成进程。低精度采用公开的 SANA NVFP4 权重，另两组使用 BF16 权重。确认面板与本次训练和共同终评面板互斥，此前的 SANA 实验用过这组提示。[普通部署与晋级协议](holdout_protocol.json) · [实现与运行时摘要](holdout_implementation.json)
+
+每组实际执行 20 次去噪，报告通过 clean Inception 提取的图像 FID、两种精度内的更新效应以及效应之差。95% 区间在五组特征上共用十个按类别平衡的删除组。计时卸载观测钩子，交错执行每组 3 次预热和 10 次同步单图推理，涵盖缓存条件输入至 PIL 图像。晋级要求原生 NVFP4 的 FID400 严格下降且更新后单图耗时中位数与原始配置之比不超过 1.05。
+
+在上述拟合与核验命令之后执行以下两条命令。第一条自动处理零更新或四组部署，第二条使用已封存的 PNG、收据、特征和时钟重算，生成 `holdout.verified.sha256`。结果文件为 `holdout_result.json` 和 `holdout_report.md`。
+
+```bash
+.venv/bin/python scripts/fid_research/sana_mjhq_channel_holdout.py confirm
+CUDA_VISIBLE_DEVICES='' .venv/bin/python scripts/fid_research/sana_mjhq_channel_holdout.py verify
+```

@@ -379,6 +379,15 @@ if [[ -s "$channel_mjhq/selection.json" ]]; then
         "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$channel_opt" verify
 fi
 
+if [[ -s "$channel_mjhq/selection.verified.sha256" && -s "$channel_mjhq/holdout_implementation.json" ]]; then
+    run_stage --no-plot sana-channel-gradient-holdout400 "$channel_mjhq/holdout_completion.json" \
+        "${velocity_env[@]}" "$py" "$dir/sana_mjhq_channel_holdout.py" confirm
+fi
+if [[ -s "$channel_mjhq/holdout_completion.json" ]]; then
+    run_stage --no-plot sana-channel-gradient-verify400 "$channel_mjhq/holdout.verified.sha256" \
+        "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/sana_mjhq_channel_holdout.py" verify
+fi
+
 if [[ -s "$midpoint_fid/smoke.json" ]]; then
     run_stage --no-plot sana-midpoint-fid400-first "$midpoint_fid/search-a/completion.json" \
         "${velocity_env[@]}" "$py" "$midpoint_driver" search-a
