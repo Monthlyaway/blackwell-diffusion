@@ -140,6 +140,11 @@ if [[ -s "$sana_bias_repeat/completion.json" ]]; then
     run_stage sana-public-bias-repeat80-verify "$sana_bias_repeat/verified.sha256" \
         verify_native_comparison "$sana_bias_repeat" sana_public_bias_repeat.py 2
 fi
+velocity=results/sana/public_velocity_v1
+if [[ -s "$velocity/design.json" && -s "$sana_bias_repeat/verified.sha256" ]]; then
+    run_stage sana-public-native-and-teacher-velocity "$velocity/capture.json" \
+        "${sana_public_env[@]}" "$py" "$dir/sana_public_velocity_capture.py" capture
+fi
 if [[ -s results/pixart/masked_kv_final5000_v1/execution.json ]]; then
     run_stage pixart-masked-kv-final5000 results/pixart/masked_kv_final5000_v1/completion.json \
         env OPENBLAS_NUM_THREADS=4 OMP_NUM_THREADS=4 "$py" "$dir/pixart_kv_final5000.py"
