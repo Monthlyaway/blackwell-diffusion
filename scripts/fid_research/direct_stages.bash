@@ -130,6 +130,16 @@ fi
 if [[ -s "$sana_exact/completion.json" ]]; then
     run_stage sana-exact-bias-verify400 "$sana_exact/completion.verified.sha256" verify_exact_bias verify completion
 fi
+sana_bias_repeat="$sana_bias/repeat80"
+if [[ -s "$sana_bias_repeat/protocol.json" && -s "$sana_bias/verified.sha256" ]]; then
+    run_stage sana-public-bias-repeat80 "$sana_bias_repeat/completion.json" \
+        env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=2 OMP_NUM_THREADS=2 PYTHONPATH="$dir:$PYTHONPATH" \
+        "$py" "$dir/sana_public_bias_repeat.py" run
+fi
+if [[ -s "$sana_bias_repeat/completion.json" ]]; then
+    run_stage sana-public-bias-repeat80-verify "$sana_bias_repeat/verified.sha256" \
+        verify_native_comparison "$sana_bias_repeat" sana_public_bias_repeat.py 2
+fi
 if [[ -s results/pixart/masked_kv_final5000_v1/execution.json ]]; then
     run_stage pixart-masked-kv-final5000 results/pixart/masked_kv_final5000_v1/completion.json \
         env OPENBLAS_NUM_THREADS=4 OMP_NUM_THREADS=4 "$py" "$dir/pixart_kv_final5000.py"
