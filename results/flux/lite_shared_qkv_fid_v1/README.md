@@ -23,3 +23,7 @@ env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 .venv/bin/python
 ```
 
 协议和实现分别见[预登记](protocol.json)和[代码及输入绑定](implementation.json)。结果路径依次为 `smoke.json`、`latency.json`、`train/render.json`、`selection.json`、`holdout/render.json`（通过训练时）和 `confirmation.json`。完整 PNG 与逐图续跑记录写入 `artifacts/calibration/flux_lite_shared_qkv_fid_v1`。
+
+## 5090 实测
+
+在相同权重和 128 条提示上，共生成 256 张训练图。分别量化 Q/K/V 时 FID128 为 **176.610198**，共享输入后为 **178.713042**，配对差 **+2.102844 [−4.854220, +9.059908]**。单图耗时中位数分别为 **1.101580** 和 **1.082590 秒**。硬件 smoke 观测到每图融合激活量化和 DOWN 从 **1,672** 次减少至 **1,064** 次，原生 GEMM 仍为 **1,672** 次。候选满足延迟界限，FID128 未下降，按预登记规则保留原始计算，新增留出图数为零。[训练像素评分及配对区间](selection.json) · [物理算子计数与误差](smoke.json) · [时钟](latency.json)
