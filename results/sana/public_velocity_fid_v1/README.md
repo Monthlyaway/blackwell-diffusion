@@ -40,6 +40,12 @@ OPENBLAS_NUM_THREADS=2 .venv/bin/python scripts/fid_research/verify_sana_head_fi
   results/sana/public_velocity_fid_v1/search-{a,b}
 ```
 
+## 独立确认
+
+冻结的赢家 stock 在另一组 400 条 MJHQ 提示词上得到 **FID400 104.4974**。同一张 RTX 5090 上，预热三次、同步测量十次，单图中位耗时 **0.5611 秒**，范围为 0.5535–0.5728 秒。确认集与本次训练和搜索分离，先前用于 SANA depth 开发。[生成特征](confirm/features/stock.npz) · [确认结果](confirmation.json) · [原始计时](confirm/latency.json)
+
+协议规定按搜索赢家与原始头的物理身份去重，因此本轮确认共生成 400 张图。赢家与对照的差值恒为零，后段校准头没有进入本次确认。此分支未获得额外的 FID5000 名额。[完成回执](completion.json)
+
 ## 生成和选参
 
 从仓库根目录用独立进程依序执行。两次搜索各需 1,200 张普通生成图。每行都有独立 PNG 和运行记录，可从中断点继续。搜索与确认嵌入缺失时，会在其首次 GPU 阶段补齐并绑定有序哈希。确认延迟使用交错 3 次预热加 10 次同步测量，涵盖实际的头选择和生成图返回。
