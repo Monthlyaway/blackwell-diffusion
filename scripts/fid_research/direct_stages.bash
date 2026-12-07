@@ -189,6 +189,11 @@ if [[ -s "$velocity_fid/completion.json" ]]; then
     run_stage sana-output-head-holdout400-verify "$velocity_fid/verified.sha256" \
         verify_native_comparison "$velocity_fid" sana_public_velocity_fid.py 2
 fi
+velocity_head_final=results/sana/public_velocity_final5000_v1
+if [[ -s "$velocity_fid/verified.sha256" && -s "$velocity_head_final/protocol.json" ]]; then
+    run_stage sana-output-head-final5000-gate "$velocity_head_final/decision.json" \
+        "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/sana_public_velocity_final5000.py" gate
+fi
 if [[ -s "$velocity_fd/both_selections.json" && -s "$transport/prospective_choices.json" ]]; then
     run_stage sana-static-frechet-head-holdout400 "$velocity_fd/completion.json" \
         "${velocity_env[@]}" "$py" "$dir/sana_public_velocity_fd_fid.py" confirm
@@ -1003,6 +1008,15 @@ if [[ -s results/pixart/fullpanel_up_confirm800_v1/completion.json &&
       -s results/pixart/validated_fid_step_confirm800_v1/completion.json ]]; then
     run_stage pixart-terminal-fid-final5000 results/pixart/terminal_fid_final5000_v1/completion.json \
         env OPENBLAS_NUM_THREADS=4 "$py" "$dir/pixart_final_native_fid.py"
+fi
+if [[ -s "$velocity_head_final/decision.json" && -s "$public_final/verified.sha256" ]] &&
+    "$py" -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1]))["promote"] else 1)' "$velocity_head_final/decision.json"; then
+    run_stage sana-output-head-final5000 "$velocity_head_final/completion.json" \
+        "${velocity_env[@]}" "$py" "$dir/sana_public_velocity_final5000.py" run
+fi
+if [[ -s "$velocity_head_final/completion.json" ]]; then
+    run_stage sana-output-head-final5000-verify "$velocity_head_final/verified.sha256" \
+        "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/sana_public_velocity_final5000.py" verify
 fi
 for bf16_model in pixart sana flux; do
     case "$bf16_model" in
