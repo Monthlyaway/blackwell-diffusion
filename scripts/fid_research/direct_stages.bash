@@ -349,6 +349,21 @@ if [[ -s results/flux_dev/direct_fid_final5000/completion.json && -s "$dev_poole
         env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_dev_unified_final5000.py" evaluate
 fi
 
+lattice_fid=results/pixart/rank32_lattice_direct_fid_v1
+if [[ -s "$lattice_smoke/completion.json" && -s "$lattice_fid/implementation.json" && ! -s "$lattice_fid/selection.json" ]] &&
+    "$py" -c 'import json,sys; sys.exit(json.load(open(sys.argv[1]))["advance"] is not True)' "$lattice_smoke/completion.json"; then
+    run_stage pixart-hybrid-native-fid200 "$lattice_fid/selection.json" \
+        "${lattice_env[@]}" "$py" "$dir/pixart_lattice_direct_fid.py" search
+fi
+if [[ -s "$lattice_fid/selection.json" ]]; then
+    run_stage pixart-hybrid-native-factorial400 "$lattice_fid/completion.json" \
+        "${lattice_env[@]}" "$py" "$dir/pixart_lattice_direct_fid.py" confirm
+fi
+if [[ -s "$lattice_fid/completion.json" ]]; then
+    run_stage pixart-hybrid-native-factorial400-verify "$lattice_fid/verified.json" \
+        "${lattice_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/pixart_lattice_direct_fid.py" verify
+fi
+
 cfg_image=results/sana/public_cfg_image_fid_v1
 if [[ -s "$cfg_image/protocol.json" && -s "$velocity_fid/search-a/completion.json" &&
       -s "$velocity_fid/search-b/completion.json" ]]; then
