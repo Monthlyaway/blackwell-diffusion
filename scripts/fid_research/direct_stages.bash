@@ -163,6 +163,20 @@ if [[ -s "$rank_fid/protocol.json" && -s results/pixart/masked_kv_final5000_v1/c
     run_stage pixart-mixed-rank-fid100-and-fid400 "$rank_fid/completion.json" \
         env OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=2 OMP_NUM_THREADS=2 PYTHONPATH="$dir:$PYTHONPATH" "$py" "$dir/pixart_rank_fid.py" run
 fi
+exact_final=results/sana/exact_bias_final5000_v1
+if [[ -s "$exact_final/protocol.json" && -s "$public_final/verified.sha256" ]]; then
+    run_stage sana-exact-bias-common5000 "$exact_final/completion.json" \
+        "${sana_exact_env[@]}" OPENBLAS_NUM_THREADS=4 "$py" "$dir/sana_exact_bias_final5000.py" run
+fi
+if [[ -s "$exact_final/completion.json" ]]; then
+    verify_exact_final() {
+        "${sana_exact_env[@]}" CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=4 \
+            "$py" "$dir/sana_exact_bias_final5000.py" verify &&
+            sha256sum "$exact_final/completion.json" > "$exact_final/verified.sha256.tmp" &&
+            mv "$exact_final/verified.sha256.tmp" "$exact_final/verified.sha256"
+    }
+    run_stage sana-exact-bias-common5000-verify "$exact_final/verified.sha256" verify_exact_final
+fi
 sana_depth=results/sana/depth_fid_v1
 if [[ -s results/pixart/masked_kv_final5000_v1/completion.json && -s "$sana_depth/initialization.json" ]]; then
     run_stage sana-depth-fid100 "$sana_depth/fit_selection.json" \
