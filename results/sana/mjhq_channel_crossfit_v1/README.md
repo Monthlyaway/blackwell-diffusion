@@ -29,3 +29,5 @@ CUDA_VISIBLE_DEVICES='' .venv/bin/python scripts/fid_research/sana_mjhq_channel_
 ```bash
 CUDA_VISIBLE_DEVICES='' .venv/bin/python scripts/fid_research/sana_mjhq_observed_steps.py crossfit verify
 ```
+
+400 条独立提示上的普通原生推理中，发行版、全样本逐通道拟合与两折选中的统一增益分别得到 **104.86787、105.27942、105.86722 FID**。两折候选相对发行版的配对差为 +0.99935，近似 95% 区间为 [−0.45994,+2.45864]。三个配置在同一计时轮的中位秒数分别为 0.55868、0.56091、0.55902。[确认报告](confirm_report.md) · [FID 与速度图](fid_latency400.png) · [矢量图](fid_latency400.pdf)
