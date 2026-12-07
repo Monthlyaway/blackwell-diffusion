@@ -335,6 +335,12 @@ if [[ -s "$dev_pooled/challenger.json" && -s results/flux_dev/direct_fid_gains_v
     run_stage flux-dev-pooled-fit "$dev_pooled/selection.json" \
         env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_dev_pooled_fid.py" fit
 fi
+dev_prompt=results/flux_dev/prompt_gain_fid_v1
+if [[ -s "$dev_prompt/selection.json" && -s "$dev_pooled/selection.json" ]]; then
+    run_stage --no-plot flux-dev-prompt-gain-replay128 "$dev_prompt/outcome.json" \
+        env -u MKL_NUM_THREADS CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 \
+            "$py" "$dir/flux_dev_prompt_gain_fid.py" evaluate
+fi
 if [[ -s "$dev_pooled/selection.json" && -s results/flux_dev/direct_fid_gains_v1/latency.json ]]; then
     run_stage flux-dev-pooled-confirm "$dev_pooled/completion.json" \
         env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_dev_pooled_fid.py" confirm
