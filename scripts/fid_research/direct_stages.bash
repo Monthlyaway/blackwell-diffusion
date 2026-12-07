@@ -476,6 +476,25 @@ if [[ -s "$physical_head/capture.json" ]]; then
         "${velocity_env[@]}" "$py" "$dir/sana_physical_head_optimize.py" fit
 fi
 
+crossfit_env=(env PYTHONPATH="$dir:$PYTHONPATH" OPENBLAS_NUM_THREADS=3 OMP_NUM_THREADS=3 MKL_NUM_THREADS=3)
+crossfit_confirm="$dir/sana_mjhq_crossfit_confirm.py"
+if [[ -s "$channel_crossfit/confirm_protocol.json" && -s "$channel_mjhq/holdout.verified.sha256" ]]; then
+    run_stage --no-plot sana-crossfit-ordinary400 "$channel_crossfit/confirm/quality.json" \
+        "${crossfit_env[@]}" "$py" "$crossfit_confirm" generate
+fi
+if [[ -s "$channel_crossfit/confirm/quality.json" ]]; then
+    run_stage --no-plot sana-crossfit-native-time400 "$channel_crossfit/confirm/clock.json" \
+        "${crossfit_env[@]}" "$py" "$crossfit_confirm" time
+fi
+if [[ -s "$channel_crossfit/confirm/clock.json" ]]; then
+    run_stage --no-plot sana-crossfit-native-fid400 "$channel_crossfit/confirm_completion.json" \
+        "${crossfit_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$crossfit_confirm" evaluate
+fi
+if [[ -s "$channel_crossfit/confirm_completion.json" ]]; then
+    run_stage --no-plot sana-crossfit-native-verify400 "$channel_crossfit/confirm.verified.sha256" \
+        "${crossfit_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$crossfit_confirm" verify
+fi
+
 lite_result=results/flux/nunchaku_lite_public_v1
 lite_worker="$dir/flux_lite_public_native.py"
 lite_py=artifacts/software/nunchaku_lite_public_v1/env/bin/python
