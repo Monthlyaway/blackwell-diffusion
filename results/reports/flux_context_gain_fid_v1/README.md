@@ -60,7 +60,7 @@ $P scripts/fid_research/flux_context_verify.py train
 $P scripts/fid_research/flux_context_verify.py schnell
 ```
 
-dev 在新的 128 个提示上前瞻验证，沿用已冻结的静态 1.0625 选择，自适应和旧 CLIP 是预设对照。上游 `results/flux_dev/prompt_gain_fid_v1/outcome.json` 及其签名的归档特征齐备后可运行下列命令，所得文件为 `outcome_dev.json`、`verify_dev.json` 和可移植重放矩阵。在此之前，dev 的数字限于训练面板。生成完成前缓存已齐备时，也可单独运行 `flux_context_evaluate.py routes-dev` 冻结逐提示决策。
+独立 dev 面板包含 128 条提示，每条都有两个实际生成的 50 步原生端点。训练预选的固定高增益 FID 为 **168.19076**，单位增益为 168.98916。作为事前指定的诊断，T5 动态规则在 50 条提示上提高增益，得到 168.81354，相对固定高增益的差为 +0.62278，配对 95% 区间 [−3.06959, +4.31515]。同一批图上的 pooled CLIP 规则为 168.69449。动态策略按已冻结的文本决策逐行取图。dev 动态端到端耗时尚待实测。[留出结果](outcome_dev.json) · [复算](verify_dev.json) · [特征与文本归档](portable_dev_holdout.json)
 
 ```bash
 $P scripts/fid_research/flux_context_evaluate.py evaluate-dev
