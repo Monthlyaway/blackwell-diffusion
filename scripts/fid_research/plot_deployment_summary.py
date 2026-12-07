@@ -12,7 +12,7 @@ from atomic_metadata import atomic_write_text
 # Choose the study by protocol, independent of its measured FID and latency.
 STUDIES = {
     'pixart': ('pixart_coordinate5000','pixart_reference_choice5000','pixart_line5000','pixart_physical5000','pixart_trajectory5000','pixart_masked_kv5000','fresh_final5000','unified_native5000','pixart_joint400','pixart_coordinate400','pixart_reference_choice400','pixart_pooled400','pixart_line400','pixart_local_secant400','pixart_poll400','pixart_secant400','pixart_trajectory400','pixart_masked_kv800','pixart_scope_baselines400','pixart_fid_kid400_ordinary','shrunk800'),
-    'sana': ('sana_depth5000','sana_masked_kv5000','fresh_final5000','unified_native5000','sana_public400','sana_depth400','sana_joint400','sana_radius2000','verification','sana_scope400','sana_centered_k400','sana_masked_kv400','sana_large_real256'),
+    'sana': ('sana_public5000','sana_depth5000','sana_masked_kv5000','fresh_final5000','unified_native5000','sana_public400','sana_depth400','sana_joint400','sana_radius2000','verification','sana_scope400','sana_centered_k400','sana_masked_kv400','sana_large_real256'),
     'flux': ('flux_terminal5000','fresh_final5000','unified_native5000','flux_terminal400','verification','confirmation'),
     'flux_dev': ('flux_dev_v_row5000','flux_dev_floor5000','flux_dev_pooled5000','fresh_final5000','unified_native5000',
                  'flux_dev_v_row256','flux_dev_floor256','flux_dev_pooled256','confirmation'),
@@ -31,6 +31,18 @@ def panel_rows(rows, model):
             continue
         panel = [r for r in rows if r['model']==model and r['protocol']==protocol]
         if panel:
+            if protocol == 'sana_public5000':
+                rebuilt = [r for r in rows if r['model']==model and r['protocol']=='sana_exact_bias5000']
+                if ('stock' not in {r['method'] for r in panel} or len(panel) not in (1,2)
+                        or len({r['score_sha256'] for r in panel}) != 1 or len({r['timing_sha256'] for r in panel}) != 1
+                        or (rebuilt and (len(panel)!=1 or len(rebuilt)!=2 or {r['method'] for r in rebuilt}!={'zero','half'}
+                                         or len({r['score_sha256'] for r in rebuilt})!=1 or len({r['timing_sha256'] for r in rebuilt})!=1
+                                         or rebuilt[0]['timing_sha256']==panel[0]['timing_sha256']))):
+                    raise ValueError('Missing released or same-backend rebuilt SANA measurement')
+                panel = [dict(r, common_timing_session='T1',source_protocol=protocol) for r in panel]
+                panel.extend(dict(r,common_timing_session='T2',source_protocol=r['protocol']) for r in rebuilt)
+                if any((r['count'],r['steps'],r['resolution'],r['calls'])!=(5000,20,1024,10) for r in panel):
+                    raise ValueError('Unmatched SANA final cohort or clock')
             if protocol == 'sana_public400':
                 from plot_sana_public import DISPLAY
                 if (len(panel)!=len(DISPLAY) or {r['method'] for r in panel}!=set(DISPLAY)
@@ -205,6 +217,27 @@ def draw(rows, output, styles, timing_only=(), paired=(), common_updates=None):
                      va='center',transform=lab.transAxes)
             paired_columns[(model,'sana_public400','image_fid')]=dict(selected_minus_release_fid=delta['difference'],
                     paired_t95_lo=delta['approximate_t95'][0],paired_t95_hi=delta['approximate_t95'][1])
+        fused = {r['method'].split('/')[-1]:r for r in panel if r.get('source_protocol') in ('sana_public5000','sana_exact_bias5000')}
+        if fused:
+            contrasts = [d for d in paired if d['protocol'] in ('sana_public5000','sana_exact_bias5000') and d['model']==model]
+            for d in contrasts:
+                r = fused[d['candidate']]
+                if r['score_sha256'] != d['source_sha256']:
+                    raise ValueError('Paired fused SANA interval uses another study')
+                bounds = d['approximate_t95']
+                key = (model,r['protocol'],r['method'])
+                prefix = 'minus_'+d['baseline']
+                paired_columns.setdefault(key,{}).update({prefix+'_fid':d['difference'],prefix+'_t95_lo':bounds[0],prefix+'_t95_hi':bounds[1]})
+            if len(fused)>1:
+                primary = [d for d in contrasts if d['primary']]
+                if len(primary)!=1:
+                    raise ValueError('Missing primary fused SANA interval')
+                d = primary[0]
+                label = 'Half − rebuilt zero' if d['protocol']=='sana_exact_bias5000' else 'Overlay − release'
+                lo,hi = d['approximate_t95']
+                ax.annotate(f"{label}  {d['difference']:+.3f}  [{lo:+.3f}, {hi:+.3f}] (95%)",
+                            xy=(0,0), xycoords='axes fraction', xytext=(0,-35), textcoords='offset points',
+                            fontsize=7.4, color='#475965')
         if panel[0]['protocol'] == 'flux_terminal5000':
             contrasts = [d for d in paired if (d['model'],d['protocol']) == (model,'flux_terminal5000')]
             controls = {'static':'all-step', 'unit':'custom unit', 'official':'official'}
@@ -255,6 +288,8 @@ def draw(rows, output, styles, timing_only=(), paired=(), common_updates=None):
     if any(r['protocol'] in ('pixart_joint400','sana_joint400','sana_public400','sana_depth400','sana_depth5000') for r in selected):
         columns.extend(k for k in ('speedup_vs_bf16','native_projection_count','total_projection_count','parameters_json',
                                    'feature_path','feature_sha256','timing_sha256') if k not in columns)
+    if any(r.get('source_protocol') in ('sana_public5000','sana_exact_bias5000') for r in selected):
+        columns.extend(k for k in ('parameters_json','native_projection_count','total_projection_count') if k not in columns)
     if any(r['protocol'] in ('flux_terminal400','flux_terminal5000') for r in selected):
         columns.extend(k for k in ('parameters_json','feature_path','feature_sha256','timing_sha256','selection_source',
                                    'selection_sha256','score_sha256') if k not in columns)

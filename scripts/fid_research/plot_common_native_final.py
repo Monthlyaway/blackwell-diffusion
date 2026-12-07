@@ -163,6 +163,8 @@ def publish(plot, metrics, rows, markers, output, styles, timing_only, paired=()
                      images=jpeg_hashes)
     canonical_sha = matrix_sha(canonical[1])
     comparable = [r for r in rows if r["count"]==5000 and r["quality_manifest_sha256"]==checksum]
+    import plot_sana_fused_final as fused
+    fused.published_rows(plot,comparable)
     promotions = promoted_sources(plot, comparable)
     proofs = {m:{v for k,v in d["role_features"].items() if k in REQUIRED[m]} for m,d in markers.items()}
     proofs["pixart"] = {pixart_scores["feature_sha256"][pixart_scores["roles"][role]] for role in ("svd32","fid")}
@@ -183,11 +185,19 @@ def publish(plot, metrics, rows, markers, output, styles, timing_only, paired=()
                           score_source=r["score_source"],score_sha256=r["score_sha256"])
     display = []
     canonical_paired = []
+    sana_paired = []
     dev_paired = []
     for model, priority in STUDIES.items():
         entries = [r for r in chosen if r["model"] == model]
         if not entries:
             raise ValueError(f"Incomplete common final comparison for {model}")
+        if model=='sana':
+            sana_paired = fused.common_contrasts(plot,metrics,entries,paired,cohort,canonical[1],canonical_sha,bank)
+            for r in entries:
+                if r['protocol'] in fused.TITLES:
+                    source = sources['/'.join([model,r['protocol'],r['method']])]
+                    source.update(selection_source=r['selection_source'], selection_sha256=r['selection_sha256'],
+                                  parameters=json.loads(r['parameters_json']))
         if model=='flux_dev':
             import plot_flux_dev_physical as dev
             pairs=dev.physical_panels(entries,5000)
@@ -207,6 +217,9 @@ def publish(plot, metrics, rows, markers, output, styles, timing_only, paired=()
         ranks = {k:i for i,k in enumerate(priority)}
         focus = promotions.get(model,{}).get('protocol')
         entries.sort(key=lambda r:(r["protocol"]!=focus,ranks.get(r["protocol"],len(ranks)),r["protocol"],r["method"]))
+        if model=='sana':
+            # Append new timing sessions after incumbents so earlier clocks retain their labels.
+            entries.sort(key=lambda r: (r['protocol'] in fused.TITLES, r['protocol']==fused.REBUILT))
         seen = set()
         sessions = {}
         for r in entries:
@@ -244,11 +257,13 @@ def publish(plot, metrics, rows, markers, output, styles, timing_only, paired=()
                                   sha256=observed["timing_sha256"])
         if annotation is not None:
             annotations.append(dict(annotation,source_protocol=annotation["protocol"],protocol=PANEL))
-    draw(display,target,styles,timing_only=annotations,paired=canonical_paired+dev_paired,common_updates=promotions)
+    draw(display,target,styles,timing_only=annotations,paired=canonical_paired+dev_paired+sana_paired,common_updates=promotions)
     result=dict(n=len(ids),manifest_sha256=checksum,ordered_ids_sha256=row_hash(ids),
                 canonical_reference_path=plot.rel(pixart/"ordinary/features/reference.npz"),
                 canonical_reference_archive_sha256=canonical[0],canonical_reference_array_sha256=canonical_sha,
                 native_studies=markers,promoted_selections=promotions,points=sources,timing_only=annotations)
+    if sana_paired:
+        result["sana_fused5000_paired"] = sana_paired
     if dev_paired:
         result["dev_physical5000_paired"]=dev_paired
     if canonical_paired:
