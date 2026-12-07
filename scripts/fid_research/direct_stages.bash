@@ -552,6 +552,13 @@ if [[ -s "$anchored_head/selection.json" ]]; then
         "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$anchored_driver" verify
 fi
 
+ff_up=results/sana/ff_up_fid_v1
+ff_up_driver="$dir/sana_ff_up_fid.py"
+if [[ -s "$ff_up/protocol.json" && -s "$ff_up/candidate_up.safetensors" ]]; then
+    run_stage --no-plot sana-native-ff-up-last-block-smoke "$ff_up/smoke.json" \
+        "${velocity_env[@]}" "$py" "$ff_up_driver" smoke
+fi
+
 lite_shared=results/flux/lite_shared_qkv_fid_v1
 if [[ -s "$lite_shared/implementation.json" && -s "$lite_result/lite/smoke/render.json" ]]; then
     run_stage --no-plot flux-schnell-shared-qkv-smoke "$lite_shared/smoke.json" \
@@ -600,6 +607,15 @@ fi
 if [[ -s "$anchored_head/confirm_completion.json" ]]; then
     run_stage --no-plot sana-anchored-head-confirm400-verify "$anchored_head/confirm.verified.sha256" \
         "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$anchored_confirm_driver" verify
+fi
+
+if [[ -s "$ff_up/smoke.json" ]]; then
+    run_stage --no-plot sana-native-ff-up-last-block-fid120 "$ff_up/selection.json" \
+        "${velocity_env[@]}" "$py" "$ff_up_driver" train
+fi
+if [[ -s "$ff_up/selection.json" ]]; then
+    run_stage --no-plot sana-native-ff-up-last-block-fid400 "$ff_up/confirmation.json" \
+        "${velocity_env[@]}" "$py" "$ff_up_driver" confirm
 fi
 
 if [[ -s "$dev_pooled/selection.json" && -s results/flux_dev/direct_fid_gains_v1/latency.json ]]; then
