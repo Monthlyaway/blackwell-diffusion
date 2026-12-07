@@ -78,6 +78,27 @@ if [[ -s "$sana_public/completion.json" ]]; then
     run_stage sana-public-nvfp4-fid400-verify "$sana_public/verified.sha256" \
         verify_native_comparison "$sana_public" sana_public_nvfp4_eval.py 4
 fi
+sana_bias=results/sana/public_bias_fid_v1
+if [[ -s "$sana_bias/protocol.json" && -s "$sana_public/smoke.json" ]]; then
+    run_stage sana-public-bias-fid80 "$sana_bias/selection.json" \
+        "${sana_public_env[@]}" "$py" "$dir/sana_public_bias_fid.py" search
+fi
+verify_bias_selection() {
+    "${sana_public_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/sana_public_bias_fid.py" verify-search &&
+        sha256sum "$sana_bias/selection.json" > "$sana_bias/search_verified.sha256.tmp" &&
+        mv "$sana_bias/search_verified.sha256.tmp" "$sana_bias/search_verified.sha256"
+}
+if [[ -s "$sana_bias/selection.json" ]]; then
+    run_stage sana-public-bias-verify80 "$sana_bias/search_verified.sha256" verify_bias_selection
+fi
+if [[ -s "$sana_bias/search_verified.sha256" && -s "$sana_public/verified.sha256" ]]; then
+    run_stage sana-public-bias-fid400 "$sana_bias/completion.json" \
+        "${sana_public_env[@]}" "$py" "$dir/sana_public_bias_fid.py" confirm
+fi
+if [[ -s "$sana_bias/completion.json" ]]; then
+    run_stage sana-public-bias-verify400 "$sana_bias/verified.sha256" \
+        verify_native_comparison "$sana_bias" sana_public_bias_fid.py 4
+fi
 if [[ -s results/pixart/masked_kv_final5000_v1/execution.json ]]; then
     run_stage pixart-masked-kv-final5000 results/pixart/masked_kv_final5000_v1/completion.json \
         env OPENBLAS_NUM_THREADS=4 OMP_NUM_THREADS=4 "$py" "$dir/pixart_kv_final5000.py"
