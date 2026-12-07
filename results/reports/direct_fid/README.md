@@ -33,6 +33,24 @@ The third-party released SVDQ model runs 160 of 200 logical projections in fused
 
 A separate four-candidate FID80 search selected the **early** physical bias configuration. Its paired FID400 difference against the release is +0.3436. [Search](../../sana/public_bias_fid_v1/selection.json) · [Confirmation](../../sana/public_bias_fid_v1/confirmation.json)
 
+### Released SANA output heads
+
+Each search realization generated 400 images with the same prompts and seeds. The arithmetic mean of their two ordinary image FIDs determined the order below. Confirmation used 400 disjoint prompts. Each denoiser call retained the release’s 160/200 native NVFP4 projections, with the physical output head traced at all 20 steps.
+
+#### SANA · output-head schedule
+
+| Head, in search order | Search FID400 A | Search FID400 B | Mean FID400 | Held-out FID400 | Median s/image |
+|---|---:|---:|---:|---:|---:|
+| Released head (selected) | 103.7008 | 103.6029 | 103.6518 | 104.4974 | 0.5611 |
+| Paired LS, steps 9–20 | 103.5502 | 104.7707 | 104.1605 | — | — |
+| Paired LS, all steps | 104.0718 | 105.0093 | 104.5406 | — | — |
+
+Search selected the released head. Confirmation generated and timed that one physical arm. The selected-minus-stock difference is zero by identity.
+
+[Frozen search](../../sana/public_velocity_fid_v1/selection.json) · [Held-out FID](../../sana/public_velocity_fid_v1/confirmation.json) · [Dedicated timing session](../../sana/public_velocity_fid_v1/confirm/latency.json)
+
+[Output-head FID and latency figure](sana_public_heads_fid_latency.pdf)
+
 The half-strength self-attention bias selected by FID80 changed FID400 by -0.6217 against zero bias on the same rebuilt native backend (paired 95% interval [-2.2287, +0.9853]). Both rebuilt models share an interleaved timing session. The release has its own timing session. [Weights, speed and independent confirmation](../../sana/exact_bias_fid_v1/results.md)
 
 ## SANA text V selection on 128 search prompts
@@ -74,6 +92,8 @@ The recorded STE fit session took 358.8 s after model construction. The recorded
 - Secant compare took 0.0 s over 1 recorded attempts.
 - Secant search took 357.2 s over 1 recorded attempts.
 - Secant confirm took 731.7 s over 1 recorded attempts.
+
+The SANA output-head decision allocated zero FID5000 images after the independent FID400 and latency comparison. [Frozen allocation](../../sana/public_velocity_final5000_v1/decision.json)
 
 PixArt full-trajectory and terminal-step gradients used the same 40 generated images and 2,500 real training features. Each chose between the grid center and two step sizes on 100 new prompts with fixed low-rank reduction. The plotted FID400 and all ten timed calls per physical configuration use ordinary native reduction. The full-trajectory choice minus the grid center was -0.6401 FID400 with paired 95% sensitivity interval [-2.0094, +0.7293].
 
@@ -254,7 +274,7 @@ The local K/V output secant and original full STE used the same FID40 loss (239.
 
 FLUX.1-dev generated zero final5000 images after the frozen promotion gate. The FID256 difference was +0.0000, and the selected-to-official latency ratio was 1.0000 (limit 1.05). The search selected unit gains.
 
-Confirmation measurements pending for FLUX.1-schnell (extended selector verification), FLUX.1-schnell (conditional fresh FID5000), FLUX.1-schnell (FID and KID selection), SANA-1.6B (native and fixed-order search), PixArt-Σ (paired 2000-image final-step bias), FLUX.1-dev (gain search), FLUX.1-dev (gain search), FLUX.1-dev (gain search), FLUX.1-dev (gain search), FLUX.1-schnell (gain search), FLUX.1-schnell (gain search), SANA-1.6B (gain search), SANA-1.6B (gain search), SANA-1.6B (gain search), SANA-1.6B (SANA · released SVDQ on the common final 5,000), SANA-1.6B (SANA · rebuilt zero and FID-selected half bias on the common final 5,000), SANA-1.6B (conditional output-head comparison at MJHQ5000), SANA-1.6B (physical output-head schedules at MJHQ400), SANA-1.6B (physical static output heads at MJHQ400), SANA-1.6B (CFG schedule and precision at MJHQ400), SANA-1.6B (official INT4 versus public NVFP4 at MJHQ400), SANA-1.6B (conditional mask-aware text K/V FID5000), SANA-1.6B (frozen FID, KID and radius selections on 2000 prompts), SANA-1.6B (conditional SANA FID5000), PixArt-Σ (Validation-selected FID step on 800 prompts), PixArt-Σ (conditional ordinary deployment of row-tied scales on 400 fresh prompts), PixArt-Σ (out-of-fold versus training-minimum steps at ordinary FID400), PixArt-Σ (conditional FID5000 for the full-trajectory gradient), PixArt-Σ (pooled FID140 selection and ordinary FID400), FLUX.1-dev (pooled FID256 selection and separate ordinary FID256), FLUX.1-dev (ordinary BF16 FID256 and matched ten-call latency), FLUX.1-dev (conditional independent FID5000 for the pooled dev choice).
+Confirmation measurements pending for FLUX.1-schnell (extended selector verification), FLUX.1-schnell (conditional fresh FID5000), FLUX.1-schnell (FID and KID selection), SANA-1.6B (native and fixed-order search), PixArt-Σ (paired 2000-image final-step bias), FLUX.1-dev (gain search), FLUX.1-dev (gain search), FLUX.1-dev (gain search), FLUX.1-dev (gain search), PixArt-Σ (stored-scale activation encoding on independent FID400), FLUX.1-dev (compensated text FF2 scales on conditional FID256), PixArt-Σ (rank-down backend and K/V selection on independent FID400), FLUX.1-schnell (gain search), FLUX.1-schnell (gain search), SANA-1.6B (gain search), SANA-1.6B (gain search), SANA-1.6B (gain search), SANA-1.6B (SANA · released SVDQ on the common final 5,000), SANA-1.6B (SANA · rebuilt zero and FID-selected half bias on the common final 5,000), SANA-1.6B (physical static output heads at MJHQ400), SANA-1.6B (CFG schedule and precision at MJHQ400), SANA-1.6B (midpoint history damping and precision at MJHQ400), SANA-1.6B (official INT4 versus public NVFP4 at MJHQ400), SANA-1.6B (conditional mask-aware text K/V FID5000), SANA-1.6B (frozen FID, KID and radius selections on 2000 prompts), SANA-1.6B (conditional SANA FID5000), PixArt-Σ (Validation-selected FID step on 800 prompts), PixArt-Σ (conditional ordinary deployment of row-tied scales on 400 fresh prompts), PixArt-Σ (out-of-fold versus training-minimum steps at ordinary FID400), PixArt-Σ (conditional FID5000 for the full-trajectory gradient), PixArt-Σ (pooled FID140 selection and ordinary FID400), FLUX.1-dev (pooled FID256 selection and separate ordinary FID256), FLUX.1-dev (ordinary BF16 FID256 and matched ten-call latency), FLUX.1-dev (conditional independent FID5000 for the pooled dev choice).
 
 PixArt FID400 up projection did not pass the FID160 gate. The study rendered zero FID800 validation triples.
 
