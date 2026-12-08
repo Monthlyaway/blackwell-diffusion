@@ -713,8 +713,31 @@ if [[ -s "$ff_up/smoke.json" ]]; then
         "${velocity_env[@]}" "$py" "$dir/sana_ff_up_isolated.py" train
 fi
 if [[ -s "$ff_up/selection.json" ]]; then
-    run_stage --no-plot sana-native-ff-up-last-block-fid400 "$ff_up/confirmation.json" \
+    run_stage sana-native-ff-up-last-block-fid400 "$ff_up/confirmation.json" \
         "${velocity_env[@]}" "$py" "$ff_up_driver" confirm
+fi
+ff_up_final=results/sana/ff_up_final5000_v1
+ff_up_final_driver="$dir/sana_ff_up_final5000.py"
+if [[ -s "$ff_up/confirmation.json" && -s "$ff_up_final/protocol.json" ]]; then
+    run_stage --no-plot sana-native-ff-up-final-gate "$ff_up_final/decision.json" \
+        "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=2 "$py" "$ff_up_final_driver" gate
+fi
+if [[ -s "$ff_up_final/decision.json" && ! -s "$ff_up_final/completion.json" ]]; then
+    if "$py" -c 'import json,sys; sys.exit(not json.load(open(sys.argv[1]))["promote"])' "$ff_up_final/decision.json"; then
+        run_stage --no-plot sana-native-ff-up-final-images "$ff_up_final/quality.json" \
+            "${velocity_env[@]}" OPENBLAS_NUM_THREADS=2 "$py" "$ff_up_final_driver" quality
+        if [[ -s "$ff_up_final/quality.json" ]]; then
+            run_stage --no-plot sana-native-ff-up-final-time "$ff_up_final/latency.json" \
+                "${velocity_env[@]}" OPENBLAS_NUM_THREADS=2 "$py" "$ff_up_final_driver" time
+        fi
+    else
+        run_stage --no-plot sana-native-ff-up-final-close "$ff_up_final/completion.json" \
+            "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=2 "$py" "$ff_up_final_driver" gate
+    fi
+fi
+if [[ -s "$ff_up_final/completion.json" || -s "$ff_up_final/latency.json" ]]; then
+    run_stage --no-plot sana-native-ff-up-final-verify "$ff_up_final/verified.sha256" \
+        "${velocity_env[@]}" CUDA_VISIBLE_DEVICES='' OPENBLAS_NUM_THREADS=2 "$py" "$ff_up_final_driver" verify
 fi
 
 dev_pooled_final=results/flux_dev/pooled_fid_final5000_v1
