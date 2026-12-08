@@ -1,4 +1,4 @@
-# DARQ manuscript
+# DiRC manuscript
 
 From this directory, run the two commands below using Python with NumPy and Matplotlib and a full TeX Live installation with PGF, Helvetica, fancyhdr and the algorithms package.
 

@@ -1,4 +1,4 @@
-"""Generate all six vector PDF figures for the DARQ ICML paper.
+"""Generate all six vector PDF figures for the DiRC ICML paper.
 
 All plotted numbers are verified directly from the Blackwell NVFP4 experimental
 logs in the repository. Styling targets ICML print dimensions (3.25 in single-column,
@@ -17,7 +17,7 @@ OUT = Path(__file__).resolve().parent / "figures"
 OUT.mkdir(parents=True, exist_ok=True)
 
 # Restrained academic palette (4 hues + neutral ink/grid)
-TEAL = "#136F7A"      # DARQ (proposed)
+TEAL = "#136F7A"      # DiRC (proposed)
 RUST = "#B55D2B"      # Baseline / naive search
 SLATE = "#5E6B78"     # SVD32 / stock NVFP4
 PLUM = "#7A5B94"      # BF16 / reference oracle
@@ -71,7 +71,7 @@ def style_ax(ax, grid_axis="y"):
 
 
 def fig1_overview():
-    """Figure 1 (single-column): DARQ architecture distinguishing shared offline
+    """Figure 1 (single-column): DiRC architecture distinguishing shared offline
     calibration from per-sample native NVFP4 online inference."""
     fig, ax = plt.subplots(figsize=(3.25, 1.79))
     ax.set_xlim(0, 10)
@@ -140,7 +140,7 @@ def fig2_main_effects():
 
     # Left panel: PixArt-Sigma held-out FID400 across calibration methods (same seeds/prompts)
     labels_p = ["SVD32\n(0, 0)", "BF16\nText K/V", "Finite\nDiff.", "Fixed\n2500-Ref",
-                "Term.\nGrad.", "Poll\nEndpt.", "DARQ\nHalf K/V", "DARQ\nFull-Traj"]
+                "Term.\nGrad.", "Poll\nEndpt.", "DiRC\nHalf K/V", "DiRC\nFull-Traj"]
     fids_p = [102.2788, 102.1876, 101.9650, 101.9070, 101.8099, 101.6883, 101.5835, 100.9434]
     colors_p = [SLATE, PLUM, RUST, RUST, RUST, RUST, TEAL, TEAL]
     x1 = np.arange(len(labels_p))
@@ -158,7 +158,7 @@ def fig2_main_effects():
                  ha="center", va="bottom", fontsize=6.0, color=INK)
 
     # Right panel: FLUX.1-schnell held-out FID2000 (fresh native generation)
-    labels_f = ["Official\nNVFP4", "Custom\nSVD32", "Fixed FF\n×1.0625", "DARQ\nT5-Routed"]
+    labels_f = ["Official\nNVFP4", "Custom\nSVD32", "Fixed FF\n×1.0625", "DiRC\nT5-Routed"]
     fids_f = [35.5295, 35.3508, 35.2562, 35.0788]
     # Paired SE relative to Official NVFP4 / deletion spread for visual error context
     colors_f = [RUST, SLATE, PLUM, TEAL]
@@ -227,8 +227,8 @@ def fig4_shift():
         "SANA\nGlobal",
         "FLUX-sch.\nGlobal",
         "FLUX-dev\nPooled",
-        "SANA\nDARQ K",
-        "PixArt-Σ\nDARQ K/V",
+        "SANA\nDiRC K",
+        "PixArt-Σ\nDiRC K/V",
     ]
     fit_delta = [-1.9723, -4.2739, -0.7436, -1.2324, -2.1310]
     hold_delta = [+0.4000, +0.4092, +1.0449, -0.1789, -0.1168]
@@ -298,8 +298,8 @@ def fig6_budget_tradeoff():
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(6.75, 1.73))
 
     # Left panel: Single-image latency (s) vs MJHQ-5000 FID across models & precisions
-    # SANA: DARQ 0.558s (15.98), SVD32 0.850s (16.01), BF16 1.150s (15.93)
-    # PixArt: DARQ 1.538s (16.97), SVD32 1.528s (16.99), BF16-KV 1.531s (16.90)
+    # SANA: DiRC 0.558s (15.98), SVD32 0.850s (16.01), BF16 1.150s (15.93)
+    # PixArt: DiRC 1.538s (16.97), SVD32 1.528s (16.99), BF16-KV 1.531s (16.90)
     # FLUX-schnell: Custom SVD32 0.746s (18.52), Official NVFP4 0.747s (18.75), BF16 1.860s (18.99)
     ax1.plot([0.558, 0.850, 1.150], [15.979, 16.007, 15.933], "-o", color=TEAL,
              linewidth=0.90, markersize=3.8, label="SANA-1.6B (20s)")
@@ -308,7 +308,7 @@ def fig6_budget_tradeoff():
     ax1.plot([1.528, 1.538, 1.531], [16.988, 16.966, 16.897], "^", color=PLUM,
              markersize=4.4, label="PixArt-Σ NVFP4 (20s)")
 
-    ax1.annotate("DARQ\n0.56s", xy=(0.558, 15.98), xytext=(0.45, 16.45),
+    ax1.annotate("DiRC\n0.56s", xy=(0.558, 15.98), xytext=(0.45, 16.45),
                  fontsize=5.7, color=TEAL, fontweight="bold",
                  arrowprops=dict(arrowstyle="->", color=TEAL, lw=0.55))
     ax1.annotate("BF16\n1.86s", xy=(1.860, 18.99), xytext=(1.55, 19.32),
@@ -333,7 +333,7 @@ def fig6_budget_tradeoff():
     w = 0.34
 
     ax2.bar(x - w / 2, vram_bf16, width=w, color=SLATE, edgecolor=INK, linewidth=0.38, label="BF16 Peak VRAM")
-    ax2.bar(x + w / 2, vram_fp4, width=w, color=TEAL, edgecolor=INK, linewidth=0.38, label="DARQ NVFP4 VRAM")
+    ax2.bar(x + w / 2, vram_fp4, width=w, color=TEAL, edgecolor=INK, linewidth=0.38, label="DiRC NVFP4 VRAM")
 
     for i, sp in enumerate(speedups):
         ax2.text(x[i] + w / 2, vram_fp4[i] + 0.65, f"{sp:.2f}×", ha="center", va="bottom",
