@@ -2,6 +2,12 @@
 
 ## 直接用 FID 选参
 
+四个模型的 FID–Latency 主图按模型、采样步数和图像数量分面。图上各点都使用普通生成流程与实测单图时钟。五项初版原生权重搜索中，四项选中了新权重，两项在留出集保持改善方向，两项反转。各项非零差值的配对 95% 区间均跨零。[主图与全部实测](results/reports/direct_fid/README.md) · [逐项拟合与留出对照](results/reports/direct_fid_transfer_audit_v1/README.md)
+
+FLUX.1-dev 的 50 步确认中，按 256 张训练图对 2,500 张真实图的 FID 选出的前馈增益为 1.0625。另取 256 条提示并换回匹配的真实参考后，它的 FID 为 133.0264，原版单位增益为 131.9816，两者均为 8.466 秒/图。两批生成图改用同一套 2,500 张参考，拟合与确认的增益差仍方向相反。schnell 的 FID 路由迁到 dev 后，读取 dev 文本的路由为 131.6752。去掉填充词元重训，跨模型的路由选择更一致，但两端历史 256 图的 FID 均上升。[dev 交叉参考实验](results/flux_dev/pooled_reference_transfer_v1/README.md) · [冻结路由迁移](results/flux_dev/schnell_policy_transfer_v1/README.md) · [填充词元对照](results/flux/content_expected_fid_v1/README.md)
+
+FLUX.1-schnell 的 Nunchaku Lite 合并原生 Q/K/V 投影后，四步 GEMM 从 1,672 次减到 1,064 次，单图中位时长从 1.0935 降到 1.0562 秒。训练 FID128 从 176.6102 升到 179.0055，按 FID 选型规则保留原版。[同提示生成图与三组计时](results/flux/lite_fused_qkv_fid_v1/README.md)
+
 SANA-1.6B 用 FID80 选出的半幅融合偏置，在统一 MJHQ5000 上取得 **FID5000 15.9794、0.5576 秒/图**。同后端零偏置为 **16.0513、0.5591 秒/图**，第三方原发行版为 **15.9903、0.5609 秒/图**。半幅减零偏置的配对差为 **−0.0719 [−0.1778, +0.0340]**，半幅减原发行版为 **−0.0108 [−0.0800, +0.0583]**。重编译两臂同场延迟比为 0.9972，原发行版单独计时。单张 RTX 5090、1024×1024、20 步、batch 1，各臂 160/200 个逻辑投影使用原生 NVFP4。当前区间仍包含零。[三臂终评与特征](results/sana/exact_bias_final5000_v1/README.md) · [FID–Latency 主图](results/reports/direct_fid/fid_latency_main.png)
 
 在 FLUX.1-dev 上，逐条替换实际生成图并重算完整 FID，用替换前后的分数差训练文本条件预测器，决定是否给前馈增益乘 1.0625。128 条提示的四折交叉拟合相对最佳静态端点降低了 0.4680 FID（2,500 张固定参考图）。将这个规则冻结并迁移到 FLUX.1-schnell，独立于拟合的 256 条提示得到 **135.6145 FID**。在 schnell 上重新拟合的动态规则为 **135.2871**，固定高增益为 **134.6823**。同一提示的 pooled CLIP 向量在两个模型上逐值相同，但两模型的单图替换 FID 标签秩相关只有 0.135。这组对比按提示选用已有原生端点的实图，每条提示一张。动态部署的延迟另行测量。[dev 训练与选择](results/flux_dev/prompt_gain_fid_v1/README.md) · [schnell 图像 FID、配对区间与复算](results/flux/prompt_gain_transfer_v1/README.md)
