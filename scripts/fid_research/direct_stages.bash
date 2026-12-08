@@ -794,6 +794,11 @@ if [[ -s "$schnell_policy/routes2000.json" && -s results/flux/prospective_superv
     run_stage --no-plot flux-schnell-expected-fid-confirm2000 "$schnell_policy/confirmation2000.json" \
         "${dev_prompt_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/flux_policy_rb_explore_confirm.py" confirm2000
 fi
+placement=results/flux/expected_fid_placement2000_v1
+if [[ -s "$placement/protocol.json" && -s "$schnell_policy/confirmation2000.json" ]]; then
+    run_stage --no-plot flux-schnell-expected-fid-placement2000 "$placement/result.json" \
+        "${dev_prompt_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/flux_route_placement2000.py" evaluate
+fi
 policy_clock="$schnell_policy/native_clock"
 if [[ -s "$policy_clock/protocol.json" && -s "$schnell_policy/confirmation2000.json" ]]; then
     run_stage --no-plot flux-schnell-expected-fid-clock-gate "$policy_clock/gate.json" \
