@@ -224,6 +224,23 @@ def draw(rows, output, styles, timing_only=(), paired=(), common_updates=None):
                 subline=min(subline,.42*spacing)
             lab.text(.11,y-subline,metrics,
                      va='center',transform=lab.transAxes,fontsize=6.9 if compact else 7.3,color='#54636d')
+        if model=='flux_dev' and panel[0]['protocol']=='flux_dev_pooled256':
+            deployed={r['method']:r for r in panel if r['protocol']=='flux_dev_pooled256'}
+            if {'pooled','unit'} <= deployed.keys():
+                primary=[d for d in paired if d['model']==model and d['protocol']=='flux_dev_pooled256' and d['primary']]
+                candidate,control=deployed['pooled'],deployed['unit']
+                if (len(primary)!=1 or primary[0]['contrast']!='pooled_minus_unit' or
+                        primary[0]['source_sha256']!=candidate['score_sha256'] or
+                        control['score_sha256']!=candidate['score_sha256'] or
+                        not isclose(primary[0]['difference'], candidate['fid']-control['fid'], abs_tol=1e-7,rel_tol=0)):
+                    raise ValueError('Missing paired FLUX-dev contrast for displayed native endpoints')
+                difference=primary[0]['difference']
+                low,high=primary[0]['approximate_t95']
+                paired_columns[(model,candidate['protocol'],'pooled')]=dict(
+                    selected_minus_unit_fid=difference,paired_t95_lo=low,paired_t95_hi=high)
+                lab.text(.02,.15,'Pooled pick − official NVFP4',transform=lab.transAxes,fontsize=7.5)
+                lab.text(.02,.07,f'ΔFID {difference:+.2f}  [{low:+.2f}, {high:+.2f}] (95%)',
+                         transform=lab.transAxes,fontsize=7.2,color='#475965')
         if model=='pixart' and panel[0]['protocol'] in ('pixart_masked_kv5000','unified_native5000'):
             pairs=[d for d in paired if (d['model'],d['protocol'])==(model,'pixart_masked_kv5000') and d['primary']]
             if len(pairs)!=1 or pairs[0]['contrast']!='fid_minus_svd32' or pairs[0]['baseline']!='svd32':
