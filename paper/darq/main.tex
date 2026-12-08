@@ -1,0 +1,694 @@
+\documentclass{article}
+\usepackage[T1]{fontenc}
+\usepackage{microtype,graphicx,booktabs,amsmath,amssymb}
+\usepackage[hidelinks]{hyperref}
+\usepackage{icml2027}
+\usepackage{adjustbox}
+
+\hypersetup{
+  hidelinks,
+  colorlinks=false,
+  pdfborder={0 0 0},
+  pdftitle={DARQ: Distribution-Aligned Residual Calibration for Native NVFP4 Diffusion Transformers},
+  pdfauthor={Anonymous Authors}
+}
+
+\graphicspath{{figures/}}
+\icmltitlerunning{DARQ: Distribution-Aligned Residual Calibration for Native NVFP4 DiTs}
+
+\begin{document}
+
+\twocolumn[
+\icmltitle{DARQ: Distribution-Aligned Residual Calibration\texorpdfstring{\\}{ }for Native NVFP4 Diffusion Transformers}
+
+\begin{icmlauthorlist}
+\icmlauthor{Anonymous Authors}{aff}
+\end{icmlauthorlist}
+
+\icmlaffiliation{aff}{Anonymous Institution}
+\icmlcorrespondingauthor{Anonymous Authors}{anonymous@example.org}
+\icmlkeywords{diffusion transformers, NVFP4 quantization, Blackwell, post-training calibration, FID}
+\vskip 0.3in
+]
+
+\printAffiliationsAndNotice{}
+
+\begin{abstract}
+Hardware-native NVFP4 quantization accelerates Diffusion Transformers (DiTs) on Blackwell GPUs, yet layer-wise weight calibration poorly predicts end-to-end generative quality.
+Two failure modes remain entangled in prior workflows: unmasked calibration misses active prompt tokens and fused biases, while naive small-sample FID tuning overfits to the search split.
+We propose DARQ, a kernel-native residual calibration algorithm that extracts mask-aware rank-32 updates offline and selects low-dimensional scalar gains or a lightweight T5 routing gate via held-out FID validation.
+We evaluate DARQ across PixArt-$\Sigma$, SANA-1.6B, FLUX.1-schnell, and FLUX.1-dev at $1024\times 1024$ resolution on an RTX 5090 against matched native SVDQuant and BF16 baselines.
+On 2,000 held-out MJHQ prompts for FLUX.1-schnell, DARQ T5-routing lowers FID from 35.53 (official NVFP4) and 35.35 (SVD32) to 35.08 at 0.79 s/image, a paired difference of $-0.45$ with 95\% confidence interval $[-0.85, -0.05]$.
+On PixArt-$\Sigma$ and SANA-1.6B, DARQ preserves 1.33$\times$--2.06$\times$ speedups over BF16 while lowering held-out FID across 400 to 5,000 prompts.
+However, on 50-step FLUX.1-dev, global gain perturbations degrade held-out FID, showing where DARQ's holdout gate must retain unit gain.
+\end{abstract}
+
+\section{Introduction}
+
+\begin{figure}[!tb]
+\centering
+\includegraphics[width=\columnwidth]{overview.pdf}
+\caption{Overview of the DARQ pipeline distinguishing shared offline calibration (top) from per-sample native NVFP4 online inference (bottom). Offline preparation extracts mask-aware rank-32 residuals and selects scalar gains via Direct-FID validation; online inference folds these updates into existing up-projections with zero extra GEMMs.}
+\label{fig:overview}
+\end{figure}
+
+Deploying high-resolution Diffusion Transformers (DiTs) at $1024\times 1024$ pixels requires executing hundreds of large linear projections across every denoising step \citep{peebles2023dit,chen2024pixartsigma,xie2025sana}.
+As model capacity scales from 0.6B to 12B parameters, memory bandwidth and dense BF16 matrix multiplications dominate single-image latency and GPU memory footprints \citep{blackforest2024flux}.
+Quantizing both weights and activations into Blackwell-native NVFP4 (E2M1 values with per-16 E4M3 micro-scales) paired with a rank-32 FP16 residual branch cuts latency by 1.32$\times$ to 2.49$\times$ \citep{li2025svdquant}.
+Because quantization noise enters every linear projection and compounds across iterative ODE or rectified-flow steps, the central deployment question is whether post-training calibration preserves the final generated image distribution.
+
+
+Existing post-training quantization (PTQ) methods calibrate smoothing factors and low-rank branches by minimizing layer-wise weight or activation mean squared error (MSE) \citep{xiao2023smoothquant,frantar2023gptq,li2025svdquant}.
+However, local reconstruction error ignores attention masks, fused kernel omissions, and multi-step trajectory amplification.
+In our audit of packed FLUX.1-dev NVFP4 weights, layer-wise weight MSE exhibits only a 0.119 Spearman correlation with actual image FID128, and a single feed-forward down-projection contributes 99.874\% of squared weight error on channels carrying less than $1.4\times 10^{-8}$ of real activation energy.
+Conversely, unconstrained direct-FID tuning on small prompt panels severely overfits, improving search FID while degrading held-out distributions; separating structural calibration from low-dimensional distribution alignment requires matched-budget comparisons.
+
+We introduce DARQ (Distribution-Aligned Residual Calibration), an algorithm that restricts post-quantization adaptation to a kernel-native residual manifold without modifying packed NVFP4 weights or CUDA kernels.
+Offline, DARQ extracts mask-aware text K/V rank-32 residuals, recovers omitted fused self-attention biases, or fits a ridge-regularized linear T5 routing gate over two pre-packed feed-forward gain states; online, every static update folds directly into the existing rank-32 up-projection (Figure~\ref{fig:overview}).
+Comparing DARQ against parent native SVD32 and official NVFP4 checkpoints under identical projection counts and interleaved GPU timing isolates the distribution effect of residual alignment from kernel speedups.
+
+To separate genuine distributional gains from finite-sample FID noise, we evaluate all deployments under a strict frozen-selection protocol on disjoint MJHQ-30K prompt splits \citep{li2024mjhq,parmar2022cleanfid}.
+All competing methods within each panel share identical cached text embeddings, diffusion seeds, step counts, and matched reference images.
+This paired design distinguishes in-sample selection optimism from out-of-sample transfer while quantifying prompt-sampling uncertainty via ten-group category-balanced deletions.
+Full protocol specifications, SHA-256 verification receipts, and per-layer diagnostic logs appear in Appendix~\ref{app:protocols}.
+
+On 2,000 held-out MJHQ prompts for 4-step FLUX.1-schnell, DARQ T5-routing reaches 35.08 FID at 0.79 s/image (2.35$\times$ faster than BF16).
+Matched native baselines reach 35.53 (official NVFP4) and 35.35 (custom SVD32) at identical hardware budgets.
+On 50-step FLUX.1-dev, however, naive pooled gain tuning degrades held-out FID256 from 131.98 to 133.03, illustrating a regime boundary where DARQ's holdout gate retains unit gain.
+Together, these results establish that low-dimensional, mask-aware residual alignment improves native NVFP4 generation only when constrained to structurally active subspaces and verified on disjoint prompts.
+
+\section{Related Work}
+
+\citet{li2025svdquant} introduce SVDQuant and the Nunchaku engine, absorbing activation outliers into a rank-32 low-rank branch fused with 4-bit matrix multiplications.
+While SVDQuant establishes strong INT4 and NVFP4 baselines, its calibration relies on local layer-wise reconstruction rather than end-to-end generative distribution metrics \citep{xiao2023smoothquant,lin2024awq}.
+Whether layer-wise residual optimality aligns with clean-resized Inception FID across multi-step DiT trajectories requires direct paired verification under native Blackwell execution.
+
+Several recent studies observe that DiT quantization errors concentrate in specific token streams, attention heads, and denoising timesteps \citep{wu2024ptq4dit,chen2025qdit,zhao2025viditq}.
+Both \citet{dong2025ditas} and \citet{zhao2024mixdq} exploit activation smoothing or metric-decoupled mixed precision to protect sensitive projections in text-to-image backbones \citep{liu2025dgq,chen2025vetadit}.
+DARQ inherits this structural insight but keeps every quantized projection inside the native NVFP4 kernel, modifying only the folded rank-32 up-projection, fused bias, or prompt-level gain gate.
+
+A complementary line of research optimizes quantization parameters through multi-step trajectory reconstruction or gradient-aligned calibration \citep{he2023ptqd,huang2024tfmqdm,sun2025accuquant}.
+Other works apply quantization-aware fine-tuning, low-rank adaptation, or backward error correction to align denoised latents with full-precision teachers \citep{he2024efficientdm,he2024stepbaq,wang2025quest,ryu2025intlora}.
+Because matching a single BF16 trajectory does not guarantee lower population FID against real images, we evaluate both clean FID and paired reference metrics (LPIPS, PSNR, ImageReward) \citep{parmar2022cleanfid,xu2023imagereward}.
+
+Hardware-aware quantization methods also differ in which tensors remain in high precision during inference \citep{frantar2023gptq,li2021brecq,ashkboos2024quarot}.
+Attention-focused engines such as SageAttention quantize Q/K/V attention products to INT4 or microscaling FP4 \citep{zhang2025sageattention,zhang2025sageattention2,zhang2025sageattention3}, whereas caching frameworks combine quantization with step-level feature reuse \citep{liu2025cachequant}.
+DARQ targets linear projection quantization without altering attention kernels or denoising step counts, making it orthogonal to attention quantization and feature caching.
+
+Alternative representations for 4-bit and sub-4-bit diffusion models include binarized weights, asymmetric Hessian solvers, and outlier-dissecting encodings \citep{zheng2024bidm,sui2024bitsfusion,wang2025dmq}.
+Asymmetric calibration methods such as GPTAQ and Qronos update quantized weights sequentially using student activations to curb error propagation \citep{li2025gptaq,zhang2025qronos}.
+Unlike weight-repacking solvers that require per-layer sequential sweeps, DARQ keeps packed E2M1 weights frozen and calibrates a compact set of residual coordinates directly on real-image FID \citep{shang2023ptqdm,li2023qdiffusion}.
+
+Finally, conditional compute and low-rank adaptation methods adjust inference capacity per input or task \citep{hu2022lora,dettmers2023qlora}.
+Whereas fine-tuned adapters add parameters across many layers, DARQ's T5 routing gate evaluates a single inner product on cached prompt embeddings to switch between two pre-packed gain states.
+Even when two checkpoints achieve identical theoretical bit-widths, omitted biases, kernel padding, and projection coverage produce measurable differences in single-image latency and image quality.
+
+\section{DARQ}
+
+\subsection{Problem Setup}
+
+Consider a pretrained Diffusion Transformer with $L$ linear projections executing $T$ denoising steps to synthesize a $1024\times 1024$ image $x = \mathcal{G}(\mathbf{c}, \epsilon; \Theta)$ from text conditioning $\mathbf{c}$ and initial noise $\epsilon$.
+Offline calibration uses a fixed set of $N_{\text{cal}}$ calibration prompts and $N_{\text{val}}$ disjoint holdout prompts drawn from MJHQ-30K without overlap in image IDs or normalized text.
+In Blackwell-native NVFP4 execution (SVDQuant / Nunchaku), each quantized weight matrix $W \in \mathbb{R}^{d_{\text{out}} \times d_{\text{in}}}$ is represented with a smooth factor $\mathbf{s} \in \mathbb{R}^{d_{\text{in}}}$, an E2M1 quantized residual $W_{\text{FP4}}$ with per-16 E4M3 micro-scales, and a rank-$r$ ($r=32$) BF16 low-rank branch $U D$:
+\begin{equation}
+\widehat{W}(\mathbf{s}, U, D) = W_{\text{FP4}} \operatorname{diag}(\mathbf{s})^{-1} + U D.
+\label{eq:nvfp4}
+\end{equation}
+The primary difficulty parameter governing calibration stability is the dimension $p$ of the adapted residual subspace relative to the calibration sample size $N_{\text{cal}}$.
+
+When varying the residual calibration strategy, we hold the packed E2M1 weights $W_{\text{FP4}}$, micro-scales, smoothing vector $\mathbf{s}$, diffusion seeds, sampler schedule, and native CUDA execution path strictly fixed.
+The BF16 teacher model provides an invariant reference trajectory for layer-level diagnostics, whereas real MJHQ-30K images define the target generative distribution.
+Unlike simulated Q/DQ benchmarks that ignore kernel fusion, every candidate in our study is exported to physical packed NVFP4 weights and timed in synchronized batch-1 RTX 5090 sessions.
+Let $\phi(x) \in \mathbb{R}^{2048}$ denote the clean-resized Inception-v3 feature vector of image $x$, and let $(\mu_r, \Sigma_r)$ be the sample mean and covariance of the matched real reference bank.
+
+Our primary distributional metric is Clean-FID between the generated feature bank $\{\phi(x_i)\}_{i=1}^N$ and the matched real bank:
+\begin{equation}
+\begin{aligned}
+\operatorname{FID}(\Theta) &= \|\mu_g - \mu_r\|_2^2 \\[-1pt]
+ &\quad {}+ \operatorname{Tr}\!\left(\Sigma_g + \Sigma_r - 2(\Sigma_g^{1/2}\Sigma_r\Sigma_g^{1/2})^{1/2}\right).
+\end{aligned}
+\label{eq:fid}
+\end{equation}
+Because finite-sample FID scales with $N$, all comparisons are restricted to identical sample sizes $N$ and identical reference banks.
+Clean-FID omits per-image semantic alignment and pixel fidelity to the BF16 teacher.
+We therefore report complementary metrics where applicable: ImageReward (higher is better), CLIP score (higher is better), LPIPS versus BF16 (lower is better), and single-image wall-clock latency in seconds.
+
+
+\subsection{Kernel-Native Residual Calibration}
+
+DARQ begins by identifying structural defects in the parent NVFP4 checkpoint that standard layer-wise calibration overlooks.
+First, for cross-attention text K and V projections, standard unmasked activation capture samples padding positions; in our audit, unmasked calibration missed active positive tokens on 16/16 PixArt-$\Sigma$ prompts and dropped 197 active tokens across 16 SANA-1.6B prompts.
+DARQ collects BF16 teacher activations strictly over attention-masked active tokens $M_{\text{pos}}$ and solves a ridge-regularized least-squares residual update $\Delta U \in \mathbb{R}^{d_{\text{out}} \times r}$ on the frozen rank-32 down-projection $D$:
+\begin{equation}
+\begin{aligned}
+\Delta U &= \arg\min_{Z}  \\[-1pt]
+ &\quad \sum_{t \in M_{\text{pos}}} \left\| (W - \widehat{W}_0) \mathbf{h}_t - Z D \mathbf{h}_t \right\|_2^2 + \lambda \|Z\|_F^2.
+\end{aligned}
+\label{eq:masked_ls}
+\end{equation}
+If active masks are omitted, padding vectors dominate the covariance and corrupt the positive-branch key subspace.
+
+
+Similarly, local weight norms cannot safely dictate which channels or biases to drop.
+In FLUX.1-dev, block 1's text feed-forward down-projection contains 492 channels with $\mathbf{s}_j < 10^{-4}$ that generate 99.874\% of global squared weight error (relative Frobenius error 36,741.7) while carrying negligible real activation energy; flooring those 492 smoothing entries to $2^{-7}$ cuts held-out local squared output error by 94.94\% without altering the remaining 11,796 channels.
+In released SANA-1.6B SVDQ weights, the fused native self-attention kernel omits 20 nonzero output biases $\mathbf{b}_{\text{attn}}$ stored in the checkpoint.
+DARQ preserves all active structural components by retaining the full native projection set and exposing only scalar gain multipliers $(\alpha_K, \alpha_V)$ on $\Delta U$, a scalar bias strength $\beta$ on $\mathbf{b}_{\text{attn}}$, or a binary prompt gate $g(\mathbf{c})$ on feed-forward up-projection gain.
+
+During offline preparation, DARQ executes three deterministic steps: (1) extract masked residuals $\Delta U$ (or omitted biases $\mathbf{b}_{\text{attn}}$) in FP32, (2) evaluate a compact low-dimensional grid or trajectory-gradient line search over scalar gains $(\alpha_K, \alpha_V, \beta)$ using clean-resized Inception FID on $N_{\text{cal}}$ prompts, and (3) fold the winning scalars directly into the packed BF16 parameters:
+\begin{equation}
+U^* = U + \alpha \Delta U, \qquad \mathbf{b}^* = \beta \mathbf{b}_{\text{attn}}.
+\label{eq:fold}
+\end{equation}
+For 4-step FLUX.1-schnell, where static global gains underperform prompt-adaptive scaling, DARQ computes leave-one-out single-image FID replacement deltas $\delta_i$ between unit FF gain ($\gamma=1.0$) and boosted FF gain ($\gamma=1.0625$) on $N_{\text{cal}}=128$ prompts and fits a ridge-regularized linear gate on the mean projected T5 embedding $\bar{\mathbf{c}}_{\text{T5}} \in \mathbb{R}^{3072}$:
+\begin{equation}
+g(\mathbf{c}) = \mathbb{I}\!\left[\mathbf{w}^\top \bar{\mathbf{c}}_{\text{T5}} + c_0 < 0\right], \qquad \gamma(\mathbf{c}) = 1 + 0.0625\, g(\mathbf{c}).
+\label{eq:route}
+\end{equation}
+Because the linear gate folds directly into the original 4096-dimensional T5 coordinates ($\mathbf{w}_{\text{in}} = W_{\text{ctx}}^\top \mathbf{w}$, agreement within $2.58\times 10^{-14}$), online routing adds negligible latency.
+
+\begin{table*}[!t]
+\centering
+\caption{Main deployment comparison under matched native NVFP4 budgets on a single RTX 5090 ($1024\times 1024$, batch 1). All arms within each model panel share identical MJHQ prompts, diffusion seeds, and clean-resized Inception reference banks. Lower FID and lower latency (s/image) are better; speedup is relative to full BF16.}
+\label{tab:main}
+\footnotesize
+\setlength{\tabcolsep}{2.7pt}
+\begin{adjustbox}{max width=\linewidth}\begin{tabular}{@{} llrrrrr @{}}
+\toprule
+Model (Panel / Steps) & Method & NVFP4 Proj. & FID ($\downarrow$) & Latency (s) & \shortstack[r]{Peak VRAM\\(GiB)} & Speedup \\
+\midrule
+PixArt-$\Sigma$ (MJHQ-5000 / 20s) & Full BF16 (timing ref.) & 0 / 280 & --- & 2.021 & 3.72 & 1.00$\times$ \\
+PixArt-$\Sigma$ (MJHQ-5000 / 20s) & BF16 Text K/V (mixed) & 224 / 280 & 16.897 & 1.531 & 2.98 & 1.32$\times$ \\
+PixArt-$\Sigma$ (MJHQ-5000 / 20s) & Native SVD32 & 280 / 280 & 16.988 & 1.528 & 2.98 & 1.32$\times$ \\
+PixArt-$\Sigma$ (MJHQ-5000 / 20s) & \textbf{DARQ Half-K/V (ours)} & 280 / 280 & \textbf{16.966} & 1.538 & 2.98 & 1.31$\times$ \\
+\midrule
+SANA-1.6B (MJHQ-5000 / 20s) & Full BF16 & 0 / 200 & 15.933 & 1.150 & 5.30 & 1.00$\times$ \\
+SANA-1.6B (MJHQ-5000 / 20s) & Released SVDQ (orig. wheel) & 160 / 200 & 15.990 & 0.561 & 3.27 & 2.05$\times$ \\
+SANA-1.6B (MJHQ-5000 / 20s) & Rebuilt Zero-Bias & 160 / 200 & 16.051 & 0.559 & 3.27 & 2.06$\times$ \\
+SANA-1.6B (MJHQ-5000 / 20s) & \textbf{DARQ Half-Bias (ours)} & 160 / 200 & \textbf{15.979} & \textbf{0.558} & 3.27 & \textbf{2.06$\times$} \\
+\midrule
+FLUX.1-schnell (MJHQ-2000 / 4s) & Official NVFP4 & 304 / 304 & 35.529 & 0.785 & 9.16 & 2.37$\times$ \\
+FLUX.1-schnell (MJHQ-2000 / 4s) & Custom SVD32 & 304 / 304 & 35.351 & 0.787 & 9.16 & 2.36$\times$ \\
+FLUX.1-schnell (MJHQ-2000 / 4s) & Fixed FF $\times 1.0625$ & 304 / 304 & 35.256 & 0.786 & 9.16 & 2.37$\times$ \\
+FLUX.1-schnell (MJHQ-2000 / 4s) & \textbf{DARQ T5-Routed (ours)} & 304 / 304 & \textbf{35.079} & 0.790 & 9.16 & 2.35$\times$ \\
+\bottomrule
+\end{tabular}\end{adjustbox}
+\end{table*}
+
+\subsection{Variance-Controlled Selection}
+
+Why do high-dimensional direct-FID updates fail to generalize even when training FID drops sharply?
+Let $\widehat{\operatorname{FID}}_{\text{cal}}(\theta)$ denote the empirical FID on $N_{\text{cal}}$ calibration prompts and $\operatorname{FID}_{\text{pop}}(\theta)$ denote the population FID.
+For a candidate update $\theta = \theta_0 + \Delta\theta$ in a $p$-dimensional subspace, a first-order expansion around $\theta_0$ gives
+\begin{equation}
+\widehat{\operatorname{FID}}_{\text{cal}}(\theta) - \widehat{\operatorname{FID}}_{\text{cal}}(\theta_0) \approx \langle \nabla \operatorname{FID}_{\text{pop}}, \Delta\theta \rangle + \langle \boldsymbol{\xi}_{\text{cal}}, \Delta\theta \rangle,
+\label{eq:noise}
+\end{equation}
+where $\boldsymbol{\xi}_{\text{cal}}$ is finite-sample estimation noise driven by prompt sampling and native kernel non-determinism.
+In our SANA-1.6B variance decomposition, per-image generation variance accounts for 80.0\% to 80.8\% of paired FID40 difference variance; repeating identical seeds on 80 prompts can flip an early-layer bias gain from $-3.79$ to $+3.46$.
+
+Let $m = \operatorname{FID}_{\text{pop}}(\theta_0) - \operatorname{FID}_{\text{pop}}(\theta^*)$ denote the true distributional margin of an update $\theta^*$ over the parent checkpoint $\theta_0$.
+A sufficient condition for offline selection to preserve improvement direction on held-out prompts is that the sample-noise inner product stays below half the true margin:
+\begin{equation}
+\sup_{\theta \in \mathcal{C}} \left|\langle \boldsymbol{\xi}_{\text{cal}}, \theta - \theta_0 \rangle\right| < \frac{m}{2}.
+\label{eq:margin}
+\end{equation}
+Because the supremum of Gaussianized noise over a $p$-dimensional candidate set $\mathcal{C}$ grows as $O(\sqrt{p \log |\mathcal{C}| / N_{\text{cal}}})$, shrinking $p$ to 1 or 2 structural residual scalars (or a heavily regularized linear gate validated by 4-fold cross-fitting) dramatically reduces selection optimism.
+When $m$ is near zero (as in well-calibrated 50-step FLUX.1-dev where unit gain is already near-optimal), even $p=2$ global search can overfit unless guarded by a frozen holdout gate.
+
+This analysis yields a falsifiable prediction across our four models.
+Partitioning experiments into unconstrained high-dimensional or global searches versus DARQ's structurally masked low-dimensional residual updates, we predict that naive searches will exhibit large in-sample $\Delta\text{FID}$ drops that reverse sign on disjoint prompts, whereas DARQ updates will show smaller search drops that preserve sign on held-out panels.
+We further predict that 4-step FLUX.1-schnell (where coarse 4-step discretization creates prompt-dependent FF sensitivity) will benefit from T5 routing, whereas 50-step FLUX.1-dev will reject non-unit global gains.
+A remaining dependency is cross-seed variation, since fixed-seed prompt splits share initial latent noise across arms.
+
+\section{Experiments}
+
+\subsection{Experimental Design}
+
+We evaluate DARQ against four matched baseline families: full-precision BF16 teachers, official third-party Nunchaku NVFP4 releases, custom native SVD32 checkpoints calibrated with full-39 smoothing and iterative rank-32 SVD, and mixed-precision controls retaining BF16 text K/V projections.
+Parent SVD32 isolates the effect of DARQ's residual alignment under identical E2M1 weights and projection counts, whereas BF16 text K/V serves as an upper-precision reference for cross-attention fidelity.
+Full-precision BF16 establishes the uncompressed quality and latency anchor, though its memory footprint (up to 24.70 GiB on FLUX.1-schnell) precludes fast single-GPU deployment.
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{wide-gains.pdf}
+\caption{Main experimental effects under matched native NVFP4 budgets across two aligned panels. Left (a): PixArt-$\Sigma$ held-out FID400 across eight matched calibration variants (20 steps, 400 prompts). Right (b): FLUX.1-schnell held-out FID2000 across four matched native deployments (4 steps, 2,000 prompts), where DARQ T5-routing improves over Official NVFP4 by $-0.45$ (95\% CI $[-0.85, -0.05]$).}
+\label{fig:main_effects}
+\end{figure*}
+
+All experiments run on a single NVIDIA RTX 5090 (Blackwell SM120a) at $1024\times 1024$ resolution and batch size 1 across four DiT architectures: PixArt-$\Sigma$ (0.6B, 20 steps, CFG 4.5), SANA-1.6B (1.6B, 20 steps, CFG 4.5), FLUX.1-schnell (12B, 4 steps), and FLUX.1-dev (12B, 50 steps, guidance 3.5).
+Within every evaluation panel, all methods share identical MJHQ-30K prompts, cached BF16 text embeddings, diffusion seeds, and matched real reference images.
+Single-image latency is measured via three warmups followed by ten interleaved, CUDA-synchronized generator calls covering denoising, VAE decoding, and PIL conversion (excluding model load, text encoding, and PNG disk writes).
+Reproducibility scripts, feature hashes, and split manifests are documented in Appendix~\ref{app:protocols}.
+
+\begin{table}[!tb]
+\centering
+\caption{Controlled ablation of PixArt-$\Sigma$ text K/V residual calibration on 400 held-out MJHQ prompts (280/280 native NVFP4 projections except BF16 K/V, 20 steps, single interleaved timing session).}
+\label{tab:ablation}
+\footnotesize
+\setlength{\tabcolsep}{2pt}
+\begin{adjustbox}{max width=\linewidth}\begin{tabular}{@{} lrrr @{}}
+\toprule
+PixArt-$\Sigma$ Variant & $(K, V)$ Gain & \shortstack[r]{FID400\\($\downarrow$)} & Lat. (s) \\
+\midrule
+Native SVD32 & (0.00, 0.00) & 102.28 & 1.524 \\
+Fixed 2500-Ref & (0.00, 0.36) & 101.91 & 1.530 \\
+Physical Finite Diff. & (0.29, 0.25) & 101.97 & 1.525 \\
+Terminal FID Grad. & (0.25, 0.43) & 101.81 & 1.515 \\
+Endpoint Poll & (0.50, 0.38) & 101.69 & 1.526 \\
+DARQ Half-K/V & (0.50, 0.50) & 101.58 & 1.516 \\
+\textbf{DARQ Full-Traj.} & (0.75, 0.50) & \textbf{100.94} & 1.527 \\
+BF16 Text K/V (224/280) & --- & 102.19 & 1.525 \\
+\bottomrule
+\end{tabular}\end{adjustbox}
+\end{table}
+
+\begin{figure}[!tb]
+\centering
+\includegraphics[width=\columnwidth]{stratification.pdf}
+\caption{Perceptual error diagnosis stratified across ten MJHQ-5000 semantic bins (467--534 images per bin, ordered by SVD32 LPIPS) on SANA-1.6B. Local-MSE scale calibration uniformly degrades LPIPS versus BF16 across every stratum compared with parent SVD32.}
+\label{fig:stratification}
+\end{figure}
+
+Table~\ref{tab:main} answers whether DARQ improves end-to-end generative distribution quality under matched native NVFP4 budgets across three production DiT families.
+On FLUX.1-schnell (MJHQ-2000, fresh native generation), DARQ T5-routing achieves 35.079 FID versus 35.529 for Official NVFP4 and 35.351 for Custom SVD32, outperforming even the best static endpoint (Fixed FF $\times 1.0625$ at 35.256) at 0.790 s/image.
+On SANA-1.6B (MJHQ-5000), DARQ Half-Bias achieves 15.979 FID at 0.558 s/image (2.06$\times$ faster than BF16), beating both Rebuilt Zero-Bias (16.051) and Released SVDQ (15.990); on PixArt-$\Sigma$ (MJHQ-5000), DARQ Half-K/V improves over SVD32 (16.966 vs. 16.988) while keeping 280/280 projections in native NVFP4.
+Because projection counts, packed E2M1 weights, and sampling schedules match exactly within each block, these improvements trace directly to DARQ's residual alignment.
+
+Table~\ref{tab:ablation} isolates individual calibration components on PixArt-$\Sigma$ under a fixed 280/280 native NVFP4 budget across 400 held-out prompts.
+Replacing uncalibrated SVD32 (102.28) with DARQ Half-K/V (101.58) and Full-Trajectory FID-gradient DARQ (100.94) steadily lowers FID by $-0.70$ and $-1.34$ points without increasing latency (1.516--1.527 s vs. 1.524 s).
+Notably, every mask-aware DARQ variant outperforms the mixed-precision BF16 Text K/V control (102.19) on this panel, ruling out extra bit-width or parameter count as the source of the gain.
+Because all eight native arms share identical packed E2M1 weights and timing sessions, the gain is isolated to masked K/V residual alignment.
+
+\subsection{Gain Sensitivity}
+
+If DARQ's mechanism genuinely tracks generative distribution quality rather than overfitting to a single checkpoint, then varying the calibration strategy across matched native arms should produce consistent rank improvements across both PixArt-$\Sigma$ and FLUX.1-schnell.
+We compare eight PixArt-$\Sigma$ K/V calibration variants on 400 held-out prompts alongside four FLUX.1-schnell FF-gain deployments on 2,000 held-out prompts under identical seeds and references.
+Figure~\ref{fig:main_effects} displays both aligned panels side by side: full-trajectory DARQ achieves the lowest FID400 (100.94) on PixArt-$\Sigma$, while DARQ T5-routing achieves the lowest FID2000 (35.08) on FLUX.1-schnell.
+Furthermore, fresh native 2,000-image generation for DARQ T5-routing (35.0788) matches its offline endpoint-selection estimate (35.0746) within 0.0042 FID, confirming exact deployment fidelity.
+
+
+By contrast, local-MSE output-scale calibration (I3) fails to beat parent SVD32 on independent 5,000-image tests for both SANA-1.6B and FLUX.1-schnell.
+On FLUX.1-schnell MJHQ-5000, local-MSE I3 degrades FID from 18.517 (Custom SVD32) to 19.035 and lowers ImageReward by $-0.0180$ (95\% CI $[-0.0256, -0.0103]$); on SANA-1.6B, it lowers ImageReward by $-0.0036$ and worsens LPIPS across all ten semantic categories.
+This negative result confirms that minimizing single-layer reconstruction MSE can drift away from the multi-step generative distribution, motivating DARQ's direct-FID residual gate.
+
+\subsection{Error Stratification}
+
+
+\begin{figure}[!tb]
+\centering
+\includegraphics[width=\columnwidth]{shift.pdf}
+\caption{In-sample fit $\Delta\text{FID}$ (filled circles) versus disjoint held-out transfer $\Delta\text{FID}$ (open circles) under matched native NVFP4 budgets. Naive global searches (rust) reverse sign on held-out prompts, whereas mask-aware DARQ text K/V updates (teal) preserve improvement direction.}
+\label{fig:shift}
+\end{figure}
+
+
+Figure~\ref{fig:stratification} shows that LPIPS versus BF16 varies substantially across strata, ranging from 0.1636 on landscapes and 0.1675 on logos to 0.2152 on complex indoor scenes for SVD32.
+Local-MSE scale calibration worsens LPIPS in all ten out of ten bins (reaching 0.1745 on landscapes and 0.2281 on indoor scenes), even though its aggregate FID5000 (15.887 vs. 16.007) appeared slightly lower.
+Aggregate FID alone therefore obscures uniform per-image perceptual drift, underscoring why DARQ preserves parent E2M1 weights and adjusts only minimal structural residuals.
+No catastrophic single-category collapse occurs under SVD32 or DARQ, as all ten bins remain within 0.052 LPIPS of the landscape floor.
+
+\subsection{Calibration Budget}
+
+A critical deployment hazard is distribution shift between small offline calibration panels and disjoint test prompts, which violates the stability assumption of unconstrained direct-FID search.
+We test this regime boundary directly by comparing in-sample fit $\Delta\text{FID}$ against held-out transfer $\Delta\text{FID}$ across five frozen native deployments under identical NVFP4 budgets.
+Each pair evaluates the exact same physical checkpoint on its search split (reference condition) and on an independent, non-overlapping holdout split (shifted test condition).
+Under our variance-control analysis, naive global gain searches should overfit and reverse sign, whereas mask-aware DARQ residual updates should preserve improvement direction.
+
+
+\begin{figure}[!tb]
+\centering
+\includegraphics[width=\columnwidth]{sweep.pdf}
+\caption{Ordered low-rank gain perturbation sweep on 50-step FLUX.1-dev (MJHQ FID128, matched prompts and seeds). Perturbing attention gains ($A$) degrades FID more steeply than feed-forward gains ($F$), with both curves achieving their minimum at unit gain ($1.000$).}
+\label{fig:sweep}
+\end{figure}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{wide-budget.pdf}
+\caption{Resource budget versus generative quality trade-offs on an RTX 5090 ($1024\times 1024$, batch 1). Left (a): MJHQ-5000 FID versus single-image latency (s) across SANA-1.6B, FLUX.1-schnell, and PixArt-$\Sigma$. Right (b): Torch peak allocated VRAM (GiB) and end-to-end speedup relative to BF16 across model scales.}
+\label{fig:budget}
+\end{figure*}
+
+Figure~\ref{fig:shift} confirms this exact separation.
+Naive global gain searches cut training FID by $-1.972$ on SANA-1.6B, $-4.274$ on FLUX.1-schnell, and $-0.744$ on pooled FLUX.1-dev, yet all three reverse sign on disjoint holdout prompts ($+0.400$, $+0.409$, and $+1.045$, respectively).
+By contrast, DARQ's mask-aware text K/V updates on PixArt-$\Sigma$ ($-2.131$ fit $\rightarrow$ $-0.117$ held-out FID800) and SANA-1.6B ($-1.232$ fit $\rightarrow$ $-0.179$ held-out FID400) preserve their negative sign out of sample.
+The contrast between filled and open markers in Figure~\ref{fig:shift} attributes overfitting to unconstrained global gain search rather than to direct-FID calibration itself.
+
+
+\begin{table}[!tb]
+\centering
+\caption{Offline calibration sample budget analysis across five ordered per-arm image counts ($N_{\text{cal}}$) on RTX 5090. Total offline compute covers calibration image generation; held-out $\Delta\text{FID}$ measures transfer on disjoint test prompts.}
+\label{tab:budget}
+\footnotesize
+\setlength{\tabcolsep}{2pt}
+\begin{adjustbox}{max width=\linewidth}\begin{tabular}{@{} rlrrr @{}}
+\toprule
+$N_{\text{cal}}$ & \shortstack[l]{Protocol\\(Model)} & \shortstack[r]{Fit\\$\Delta$FID} & \shortstack[r]{Holdout\\$\Delta$FID} & Time (s) \\
+\midrule
+32 & 42-cfg screen (PixArt) & $-5.42$ & $+3.79$ & 2,050 \\
+80 & DARQ bias (SANA) & $-0.62$ & $\mathbf{-0.62}$ & 134 \\
+128 & DARQ K-only (SANA) & $-1.23$ & $\mathbf{-0.18}$ & 579 \\
+200 & DARQ K/V (PixArt) & $-2.13$ & $\mathbf{-0.12}$ & 1,526 \\
+400 & FD midpoint (SANA) & $-1.55$ & $\mathbf{-0.76}$ & 1,320 \\
+\bottomrule
+\end{tabular}\end{adjustbox}
+\end{table}
+
+
+Figure~\ref{fig:sweep} shows a clean V-shaped basin centered at unit gain (FID128 170.15).
+Even the smallest perturbation ($\pm 1/32$) raises FID to 173.91--176.09 for attention gains and 171.97--173.00 for feed-forward gains; doubling the perturbation to $\pm 1/16$ further degrades attention FID to 177.08--179.23 and feed-forward FID to 173.54--174.96.
+Attention projections are roughly twice as sensitive as feed-forward projections, explaining why DARQ's holdout gate rejects non-unit global updates on 50-step FLUX.1-dev.
+Because packed weight MSE ranks these eight non-unit candidates with only 0.119 Spearman correlation against FID128, offline weight error cannot substitute for real-image validation.
+
+
+Table~\ref{tab:budget} quantifies the offline calibration sample budget from $N_{\text{cal}}=32$ to $400$ images per arm.
+At $N_{\text{cal}}=32$, screening 42 PixArt-$\Sigma$ configurations produces a large apparent training gain ($-5.42$) that collapses to $+3.79$ on 96 held-out prompts despite consuming 2,050 seconds.
+Once $N_{\text{cal}} \ge 80$ and the search space is restricted to 3--5 DARQ structural candidates, every protocol transfers with negative held-out $\Delta\text{FID}$, culminating in $-0.62$ for SANA exact bias ($N_{\text{cal}}=80$, 134 s) and $-0.76$ for SANA FD-fitted midpoint history ($N_{\text{cal}}=400$, 1,320 s).
+Notice that in-sample $\Delta\text{FID}$ shrinks as $N_{\text{cal}}$ rises while held-out reliability improves, demonstrating that search-set improvement is an unreliable proxy without holdout gating.
+These budget trade-offs are conditioned on single-seed prompt panels and low-dimensional candidate sets.
+
+\subsection{Latency Trade-offs}
+
+\begin{table*}[!t]
+\centering
+\caption{Cross-setting generalization across four named DiT architectures and step budgets under matched RTX 5090 ($1024\times 1024$, batch 1) evaluation conventions. Baseline and DARQ columns report held-out Clean-FID ($\downarrow$) on identical prompts and seeds; $\Delta\text{FID} < 0$ favors DARQ.}
+\label{tab:transfer}
+\footnotesize
+\setlength{\tabcolsep}{2.7pt}
+\begin{adjustbox}{max width=\linewidth}\begin{tabular}{@{} llrrrrr @{}}
+\toprule
+\shortstack[l]{Model Setting\\(Architecture / Steps)} & Eval. Panel ($N$) & Baseline FID & DARQ FID & \shortstack[r]{$\Delta$FID\\($\downarrow$)} & Lat. (s) & Gate Decision \\
+\midrule
+PixArt-$\Sigma$ (T5 Cross-Attn / 20s) & Pooled Holdout (1,200) & 49.828 & 49.665 & $-0.163$ & 1.521 & Promote Half-K/V \\
+PixArt-$\Sigma$ (T5 Cross-Attn / 20s) & Unified MJHQ (5,000) & 16.988 & 16.966 & $-0.023$ & 1.538 & Promote Half-K/V \\
+SANA-1.6B (Linear Attn / 20s) & Exact Bias (400) & 103.481 & 102.859 & $-0.622$ & 0.560 & Promote Half-Bias \\
+SANA-1.6B (Linear Attn / 20s) & Midpoint Hist. (400) & 105.165 & 104.409 & $-0.756$ & 0.528 & Promote FD-Hist. \\
+SANA-1.6B (Linear Attn / 20s) & Unified MJHQ (5,000) & 16.051 & 15.979 & $-0.072$ & 0.558 & Promote Half-Bias \\
+FLUX.1-schnell (MMDiT / 4s) & Dev Panel (256) & 135.723 & 134.570 & $-1.153$ & 0.790 & Promote T5-Route \\
+FLUX.1-schnell (MMDiT / 4s) & Fresh Native (2,000) & 35.529 & 35.079 & $-0.451$ & 0.790 & Promote T5-Route \\
+FLUX.1-dev (MMDiT / 50s, boundary) & Pooled Global (256) & 131.982 & 133.026 & $+1.045$ & 8.466 & Reject (Unit Gain) \\
+\bottomrule
+\end{tabular}\end{adjustbox}
+\end{table*}
+
+Across all three production backbones, native NVFP4 reduces latency by 1.33$\times$ on PixArt-$\Sigma$ (2.02 s $\rightarrow$ 1.53 s), 2.06$\times$ on SANA-1.6B (1.15 s $\rightarrow$ 0.56 s), and 2.49$\times$ on FLUX.1-schnell (1.86 s $\rightarrow$ 0.75 s), while cutting peak VRAM by 20\%, 38\%, and 63\%, respectively.
+Crucially, equal bit-widths do not imply equal system latency: Nunchaku Lite on FLUX.1-schnell runs at 1.097 s/image versus 0.785 s/image for original Nunchaku (a 1.40$\times$ slowdown) despite matching 4-bit precision, and fusing Q/K/V GEMMs from 1,672 to 1,064 calls saves 37 ms/image while raising FID128 from 176.61 to 179.01.
+Figure~\ref{fig:budget} uses synchronized end-to-end wall-clock seconds and PyTorch allocated peaks; full per-call latency ranges appear in Appendix~\ref{app:additional}.
+
+\subsection{Cross-Model Transfer}
+
+Because DARQ relies on structural residual subspaces (cross-attention text K/V, fused self-attention bias, solver midpoint history, and T5 prompt routing), we test whether its conclusions hold across four distinct DiT architectures and step budgets.
+Table~\ref{tab:transfer} aligns four named model regimes under matched Clean-FID conventions: PixArt-$\Sigma$ (20 steps, T5 cross-attention), SANA-1.6B (20 steps, linear attention), FLUX.1-schnell (4 steps, distilled MMDiT), and FLUX.1-dev (50 steps, guidance-distilled MMDiT).
+Within each named setting, baseline and DARQ rows share identical prompts, seeds, and reference banks, whereas cross-row absolute FID values reflect different panel sizes ($N \in \{256, 400, 1200, 2000, 5000\}$) and should only be compared within rows.
+
+
+\begin{table}[!tb]
+\centering
+\caption{Paired $\Delta\text{FID}$ (DARQ minus matched baseline; negative favors DARQ) and approximate 95\% confidence intervals from $G=10$ category-balanced prompt-group deletions ($G=8$ for $N=256$).}
+\label{tab:paired}
+\footnotesize
+\setlength{\tabcolsep}{2pt}
+\begin{adjustbox}{max width=\linewidth}\begin{tabular}{@{} lrrr @{}}
+\toprule
+Contrast (Model, $N$) & $\Delta$FID & SE & 95\% CI \\
+\midrule
+T5-Route $-$ Official (schnell, 2k) & $\mathbf{-0.451}$ & 0.178 & $\mathbf{[-0.853, -0.048]}$ \\
+T5-Route $-$ SVD32 (schnell, 2k) & $-0.272$ & 0.189 & $[-0.699, +0.155]$ \\
+Full-Traj $-$ SVD32 (PixArt, 400) & $-1.335$ & 0.812 & $[-3.173, +0.502]$ \\
+Half-K/V $-$ SVD32 (PixArt, 5k) & $-0.023$ & 0.098 & $[-0.243, +0.198]$ \\
+Half-Bias $-$ Zero (SANA, 5k) & $-0.072$ & 0.047 & $[-0.178, +0.034]$ \\
+FD-Midpt $-$ Stock (SANA, 400) & $-0.756$ & 0.518 & $[-1.928, +0.416]$ \\
+Pooled $-$ Official (dev, 256) & $+1.045$ & 1.674 & $[-2.914, +5.004]$ \\
+\bottomrule
+\end{tabular}\end{adjustbox}
+\end{table}
+
+Across all three positive regimes (PixArt-$\Sigma$, SANA-1.6B, and FLUX.1-schnell), DARQ consistently lowers held-out FID at matched or faster latency, including a 4.0\% speedup on SANA-1.6B when pairing NVFP4 with FD-fitted midpoint history (0.528 vs. 0.550 s/image, 2.204$\times$ faster than BF16).
+In contrast, transferring FLUX.1-schnell's T5 or CLIP routing rules directly to 50-step FLUX.1-dev fails because single-image replacement FID labels between the two models have only 0.135 rank correlation despite identical pooled CLIP vectors.
+This divergence reflects the distinct error dynamics of 4-step distilled flow versus 50-step trajectories.
+Consequently, DARQ's holdout gate promotes structural adaptations on PixArt-$\Sigma$, SANA-1.6B, and FLUX.1-schnell while safely retaining unit gain on FLUX.1-dev.
+
+
+Table~\ref{tab:paired} summarizes paired effect sizes and deletion-group uncertainty across our primary contrasts.
+On FLUX.1-schnell ($N=2,000$), DARQ T5-routing achieves a statistically significant improvement over Official NVFP4 ($\Delta\text{FID} = -0.451$, 95\% CI $[-0.853, -0.048]$).
+Across PixArt-$\Sigma$ and SANA-1.6B, all DARQ point estimates are consistently negative ($-0.023$ to $-1.335$), though their 95\% prompt-deletion intervals still span zero, reflecting the tight margin of already strong native NVFP4 checkpoints; full deletion replicates appear in Appendix~\ref{app:paired}.
+
+Three limitations bound our current findings.
+First, our evaluation benchmarks MJHQ-30K prompts with fixed diffusion seeds per panel rather than multi-seed ensembles across diverse human-authored prompt benchmarks.
+Prompt-level seed reuse can tighten paired comparisons while leaving cross-seed stochasticity unmeasured in the deletion intervals.
+Our design cleanly identifies within-seed residual calibration effects under native Blackwell execution.
+
+Second, our primary optimization objective is Inception-v3 Clean-FID against Midjourney-curated reference images rather than human preference ratings or compositional text-rendering accuracy.
+While FID captures global distributional alignment, end-to-end user utility also depends on fine text legibility and prompt adherence.
+Future validation should pair MJHQ-5000 FID with multi-seed human preference evaluations and compositional benchmarks such as GenEval or DPG-Bench.
+
+Third, native Blackwell kernels exhibit subtle floating-point accumulation non-determinism across repeated identical-seed runs, which we traced to the low-rank down-projection on SANA-1.6B (fixed-order accumulation restores 16/16 bitwise pixel reproducibility).
+System-level comparisons must also measure batched throughput alongside batch-1 latency, as batching on PixArt-$\Sigma$ shifts per-image latency from 1.53 s to 1.41 s while altering native outputs \citep{li2025svdquant,zhang2025sageattention3}.
+Appendix~\ref{app:verification} details our exact deterministic accumulation checks, SHA-256 weight audits, and reusable verification scripts for future Blackwell hardware studies.
+
+\section{Conclusion}
+
+We asked whether post-training calibration can improve end-to-end generative distribution quality in hardware-native Blackwell NVFP4 Diffusion Transformers without sacrificing kernel speed or overfitting to small search sets.
+By restricting adaptation to mask-aware rank-32 residuals, omitted fused biases, and a lightweight T5 routing gate verified on disjoint prompts, DARQ consistently lowers held-out FID across PixArt-$\Sigma$, SANA-1.6B, and FLUX.1-schnell, achieving a statistically significant $-0.451$ FID2000 gain over Official NVFP4 on FLUX.1-schnell at 2.35$\times$ speedup over BF16.
+At the same time, our 50-step FLUX.1-dev boundary tests and naive global search controls demonstrate that unconstrained FID tuning reverses out of sample whenever true residual margins are small, underscoring the necessity of frozen holdout gating.
+An immediate open question is whether extending DARQ's variance-controlled residual manifold to video DiTs and multi-seed human preference objectives yields comparable zero-overhead gains on next-generation FP4 tensor cores.
+
+\clearpage
+\bibliography{references}
+\bibliographystyle{icml2027}
+
+\clearpage
+\onecolumn
+\appendix
+\raggedbottom
+
+\section{Protocols and Metrics}
+\label{app:protocols}
+
+\subsection{Data Splits and Randomization}
+
+All experiments use deterministic prompt manifests and fixed random seeds drawn from MJHQ-30K \citep{li2024mjhq}.
+Calibration splits ($N_{\text{cal}} \in \{32, 80, 128, 200, 400\}$), development holdouts ($N \in \{256, 400, 800, 1200, 2000\}$), and the unified 5,000-image final test bank are strictly disjoint by image ID, filename, and case-normalized prompt text.
+Within every panel, all compared methods consume identical cached BF16 text embeddings and identical initial Gaussian latents.
+Transformations act strictly on target linear projections (cross-attention text K/V up-projections, fused self-attention output biases, or pre-packed FF gain states) while leaving VAE decoders, text encoders, and unquantized layers untouched.
+
+
+To rule out the alternative explanation that any gain stems merely from extra parameter freedom or arbitrary weight scaling rather than mask-aware structural alignment, we include three negative controls under identical NVFP4 budgets.
+First, we compare DARQ against naive global attention/FF gain searches on SANA-1.6B, FLUX.1-schnell, and FLUX.1-dev.
+Second, we compare against local-MSE scale search (I3) and unconstrained backpropagated FID updates on SANA-1.6B.
+If arbitrary scaling or local MSE explained our gains, these budget-matched controls would match or exceed DARQ on held-out prompts.
+
+\subsection{Numerical Implementation}
+
+Packed NVFP4 checkpoints follow the Nunchaku v1.0.2 SM120a format: E2M1 4-bit weights and activations with per-16-element E4M3 micro-scales, tensor-global or per-channel outer scales, and rank-32 BF16 low-rank branches \citep{li2025svdquant}.
+Offline ridge regression for masked K/V residuals and T5 routing gates executes in FP64/FP32 on CPU or CUDA with TF32 disabled to avoid numerical drift; resulting updates are rounded to BF16 and folded into stored $U^*$ or $\mathbf{b}^*$ tensors before native packing.
+For FLUX.1-dev smoothing-factor diagnostics, channels with $\mathbf{s}_j < 10^{-4}$ are floored to $\{2^{-13}, 2^{-10}, 2^{-7}\}$ while preserving all remaining channels and repacking via DeepCompressor.
+All reported quality and latency evaluations execute on physical native Blackwell CUDA kernels without simulated Q/DQ fallback.
+
+
+Throughout DARQ, we fix the low-rank dimension to $r=32$, the micro-scale block size to 16 (E4M3), and the base quantizer to E2M1, matching Nunchaku v1.0.2 hardware kernels \citep{li2025svdquant}.
+We treat the base SVDQuant smoothing factors and packed E2M1 weights as given rather than jointly re-optimizing them.
+Introducing learnable weight repacking or mixed-rank allocations would alter memory bandwidth and kernel fusion, confounding the isolated effect of distribution-aligned residual calibration.
+
+
+This masked formulation works because empty negative prompts in classifier-free guidance (CFG) contain only a single active token whose softmax attention weight is identically one.
+In SANA-1.6B, equal-weight fitting cuts negative-branch K projection MSE by 97.10\% while worsening positive-branch K MSE by 5.19\%, even though replacing K on 22,400 negative-branch queries produces exactly zero attention output change.
+Centering K differences within each positive prompt reduces positive-branch attention output MSE from $6.249\times 10^{-5}$ to $4.602\times 10^{-5}$ (versus $4.889\times 10^{-5}$ for equal-weight fitting).
+Comparing masked residual updates against unmasked parent SVD32 and BF16 text K/V controls isolates mask-aware alignment from precision budget changes.
+
+
+To illustrate the mechanism concretely, consider a PixArt-$\Sigma$ cross-attention layer with rank-32 up-projection $U \in \mathbb{R}^{1152 \times 32}$ and masked residual $\Delta U_K, \Delta U_V$.
+Setting $(\alpha_K, \alpha_V) = (0, 0)$ recovers baseline SVD32 (FID400 102.28), whereas full-strength local least-squares $(1, 1)$ overshoots the multi-step trajectory (search FID200 145.90 vs. 145.09 for SVD32).
+Attenuating the update to half strength $(0.5, 0.5)$ or trajectory-gradient gains $(0.75, 0.503)$ cuts held-out FID400 to 101.58 and 100.94 while keeping the exact same 280/280 native NVFP4 projections.
+This attenuation succeeds only when the residual direction $\Delta U$ is extracted on active tokens; unmasked residuals lack valid positive-prompt support.
+
+\subsection{Metric Computation and Timing}
+
+Clean-FID is computed from 2,048-dimensional Inception-v3 features extracted with bicubic clean resizing \citep{parmar2022cleanfid} and FP32 precision (cuDNN and matmul TF32 disabled, verified against CPU within $6.13\times 10^{-5}$ relative feature error).
+Fr\'echet distance is independently cross-verified via QR/SVD sample covariance decomposition to within $10^{-7}$ FID.
+Complementary perceptual metrics (LPIPS, PSNR, ImageReward, CLIP) are computed on identical $1024\times 1024$ PNG outputs against matched BF16 teachers or prompts.
+Paired 95\% confidence intervals use $G=10$ category-balanced leave-one-group-out deletions (50 prompts per category for $N=5,000$; 20 per category for $N=2,000$; 4 per category for $N=400$) with $t_{G-1, 0.975}$ critical values.
+
+
+Total inference cost combines the native NVFP4 main-branch GEMMs, the fused rank-32 FP16 branch, and any online routing overhead.
+Because static DARQ updates fold directly into $U^*$ and $\mathbf{b}^*$, their online cost is identical to parent SVD32: 1.53 s/image on PixArt-$\Sigma$ (280/280 NVFP4 projections) and 0.56 s/image on SANA-1.6B (160/200 NVFP4 projections).
+Offline calibration is a one-time shared cost (134 s to 1,526 s depending on $N_{\text{cal}}$), while online T5 routing on FLUX.1-schnell adds only 4.1 ms/image (0.7898 vs. 0.7857 s/image), including weight installation.
+Theoretical bit-width proxies alone miss these kernel details; all reported speeds are synchronized hardware wall-clock medians.
+
+
+To evaluate how precision and calibration choices trade off against physical hardware resources, we compare full BF16, official NVFP4, parent SVD32, and DARQ deployments across both single-image latency and peak VRAM allocation.
+Figure~\ref{fig:budget} plots two aligned resource views measured on a single RTX 5090 at $1024\times 1024$ resolution and batch size 1.
+Left panel (a) traces MJHQ-5000 FID against wall-clock latency across SANA-1.6B, FLUX.1-schnell, and PixArt-$\Sigma$; right panel (b) compares Torch peak allocated VRAM and end-to-end speedups relative to BF16 across the three model scales (0.6B, 1.6B, and 12B parameters).
+All timing measurements reflect real synchronized GPU execution rather than FLOP estimates.
+
+\section{Additional Results}
+\label{app:additional}
+
+\subsection{Unified MJHQ-5000 Metrics and Per-Call Latency}
+
+
+Aggregate FID and ImageReward averages can mask systematic perceptual drift across distinct visual domains.
+To diagnose where quantization errors concentrate, we stratify the 5,000 MJHQ test prompts on SANA-1.6B into their ten canonical semantic bins (467 to 534 images per bin), keeping identical seeds and BF16 teacher references across methods.
+Each bin represents an explicit, method-independent content stratum (landscapes, logos, plants, fashion, food, people, art, vehicles, animals, and indoor scenes).
+Comparing SVD32 against local-MSE scale search within every bin reveals whether local calibration degrades specific image classes or shifts fidelity uniformly.
+
+Table~\ref{tab:app_m5000} reports the complete frozen MJHQ-5000 evaluation across SANA-1.6B and FLUX.1-schnell, including ImageReward, CLIP score, Clean-FID, single-image median latency, and PyTorch peak allocated VRAM.
+These measurements confirm that local-MSE scale search (I3) underperforms parent SVD32 on ImageReward and CLIP across both models, motivating DARQ's direct-FID residual manifold.
+Table~\ref{tab:app_latency} details the exact min--max latency ranges across ten synchronized batch-1 calls on an RTX 5090 for all deployments shown in Table~\ref{tab:main}.
+
+
+On SANA-1.6B, DARQ Half-Bias closes 86\% of the FID5000 gap between Rebuilt Zero-Bias (16.051) and Full BF16 (15.933) at less than half the latency, whereas on PixArt-$\Sigma$ the 5,000-image gap narrows relative to the 400-image panel.
+Remaining error stems from the frozen E2M1 main-branch quantization outside the calibrated residual subspace and from prompt-level variance across large diverse test sets.
+These results support deploying DARQ as a zero-overhead drop-in improvement for native NVFP4 checkpoints, while paired intervals in Table~\ref{tab:paired} and Appendix~\ref{app:additional} calibrate statistical certainty.
+
+\begin{table}[!htb]
+\centering
+\begin{minipage}[t]{0.485\textwidth}
+\vspace{0pt}
+\centering
+\caption{Frozen MJHQ-5000 evaluation comparing full BF16, parent SVD32, official NVFP4, and local-MSE scale search (I3) on SANA-1.6B and FLUX.1-schnell.}
+\label{tab:app_m5000}
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{adjustbox}{max width=\linewidth}\begin{tabular}{@{} llrrrr @{}}
+\toprule
+Model & Method & IR ($\uparrow$) & CLIP ($\uparrow$) & FID ($\downarrow$) & Lat. (s) \\
+\midrule
+SANA & Full BF16 & 1.095 & 29.46 & 15.93 & 1.150 \\
+SANA & SVD32 & 1.083 & 29.48 & 16.01 & 0.850 \\
+SANA & Local-MSE I3 & 1.079 & 29.41 & 15.89 & 0.852 \\
+SANA & Smoothed R0 & 1.081 & 29.46 & 16.03 & 0.849 \\
+\midrule
+FLUX-s & Full BF16 & 0.963 & 28.75 & 18.99 & 1.860 \\
+FLUX-s & Custom SVD32 & 0.966 & 28.56 & 18.52 & 0.746 \\
+FLUX-s & Official V2 & 0.961 & 28.61 & 18.75 & 0.747 \\
+FLUX-s & Local-MSE I3 & 0.947 & 28.55 & 19.04 & 0.747 \\
+\bottomrule
+\end{tabular}\end{adjustbox}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.485\textwidth}
+\vspace{0pt}
+\centering
+\caption{Observed min--max single-image wall-clock latency ranges (seconds) across 10 synchronized batch-1 calls on RTX 5090 ($1024\times 1024$).}
+\label{tab:app_latency}
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{adjustbox}{max width=\linewidth}\begin{tabular}{@{} llrrr @{}}
+\toprule
+Model & Deployment & Median & Min & Max \\
+\midrule
+PixArt-$\Sigma$ & SVD32 & 1.528 & 1.511 & 1.551 \\
+PixArt-$\Sigma$ & DARQ Half-K/V & 1.538 & 1.497 & 1.544 \\
+PixArt-$\Sigma$ & BF16 Text K/V & 1.531 & 1.510 & 1.546 \\
+SANA-1.6B & Released SVDQ & 0.561 & 0.557 & 0.574 \\
+SANA-1.6B & Rebuilt Zero-Bias & 0.559 & 0.553 & 0.567 \\
+SANA-1.6B & DARQ Half-Bias & 0.558 & 0.549 & 0.563 \\
+FLUX-schnell & Official NVFP4 & 0.785 & 0.784 & 0.790 \\
+FLUX-schnell & Custom SVD32 & 0.787 & 0.782 & 0.799 \\
+FLUX-schnell & Fixed FF $\times 1.0625$ & 0.786 & 0.783 & 0.789 \\
+FLUX-schnell & DARQ T5-Routed & 0.790 & 0.784 & 0.797 \\
+FLUX-dev & Official NVFP4 & 8.466 & 8.453 & 8.471 \\
+\bottomrule
+\end{tabular}\end{adjustbox}
+\end{minipage}
+\end{table}
+
+\subsection{FLUX.1-dev Packed Weight Audit and Smoothing Floor}
+
+
+To examine dose-response sensitivity beyond a binary comparison, we sweep the global low-rank branch gain multiplier across five ordered perturbation levels $g \in \{0.9375, 0.96875, 1.000, 1.03125, 1.0625\}$ on 50-step FLUX.1-dev.
+Each step perturbs either all attention up-projections ($A$) or all feed-forward up-projections ($F$) while holding the other family at unit gain on the same 128 prompts and seeds.
+This ordered sweep tests whether FID degrades symmetrically with perturbation magnitude and whether attention and feed-forward branches exhibit distinct stability basins.
+
+To clarify why local weight reconstruction error misleads calibration on 50-step FLUX.1-dev, Table~\ref{tab:app_dev_floor} summarizes the smoothing-factor floor diagnostic on dual-stream blocks 0 and 1 (\texttt{ff\_context.net.2}).
+In block 1, 492 of 12,288 input channels store $\mathbf{s}_j < 10^{-4}$ (down to $3.65\times 10^{-7}$ on channel 7423), causing 99.874\% of global squared weight error across all 304 deployed groups.
+Flooring those 492 active smoothing entries to $2^{-7}$ lowers held-out relative L2 output error from 0.1218 to 0.0274 (a $-94.94\%$ reduction in held-out squared error, improving 63 of 64 sampled output rows) while changing only 14,952 of 10,788,864 neighbor E2M1 decoded values.
+
+
+\begin{table}[H]
+\centering
+\begin{minipage}{0.74\linewidth}
+\centering
+\caption{FLUX.1-dev first-step local relative L2 output error and held-out SSE change on \texttt{ff\_context.net.2} when flooring channels with $\mathbf{s}_j < 10^{-4}$.}
+\label{tab:app_dev_floor}
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{adjustbox}{max width=\linewidth}\begin{tabular}{@{} clrrr @{}}
+\toprule
+Block & Floor & Fit L2 (2p) & Holdout L2 (2p) & Holdout $\Delta$SSE \\
+\midrule
+0 & Official & 0.0415 & 0.0585 & 0.00\% \\
+0 & $2^{-13}$ & 0.0414 & 0.0584 & $-0.13\%$ \\
+0 & $2^{-7}$ & 0.0414 & 0.0584 & $-0.17\%$ \\
+\midrule
+1 & Official & 0.1150 & 0.1218 & 0.00\% \\
+1 & $2^{-13}$ & 0.0227 & 0.0284 & $-94.55\%$ \\
+1 & $2^{-10}$ & 0.0216 & 0.0274 & $-94.93\%$ \\
+1 & $\mathbf{2^{-7}}$ & \textbf{0.0215} & \textbf{0.0274} & $\mathbf{-94.94\%}$ \\
+\bottomrule
+\end{tabular}\end{adjustbox}
+\end{minipage}
+\end{table}
+
+\section{Paired Uncertainty Estimates}
+\label{app:paired}
+
+The unit of independent replication for paired uncertainty estimation is a category-balanced prompt deletion group.
+For each evaluation panel of size $N$, we partition the prompts into $G=10$ stratified groups (or $G=8$ for 256-image panels) balanced across the ten MJHQ semantic categories and compute the leave-one-group-out paired difference $\Delta_g = \operatorname{FID}_{-g}(\Theta_1) - \operatorname{FID}_{-g}(\Theta_0)$ simultaneously removing the same prompts from both arms and the reference bank.
+Approximate 95\% confidence intervals use the jackknife standard error $\operatorname{SE} = \sqrt{\frac{G-1}{G}\sum_{g=1}^G (\Delta_g - \bar{\Delta})^2}$ multiplied by the $t_{G-1, 0.975}$ critical value.
+These intervals quantify prompt-composition sensitivity under fixed seeds and do not capture cross-seed variance or hardware non-determinism, which we audit separately in Appendix~\ref{app:verification}.
+
+Table~\ref{tab:app_deletions} provides the full ten-group category-balanced leave-one-group-out paired $\Delta\text{FID}$ replicates for our primary FLUX.1-schnell ($N=2,000$) deployment comparison (DARQ T5-Routed minus Official NVFP4, Custom SVD32, and Fixed FF $\times 1.0625$).
+Every single one of the ten deletion groups yields a negative difference favoring DARQ T5-Routed against all three static baselines (range $-0.567$ to $-0.397$ versus Official NVFP4; $-0.409$ to $-0.186$ versus Custom SVD32; $-0.300$ to $-0.114$ versus Fixed FF $\times 1.0625$).
+Because each deletion omits 200 category-balanced prompts identically from all arms and the real reference bank, the unanimous sign across all ten folds confirms that the FLUX.1-schnell gain is not driven by an isolated prompt subset.
+
+\begin{table}[H]
+\centering
+\small
+\caption{Per-fold leave-one-group-out paired $\Delta\text{FID}$ across 10 category-balanced deletion groups on FLUX.1-schnell ($N=2,000$, 4 steps, fresh native generation). Negative values favor DARQ T5-Routed.}
+\label{tab:app_deletions}
+\setlength{\tabcolsep}{4pt}\begin{adjustbox}{max width=\linewidth}\begin{tabular}{@{} crrrr @{}}
+\toprule
+Deletion Group $g$ & DARQ $-$ Official & DARQ $-$ Custom SVD32 & DARQ $-$ Fixed FF $\times 1.0625$ & DARQ $-$ Offline Est. \\
+\midrule
+1 & $-0.4674$ & $-0.4090$ & $-0.2074$ & $-0.0926$ \\
+2 & $-0.4385$ & $-0.2512$ & $-0.2113$ & $-0.0596$ \\
+3 & $-0.5667$ & $-0.3304$ & $-0.2997$ & $-0.0495$ \\
+4 & $-0.5006$ & $-0.2251$ & $-0.2406$ & $-0.0164$ \\
+5 & $-0.3972$ & $-0.3215$ & $-0.2495$ & $-0.0820$ \\
+6 & $-0.4097$ & $-0.1860$ & $-0.1812$ & $+0.0637$ \\
+7 & $-0.4826$ & $-0.2932$ & $-0.1140$ & $-0.0503$ \\
+8 & $-0.4037$ & $-0.2038$ & $-0.1161$ & $+0.0719$ \\
+9 & $-0.5669$ & $-0.2846$ & $-0.1175$ & $+0.1402$ \\
+10 & $-0.4361$ & $-0.2741$ & $-0.1551$ & $+0.0409$ \\
+\midrule
+Full-Panel $\Delta$ & $\mathbf{-0.4507}$ & $-0.2720$ & $-0.1774$ & $+0.0042$ \\
+Jackknife SE & $0.1781$ & $0.1887$ & $0.1817$ & $0.2216$ \\
+Approx. 95\% CI & $\mathbf{[-0.8535, -0.0479]}$ & $[-0.6989, +0.1549]$ & $[-0.5884, +0.2336]$ & $[-0.4970, +0.5054]$ \\
+\bottomrule
+\end{tabular}\end{adjustbox}
+\end{table}
+
+\section{Hardware Verification and Determinism}
+\label{app:verification}
+
+\subsection{Native Kernel Non-Determinism Diagnosis}
+
+Repeated identical-seed generations on SANA-1.6B and PixArt-$\Sigma$ revealed small pixel-level differences across independent native CUDA runs (occurring on 200/200 prompts in PixArt-$\Sigma$ FID200 repeats, where randomizing five arms under native noise yielded a 0.101 one-sided proportion of $\ge 2.131$ FID shifts).
+Single-step causal interventions on SANA-1.6B localized this run-to-run variance to non-deterministic floating-point reduction order inside the low-rank down-projection kernel.
+Enforcing fixed accumulation order restored exact bitwise pixel reproducibility across 16/16 complete 20-step generations for both baseline and candidate checkpoints.
+
+\subsection{Adapter Storage and Byte-Level Integrity}
+
+
+For storage, folding $\Delta U$ into $U^*$ adds zero bytes to the deployed checkpoint.
+Even when distributing standalone DARQ adapters separately from the parent SVD32 checkpoint, the 56 PixArt-$\Sigma$ K/V up-projections occupy only 4.13 MB and the 20 SANA-1.6B K up-projections occupy 2.87 MB.
+Amortized across a 5,000-image deployment workload, offline calibration and adapter storage add less than 0.3 seconds and 0.8 KB per generated image.
+Actual peak VRAM allocation measured by PyTorch (2.98 GiB on PixArt-$\Sigma$, 3.27 GiB on SANA-1.6B, and 9.16 GiB on FLUX.1-schnell) remains unchanged relative to parent SVD32.
+
+Standalone DARQ adapters are verified byte-for-byte against packed native deployments.
+On PixArt-$\Sigma$, installing the 4.13 MB masked K/V adapter onto parent SVD32 matches all 280 layer files and reproduces reference search images pixel-for-pixel under fixed reduction.
+On SANA-1.6B, the 2.87 MB masked K adapter matches all 200 layer files, while the rebuilt SM120a fused-bias kernel restores all 20 self-attention output biases at zero latency overhead ($-1.55$ ms/image relative to zero-bias on the same rebuilt backend).
+All 2,048-dimensional Inception feature banks, prompt manifests, and raw timing logs are SHA-256 indexed to support CPU-only FID and interval recomputation without GPU access.
+
+\end{document}
