@@ -37,6 +37,10 @@ A separate four-candidate FID80 search selected the **early** physical bias conf
 
 The final allocation closed with zero additional images. [Selection, holdout and final measurement](../../sana/mjhq_channel_gradient_final5000_v1/README.md)
 
+### SANA final-call feed-forward UP
+
+On 400 held-out prompts, stock scored 105.2082 and the selected UP scored 105.3771. Selected minus stock was +0.1689 with paired 95% prompt-deletion interval [-0.8206, +1.1584]. The selected/stock median latency ratio was 0.9991×. Both arms were timed with the original and patched native transformer modules resident. Peak VRAM was unmeasured. [Measurement](../../sana/ff_up_fid_v1/confirmation.json)
+
 ### Released SANA output heads
 
 Each search realization generated 400 images with the same prompts and seeds. The arithmetic mean of their two ordinary image FIDs determined the order below. Confirmation used 400 disjoint prompts. Each denoiser call retained the release’s 160/200 native NVFP4 projections, with the physical output head traced at all 20 steps.
@@ -143,6 +147,7 @@ PixArt FID800 plot markers use ordinary trajectories and deployment timings. Sha
 | PixArt-Σ · confirmation | bias against svd | +0.3373 | [-1.9051, +2.5797] |
 | PixArt-Σ · last_step80 | last_step against svd | +1.7385 | [-5.4680, +8.9451] |
 | PixArt-Σ · last_step80 | all_steps against svd | -1.0717 | [-6.6709, +4.5276] |
+| SANA-1.6B · sana_ff_up400 | selected against stock | +0.1689 | [-0.8206, +1.1584] |
 | FLUX.1-schnell · flux_public_lite256 | public_lite against lite_original_clock | -0.8537 | [-4.2737, +2.5663] |
 | SANA-1.6B · sana_exact_bias5000 | half against zero | -0.0719 | [-0.1778, +0.0340] |
 | SANA-1.6B · sana_exact_bias5000 | half against released | -0.0108 | [-0.0800, +0.0583] |
