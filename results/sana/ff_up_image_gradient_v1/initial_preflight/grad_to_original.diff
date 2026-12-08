@@ -1,0 +1,71 @@
+--- scripts/fid_research/sana_ff_image_grad.py
++++ scripts/fid_research/sana_ff_image_grad.py
+@@ -15,7 +15,6 @@
+ import torch
+ 
+ from blackwell_quant.evaluation import ImageEvaluator
+-import sana_ff_image_cuda_vjp as exact
+ import sana_ff_image_math as math
+ import sana_ff_image_physics as physics
+ import sana_ff_up_isolated as isolated
+@@ -52,7 +51,7 @@
+     require(sel['features']==digest(prior.OUT/'selection_features.npz') and
+             cap.head.stock.release_identity()==plan0['actual_native_release'] and cap.head.fit.cap.repeat.wheel()==plan0['wheel'],
+             'Changed native checkpoint, wheel or original FID matrix')
+-    sources = [Path(__file__),Path(math.__file__),Path(physics.__file__),Path(exact.__file__),Path(prior.__file__),Path(probe.__file__),
++    sources = [Path(__file__),Path(math.__file__),Path(physics.__file__),Path(prior.__file__),Path(probe.__file__),
+                Path(geo.__file__),Path(isolated.__file__),Path(physics.analytic_offsets.__code__.co_filename),
+                Path(physics.cpu_features_and_vjp.__code__.co_filename),Path(physics.decoded_rgb_uint8.__code__.co_filename),
+                Path(physics.old.decoded.__code__.co_filename),Path(probe.replay.__code__.co_filename),
+@@ -63,8 +62,6 @@
+         original_features=sel['features'],original_scores=sel['scores'],isolated=digest(prior.OUT/'isolated_capture120.json'),
+         mode=recovered['mode'],native_checkpoint=plan0['actual_native_release'],wheel=plan0['wheel'],key=prior.KEY,
+         train_n=120,physical_shape=[geo.PAD,geo.RANK],logical_shape=[geo.N,geo.RANK],gains=GAINS,
+-        receiver_revision=digest(OUT/'initial_preflight/diagnosis.json'),
+-        failed_cpu_guard='Preserve abs <1e-3 and rel <2e-4. Route violations to original CUDA batch with strict same-device checks.',
+         ridge=1e-4,random_probe_seed=34719,native_cosine_min=.80,adjoint_probe_cosine_min=.75,
+         source={rel(p):digest(p) for p in sources},scorer=spec['scorer'])
+     cap.freeze(OUT/'protocol.json',plan)
+@@ -108,10 +105,9 @@
+     maxima = np.max(np.abs(diff),axis=1)
+     rels = np.linalg.norm(diff,axis=1)/np.linalg.norm(x,axis=1)
+     require(cpu.dtype==np.float32 and cpu.shape==x.shape and np.isfinite(diff).all()
+-            and np.isfinite(rels).all(),'Invalid CPU clean preflight features')
+-    fallback = np.where((maxima>=1e-3)|(rels>=2e-4))[0].tolist()
++            and maxima.max()<1e-3 and rels.max()<2e-4,'Fresh CPU PNG features disagree with the official stock images')
+     evidence = dict(protocol=digest(OUT/'protocol.json'),archive=digest(archive),source=plan['original_features'],
+-                    stock_fid=base,required_cuda_vjp_indices=fallback,dual_gram_checks=checks,stock_pngs=cap.objhash(pngs),captures=cap.objhash(records),
++                    stock_fid=base,dual_gram_checks=checks,stock_pngs=cap.objhash(pngs),captures=cap.objhash(records),
+                     cpu_png_vs_official_max_abs=maxima.tolist(),cpu_png_vs_official_relative_l2=rels.tolist())
+     require(not replay or receipt.is_file(),'Missing preflight completion')
+     store_result(receipt,evidence)
+@@ -196,8 +192,7 @@
+ 
+ 
+ def backward(rows,spec,plan):
+-    official,cpu,cot = preflight(rows,spec,plan,replay=True)
+-    fallback = set(read(OUT/'preflight.json')['required_cuda_vjp_indices'])
++    _,cpu,cot = preflight(rows,spec,plan,replay=True)
+     cap.midpoint.prepare_device()
+     original = prior.public_pipeline()
+     # The captured last-GEMM state supplies the whole denoiser prefix. Retain only
+@@ -214,7 +209,6 @@
+     changes = {k:v.float().to('cuda') for k,v in changes.items()}
+     lut = physics.analytic_offsets().to('cuda')
+     evaluator = ImageEvaluator(device='cpu',batch_size=1)
+-    cuda_evaluator = ImageEvaluator(device='cuda',batch_size=8)
+     pre = digest(OUT/'preflight.json')
+     for i,row in enumerate(rows):
+         moment,marker = row_files(row)
+@@ -224,10 +218,8 @@
+             capture = read(source)
+             require(capture['state']==digest(state_file),'Changed native gradient state')
+             state = load_file(str(state_file),device='cuda')
+-            def cuda_vjp(pixels,gradient):
+-                return exact.image_vjp(rows,official,i,pixels,gradient,cuda_evaluator)
+             values,metrics = physics.row_gradient(pipe,state,row,capture,spec,cpu[i],cot[i],evaluator,base,weights,zerow,
+-                                                  identity,lut,probes,changes,cuda_vjp=cuda_vjp if i in fallback else None)
++                                                  identity,lut,probes,changes)
+             cap._save_tensors(moment,values)
+             cap.freeze(marker,dict(**src,tensors=digest(moment),**metrics))
+             del state,values

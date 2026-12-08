@@ -936,6 +936,25 @@ if [[ -s results/flux/extended_supervisor_holdout/confirmation.json && ! -s "$er
     run_error_grid_phase score cpu select fit/banks.json selection.json
 fi
 
+ff_gradient=results/sana/ff_up_image_gradient_v1
+run_ff_gradient_stage() {
+    local program=$1 device=$2 stage=$3 previous=$4 output=$5
+    [[ -s "$ff_gradient/$previous" ]] || return 0
+    local -a launch=("${velocity_env[@]}")
+    if [[ $device == cpu ]]; then
+        launch+=(CUDA_VISIBLE_DEVICES='')
+    fi
+    run_stage --no-plot "sana-ff-image-gradient-$stage" "$ff_gradient/$output" \
+        "${launch[@]}" "$py" "$dir/sana_ff_image_$program.py" "$stage"
+}
+if [[ -s results/flux/extended_supervisor_holdout/confirmation.json && -s "$ff_gradient/eval_protocol.json" ]]; then
+    run_ff_gradient_stage grad gpu backward preflight.json response.json
+    run_ff_gradient_stage grad cpu propose response.json proposal.json
+    run_ff_gradient_stage eval gpu render120 proposal.json fit120/generated.json
+    run_ff_gradient_stage eval gpu select120 fit120/generated.json selection.json
+    run_ff_gradient_stage eval cpu verify120 selection.json fit120/verified.json
+fi
+
 schnell_context_final=results/flux/context_gain_final5000_v1
 schnell_context_final_driver="$dir/flux_schnell_context_final5000.py"
 if [[ -s "$schnell_context/verified.sha256" && -s "$schnell_context_final/implementation.json" ]]; then
@@ -1122,6 +1141,13 @@ if [[ -s results/flux_dev/direct_fid_final5000/completion.json && -s "$dev_poole
       -s results/flux_dev/unified_native_final5000_v1/implementation.json ]]; then
     run_stage flux-dev-common-final5000 results/flux_dev/unified_native_final5000_v1/completion.json \
         env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_dev_unified_final5000.py" evaluate
+fi
+
+if [[ -s "$ff_gradient/fit120/verified.json" ]]; then
+    run_ff_gradient_stage eval gpu quality400 fit120/verified.json ordinary/generated.json
+    run_ff_gradient_stage eval gpu clock400 ordinary/generated.json ordinary/clock.json
+    run_ff_gradient_stage eval gpu score400 ordinary/clock.json confirmation.json
+    run_ff_gradient_stage eval cpu verify400 confirmation.json eval_verified.json
 fi
 
 head_step=results/sana/physical_head_step_fid_v1
