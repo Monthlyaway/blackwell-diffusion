@@ -33,6 +33,37 @@ The third-party released SVDQ model runs 160 of 200 logical projections in fused
 
 A separate four-candidate FID80 search selected the **early** physical bias configuration. Its paired FID400 difference against the release is +0.3436. [Search](../../sana/public_bias_fid_v1/selection.json) · [Confirmation](../../sana/public_bias_fid_v1/confirmation.json)
 
+### SANA midpoint history and quantization
+
+The three native deployments each generated 400 images twice with matching MJHQ prompts, seeds and references. Mean search FID selected FD-fitted history overall and FD-fitted history among the two fitted schedules.
+
+| Midpoint schedule | Search FID400 A | Search FID400 B | Mean FID400 |
+|---|---:|---:|---:|
+| FD-fitted history | 102.7881 | 102.3604 | 102.5742 |
+| MSE-fitted history | 103.0078 | 102.8434 | 102.9256 |
+| stock midpoint | 104.1910 | 104.0626 | 104.1268 |
+
+On 400 disjoint prompts, all four deployments generated fresh 1024-pixel images with the same 20 solver steps and CFG 4.5. NVFP4 used 160 of 200 logical projections. Each arm ran three warmups and ten interleaved, synchronized batch-one calls in one timing session.
+
+| Held-out precision and schedule | MJHQ FID400 | 95% prompt-deletion interval | Median s/image |
+|---|---:|---:|---:|
+| Released NVFP4, stock midpoint | 105.1647 | [101.9082, 108.4212] | 0.5499 |
+| Released NVFP4, FD-fitted history | 104.4086 | [100.6948, 108.1225] | 0.5281 |
+| Full BF16, stock midpoint | 104.6443 | [101.3976, 107.8910] | 1.1620 |
+| Full BF16, FD-fitted history | 104.4376 | [101.4149, 107.4603] | 1.1637 |
+
+Fitted/stock median latency was 0.960× on NVFP4 and 1.001× on BF16. The BF16/NVFP4 median latency ratio was 2.113× with stock midpoint and 2.204× with FD-fitted history.
+
+| Paired contrast | ΔFID400 | 95% prompt-deletion interval |
+|---|---:|---:|
+| NVFP4 schedule change minus BF16 schedule change (primary) | -0.5493 | [-1.8467, +0.7480] |
+| Frozen minus stock on NVFP4 | -0.7561 | [-1.9276, +0.4155] |
+| Frozen minus stock on BF16 | -0.2067 | [-0.8561, +0.4426] |
+| NVFP4 minus BF16 with stock midpoint | +0.5204 | [-0.6868, +1.7276] |
+| NVFP4 minus BF16 with frozen history | -0.0290 | [-1.4239, +1.3660] |
+
+The global search winner minus stock on NVFP4 was -0.7561 [-1.9276, +0.4155]. The overall winner was the fitted schedule measured in the four-arm comparison. A negative primary interaction means the fitted schedule reduced FID more, or increased it less, on NVFP4 than on BF16. Each deletion omitted the same category-balanced group from all four generated feature banks and the reference bank. [Search](../../sana/midpoint_history_image_fid_v1/selection.json) · [Holdout](../../sana/midpoint_history_image_fid_v1/confirmation.json) · [Timing](../../sana/midpoint_history_image_fid_v1/confirm/latency.json)
+
 ### SANA terminal channels fitted with MJHQ image FID120
 
 The final allocation closed with zero additional images. [Selection, holdout and final measurement](../../sana/mjhq_channel_gradient_final5000_v1/README.md)
@@ -145,8 +176,22 @@ PixArt FID800 plot markers use ordinary trajectories and deployment timings. Sha
 | FLUX.1-schnell · official | custom_i3_output_mse against custom_svd_iter_r32 | +0.5186 | [+0.3351, +0.7021] |
 | PixArt-Σ · confirmation | terminal against svd | +1.4514 | [-0.2850, +3.1878] |
 | PixArt-Σ · confirmation | bias against svd | +0.3373 | [-1.9051, +2.5797] |
+| FLUX.1-schnell · verification | radius_adjusted against query_FID_round1 | -2.4728 | [-3.2141, -1.7315] |
+| FLUX.1-schnell · verification | query_FID_round1 against svd | +2.3782 | [+1.3487, +3.4076] |
+| FLUX.1-schnell · verification | query_FID_round1 against official | +2.1995 | [+1.1103, +3.2887] |
+| FLUX.1-schnell · verification | svd against official | -0.1787 | [-0.6603, +0.3029] |
+| FLUX.1-schnell · verification | radius_adjusted against svd | -0.0946 | [-0.5837, +0.3945] |
+| FLUX.1-schnell · verification | radius_adjusted against official | -0.2733 | [-0.8010, +0.2545] |
+| FLUX.1-schnell · verification | query_FID_round2 against svd | +0.8487 | [+0.3329, +1.3645] |
+| FLUX.1-schnell · verification | query_FID_round2 against official | +0.6700 | [+0.0023, +1.3377] |
 | PixArt-Σ · last_step80 | last_step against svd | +1.7385 | [-5.4680, +8.9451] |
 | PixArt-Σ · last_step80 | all_steps against svd | -1.0717 | [-6.6709, +4.5276] |
+| FLUX.1-schnell · flux_context2000 | adaptive against challenger | -0.1774 | [-0.5884, +0.2336] |
+| FLUX.1-schnell · flux_context2000 | adaptive against unit | -0.2720 | [-0.6989, +0.1549] |
+| FLUX.1-schnell · flux_context2000 | adaptive against official | -0.4507 | [-0.8535, -0.0479] |
+| FLUX.1-schnell · flux_vae_contrast256 | native_selected against native_stock | +0.0184 | [-2.7157, +2.7526] |
+| FLUX.1-schnell · flux_vae_contrast256 | bf16_selected against bf16_stock | -0.3345 | [-0.9000, +0.2309] |
+| FLUX.1-schnell · flux_vae_contrast256 | native decoder effect against BF16 decoder effect | +0.3530 | [-2.5787, +3.2846] |
 | SANA-1.6B · sana_ff_up400 | selected against stock | +0.1689 | [-0.8206, +1.1584] |
 | FLUX.1-schnell · flux_public_lite256 | public_lite against lite_original_clock | -0.8537 | [-4.2737, +2.5663] |
 | SANA-1.6B · sana_exact_bias5000 | half against zero | -0.0719 | [-0.1778, +0.0340] |
@@ -155,6 +200,12 @@ PixArt FID800 plot markers use ordinary trajectories and deployment timings. Sha
 | SANA-1.6B · sana_head_static400 | moment against static | +0.4852 | [-0.9573, +1.9277] |
 | SANA-1.6B · sana_head_static400 | moment against stock | +0.9641 | [-0.5330, +2.4612] |
 | SANA-1.6B · sana_head_static400 | static against stock | +0.4789 | [-1.7013, +2.6591] |
+| SANA-1.6B · sana_midpoint_history400 | native_selected against native_stock | -0.7561 | [-1.9276, +0.4155] |
+| SANA-1.6B · sana_midpoint_history400 | bf16_selected against bf16_stock | -0.2067 | [-0.8561, +0.4426] |
+| SANA-1.6B · sana_midpoint_history400 | native_stock against bf16_stock | +0.5204 | [-0.6868, +1.7276] |
+| SANA-1.6B · sana_midpoint_history400 | native_selected against bf16_selected | -0.0290 | [-1.4239, +1.3660] |
+| SANA-1.6B · sana_midpoint_history400 | NVFP4 history effect against BF16 history effect | -0.5493 | [-1.8467, +0.7480] |
+| SANA-1.6B · sana_midpoint_history400 | native_selected against native_stock | -0.7561 | [-1.9276, +0.4155] |
 | SANA-1.6B · sana_exact_bias400 | half against zero | -0.6217 | [-2.2287, +0.9853] |
 | SANA-1.6B · sana_public400 | bf16 against public_nvfp4 | +0.9265 | [-0.7464, +2.5995] |
 | SANA-1.6B · sana_public400 | bf16_text_kv against public_nvfp4 | +0.9431 | [-0.9279, +2.8141] |
@@ -254,6 +305,8 @@ PixArt FID800 plot markers use ordinary trajectories and deployment timings. Sha
 | FLUX.1-dev · flux_dev_pooled256 | pooled against unit | +1.0449 | [-2.9143, +5.0040] |
 | FLUX.1-dev · flux_dev_pooled256 | pooled against unit | +1.0449 | [-2.9143, +5.0040] |
 
+FLUX.1-schnell on 2000 images shares one deployed configuration across paired KID, custom SVD32.
+
 SANA-1.6B on 400 images shares one deployed configuration across masked, centered.
 
 SANA-1.6B on 400 images shares one deployed configuration across parent, selected.
@@ -316,7 +369,7 @@ FLUX.1-dev generated zero final5000 images after the frozen promotion gate. The 
 
 The pooled FLUX.1-dev choice did not lower FID256 and generated zero final images. Its ordinary FID256 was 133.0264 versus 131.9816 for official NVFP4, with a selected-to-official median latency ratio of 0.9999.
 
-Confirmation measurements pending for FLUX.1-schnell (extended selector verification), FLUX.1-schnell (conditional fresh FID5000), FLUX.1-schnell (FID and KID selection), SANA-1.6B (native and fixed-order search), PixArt-Σ (paired 2000-image final-step bias), FLUX.1-dev (gain search), FLUX.1-dev (gain search), FLUX.1-dev (gain search), FLUX.1-dev (gain search), PixArt-Σ (stored-scale activation encoding on independent FID400), FLUX.1-dev (compensated text FF2 scales on conditional FID256), PixArt-Σ (rank-down backend and K/V selection on independent FID400), FLUX.1-schnell (gain search), FLUX.1-schnell (gain search), FLUX.1-schnell (gain search), SANA-1.6B (gain search), SANA-1.6B (gain search), SANA-1.6B (gain search), SANA-1.6B (conditional terminal velocity blend at common MJHQ5000), SANA-1.6B (conditional midpoint history damping at common MJHQ5000), SANA-1.6B (CFG schedule and precision at MJHQ400), SANA-1.6B (terminal velocity blend and precision at MJHQ400), SANA-1.6B (midpoint history damping and precision at MJHQ400), SANA-1.6B (official INT4 versus public NVFP4 at MJHQ400), SANA-1.6B (conditional mask-aware text K/V FID5000), SANA-1.6B (frozen FID, KID and radius selections on 2000 prompts), SANA-1.6B (conditional SANA FID5000), PixArt-Σ (Validation-selected FID step on 800 prompts), PixArt-Σ (conditional ordinary deployment of row-tied scales on 400 fresh prompts), PixArt-Σ (out-of-fold versus training-minimum steps at ordinary FID400), PixArt-Σ (conditional FID5000 for the full-trajectory gradient), PixArt-Σ (pooled FID140 selection and ordinary FID400), FLUX.1-dev (ordinary BF16 FID256 and matched ten-call latency).
+Confirmation measurements pending for FLUX.1-schnell (conditional fresh FID5000), SANA-1.6B (native and fixed-order search), PixArt-Σ (paired 2000-image final-step bias), FLUX.1-dev (gain search), FLUX.1-dev (gain search), FLUX.1-dev (gain search), FLUX.1-dev (gain search), PixArt-Σ (stored-scale activation encoding on independent FID400), FLUX.1-dev (compensated text FF2 scales on conditional FID256), PixArt-Σ (rank-down backend and K/V selection on independent FID400), FLUX.1-schnell (gain search), FLUX.1-schnell (gain search), FLUX.1-schnell (gain search), SANA-1.6B (gain search), SANA-1.6B (gain search), SANA-1.6B (gain search), SANA-1.6B (conditional terminal velocity blend at common MJHQ5000), SANA-1.6B (conditional midpoint history damping at common MJHQ5000), SANA-1.6B (CFG schedule and precision at MJHQ400), SANA-1.6B (terminal velocity blend and precision at MJHQ400), SANA-1.6B (official INT4 versus public NVFP4 at MJHQ400), SANA-1.6B (conditional mask-aware text K/V FID5000), SANA-1.6B (frozen FID, KID and radius selections on 2000 prompts), SANA-1.6B (conditional SANA FID5000), PixArt-Σ (Validation-selected FID step on 800 prompts), PixArt-Σ (conditional ordinary deployment of row-tied scales on 400 fresh prompts), PixArt-Σ (out-of-fold versus training-minimum steps at ordinary FID400), PixArt-Σ (conditional FID5000 for the full-trajectory gradient), PixArt-Σ (pooled FID140 selection and ordinary FID400), FLUX.1-dev (ordinary BF16 FID256 and matched ten-call latency).
 
 PixArt FID400 up projection did not pass the FID160 gate. The study rendered zero FID800 validation triples.
 
