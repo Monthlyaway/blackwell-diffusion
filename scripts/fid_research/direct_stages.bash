@@ -871,6 +871,30 @@ for spec in 'driver capture geometry.json' 'driver train train/render.json' 'sco
     quadrature_state="$output"
 done
 
+# Fit the four-call grid only after the primary schnell comparison has had its GPU allocation.
+error_grid=results/flux/error_grid_fid_v1
+run_error_grid_phase() {
+    local program=$1 device=$2 stage=$3 previous=$4 output=$5
+    if [[ ! -s "$error_grid/$previous" ]]; then
+        return 0
+    fi
+    local -a launch=("${schnell_context_env[@]}")
+    if [[ $device == cpu ]]; then
+        launch+=(CUDA_VISIBLE_DEVICES='')
+    fi
+    run_stage --no-plot "flux-error-grid-$program-$stage" "$error_grid/$output" \
+        "${launch[@]}" "$py" "$dir/flux_error_grid_$program.py" "$stage"
+}
+if [[ -s results/flux/extended_supervisor_holdout/confirmation.json && ! -s "$error_grid/completion.json" ]]; then
+    run_error_grid_phase capture gpu native render_implementation.json calibration/native/complete.json
+    run_error_grid_phase capture gpu repeat calibration/native/complete.json calibration/repeat/complete.json
+    run_error_grid_phase capture gpu bf16 calibration/repeat/complete.json calibration/bf16/complete.json
+    run_error_grid_phase capture cpu geometry calibration/bf16/complete.json geometry.json
+    run_error_grid_phase render gpu fit geometry.json fit/native/generated.json
+    run_error_grid_phase score cpu feature-fit fit/native/generated.json fit/banks.json
+    run_error_grid_phase score cpu select fit/banks.json selection.json
+fi
+
 schnell_context_final=results/flux/context_gain_final5000_v1
 schnell_context_final_driver="$dir/flux_schnell_context_final5000.py"
 if [[ -s "$schnell_context/verified.sha256" && -s "$schnell_context_final/implementation.json" ]]; then
@@ -1088,6 +1112,22 @@ if [[ -s results/pixart/fullpanel_up_confirm800_v1/completion.json &&
     run_stage pixart-terminal-fid-final5000 results/pixart/terminal_fid_final5000_v1/completion.json \
         env OPENBLAS_NUM_THREADS=4 "$py" "$dir/pixart_final_native_fid.py"
 fi
+if [[ -s "$error_grid/selection.json" && ! -s "$error_grid/completion.json" ]]; then
+    if "$py" -c 'import json,sys; sys.exit(json.load(open(sys.argv[1]))["winner"] != "stock")' "$error_grid/selection.json"; then
+        # Rebuild closure if a process exited between writing selection and completion.
+        run_stage --no-plot flux-error-grid-stock-completion "$error_grid/completion.json" \
+            "${schnell_context_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/flux_error_grid_score.py" select
+    else
+        run_error_grid_phase render gpu holdout-native selection.json holdout/native/generated.json
+        run_error_grid_phase render gpu holdout-bf16 holdout/native/generated.json holdout/bf16/generated.json
+        run_error_grid_phase score cpu feature-holdout holdout/bf16/generated.json holdout/banks.json
+        run_error_grid_phase score cpu holdout holdout/banks.json holdout_fid.json
+        run_error_grid_phase render gpu clock-native holdout_fid.json clock/native/timing.json
+        run_error_grid_phase render gpu clock-bf16 clock/native/timing.json clock/bf16/timing.json
+        run_error_grid_phase score cpu finish clock/bf16/timing.json completion.json
+    fi
+fi
+
 for bf16_model in pixart sana flux; do
     case "$bf16_model" in
         pixart) bf16_parent=results/pixart/terminal_fid_final5000_v1 ;;
