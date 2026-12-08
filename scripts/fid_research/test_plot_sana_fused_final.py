@@ -196,7 +196,7 @@ class Fused(unittest.TestCase):
         for model in common.STEPS:
             f.normalized(model,'measured')
         markers=common.collect(plot,f.fid,parent)
-        canonical=f.pixart(parent)
+        f.pixart(parent)
         target=f.output/'common_final5000'
         self.f.file(plot.rel(self.b/'confirmation.json'),b'unfinished')
         for stage in (0,1,2):
@@ -206,7 +206,7 @@ class Fused(unittest.TestCase):
                 self.rebuilt()
             points,contrasts,_=self.collect()
             with self.subTest(stage=stage):
-                self.assertTrue(common.publish(plot,f.fid,parent+points,markers,f.output,plot.STYLE,[],paired=contrasts))
+                self.assertTrue(f.publish(parent+points,markers,paired=contrasts))
                 report=plot.read(target/'sources.json')
                 self.assertEqual(len(report['points']),len(parent)+len(points))
                 with (target/'fid_latency_main.csv').open() as stream:
@@ -223,12 +223,13 @@ class Fused(unittest.TestCase):
                     self.assertAlmostEqual(float(half['minus_zero_fid']),contrasts[0]['difference'])
                     self.assertIn('minus_released_fid',half)
                     with self.assertRaisesRegex(ValueError,'Missing verified'):
-                        common.publish(plot,f.fid,parent+points[:-1],markers,f.output,plot.STYLE,[],paired=contrasts)
+                        f.publish(parent+points[:-1],markers,paired=contrasts)
                     self.assertIn(f"{contrasts[0]['difference']:+.4f}",fused.markdown(self.audit)[0])
                     plot.render(points,contrasts,f.output)
                     summary.draw(points,f.output,plot.STYLE,paired=contrasts)
-        f.arrays[canonical]=f.raw+.125
-        common.publish(plot,f.fid,parent+points,markers,f.output,plot.STYLE,[],paired=contrasts)
+        parent=[r for r in parent if r['model']!='pixart']
+        f.pixart(parent,reference=f.raw+.125)
+        f.publish(parent+points,markers,paired=contrasts)
         moved=plot.read(target/'sources.json')['sana_fused5000_paired']
         self.assertTrue(all(d['reference']=='common_array_recomputed' for d in moved))
         self.assertNotAlmostEqual(moved[0]['difference'],contrasts[0]['difference'])

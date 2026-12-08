@@ -295,7 +295,7 @@ class FinalChart(TestCase):
             delta=numeric['terminal']-numeric[a]
             terms.append(dict(model='flux',protocol=reader.PANEL,contrast='terminal_minus_'+a,candidate='terminal',
                               baseline=a,difference=delta,approximate_t95=[delta-.1,delta+.1],source_sha256=plot.digest(scores)))
-        self.assertTrue(common.publish(plot,f.fid,rows+quartet,markers,f.output,plot.STYLE,[],paired=terms))
+        self.assertTrue(f.publish(rows+quartet,markers,paired=terms))
         out=f.output/'common_final5000'
         result=plot.read(out/'sources.json')
         self.assertEqual(len(result['points']),len(rows)+4)
@@ -306,7 +306,7 @@ class FinalChart(TestCase):
         self.assertEqual({r['timing_source'] for r in shown},{plot.rel(clock)})
         full=f.role(f.results/'flux/bf16 fixture','bf16',5,canonical)
         full_row=dict(f.row('flux','bf16',full,common.BF16_PANEL),style='bf16',label='BF16')
-        self.assertTrue(common.publish(plot,f.fid,[*rows,*quartet,full_row],markers,f.output,plot.STYLE,[],paired=terms))
+        self.assertTrue(f.publish([*rows,*quartet,full_row],markers,paired=terms))
         with (out/'fid_latency_main.csv').open() as stream:
             shown=[r for r in csv.DictReader(stream) if r['model']=='flux']
         native=[r for r in shown if r['source_protocol']==reader.PANEL]

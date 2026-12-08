@@ -1,5 +1,6 @@
 """Exercise pending, skipped and measured FID5000 output plus corruption rejection on CPU."""
 from contextlib import ExitStack
+import csv
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -11,7 +12,7 @@ import numpy as np
 import pixart_kv_final5000 as final
 import plot_fid_latency as plot
 import plot_pixart_kv_final as chart
-from plot_deployment_summary import panel_rows
+from plot_deployment_summary import draw, panel_rows
 from test_plot_pixart_masked_kv import save
 
 
@@ -85,6 +86,18 @@ class TestFinalPlot(unittest.TestCase):
             self.assertEqual(len(paired),3)
             self.assertTrue(all(json.loads(p['parameters_json'])['trajectory']=='ordinary' for p in full[3:]))
             self.assertEqual([x['candidate'] for x in paired if x['primary']],['keys'])
+            primary, = [d for d in paired if d['primary']]
+            with patch.object(plot.plt.Axes,'annotate',autospec=True,side_effect=plot.plt.Axes.annotate) as annotations:
+                draw(full,top,plot.STYLE,paired=paired)
+            self.assertTrue(any('FID-selected K/V − SVD32' in call.args[1] for call in annotations.call_args_list))
+            with (top/'fid_latency_main.csv').open() as f:
+                displayed = [r for r in csv.DictReader(f) if r['kv_minus_svd32_fid']]
+            self.assertEqual([r['method'] for r in displayed],['keys'])
+            self.assertEqual(float(displayed[0]['kv_minus_svd32_fid']),primary['difference'])
+            self.assertEqual([float(displayed[0][k]) for k in ('kv_minus_svd32_t95_lo','kv_minus_svd32_t95_hi')],
+                             primary['approximate_t95'])
+            with self.assertRaisesRegex(ValueError,'displayed banks or clock'):
+                draw(full,top,plot.STYLE,paired=[dict(primary,timing_sha256='another-session')])
             result['scores']['keys']['fid']+=.05
             seal()
             with self.assertRaisesRegex(ValueError,'differs from measured features'):

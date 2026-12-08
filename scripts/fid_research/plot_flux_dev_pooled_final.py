@@ -80,7 +80,12 @@ def notes(audit):
                 f"versus {audit['fid']['official']:.4f} for official NVFP4. The paired ΔFID was {audit['paired_difference']:+.4f} "
                 f"[{lo:+.4f}, {hi:+.4f}]. BF16 took {b['seconds']:.4f} s/image on the same ten timing prompts, "
                 f"giving the selected native configuration a {b['speedup_over_bf16']['selected']:.3f}× speedup.", ""]
-    reason = "matched the existing configuration" if audit["status"] == "inherited" else "missed the FID256 and latency promotion rule"
+    if audit["status"] == "inherited":
+        reason = "matched the existing configuration"
+    elif audit["fid256"]["selected"] >= audit["fid256"]["official"]:
+        reason = "did not lower FID256"
+    else:
+        reason = "exceeded the registered latency limit"
     return [f"The pooled FLUX.1-dev choice {reason} and generated zero final images. Its ordinary FID256 was "
             f"{audit['fid256']['selected']:.4f} versus {audit['fid256']['official']:.4f} for official NVFP4, "
             f"with a selected-to-official median latency ratio of {audit['latency_ratio']:.4f}.", ""]

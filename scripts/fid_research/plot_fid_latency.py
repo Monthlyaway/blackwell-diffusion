@@ -1364,6 +1364,12 @@ def render(rows, sensitivity, output, timing_only=()):
     from plot_sana_joint400 import PANEL as sana_joint400, TITLE as sana_joint_title
     from plot_sana_null_value import PANEL as sana_null400, TITLE as sana_null_title
     from plot_flux_dev_physical import TRIALS as dev_physical_titles
+    import plot_flux_vae_contrast as vae
+    import plot_sana_ff_up as ff_up
+    from plot_flux_policy_native2000 import PANEL as rb_panel, TITLE as rb_title
+    from plot_flux_context2000 import PANEL as flux_context2000, TITLE as flux_context_title
+    from plot_flux_lite_public import PANEL as lite_panel, TITLE as lite_title
+    from plot_flux_context_final5000 import PANEL as flux_context_final, TITLE as flux_context_final_title
     from plot_flux_terminal400 import PANEL as flux_terminal400, TITLE as flux_terminal_title
     from plot_flux_terminal_final5000 import PANEL as flux_terminal5000, TITLE as flux_final_title
     from plot_sana_masked_kv import TITLES as sana_kv_titles
@@ -1386,13 +1392,15 @@ def render(rows, sensitivity, output, timing_only=()):
     from plot_pixart_coordinate_results import TITLES as coordinate_titles
     from plot_pixart_reference_choice import PANEL as ref_panel, TITLE as ref_title
     from plot_pixart_poll import PANEL as poll_panel, TITLE as poll_title
+    import plot_pixart_recode as recode
+    import plot_flux_dev_dyadic as dyadic
 
     rows,sensitivity = merge_sana_display(rows,sensitivity)
     plt.rcParams.update({"font.family": "DejaVu Sans", "pdf.fonttype": 42, "axes.spines.top": False,
                          "axes.spines.right": False, "axes.edgecolor": "#aeb6bd", "text.color": "#192b39",
                          "axes.labelcolor": "#273b4b", "xtick.color": "#465562", "ytick.color": "#465562"})
     sections = []
-    for protocol in ("official", "confirmation", "sana_large_real256", "last_step80", "up320_fid", "up320_kid", "paired_last_step2000", "verification", "sana_radius2000", *sana_kv_titles, *sana_depth_titles, sana_scope400, sana_joint400, sana_public400, sana_exact400, *sana_head_titles, sana_cfg400, sana_int4_400, *sana_fused_titles, sana_head5000, sana_null400, flux_terminal400, flux_terminal5000, *dev_physical_titles, "fresh_final5000", "pixart_scope_baselines400", *gated_titles, oof_panel, kv_panel, trajectory_panel, secant_panel, local_secant_panel, poll_panel, kv_final_panel, trajectory_final_panel, physical_final_panel, *line_titles, *pooled_titles, ref_panel, *coordinate_titles, joint_panel, dev_pool_final, "unified_native5000"):
+    for protocol in ("official", "confirmation", "sana_large_real256", "last_step80", "up320_fid", "up320_kid", "paired_last_step2000", "verification", "sana_radius2000", *sana_kv_titles, *sana_depth_titles, sana_scope400, sana_joint400, sana_public400, sana_exact400, *sana_head_titles, ff_up.PANEL, sana_cfg400, sana_int4_400, *sana_fused_titles, sana_head5000, sana_null400, flux_terminal400, flux_terminal5000, flux_context2000, rb_panel, vae.PANEL, flux_context_final, lite_panel, *dev_physical_titles, "fresh_final5000", "pixart_scope_baselines400", *gated_titles, oof_panel, kv_panel, trajectory_panel, secant_panel, local_secant_panel, poll_panel, kv_final_panel, trajectory_final_panel, physical_final_panel, *line_titles, *pooled_titles, ref_panel, *coordinate_titles, joint_panel, dev_pool_final, "unified_native5000"):
         group = []
         for model in MODEL_NAMES:
             points = [r for r in rows if r["model"] == model and r["protocol"] == protocol]
@@ -1414,6 +1422,21 @@ def render(rows, sensitivity, output, timing_only=()):
                 len({(r['count'],r['quality_manifest_sha256'],r['steps'],r['resolution'])
                      for _,points in comparison for r in points})==1, 'Unmatched FID/KID comparison')
         sections.append(('fid_kid400',comparison))
+    import plot_pixart_lattice as lattice
+    import plot_sana_midpoint as midpoint
+    import plot_sana_terminal_blend as blend
+    import plot_sana_midpoint_final as midpoint_final
+    import plot_sana_blend_final as blend_final
+    import plot_sana_mjhq_channel_final as channel_final
+    import plot_sana_physical_head_final as physical_head_final
+    retimed_finals = (midpoint_final.PANEL, blend_final.PANEL, channel_final.PANEL, physical_head_final.PANEL)
+    for model,protocol in [('pixart',recode.PANEL),('flux_dev',dyadic.PANEL),('pixart',lattice.PANEL),('sana',midpoint.PANEL),('sana',blend.PANEL),
+                           *[('sana',p) for p in retimed_finals]]:
+        points=[r for r in rows if (r['model'],r['protocol'])==(model,protocol)]
+        if points:
+            require(len({(r['count'],r['quality_manifest_sha256'],r['timing_sha256']) for r in points})==1,
+                    'Deployment panel mixes prompts or clocks')
+            sections.append((protocol,[(model,points)]))
     def panel_height(section):
         return {joint_panel:3.76,flux_terminal400:3.28,flux_terminal5000:3.28,'sana_large_real256':3.28,'pixart_scope_baselines400':3.48}.get(section,2.85)
     section_height = .45
@@ -1428,7 +1451,8 @@ def render(rows, sensitivity, output, timing_only=()):
     y = 1.06
     for section, panels in sections:
         row_height = panel_height(section)
-        heading = {"official":"Official MJHQ evaluation", "confirmation":"Held-out MJHQ confirmation",
+        heading = {ff_up.PANEL:ff_up.TITLE,vae.PANEL:vae.TITLE,rb_panel:rb_title,lite_panel:lite_title,flux_context_final:flux_context_final_title,flux_context2000:flux_context_title,"official":"Official MJHQ evaluation", "confirmation":"Held-out MJHQ confirmation",
+                   recode.PANEL:recode.TITLE, dyadic.PANEL:dyadic.TITLE, lattice.PANEL:lattice.TITLE, midpoint.PANEL:midpoint.TITLE, blend.PANEL:blend.TITLE, midpoint_final.PANEL:midpoint_final.TITLE, blend_final.PANEL:blend_final.TITLE, channel_final.PANEL:channel_final.TITLE, physical_head_final.PANEL:physical_head_final.TITLE,
                    "sana_large_real256":"SANA · 2,500-reference FID selection · four configurations timed together",
                    "last_step80":"PixArt final-step bias · ordinary full trajectories",
                    "up320_fid":"PixArt step-20 up projection · FID-selected · reused development cohort",
@@ -1461,6 +1485,18 @@ def render(rows, sensitivity, output, timing_only=()):
             subtitle = f"{points[0]['steps']} denoising steps  ·  {points[0]['count']:,} images per method"
             if protocol==sana_cfg400:
                 subtitle += "  ·  matched MJHQ references and a shared four-arm clock"
+            if protocol==ff_up.PANEL:
+                subtitle += '  ·  two resident native modules during timing  ·  peak VRAM unmeasured'
+            if protocol==vae.PANEL:
+                subtitle += '  ·  held-out MJHQ prompts  ·  stock and selected decoder timed within each precision'
+            if protocol==rb_panel:
+                subtitle += "  ·  four custom arms timed together; official checkpoint timed separately"
+            if protocol in (midpoint.PANEL,blend.PANEL):
+                subtitle += "  ·  constant CFG 4.5  ·  shared four-arm clock"
+            if protocol in (recode.PANEL,lattice.PANEL,midpoint.PANEL,blend.PANEL):
+                subtitle += '  ·  vertical bars show 95% prompt-deletion intervals'
+            if protocol in retimed_finals:
+                subtitle += '  ·  stock images reused  ·  fresh paired timing  ·  vertical bars show 95% prompt-deletion intervals'
             if protocol==sana_head5000:
                 subtitle += "  ·  common MJHQ references  ·  vertical bars show 95% group-deletion intervals"
             if protocol==sana_int4_400:
@@ -1484,7 +1520,7 @@ def render(rows, sensitivity, output, timing_only=()):
             for r in points:
                 x, f = r["seconds"], r["fid"]
                 color, marker = STYLE[r["style"]]
-                yerr=[[f-r["fid_t95_lo"]],[r["fid_t95_hi"]-f]] if protocol==sana_head5000 else None
+                yerr=[[f-r["fid_t95_lo"]],[r["fid_t95_hi"]-f]] if protocol in (sana_head5000,recode.PANEL,lattice.PANEL,midpoint.PANEL,blend.PANEL,*retimed_finals) else None
                 ax.errorbar(x, f, yerr=yerr, xerr=[[x-r["min_seconds"]], [r["max_seconds"]-x]],
                             fmt=marker, ms=11 if marker=="*" else 7.5, color=color, mfc=color,
                             mec="white", mew=.8, capsize=3.4, elinewidth=1.5, zorder=4)
@@ -1506,8 +1542,9 @@ def render(rows, sensitivity, output, timing_only=()):
                 fig.add_artist(plt.Line2D([table_left+.0035], [baseline_y], transform=fig.transFigure, linestyle="None",
                                           marker=marker, markersize=7, color=color))
                 fig.text(table_left+.013, baseline_y, r["label"], size=8.4, va="center")
-                fig.text(end-.05, baseline_y, f"{r['fid']:.3f}", size=8.4, ha="right", va="center")
-                fig.text(end, baseline_y, f"{r['seconds']:.3f}", size=8.4, ha="right", va="center")
+                digits = 4 if protocol in (ff_up.PANEL,midpoint.PANEL,blend.PANEL,*retimed_finals) else 3
+                fig.text(end-.05, baseline_y, f"{r['fid']:.{digits}f}", size=8.4, ha="right", va="center")
+                fig.text(end, baseline_y, f"{r['seconds']:.{digits}f}", size=8.4, ha="right", va="center")
             differences = [s for s in sensitivity if (s["protocol"],s["model"]) == (protocol,model)]
             extended256 = model=='flux' and protocol=='confirmation' and any('supervisor_comparison256' in r['score_source'] for r in points)
             select = (differences[0] if differences and (extended256 or section=="deployed800" or protocol in ("verification","sana_radius2000","last_step80","up320_fid","up320_kid","paired_last_step2000","fresh_final5000")) else
@@ -1516,6 +1553,8 @@ def render(rows, sensitivity, output, timing_only=()):
                 select = next((s for s in differences if s["candidate"] == "radius_adjusted"
                                and s["baseline"] == "query_FID_round1"), select)
             displayed = [select] if select else []
+            if protocol in (ff_up.PANEL,vae.PANEL,rb_panel,recode.PANEL,dyadic.PANEL,lattice.PANEL,midpoint.PANEL,blend.PANEL,*retimed_finals):
+                displayed = [s for s in differences if s['primary']]
             if (model,protocol)==('flux_dev','confirmation') and not displayed:
                 displayed = [s for s in differences if (s['candidate'],s['baseline'])==('official','bf16')]
             if protocol in (sana_scope400,sana_joint400,sana_null400,sana_public400,sana_exact400,sana_cfg400,sana_int4_400,sana_head5000,*sana_fused_titles,*sana_head_titles) or protocol in sana_depth_titles or protocol in sana_kv_titles or protocol in gated_titles or protocol in (oof_panel, kv_panel, trajectory_panel, secant_panel, local_secant_panel, poll_panel, kv_final_panel, trajectory_final_panel, physical_final_panel, *line_titles, *pooled_titles, ref_panel, *coordinate_titles, dev_pool_final):
@@ -1549,6 +1588,30 @@ def render(rows, sensitivity, output, timing_only=()):
                 lo, hi = contrast["approximate_t95"]
                 if protocol == "official":
                     target = "I3 − SVD"
+                elif protocol==ff_up.PANEL:
+                    target = 'Final-call FF-UP − released stock'
+                elif protocol==vae.PANEL:
+                    target = 'NVFP4 decoder change − BF16 decoder change'
+                elif protocol==rb_panel:
+                    target = "Expected-FID policy − projected-T5 policy"
+                elif protocol==recode.PANEL:
+                    target = 'FID choice − ' + ('released encoder' if contrast['contrast']=='selected_minus_wheel' else 'all-site recoding')
+                elif protocol==lattice.PANEL:
+                    target = 'Hybrid FID choice − released SVD32'
+                elif protocol==physical_head_final.PANEL:
+                    target = 'FID-trained terminal matrix − released stock'
+                elif protocol==channel_final.PANEL:
+                    target = 'FID120 channel update − released stock'
+                elif protocol==blend_final.PANEL:
+                    target = 'Selected terminal velocity blend − released stock'
+                elif protocol==midpoint_final.PANEL:
+                    target = 'Selected midpoint history − released stock'
+                elif protocol==blend.PANEL:
+                    target = 'NVFP4 terminal blend change − BF16 terminal blend change'
+                elif protocol==midpoint.PANEL:
+                    target = 'NVFP4 damping change − BF16 damping change'
+                elif protocol==dyadic.PANEL:
+                    target = 'FID choice − fresh official unit'
                 elif protocol==sana_stock_final:
                     target = "Selected overlay − released SVDQ"
                 elif protocol in (sana_exact400,sana_rebuilt_final):
@@ -1590,7 +1653,8 @@ def render(rows, sensitivity, output, timing_only=()):
                 if protocol==joint_panel:
                     line_y=3.49+i*.20
                 rate = f"   ·   speedup {contrast['speedup_vs_control']:.2f}×" if protocol=='pixart_scope_baselines400' else ''
-                fig.text(left, at(top+line_y), f"{target}  ΔFID {contrast['difference']:+.2f}   ·   paired 95% sensitivity interval [{lo:+.2f}, {hi:+.2f}]{rate}",
+                digits = 4 if protocol in (ff_up.PANEL,recode.PANEL,dyadic.PANEL,lattice.PANEL,midpoint.PANEL,blend.PANEL,*retimed_finals) else 2
+                fig.text(left, at(top+line_y), f"{target}  ΔFID {contrast['difference']:+.{digits}f}   ·   paired 95% sensitivity interval [{lo:+.{digits}f}, {hi:+.{digits}f}]{rate}",
                          size=8.4, color="#495b68", va="center")
         y += row_height*math.ceil(len(panels)/2)
     fig.text(.055, at(y+.05), "Markers show point FID and median latency. Whiskers span ten measured calls after three warmups. "
@@ -1619,8 +1683,26 @@ def main():
     rejected.extend(last_step_panel(metrics, fresh, paired, pending))
     import plot_flux_dev_physical as dev_physical_plot
     dev_physical=dev_physical_plot.collect(sys.modules[__name__],metrics,fresh,paired,pending,rejected)
+    import plot_pixart_recode as recode
+    import plot_flux_dev_dyadic as dyadic
+    recode_report = recode.collect(sys.modules[__name__],metrics,fresh,paired,pending)
+    dyadic_report = dyadic.collect(sys.modules[__name__],metrics,fresh,paired,pending)
+    import plot_pixart_lattice as lattice
+    lattice_report = lattice.collect(sys.modules[__name__],metrics,fresh,paired,pending)
     import plot_flux_terminal400 as flux_terminal_plot
     flux_terminal = flux_terminal_plot.collect(sys.modules[__name__],fresh,paired,pending,rejected)
+    import plot_flux_context2000 as context_plot
+    context_plot.collect(sys.modules[__name__],fresh,paired)
+    import plot_flux_vae_contrast as vae
+    vae_report = vae.collect(sys.modules[__name__],fresh,paired)
+    import plot_sana_ff_up as ff_up
+    ff_up_report = ff_up.collect(sys.modules[__name__],fresh,paired)
+    import plot_flux_policy_native2000 as policy_plot
+    policy_plot.collect(sys.modules[__name__],metrics,fresh,paired)
+    import plot_flux_lite_public as lite_plot
+    lite_plot.collect(sys.modules[__name__],fresh,paired)
+    import plot_flux_context_final5000 as context_final_plot
+    context_final = context_final_plot.collect(sys.modules[__name__],fresh,paired,pending,rejected)
     import plot_flux_terminal_final5000 as flux_final_plot
     flux_terminal_final = flux_final_plot.collect(sys.modules[__name__],metrics,fresh,paired,pending,rejected)
     import plot_sana_depth as sana_depth_plot
@@ -1631,10 +1713,22 @@ def main():
     sana_fused_final = sana_fused_plot.collect(sys.modules[__name__],metrics,fresh,paired,pending)
     import plot_sana_head_final as head_final
     head_final_report = head_final.collect(sys.modules[__name__],metrics,fresh,paired,pending,rejected)
+    import plot_sana_midpoint_final as midpoint_final
+    import plot_sana_blend_final as blend_final
+    blend_final_report = blend_final.collect(sys.modules[__name__],metrics,fresh,paired,pending,rejected)
+    import plot_sana_mjhq_channel_final as channel_final
+    import plot_sana_physical_head_final as physical_head_final
+    physical_head_report = physical_head_final.collect(sys.modules[__name__],metrics,fresh,paired,pending,rejected)
+    channel_final_report = channel_final.collect(sys.modules[__name__],metrics,fresh,paired,pending,rejected)
+    midpoint_final_report = midpoint_final.collect(sys.modules[__name__],metrics,fresh,paired,pending,rejected)
     import plot_sana_public_heads as heads
     head_reports = heads.collect(sys.modules[__name__],metrics,fresh,paired,pending)
     import plot_sana_cfg_image as cfg_plot
     cfg_report = cfg_plot.collect(sys.modules[__name__],metrics,fresh,paired,pending)
+    import plot_sana_midpoint as midpoint
+    import plot_sana_terminal_blend as blend
+    blend_report = blend.collect(sys.modules[__name__],metrics,fresh,paired,pending)
+    midpoint_report = midpoint.collect(sys.modules[__name__],metrics,fresh,paired,pending)
     import plot_sana_official_int4 as int4_plot
     int4_report = int4_plot.collect(sys.modules[__name__],metrics,fresh,paired,pending)
     import plot_sana_exact_bias as sana_exact_plot
@@ -1720,16 +1814,20 @@ def main():
         draw(rows, args.output, STYLE, timing_only=timing_only, paired=paired)
     if head_reports:
         heads.render(head_reports,args.output)
+    if lattice_report:
+        from plot_pixart_lattice_figure import render as render_lattice
+        render_lattice(lattice_report,args.output)
     metrics.save()
     buf = io.StringIO()
     fields = [k for k in rows[0] if k != "style"]
-    if any(r['protocol'] in (*sana_fused_plot.TITLES,*sana_depth_plot.TITLES,sana_null_plot.PANEL,sana_joint_plot.PANEL,sana_public_plot.PANEL,sana_scope_plot.PANEL,cfg_plot.PANEL,int4_plot.PANEL,'pixart_scope_baselines400',kv_plot.PANEL,trajectory_plot.PANEL,tr_final.PANEL,fd_plot.PANEL,local_secant_plot.PANEL,poll_plot.PANEL,physical_final_plot.PANEL,*line_plot.TITLES,pooled_plot.PIXART,ref_plot.PANEL,*coordinate_plot.TITLES,joint_plot.PANEL,pooled_final_plot.PANEL) for r in rows):
+    if any(r['protocol'] in (*sana_fused_plot.TITLES,*sana_depth_plot.TITLES,sana_null_plot.PANEL,sana_joint_plot.PANEL,sana_public_plot.PANEL,sana_scope_plot.PANEL,cfg_plot.PANEL,midpoint.PANEL,blend.PANEL,midpoint_final.PANEL,blend_final.PANEL,int4_plot.PANEL,'pixart_scope_baselines400',kv_plot.PANEL,trajectory_plot.PANEL,tr_final.PANEL,fd_plot.PANEL,local_secant_plot.PANEL,poll_plot.PANEL,physical_final_plot.PANEL,*line_plot.TITLES,pooled_plot.PIXART,ref_plot.PANEL,*coordinate_plot.TITLES,joint_plot.PANEL,pooled_final_plot.PANEL) for r in rows):
         fields.extend(['speedup_vs_bf16','native_projection_count','total_projection_count'])
     fields.extend(k for k in ('feature_path','feature_sha256') if k not in fields and any(k in r for r in rows))
-    if dev_physical:
+    if dev_physical or (dyadic_report and dyadic_report['status']=='measured'):
         fields.extend(k for k in ('trial_kind','state_sha256','checkpoint_sha256','reference_array_sha256','feature_array_sha256',
                                   'ordered_reference_images_sha256','encoder_sha256') if k not in fields)
-    if head_final_report is not None:
+    if head_final_report is not None or recode_report is not None or lattice_report is not None or midpoint_report is not None or blend_report is not None or any(
+            result and result['status']=='measured' for result in (midpoint_final_report,blend_final_report,channel_final_report,physical_head_report)):
         fields.extend(k for k in ('fid_t95_lo','fid_t95_hi') if k not in fields)
     writer = csv.DictWriter(buf, fieldnames=fields, extrasaction="ignore", lineterminator="\n")
     writer.writeheader()
@@ -1742,6 +1840,9 @@ def main():
                 "source_report_sha256": digest(RESULTS/"reports/final5000/report.json")}
     evidence['dev_physical_reader_sha256']=digest(Path(dev_physical_plot.__file__))
     evidence['dev_physical_studies']=dev_physical
+    evidence["flux_schnell_context5000_reader_sha256"] = digest(Path(context_final_plot.__file__))
+    if context_final is not None:
+        evidence["flux_schnell_context5000"] = context_final
     evidence["flux_terminal5000_reader_sha256"] = digest(Path(flux_final_plot.__file__))
     if flux_terminal_final is not None:
         evidence["flux_terminal5000"] = flux_terminal_final
@@ -1799,7 +1900,10 @@ def main():
     if head_reports:
         evidence["sana_public_heads"] = head_reports
         evidence["sana_public_heads_reader_sha256"] = digest(Path(heads.__file__))
-    for reader, report in ((cfg_plot,cfg_report),(int4_plot,int4_report),(head_final,head_final_report)):
+    for reader, report in ((cfg_plot,cfg_report),(midpoint,midpoint_report),(midpoint_final,midpoint_final_report),
+                           (blend,blend_report),(blend_final,blend_final_report),(channel_final,channel_final_report),(physical_head_final,physical_head_report),
+                           (int4_plot,int4_report),(head_final,head_final_report),
+                           (ff_up,ff_up_report),(vae,vae_report),(recode,recode_report),(dyadic,dyadic_report),(lattice,lattice_report)):
         if report is not None:
             evidence[reader.PANEL] = report
             evidence[reader.PANEL+"_reader_sha256"] = digest(Path(reader.__file__))
@@ -1820,6 +1924,21 @@ def main():
              "All FID values use 2048-dimensional clean-resized Inception features and matched MJHQ reference images. Absolute FID values depend on image count and prompt distribution. Each panel uses one checkpoint family, resolution, step count and prompt set. SANA smoothed rank 0 retains a zero low-rank branch padded to physical rank 16 in the measured kernel.", ""]
     notes.extend(sana_public_plot.markdown(sys.modules[__name__],sana_public_contrasts))
     notes.extend(cfg_plot.markdown(cfg_report))
+    notes.extend(midpoint.markdown(midpoint_report))
+    notes.extend(blend.markdown(blend_report))
+    notes.extend(midpoint_final.markdown(midpoint_final_report))
+    notes.extend(blend_final.markdown(blend_final_report))
+    if channel_final_report:
+        outcome = ('The final allocation closed with zero additional images.' if channel_final_report['status']=='closed'
+                   else 'The final comparison reuses the released stock images and times both methods together.')
+        channel_dir = channel_final.source.OUT.relative_to(RESULTS)
+        notes.extend(['### SANA terminal channels fitted with MJHQ image FID120', '',
+                      f"{outcome} "
+                      f"[Selection, holdout and final measurement](../../{channel_dir}/README.md)", ''])
+    notes.extend(recode.markdown(recode_report))
+    notes.extend(lattice.markdown(lattice_report))
+    notes.extend(dyadic.markdown(dyadic_report))
+    notes.extend(ff_up.markdown(ff_up_report))
     notes.extend(int4_plot.markdown(int4_report))
     notes.extend(head_final.markdown(head_final_report))
     notes.extend(heads.markdown(head_reports))
@@ -1988,6 +2107,11 @@ def main():
         study_names[sana_public_plot.stock.OUT.name] = 'released Nunchaku SVDQ and matched controls on 400 prompts'
         study_names['frozen_supervisor_final5000_v1'] = 'conditional SANA FID5000'
         study_names.update(public_cfg_image_fid_v1='CFG schedule and precision at MJHQ400',
+                           midpoint_history_image_fid_v1='midpoint history damping and precision at MJHQ400',
+                           terminal_blend_image_fid_v1='terminal velocity blend and precision at MJHQ400',
+                           terminal_blend_final5000_v1='conditional terminal velocity blend at common MJHQ5000',
+                           mjhq_channel_gradient_final5000_v1='terminal channels fitted by image FID120, conditional common MJHQ5000',
+                           midpoint_history_final5000_v1='conditional midpoint history damping at common MJHQ5000',
                            official_int4_comparator_v1='official INT4 versus public NVFP4 at MJHQ400',
                            public_velocity_fid_v1='physical output-head schedules at MJHQ400',
                            public_velocity_fd_fid_v1='physical static output heads at MJHQ400',
@@ -2007,6 +2131,9 @@ def main():
         study_names[local_secant_plot.ev.OUT.name] = 'conditional local K/V secant at ordinary FID400'
         study_names['trajectory_gain_finite_difference_v1'] = 'physical FID secant versus full-trajectory STE at ordinary FID400'
         study_names['trajectory_gain_final5000_v1'] = 'conditional FID5000 for the full-trajectory gradient'
+        study_names['rank32_lattice_direct_fid_v1'] = 'rank-down backend and K/V selection on independent FID400'
+        study_names['activation_recode_fid_v1'] = 'stored-scale activation encoding on independent FID400'
+        study_names['text_ff_dyadic_fid_v1'] = 'compensated text FF2 scales on conditional FID256'
         study_names['trajectory_gain_fid_v1'] = 'full-trajectory and terminal FID-gradient choices at ordinary FID400'
         study_names['masked_kv_fid_v1'] = 'mask-aware text K/V FID800 after FID200 search'
         study_names['direct_fid_final5000'] = 'conditional FLUX.1-dev FID5000'

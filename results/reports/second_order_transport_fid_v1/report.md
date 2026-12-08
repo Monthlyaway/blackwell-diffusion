@@ -48,7 +48,9 @@ $$m^TTm+\tfrac12\sum_{ij}\frac{H_{ij}^2}{\sqrt{\lambda_i\lambda_j}(\sqrt{\lambda
 
 ## 独立的 SANA 输出头检验
 
-公开 SANA 的 stock、全程静态配对 LS、全程静态速度分布头已经另行登记真实图像实验。这里在首次新图像搜索前固定了旧 stock400 锚点、两次搜索复用的分层 128 条提示、两个代理及原始 FID 的同分规则。三个选择都由两次估计的算术平均决定，在相同的独立三臂 FID400 上评价。旧锚点、搜索与确认的 三份清单在 ID 和参考 JPEG 哈希上互斥。直接选参只使用每次 128 条数据，父研究原本需要每次每臂 400 张，这项回放没有减少其实际 GPU 生成量。独立确认结果写入 prospective_result.json 后才可评判新图像上的效果。
+公开 SANA 的 stock、全程静态配对 LS、全程静态速度分布头已经另行登记真实图像实验。这里在首次新图像搜索前固定了旧 stock400 锚点、两次搜索复用的分层 128 条提示、两个代理及原始 FID 的同分规则。三个选择都由两次估计的算术平均决定，在相同的独立三臂 FID400 上评价。旧锚点、搜索与确认的三份清单在 ID 和参考 JPEG 哈希上互斥。直接选参只使用每次 128 条数据，父研究原本需要每次每臂 400 张，这项回放没有减少其实际 GPU 生成量。
+
+三种规则都在两轮 128 条提示的搜索中选了 moment。独立 FID400 中，moment 为 105.6689，stock 为 104.7048，static 为 105.1836。相对于这三个物理头中留出 FID 最低的 stock，三种选择的观测遗憾均为 **+0.9641**。按固定的 moment 减 stock 对比计算，配对 95% 区间为 **[−0.5330, +2.4612]**。同一搜索数据使用完整 400 条提示且取两轮普通 FID 的均值时，选中了 stock。三种 128 提示规则的选择完全相同，本次观测不能区分一阶与二阶代理的留出效果。[冻结的 128 提示选择](prospective_choices.json) · [前瞻核验](prospective_result.json) · [完整 400 提示选择](../../sana/public_velocity_fd_fid_v1/selection.json)
 
 [历史设计与分层提示](protocol.json) · [双模型选择封存](both_historical_choices.json) · [完整结果](results.json) · [独立检验代码封存](prospective_protocol.json)
 

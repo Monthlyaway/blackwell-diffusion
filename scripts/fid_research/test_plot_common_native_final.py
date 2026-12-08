@@ -40,6 +40,7 @@ class CommonNative(unittest.TestCase):
         self.bank_reader = common.bank
         self.stack.enter_context(patch.object(common,'bank',side_effect=self.tiny_verified_bank))
         self.authentic = {}
+        self.paired = []
         import unified_sana_flux_final5000 as sf
         import flux_dev_unified_final5000 as dev
         self.stack.enter_context(patch.object(sf,'verify',side_effect=self.verified))
@@ -119,21 +120,32 @@ class CommonNative(unittest.TestCase):
         return plot.development_row(model,protocol,arm,5000,self.ids,plot.digest(self.manifest),
                                     common.STEPS.get(model,20),self.root/role['source']['path'],self.root/role['timing_source'],self.protocol)
 
-    def pixart(self,rows):
+    def pixart(self,rows,reference=None):
         dst = self.results/'pixart/masked_kv_final5000_v1'
-        p = self.features(plot.rel(dst/'ordinary/features/reference.npz'),self.raw)
+        p = self.features(plot.rel(dst/'ordinary/features/reference.npz'),self.raw if reference is None else reference)
         role_map = {'svd32':'svd32','fid':'half_keys_values'}
         hashes = {'reference':plot.digest(p)}
+        measured = {}
         for i,(key,name) in enumerate(role_map.items(),1):
             arm = self.role(dst,name,i,p)
             hashes[name] = arm['feature_sha256']
-            rows.append(self.row('pixart',name,arm,'pixart_masked_kv5000'))
+            measured[name] = self.row('pixart',name,arm,'pixart_masked_kv5000')
         score = self.js(plot.rel(dst/'confirmation.json'),dict(roles=role_map,feature_sha256=hashes))
+        clock = self.js(plot.rel(dst/'latency.json'),dict(session='ordinary-kv'))
+        for r in measured.values():
+            r.update(score_sha256=plot.digest(score),score_source=plot.rel(score),
+                     timing_sha256=plot.digest(clock),timing_source=plot.rel(clock))
+            rows.append(r)
+        delta=measured['half_keys_values']['fid']-measured['svd32']['fid']
+        self.paired=[dict(model='pixart',protocol='pixart_masked_kv5000',primary=True,contrast='fid_minus_svd32',
+                          candidate='half_keys_values',baseline='svd32',difference=delta,approximate_t95=[delta-.3,delta+.3],
+                          source_sha256=plot.digest(score),timing_sha256=plot.digest(clock),
+                          candidate_feature_sha256=hashes['half_keys_values'],control_feature_sha256=hashes['svd32'])]
         self.js(plot.rel(dst/'completion.json'),dict(status='measured',n=5000,confirmation_sha256=plot.digest(score)))
         return p
 
-    def publish(self,rows,markers):
-        return common.publish(plot,self.fid,rows,markers,self.output,plot.STYLE,[])
+    def publish(self,rows,markers,paired=()):
+        return common.publish(plot,self.fid,rows,markers,self.output,plot.STYLE,[],paired=[*self.paired,*paired])
 
     def test_verified_bf16_anchor_is_scored_once_and_keeps_its_clock(self):
         rows = []
@@ -325,6 +337,11 @@ class CommonNative(unittest.TestCase):
         with (out/'fid_latency_main.csv').open() as f:
             chart = list(csv.DictReader(f))
         report = plot.read(out/'sources.json')
+        winner, = [r for r in chart if r.get('kv_minus_svd32_fid')]
+        self.assertEqual(winner['method'],'pixart_masked_kv5000/half_keys_values')
+        self.assertEqual(report['pixart_kv5000_primary'],self.paired[0])
+        self.assertEqual([float(winner[k]) for k in ('kv_minus_svd32_t95_lo','kv_minus_svd32_t95_hi')],
+                         self.paired[0]['approximate_t95'])
         expected = {r['feature_sha256'] for r in rows}
         self.assertEqual({entry['feature_sha256'] for entry in report['points'].values()},expected)
         self.assertEqual({(r['model'],r['label'],r['score_source']) for r in chart},
