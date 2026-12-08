@@ -772,6 +772,19 @@ if [[ -s results/flux/prospective_supervisors_v1/latency.json && -s results/flux
     run_stage flux-extended-2000 results/flux/extended_supervisor_holdout/confirmation.json \
         env -u MKL_NUM_THREADS OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=4 "$py" "$dir/flux_supervisor_holdout.py"
 fi
+coupled_prefix=results/sana/coupled_prefix_fid_v1
+if [[ -s "$coupled_prefix/inventory.json" && -s results/flux/extended_supervisor_holdout/confirmation.json ]]; then
+    run_stage --no-plot sana-coupled-prefix-render "$coupled_prefix/generated.json" \
+        "${dev_prompt_env[@]}" "$py" "$dir/sana_coupled_prefix.py" render
+fi
+if [[ -s "$coupled_prefix/generated.json" ]]; then
+    run_stage --no-plot sana-coupled-prefix-extract "$coupled_prefix/features.json" \
+        "${dev_prompt_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/sana_coupled_prefix_score.py" extract
+fi
+if [[ -s "$coupled_prefix/features.json" ]]; then
+    run_stage --no-plot sana-coupled-prefix-score "$coupled_prefix/result.json" \
+        "${dev_prompt_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/sana_coupled_prefix_score.py" score
+fi
 if [[ -s "$schnell_text/routes.json" && -s results/flux/extended_supervisor_holdout/confirmation.json ]]; then
     run_stage --no-plot flux-schnell-prompt-fid2000 "$schnell_text/README.md" \
         "${dev_prompt_env[@]}" CUDA_VISIBLE_DEVICES='' "$py" "$dir/flux_schnell_prompt_transfer2000.py" evaluate
